@@ -85,6 +85,8 @@ Rureal's API ergonomics come from [gdext](https://github.com/godot-rust/gdext). 
 
 Rureal itself is dual-licensed under MIT or Apache-2.0. UnrealSharp is licensed under MIT and gdext under MPL-2.0. Rureal currently only references their published domain models, API designs, and engineering tradeoffs, and contains no source code from either project; if their source is introduced or modified in the future, the relevant files will retain their original licenses and copyright notices, and third-party notices will be listed separately.
 
+> [!IMPORTANT]
+>
 > Thanks to the maintainers and contributors of UnrealSharp and gdext, to the Unreal Engine and Rust communities, and to everyone who has raised issues, submitted code, or shared experience. Every gift from the open-source community is what keeps this project moving.
 
 ## Contributing

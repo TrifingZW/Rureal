@@ -85,6 +85,8 @@ Rureal 的 API 人体工程学来自 [gdext](https://github.com/godot-rust/gdext
 
 Rureal 自身采用 MIT 或 Apache-2.0 双许可。UnrealSharp 采用 MIT 许可，gdext 采用 MPL-2.0 许可。当前 Rureal 仅参考二者的公开领域模型、API 设计与工程取舍，不包含二者的源码；若未来引入或修改其源码，相关文件将继续保留原许可与版权声明，并单独列出第三方声明。
 
+> [!IMPORTANT]
+>
 > 感谢 UnrealSharp 与 gdext 的维护者和贡献者，感谢 Unreal Engine 与 Rust 社区，以及所有提出问题、提交代码、分享经验的人。开源社区的每一份馈赠，都让这个项目得以继续。
 
 ## 参与贡献
