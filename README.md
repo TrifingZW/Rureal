@@ -14,7 +14,7 @@ Rureal 是一个面向 Unreal Engine 5 的 Rust 脚本方案。它希望在不�
 
 ## 哲学
 
-Rureal 以 `UnrealSharp` 作为能力基线，以 `gdext` 作为 API 人体工程学参考。它不试图逐行复刻某一种既有实现，而是把托管运行时的成熟能力，翻译为适合 Rust 所有权模型的原生机制。
+Rureal 以 [UnrealSharp](https://github.com/UnrealSharp/UnrealSharp)（Unreal 侧的 C# 脚本方案）作为能力基线，以 [gdext](https://github.com/godot-rust/gdext)（Godot 的 Rust 绑定）作为 API 人体工程学参考。它不试图逐行复刻某一种既有实现，而是把托管运行时的成熟能力，翻译为适合 Rust 所有权模型的原生机制。
 
 ## 特性
 
@@ -74,6 +74,16 @@ Rureal 仍在成长阶段，当前不适合被描述为 UnrealSharp 或 C++ 的�
 - **性能**：反射调用比静态绑定多一层布局解析与参数帧开销。高频调用、海量容器和大型结构体需要谨慎评估；生成代码的缓存、编组和批处理仍有优化空间。
 - **版本耦合**：Rureal 与引擎版本、反射元数据和动态库 ABI 存在耦合。升级引擎或改变构建配置时，需要重新生成反射与绑定，并重新验证脚本模块。
 - **工具链**：诊断、代码生成测试和编辑器反馈仍在补齐。当前能力适合验证方向、开发原型和受控项目，不应被理解为已经具备成熟产品的全部边界。
+
+## 来源与致谢
+
+Rureal 的能力边界来自 [UnrealSharp](https://github.com/UnrealSharp/UnrealSharp)。它提供了一个成熟的 C# 方案作为参照：如何用反射暴露引擎类型，如何组织脚本类与用户类型，如何把编译、生成、编辑器集成和打包串成一条工程链路。Rureal 研究这些领域模型，并以 Rust 的方式独立实现对应能力，而不是复制其托管运行时。
+
+Rureal 的 API 人体工程学来自 [gdext](https://github.com/godot-rust/gdext)。它展示了 Rust 绑定可以如何尊重所有权、借用和错误边界，如何用自然的 Rust 表达方式承载引擎对象、容器和值类型。Rureal 借鉴这些设计取舍，但不把面向对象的 C# 习惯直接翻译成 Rust。
+
+Rureal 自身采用 MIT 或 Apache-2.0 双许可。UnrealSharp 采用 MIT 许可，gdext 采用 MPL-2.0 许可。当前 Rureal 仅参考二者的公开领域模型、API 设计与工程取舍，不包含二者的源码；若未来引入或修改其源码，相关文件将继续保留原许可与版权声明，并单独列出第三方声明。
+
+> 感谢 UnrealSharp 与 gdext 的维护者和贡献者，感谢 Unreal Engine 与 Rust 社区，以及所有提出问题、提交代码、分享经验的人。开源社区的每一份馈赠，都让这个项目得以继续。
 
 ## 参与贡献
 
