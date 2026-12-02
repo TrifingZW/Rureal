@@ -44,7 +44,7 @@ Rureal 以脚本类型为中心组织能力。
 Rureal 安装后会同时占用插件自身目录与项目级的脚本、构建和缓存目录。
 
 ```text
-<项目>/
+<Project>/
 ├─ Plugins/Rureal/         插件本体
 ├─ Rust/                   项目级 Rust 脚本模块
 ├─ Binaries/Rust/          按平台投放的脚本动态库与加载描述
