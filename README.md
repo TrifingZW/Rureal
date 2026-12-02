@@ -1,3 +1,5 @@
+English | [简体中文](README.zh-CN.md)
+
 <!-- PROJECT LOGO -->
 <br />
 <div align="center">
@@ -5,112 +7,112 @@
     <img src="Resources/Icon.png" alt="Logo" width="128" height="128">
   </a>
 
-  <h1 align="center">Rureal</h3>
+  <h1 align="center">Rureal</h1>
 </div>
 
-# 关于
+# About
 
-Rureal 是一个面向 Unreal Engine 5 的 Rust 脚本方案。它希望在不侵入引擎内部实现的前提下，让 Rust 站到 C++ 与蓝图之间：既保留引擎反射、蓝图和资源系统的能力，又提供接近现代 Rust 生态的开发体验。
+Rureal is a Rust scripting solution for Unreal Engine 5. It aims to put Rust between C++ and Blueprints without reaching into the engine's internals: it keeps the capabilities of the engine's reflection, Blueprint, and asset systems, while offering a development experience close to the modern Rust ecosystem.
 
-## 哲学
+## Philosophy
 
-Rureal 以 [UnrealSharp](https://github.com/UnrealSharp/UnrealSharp)（Unreal 侧的 C# 脚本方案）作为能力基线，以 [gdext](https://github.com/godot-rust/gdext)（Godot 的 Rust 绑定）作为 API 人体工程学参考。它不试图逐行复刻某一种既有实现，而是把托管运行时的成熟能力，翻译为适合 Rust 所有权模型的原生机制。
+Rureal uses [UnrealSharp](https://github.com/UnrealSharp/UnrealSharp) (a C# scripting solution for Unreal) as its capability baseline, and [gdext](https://github.com/godot-rust/gdext) (Rust bindings for Godot) as its reference for API ergonomics. It does not try to reproduce an existing implementation line by line; instead it translates the mature capabilities of a managed runtime into native mechanisms that fit Rust's ownership model.
 
-## 特性
+## Features
 
-Rureal 以脚本类型为中心组织能力。
+Rureal organizes its capabilities around script types.
 
-- **脚本类型**：支持从引擎类派生脚本类，并允许蓝图继续派生脚本类。脚本类可以声明属性、函数、默认组件、组件覆盖、复制规则、远程调用和生命周期行为，设计者可以在蓝图层调整默认值与组件配置。
-- **反射契约**：支持脚本结构体、枚举、接口和委托。结构体可用于字段级同步和按值调用；枚举可进入属性与函数签名；接口和委托可用于蓝图与 Rust 之间的契约表达。类型在编译期生成描述符，在模块加载时注册到引擎反射系统。
-- **引擎调用**：支持引擎函数的反射调用。调用参数通过参数帧编组，对象、字符串、容器、结构体和基础数值按各自的安全路径读写；调用结果与输出参数回填到 Rust 值。函数布局按需解析并缓存，使脚本无需在编译期绑定具体引擎符号。
-- **值模型**：支持常用容器、可选值、对象引用、类引用、软引用、弱引用和懒引用。对象引用区分拥有与非拥有语义；软引用可按路径解析；容器与可选值通过统一的路径访问模型处理。
-- **调度与生命周期**：支持异步动作、延迟、计时器、静态变量和游戏线程调度。异步加载通过引擎流式加载系统完成，世界清理和模块卸载会回收相关回调与载荷，避免跨动态库边界悬挂。
-- **编辑器集成**：脚本类可参与蓝图编译，资产可打开对应脚本源码，类型和项目可通过向导创建，热重载可重新构建并加载脚本模块，诊断命令可转储脚本类型与宿主绑定。
-- **构建工具链**：引擎反射元数据导出、Rust 绑定生成、脚本模块构建与投放、按目标类型和构建配置选择运行档位。生成结果属于构建产物，不进入源码版本库。
-- **验证体系**：Rust 单元测试、宏与类型系统测试、编辑器自动化、蓝图与 PIE 冒烟、调用栈基准。验证覆盖仍在扩展，当前结论只代表已测试范围。
+- **Script types**: Script classes can derive from engine classes, and Blueprints can in turn derive from script classes. A script class can declare properties, functions, default components, component overrides, replication rules, remote calls, and lifecycle behavior; designers can adjust defaults and component configuration at the Blueprint level.
+- **Reflection contracts**: Script structs, enums, interfaces, and delegates are supported. Structs can be used for field-level synchronization and by-value calls; enums can appear in properties and function signatures; interfaces and delegates express contracts between Blueprints and Rust. Types generate descriptors at compile time and register with the engine's reflection system when the module loads.
+- **Engine calls**: Engine functions can be invoked through reflection. Arguments are marshaled through a parameter frame, where objects, strings, containers, structs, and primitive values are read and written along their own safe paths; results and output parameters are written back into Rust values. Function layouts are resolved on demand and cached, so scripts do not need to bind specific engine symbols at compile time.
+- **Value model**: Common containers, optional values, object references, class references, soft references, weak references, and lazy references are supported. Object references distinguish owning from non-owning semantics; soft references can be resolved by path; containers and optional values share a unified path-access model.
+- **Scheduling and lifecycle**: Async actions, delays, timers, static variables, and game-thread scheduling are supported. Async loading goes through the engine's streaming system, and world cleanup and module unload reclaim the associated callbacks and payloads, avoiding dangling state across dynamic library boundaries.
+- **Editor integration**: Script classes participate in Blueprint compilation, assets can open their corresponding script source, types and projects can be created through wizards, hot reload can rebuild and load script modules, and diagnostic commands can dump script types and host bindings.
+- **Build toolchain**: Engine reflection metadata export, Rust binding generation, script module build and deployment, and runtime tier selection by target type and build configuration. Generated output is a build artifact and does not enter source control.
+- **Validation**: Rust unit tests, macro and type-system tests, editor automation, Blueprint and PIE smoke tests, and call-stack benchmarks. Coverage is still expanding; current results only describe what has actually been tested.
 
-## 行为
+## Behavior
 
-1. **构建阶段**：引擎的反射导出器遍历可用的反射类型，生成按模块组织的中间描述。随后 Rust 构建流程读取这些描述，生成引擎绑定；脚本模块编译为动态库，并按目标平台和构建配置投放到项目运行目录。Unreal 构建完成后会自动触发这一投放流程，使标准构建不需要额外的手工生成步骤。
-2. **加载阶段**：宿主扫描运行目录中的模块描述，按优先级加载动态库。每个模块在入口处注册枚举、结构体、委托、接口和脚本类；结构体按依赖关系重试注册，脚本类在引擎初始化后完成编译与挂接。注册失败会记录明确诊断，而不会让宿主静默崩溃。
-3. **运行阶段**：脚本调用从对象进入 Rust 实例。调用前后按需同步脚本属性；引擎函数通过反射参数帧执行，输出参数与返回值回填。脚本 panic 在动态库边界被捕获并上报，不会穿透到引擎调用栈。对象销毁、世界清理和模块卸载会按各自的边界回收实例、引用、计时器、延迟任务和异步载荷。
-4. **编辑器阶段**：脚本类参与蓝图编译与父类解析；资产动作、源码导航、类型向导和项目模板把脚本开发接入既有编辑器工作流。热重载会重新构建并加载模块；存在存活脚本实例时，请求进入队列，待实例销毁后再执行，以避免把旧动态库中的 Rust 状态迁移到新库。
-5. **调度**：脚本执行保持在游戏线程；异步加载、计时器和延迟任务通过宿主调度回到游戏线程。对象引用以“索引加序列号”表达，弱引用解析时校验序列号；实例存储使用占用计数，使销毁期间的活跃访问可以安全完成。
+1. **Build phase**: The engine's reflection exporter walks the available reflected types and produces intermediate descriptions organized by module. The Rust build then reads these descriptions and generates engine bindings; script modules are compiled into dynamic libraries and deployed to the project's runtime directory according to target platform and build configuration. The deployment step is triggered automatically after an Unreal build, so a standard build requires no extra manual generation.
+2. **Load phase**: The host scans module descriptions in the runtime directory and loads dynamic libraries in priority order. Each module registers its enums, structs, delegates, interfaces, and script classes at its entry point; structs are registered with dependency-aware retries, and script classes are compiled and attached after engine initialization. Registration failures are reported with clear diagnostics instead of silently crashing the host.
+3. **Runtime phase**: Script calls enter Rust instances through objects. Script properties are synchronized before and after calls as needed; engine functions execute through reflected parameter frames, with output parameters and return values written back. Script panics are caught at the dynamic library boundary and reported; they never propagate into the engine call stack. Object destruction, world cleanup, and module unload reclaim instances, references, timers, delayed tasks, and async payloads at their respective boundaries.
+4. **Editor phase**: Script classes participate in Blueprint compilation and parent-class resolution; asset actions, source navigation, type wizards, and project templates connect script development to existing editor workflows. Hot reload rebuilds and loads modules; when live script instances exist, the request is queued until those instances are destroyed, so Rust state from the old dynamic library is never migrated into the new one.
+5. **Scheduling**: Script execution stays on the game thread; async loading, timers, and delayed tasks are scheduled back to the game thread by the host. Object references are expressed as index-plus-serial, and weak references validate the serial when resolved; instance storage uses an occupancy count so active access during destruction can complete safely.
 
-## 布局
+## Layout
 
-Rureal 安装后会同时占用插件自身目录与项目级的脚本、构建和缓存目录。
+Once installed, Rureal occupies both its own plugin directory and project-level script, build, and cache directories.
 
 ```text
-<项目>/
-├─ Plugins/Rureal/         插件本体
-├─ Rust/                   项目级 Rust 脚本模块
-├─ Binaries/Rust/          按平台投放的脚本动态库与加载描述
-├─ Intermediate/Rureal/    反射描述、绑定生成与编译中间物
-└─ Saved/                  日志、缓存与基准输出
+<Project>/
+├─ Plugins/Rureal/         The plugin itself
+├─ Rust/                   Project-level Rust script modules
+├─ Binaries/Rust/          Deployed script dynamic libraries and load descriptors, per platform
+├─ Intermediate/Rureal/    Reflection descriptions, generated bindings, and build intermediates
+└─ Saved/                  Logs, caches, and benchmark output
 ```
 
-插件本体内部按职责划分：
+Inside the plugin, responsibilities are split as follows:
 
-- 宿主与运行时：对象生命周期、反射注册、参数编组、模块加载。
-- 绑定与扩展：对象引用、容器、字符串、数学类型和引擎能力封装。
-- 编辑器集成：蓝图编译、资产动作、源码导航、热重载、向导与诊断。
-- Rust 工作区：运行时核心、过程宏、代码生成器、引擎绑定与构建工具。
-- 模板与资源：项目模板、插件模板、图标与插件内容。
-- 构建自动化：面向 Unreal 构建与打包流程的脚本源码。
+- Host and runtime: object lifecycle, reflection registration, argument marshaling, module loading.
+- Bindings and extensions: object references, containers, strings, math types, and wrappers for engine capabilities.
+- Editor integration: Blueprint compilation, asset actions, source navigation, hot reload, wizards, and diagnostics.
+- Rust workspace: runtime core, procedural macros, code generators, engine bindings, and build tooling.
+- Templates and resources: project templates, plugin templates, icons, and plugin content.
+- Build automation: script sources for the Unreal build and packaging pipeline.
 
-构建自动化源码属于插件源码；其编译产物和中间记录属于生成物。生成物不应进入版本库，清理后可由标准构建重新产生。
+Build automation sources are part of the plugin sources; their compiled output and intermediate records are generated artifacts. Generated artifacts should not enter source control and can be regenerated by a standard build after being cleaned.
 
-项目级目录只承载业务脚本、生成绑定、投放产物和编辑器状态，不修改引擎安装目录。构建中间物与投放产物都可以删除并重建；业务脚本工作区是唯一应当纳入版本管理的项目级脚本资产。
+Project-level directories carry only project scripts, generated bindings, deployed output, and editor state, and never modify the engine installation. Build intermediates and deployed output can both be deleted and rebuilt; the project script workspace is the only project-level script asset that belongs in version control.
 
-## 限制
+## Limitations
 
-Rureal 仍在成长阶段，当前不适合被描述为 UnrealSharp 或 C++ 的完整替代品。
+Rureal is still growing and should not currently be described as a complete replacement for UnrealSharp or C++.
 
-- **类型覆盖**：生成绑定目前以函数调用为主。强类型枚举、属性访问器、复杂结构体、原生委托和部分容器仍未完整生成；涉及这些类型的引擎 API 可能不会出现在绑定结果中。
-- **结构体布局**：结构体镜像只覆盖经过验证的定长值类型。含引用、容器、位域或隐藏布局的结构体不会被按字节镜像，以避免内存错位；这也意味着部分常用引擎能力暂时不可直接调用。
-- **热重载**：没有托管运行时级别的原地补丁能力。存在存活脚本实例时，重载会排队等待实例销毁；这是安全取舍，不是完整的即时热更新。
-- **模块与打包**：跨模块依赖、加载顺序、打包产物和跨平台构建仍在完善。当前验证主要集中在编辑器与开发构建，发布构建、Cook、Package 和不同平台的组合仍需持续覆盖。
-- **性能**：反射调用比静态绑定多一层布局解析与参数帧开销。高频调用、海量容器和大型结构体需要谨慎评估；生成代码的缓存、编组和批处理仍有优化空间。
-- **版本耦合**：Rureal 与引擎版本、反射元数据和动态库 ABI 存在耦合。升级引擎或改变构建配置时，需要重新生成反射与绑定，并重新验证脚本模块。
-- **工具链**：诊断、代码生成测试和编辑器反馈仍在补齐。当前能力适合验证方向、开发原型和受控项目，不应被理解为已经具备成熟产品的全部边界。
+- **Type coverage**: Generated bindings currently focus on function calls. Strongly typed enums, property accessors, complex structs, native delegates, and some containers are not yet fully generated; engine APIs involving these types may not appear in the binding output.
+- **Struct layout**: Struct mirroring only covers verified fixed-size value types. Structs containing references, containers, bitfields, or hidden layout are not mirrored byte-for-byte, to avoid memory misalignment; this also means some common engine capabilities cannot yet be called directly.
+- **Hot reload**: There is no managed-runtime-level in-place patching. When live script instances exist, reload queues until those instances are destroyed; this is a safety tradeoff, not a complete instant hot update.
+- **Modules and packaging**: Cross-module dependencies, load order, packaged output, and cross-platform builds are still being refined. Validation currently concentrates on editor and development builds; release builds, Cook, Package, and combinations across platforms still need ongoing coverage.
+- **Performance**: Reflected calls carry one extra layer of layout resolution and parameter-frame overhead compared with static bindings. High-frequency calls, container-intensive workloads, and large structs need careful evaluation; caching, marshaling, and batching of generated code still have room for improvement.
+- **Version coupling**: Rureal is coupled to engine versions, reflection metadata, and dynamic library ABI. Upgrading the engine or changing build configuration requires regenerating reflection and bindings and re-validating script modules.
+- **Tooling**: Diagnostics, code generation tests, and editor feedback are still being filled in. Current capabilities suit validating direction, building prototypes, and controlled projects; they should not be read as covering every boundary of a mature product.
 
-## 来源与致谢
+## Origins and Acknowledgments
 
-Rureal 的能力边界来自 [UnrealSharp](https://github.com/UnrealSharp/UnrealSharp)。它提供了一个成熟的 C# 方案作为参照：如何用反射暴露引擎类型，如何组织脚本类与用户类型，如何把编译、生成、编辑器集成和打包串成一条工程链路。Rureal 研究这些领域模型，并以 Rust 的方式独立实现对应能力，而不是复制其托管运行时。
+Rureal's capability boundaries come from [UnrealSharp](https://github.com/UnrealSharp/UnrealSharp). It offers a mature C# solution as a reference: how to expose engine types through reflection, how to organize script classes and user types, and how to chain compilation, generation, editor integration, and packaging into a single engineering pipeline. Rureal studies these domain models and implements the corresponding capabilities independently, in Rust style, rather than copying its managed runtime.
 
-Rureal 的 API 人体工程学来自 [gdext](https://github.com/godot-rust/gdext)。它展示了 Rust 绑定可以如何尊重所有权、借用和错误边界，如何用自然的 Rust 表达方式承载引擎对象、容器和值类型。Rureal 借鉴这些设计取舍，但不把面向对象的 C# 习惯直接翻译成 Rust。
+Rureal's API ergonomics come from [gdext](https://github.com/godot-rust/gdext). It shows how Rust bindings can respect ownership, borrowing, and error boundaries, and how engine objects, containers, and value types can be carried by idiomatic Rust expressions. Rureal borrows from these design tradeoffs without translating object-oriented C# habits directly into Rust.
 
-Rureal 自身采用 MIT 或 Apache-2.0 双许可。UnrealSharp 采用 MIT 许可，gdext 采用 MPL-2.0 许可。当前 Rureal 仅参考二者的公开领域模型、API 设计与工程取舍，不包含二者的源码；若未来引入或修改其源码，相关文件将继续保留原许可与版权声明，并单独列出第三方声明。
+Rureal itself is dual-licensed under MIT or Apache-2.0. UnrealSharp is licensed under MIT and gdext under MPL-2.0. Rureal currently only references their published domain models, API designs, and engineering tradeoffs, and contains no source code from either project; if their source is introduced or modified in the future, the relevant files will retain their original licenses and copyright notices, and third-party notices will be listed separately.
 
-> 感谢 UnrealSharp 与 gdext 的维护者和贡献者，感谢 Unreal Engine 与 Rust 社区，以及所有提出问题、提交代码、分享经验的人。开源社区的每一份馈赠，都让这个项目得以继续。
+> Thanks to the maintainers and contributors of UnrealSharp and gdext, to the Unreal Engine and Rust communities, and to everyone who has raised issues, submitted code, or shared experience. Every gift from the open-source community is what keeps this project moving.
 
-## 参与贡献
+## Contributing
 
-欢迎参与改进。功能建议、问题反馈与代码改动都可以通过 Issue 或 Pull Request 提出；参与前请阅读仓库的 `CODE_OF_CONDUCT.md`。
+Improvements are welcome. Feature suggestions, issue reports, and code changes can all be raised through Issues or Pull Requests; please read the repository's [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) before participating.
 
-1. 复刻（Fork）本仓库
-2. 创建功能分支（`git checkout -b feature/your-feature`）
-3. 提交改动（`git commit -m 'Add your feature'`）
-4. 推送分支（`git push origin feature/your-feature`）
-5. 发起 Pull Request
+1. Fork this repository
+2. Create a feature branch (`git checkout -b feature/your-feature`)
+3. Commit your changes (`git commit -m 'Add your feature'`)
+4. Push the branch (`git push origin feature/your-feature`)
+5. Open a Pull Request
 
-如果只是想提出建议，也可以直接创建带 `enhancement` 标签的 Issue。
+If you only want to make a suggestion, you can also open an Issue with the `enhancement` label.
 
-### 贡献者
+### Contributors
 
-<a href="https://github.com/TrifingZW/haloeth/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=TrifingZW/Rureal" alt="贡献者" />
+<a href="https://github.com/TrifingZW/Rureal/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=TrifingZW/Rureal" alt="Contributors" />
 </a>
 
-## 许可
+## License
 
-本项目采用双许可，可在 MIT 与 Apache-2.0 之间选择。仓库根目录的 [`LICENSE-MIT`](LICENSE-MIT) 与 [`LICENSE-APACHE`](LICENSE-APACHE) 分别为对应许可文本；`Cargo.toml` 中的包声明为 `MIT OR Apache-2.0`。
+This project is dual-licensed under MIT or Apache-2.0. [`LICENSE-MIT`](LICENSE-MIT) and [`LICENSE-APACHE`](LICENSE-APACHE) in the repository root contain the respective license texts; the workspace declaration in `Rust/Cargo.toml` is `MIT OR Apache-2.0`.
 
-## 联系
+## Contact
 
-维护者：TrifingZW
+Maintainer: TrifingZW
 
-- 邮箱：<TrifingZW@gmail.com>
-- 仓库：[https://github.com/TrifingZW/haloeth](https://github.com/TrifingZW/Rureal)
-- 问题反馈：优先使用仓库的 Issues
+- Email: <TrifingZW@gmail.com>
+- Repository: [https://github.com/TrifingZW/Rureal](https://github.com/TrifingZW/Rureal)
+- Feedback: please use the repository's Issues
