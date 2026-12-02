@@ -1,0 +1,555 @@
+#include "HotReload/RsHotReload.h"
+
+#include "Rureal.h"
+#include "HotReload/RsHotReloadSubsystem.h"
+#include "Navigation/RsSourceCodeNavigation.h"
+#include "RsPaths.h"
+#include "Runtime/RsRuntimeHost.h"
+#include "RsToolchain.h"
+#include "Types/RsClass.h"
+
+#include "Editor.h"
+#include "Engine/Blueprint.h"
+#include "HAL/FileManager.h"
+#include "HAL/PlatformProcess.h"
+#include "HAL/PlatformTime.h"
+#include "Internationalization/Regex.h"
+#include "Kismet2/KismetEditorUtilities.h"
+#include "Logging/MessageLog.h"
+#include "Misc/App.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "SourceCodeNavigation.h"
+#include "UObject/UObjectIterator.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogRurealHotReload, Log, All);
+
+namespace
+{
+	bool IsPIEActive()
+	{
+		return GEditor != nullptr && (GEditor->PlayWorld != nullptr || GEditor->bIsSimulatingInEditor);
+	}
+
+	bool RunCargoCommand(const FString& XTaskArguments, FString& OutMessage)
+	{
+		const FRsToolchainStatus& Toolchain = RsToolchain::Detect();
+		if (!Toolchain.bCargoFound)
+		{
+			OutMessage = TEXT("cargo was not found; install the Rust toolchain or set it on PATH");
+			return false;
+		}
+
+		const FString ProjectDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
+		const FString WorkingDir = RsPaths::GetPluginRustDir();
+		int32 ReturnCode = 0;
+
+#if PLATFORM_WINDOWS
+		// 从 GUI 编辑器进程启动时管道句柄不可靠，
+		// 因此改为将 cargo 输出写入临时日志。
+		const FString CargoLogPath = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Logs"), TEXT("RurealCargo.log"));
+		IFileManager::Get().MakeDirectory(*FPaths::GetPath(CargoLogPath), true);
+		const FString CommandLine = FString::Printf(
+			TEXT("/c \"\"%s\" xtask %s --project \"%s\" > \"%s\" 2>&1\""),
+			*Toolchain.CargoPath,
+			*XTaskArguments,
+			*ProjectDir,
+			*CargoLogPath);
+
+		FProcHandle Process = FPlatformProcess::CreateProc(
+			TEXT("cmd.exe"), *CommandLine, false, true, true, nullptr, 0, *WorkingDir, nullptr, nullptr);
+		if (!Process.IsValid())
+		{
+			OutMessage = TEXT("failed to launch cmd.exe for cargo");
+			return false;
+		}
+
+		FPlatformProcess::WaitForProc(Process);
+		FPlatformProcess::GetProcReturnCode(Process, &ReturnCode);
+		FPlatformProcess::CloseProc(Process);
+
+		FFileHelper::LoadFileToString(OutMessage, *CargoLogPath);
+		if (ReturnCode != 0)
+		{
+			if (OutMessage.Len() > 4000)
+			{
+				OutMessage.LeftInline(4000);
+			}
+			return false;
+		}
+
+		return true;
+#else
+		const FString Arguments = FString::Printf(TEXT("xtask %s --project \"%s\""), *XTaskArguments, *ProjectDir);
+		FString StdOut;
+		FString StdErr;
+		const bool bLaunched = FPlatformProcess::ExecProcess(
+			*Toolchain.CargoPath,
+			*Arguments,
+			&ReturnCode,
+			&StdOut,
+			&StdErr,
+			*WorkingDir);
+
+		if (!bLaunched || ReturnCode != 0)
+		{
+			OutMessage = StdErr.IsEmpty() ? StdOut : StdErr;
+			if (OutMessage.Len() > 4000)
+			{
+				OutMessage.LeftInline(4000);
+			}
+			return false;
+		}
+
+		OutMessage = StdOut;
+		return true;
+#endif
+	}
+
+	bool RunCargoStage(FString& OutMessage)
+	{
+		return RunCargoCommand(TEXT("stage --versioned --editor"), OutMessage);
+	}
+
+	FString ResolveDiagnosticPath(const FString& Path, const FString& WorkingDirectory)
+	{
+		if (!FPaths::IsRelative(Path))
+		{
+			return FPaths::ConvertRelativePathToFull(Path);
+		}
+
+		TArray<FString> Candidates;
+		Candidates.Add(FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectDir(), TEXT("Rust"), Path)));
+		Candidates.Add(FPaths::ConvertRelativePathToFull(FPaths::Combine(WorkingDirectory, Path)));
+		Candidates.Add(FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectDir(), Path)));
+
+		for (const FString& Candidate : Candidates)
+		{
+			if (IFileManager::Get().FileExists(*Candidate))
+			{
+				return Candidate;
+			}
+		}
+
+		return Candidates[0];
+	}
+
+	FString GetRuntimeBackupDir()
+	{
+		return FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("RurealHotReloadBackup"));
+	}
+
+	/** 将 cargo 诊断行映射为对应的消息严重度。 */
+	EMessageSeverity::Type SeverityFromLine(const FString& Line)
+	{
+		if (Line.Contains(TEXT("error"), ESearchCase::IgnoreCase))
+		{
+			return EMessageSeverity::Error;
+		}
+		if (Line.Contains(TEXT("warning"), ESearchCase::IgnoreCase))
+		{
+			return EMessageSeverity::Warning;
+		}
+		return EMessageSeverity::Info;
+	}
+
+	bool BackupRuntime(FString& OutBackupDir)
+	{
+		const FString RuntimeDir = RsPaths::GetRuntimeRootDir();
+		OutBackupDir = GetRuntimeBackupDir();
+		IFileManager::Get().DeleteDirectory(*OutBackupDir, false, true);
+		IFileManager::Get().MakeDirectory(*OutBackupDir, true);
+
+		TArray<FString> Files;
+		IFileManager::Get().FindFiles(Files, *(FPaths::Combine(RuntimeDir, TEXT("*"))), true, false);
+		bool bCopiedAny = false;
+		for (const FString& File : Files)
+		{
+			const FString Source = FPaths::Combine(RuntimeDir, File);
+			const FString Destination = FPaths::Combine(OutBackupDir, File);
+			if (IFileManager::Get().Copy(*Destination, *Source, true, true))
+			{
+				bCopiedAny = true;
+				continue;
+			}
+
+			// 在 Windows 上已加载的库可能被锁定。保持其余暂存集可用，
+			// 由重载过程替换被锁定的文件。
+			UE_LOG(LogRurealHotReload, Warning, TEXT("Hot reload backup skipped locked file: %s"), *Source);
+		}
+
+		return bCopiedAny;
+	}
+
+	void RestoreRuntime(const FString& BackupDir)
+	{
+		const FString RuntimeDir = RsPaths::GetRuntimeRootDir();
+		TArray<FString> RuntimeFiles;
+		IFileManager::Get().FindFiles(RuntimeFiles, *(FPaths::Combine(RuntimeDir, TEXT("*"))), true, false);
+		for (const FString& File : RuntimeFiles)
+		{
+			IFileManager::Get().Delete(*FPaths::Combine(RuntimeDir, File), false, true, true);
+		}
+
+		TArray<FString> Files;
+		IFileManager::Get().FindFiles(Files, *(FPaths::Combine(BackupDir, TEXT("*"))), true, false);
+		for (const FString& File : Files)
+		{
+			IFileManager::Get().Copy(
+				*(FPaths::Combine(RuntimeDir, File)),
+				*(FPaths::Combine(BackupDir, File)),
+				true,
+				true);
+		}
+	}
+
+	void ReportCargoDiagnostics(const FString& Output, const FString& WorkingDirectory)
+	{
+		static const FRegexPattern Pattern(TEXT("([^\\s]+\\.rs):(\\d+)(?::(\\d+))?"));
+		const FName LogName(TEXT("Rureal"));
+		FMessageLog MessageLog(LogName);
+		MessageLog.NewPage(FText::FromString(TEXT("Rust Build")));
+
+		int32 ErrorCount = 0;
+		TArray<FString> Lines;
+		Output.ParseIntoArrayLines(Lines);
+		for (const FString& Line : Lines)
+		{
+			FRegexMatcher Matcher(Pattern, Line);
+			if (Matcher.FindNext())
+			{
+				const FString Path = Matcher.GetCaptureGroup(1);
+				const int32 LineNumber = FCString::Atoi(*Matcher.GetCaptureGroup(2));
+				const FString AbsolutePath = ResolveDiagnosticPath(Path, WorkingDirectory);
+
+				const EMessageSeverity::Type Severity = SeverityFromLine(Line);
+				if (Severity == EMessageSeverity::Error)
+				{
+					++ErrorCount;
+				}
+
+				const TSharedRef<FTokenizedMessage> Message = FTokenizedMessage::Create(Severity);
+				TSharedRef<IMessageToken> Link = FTextToken::Create(FText::FromString(
+					FString::Printf(TEXT("%s:%d"), *Path, LineNumber)));
+				Link->OnMessageTokenActivated(FOnMessageTokenActivated::CreateLambda(
+					[AbsolutePath, LineNumber](const TSharedRef<IMessageToken>&)
+					{
+						FSourceCodeNavigation::OpenSourceFileAsync(AbsolutePath, LineNumber);
+					}));
+				Message->AddToken(Link);
+				Message->AddToken(FTextToken::Create(FText::FromString(FString::Printf(TEXT(" %s"), *Line))));
+				MessageLog.AddMessage(Message);
+				continue;
+			}
+
+			if (Line.Contains(TEXT("error"), ESearchCase::IgnoreCase)
+				|| Line.Contains(TEXT("warning"), ESearchCase::IgnoreCase))
+			{
+				const EMessageSeverity::Type Severity = SeverityFromLine(Line);
+				if (Severity == EMessageSeverity::Error)
+				{
+					++ErrorCount;
+				}
+				MessageLog.Message(Severity, FText::FromString(Line));
+			}
+		}
+
+		MessageLog.Flush();
+		if (ErrorCount > 0 && !FApp::IsUnattended())
+		{
+			MessageLog.Open(EMessageSeverity::Error);
+		}
+	}
+}
+
+namespace
+{
+	URsClass* FindScriptAncestor(UClass* Class)
+	{
+		for (UClass* Current = Class; Current != nullptr; Current = Current->GetSuperClass())
+		{
+			if (URsClass* ScriptClass = Cast<URsClass>(Current))
+			{
+				return ScriptClass;
+			}
+		}
+		return nullptr;
+	}
+
+	FName GetScriptClassName(const URsClass* ScriptClass)
+	{
+		FName ScriptName = ScriptClass->GetScriptClassName();
+		if (ScriptName.IsNone())
+		{
+			FString FallbackName = ScriptClass->GetName();
+			FallbackName.RemoveFromEnd(TEXT("_C"));
+			ScriptName = FName(*FallbackName);
+		}
+		return ScriptName;
+	}
+}
+
+void RurealRecompileBlueprints(bool bOnlyDirty)
+{
+	struct FRecompileEntry
+	{
+		UBlueprint* Blueprint = nullptr;
+		URsClass* ScriptClass = nullptr;
+		int32 Depth = 0;
+	};
+
+	FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
+	TArray<FRecompileEntry> Entries;
+	TSet<URsClass*> DirtyClasses;
+
+	for (TObjectIterator<UBlueprint> It; It; ++It)
+	{
+		UBlueprint* Blueprint = *It;
+		if (!IsValid(Blueprint) || !IsValid(Blueprint->ParentClass))
+		{
+			continue;
+		}
+
+		URsClass* ScriptClass = FindScriptAncestor(Blueprint->ParentClass);
+		if (ScriptClass == nullptr)
+		{
+			continue;
+		}
+
+		const FName ScriptName = GetScriptClassName(ScriptClass);
+		URsClass* NewParent = Host.FindScriptClass(ScriptName);
+		if (NewParent == nullptr)
+		{
+			UE_LOG(LogRurealHotReload, Warning,
+				TEXT("Blueprint '%s' keeps its previous parent '%s' (script class not registered)."),
+				*Blueprint->GetName(), *ScriptName.ToString());
+			continue;
+		}
+
+		DirtyClasses.Add(NewParent);
+		if (NewParent != ScriptClass)
+		{
+			DirtyClasses.Add(ScriptClass);
+		}
+
+		const bool bParentChanged = NewParent != ScriptClass;
+		if (bOnlyDirty && !ScriptClass->IsDirty() && !NewParent->IsDirty() && !bParentChanged)
+		{
+			continue;
+		}
+
+		int32 Depth = 0;
+		for (UClass* Current = Blueprint->ParentClass; Current != nullptr && Current != ScriptClass; Current = Current->GetSuperClass())
+		{
+			++Depth;
+		}
+
+		Entries.Add({Blueprint, ScriptClass, Depth});
+	}
+
+	Entries.Sort([](const FRecompileEntry& Left, const FRecompileEntry& Right)
+	{
+		return Left.Depth < Right.Depth;
+	});
+
+	constexpr EBlueprintCompileOptions Options = EBlueprintCompileOptions::SkipGarbageCollection
+		| EBlueprintCompileOptions::SkipSave
+		| EBlueprintCompileOptions::SkipDefaultObjectValidation
+		| EBlueprintCompileOptions::SkipFiBSearchMetaUpdate
+		| EBlueprintCompileOptions::SkipNewVariableDefaultsDetection;
+
+	int32 Recompiled = 0;
+	bool bHadError = false;
+	for (const FRecompileEntry& Entry : Entries)
+	{
+		UBlueprint* Blueprint = Entry.Blueprint;
+		if (!IsValid(Blueprint) || !IsValid(Blueprint->ParentClass))
+		{
+			continue;
+		}
+
+		URsClass* NewParent = Host.FindScriptClass(GetScriptClassName(Entry.ScriptClass));
+		if (NewParent == nullptr)
+		{
+			continue;
+		}
+
+		if (Blueprint->ParentClass == Entry.ScriptClass && Blueprint->ParentClass != NewParent)
+		{
+			Blueprint->ParentClass = NewParent;
+		}
+
+		FKismetEditorUtilities::CompileBlueprint(Blueprint, Options);
+		++Recompiled;
+		if (Blueprint->Status == BS_Error)
+		{
+			bHadError = true;
+		}
+	}
+
+	if (!bHadError)
+	{
+		for (URsClass* ScriptClass : DirtyClasses)
+		{
+			if (IsValid(ScriptClass))
+			{
+				ScriptClass->ClearDirty();
+			}
+		}
+	}
+
+	UE_LOG(LogRurealHotReload, Log, TEXT("Recompiled %d Blueprint subclass(es)%s."),
+		Recompiled, bOnlyDirty ? TEXT(" (dirty only)") : TEXT(""));
+}
+
+bool RurealRunHotReload()
+{
+	FRsSourceCodeNavigation::InvalidateCache();
+
+	if (IsPIEActive())
+	{
+		UE_LOG(LogRurealHotReload, Warning, TEXT("Hot reload deferred: stop PIE before reloading Rust modules."));
+		return false;
+	}
+
+	FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
+	if (!Host.WaitForScriptSafePoint(2.0))
+	{
+		UE_LOG(LogRurealHotReload, Error, TEXT("Hot reload aborted: script calls are still in flight."));
+		return false;
+	}
+	const int32 LiveInstances = Host.GetNumLiveScriptInstances();
+	if (LiveInstances > 0)
+	{
+		UE_LOG(LogRurealHotReload, Error,
+			TEXT("Hot reload aborted: %d live script instance(s). Destroy or unload them before reloading."),
+			LiveInstances);
+		return false;
+	}
+
+	FString BackupDir;
+	const bool bBackedUp = BackupRuntime(BackupDir);
+	const int32 PreviousModuleCount = Host.GetNumLoadedModules();
+
+	// 在库消失前先失效函数绑定。类对象保持存活，使蓝图父类引用仍然有效；
+	// 下一次注册会就地清除并重建其生成的字段。
+	Host.PrepareForHotReload();
+	Host.Shutdown();
+
+	FString CargoMessage;
+	const bool bBuilt = RunCargoStage(CargoMessage);
+	if (!bBuilt)
+	{
+		UE_LOG(LogRurealHotReload, Error, TEXT("cargo xtask stage failed:\n%s"), *CargoMessage);
+		ReportCargoDiagnostics(CargoMessage, RsPaths::GetPluginRustDir());
+
+		if (bBackedUp)
+		{
+			RestoreRuntime(BackupDir);
+		}
+		Host.Initialize();
+		RurealRecompileBlueprints(true);
+		Host.FinalizeHotReload();
+		return false;
+	}
+
+	if (!CargoMessage.IsEmpty())
+	{
+		UE_LOG(LogRurealHotReload, Log, TEXT("cargo xtask stage:\n%s"), *CargoMessage);
+	}
+
+	Host.Initialize();
+	if (Host.GetNumLoadedModules() < PreviousModuleCount)
+	{
+		UE_LOG(LogRurealHotReload, Error,
+			TEXT("Hot reload rollback: only %d/%d module(s) loaded; restoring the previous staging set."),
+			Host.GetNumLoadedModules(), PreviousModuleCount);
+
+		Host.PrepareForHotReload();
+		Host.Shutdown();
+		if (bBackedUp)
+		{
+			RestoreRuntime(BackupDir);
+		}
+		Host.Initialize();
+		RurealRecompileBlueprints(true);
+		Host.FinalizeHotReload();
+		return false;
+	}
+
+	RurealRecompileBlueprints(true);
+	Host.FinalizeHotReload();
+	return true;
+}
+
+void RurealRequestHotReload()
+{
+	if (GEditor != nullptr
+		&& FRurealModule::Get().GetRuntimeHost().GetNumLiveScriptInstances() > 0)
+	{
+		if (URsHotReloadSubsystem* Subsystem = GEditor->GetEditorSubsystem<URsHotReloadSubsystem>())
+		{
+			Subsystem->RequestReload();
+			UE_LOG(LogRurealHotReload, Log, TEXT("Hot reload queued until live script instances are destroyed."));
+			return;
+		}
+	}
+
+	if (IsPIEActive())
+	{
+		if (GEditor != nullptr)
+		{
+			if (URsHotReloadSubsystem* Subsystem = GEditor->GetEditorSubsystem<URsHotReloadSubsystem>())
+			{
+				Subsystem->RequestReload();
+				UE_LOG(LogRurealHotReload, Log, TEXT("Hot reload queued until PIE stops."));
+				return;
+			}
+		}
+
+		UE_LOG(LogRurealHotReload, Warning, TEXT("Hot reload deferred: stop PIE before reloading Rust modules."));
+		return;
+	}
+
+	RurealRunHotReload();
+}
+
+void RurealStressHotReload()
+{
+	constexpr int32 Iterations = 20;
+	FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
+
+	for (int32 Index = 0; Index < Iterations; ++Index)
+	{
+		if (!RurealRunHotReload())
+		{
+			UE_LOG(LogRurealHotReload, Error, TEXT("Stress hot reload stopped at round %d."), Index + 1);
+			return;
+		}
+
+		UE_LOG(LogRurealHotReload, Log,
+			TEXT("Hot reload round %d/%d: modules=%d instances=%d pool=%d table=%d."),
+			Index + 1, Iterations, Host.GetNumLoadedModules(), Host.GetNumScriptInstances(),
+			Host.GetReferencePool().Num(), Host.GetInstanceTable().Num());
+	}
+
+	UE_LOG(LogRurealHotReload, Log, TEXT("Stress hot reload completed (%d rounds)."), Iterations);
+}
+
+bool RurealGenerateBindings()
+{
+	FString Message;
+	if (!RunCargoCommand(TEXT("generate"), Message))
+	{
+		UE_LOG(LogRurealHotReload, Error, TEXT("cargo xtask generate failed:\n%s"), *Message);
+		return false;
+	}
+
+	UE_LOG(LogRurealHotReload, Log, TEXT("cargo xtask generate completed.\n%s"), *Message);
+	return true;
+}
+
+bool RurealRunCargo(const FString& XTaskArguments, FString& OutMessage)
+{
+	return RunCargoCommand(XTaskArguments, OutMessage);
+}

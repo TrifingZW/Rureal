@@ -1,0 +1,66 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "0.1.0",
+  "FriendlyName": "Rureal",
+  "Description": "",
+  "Category": "Scripting",
+  "CreatedBy": "TrifingZW",
+  "CreatedByURL": "",
+  "DocsURL": "",
+  "MarketplaceURL": "",
+  "SupportURL": "",
+  "CanContainContent": true,
+  "IsBetaVersion": true,
+  "IsExperimentalVersion": true,
+  "Installed": false,
+  "EnabledByDefault": true,
+  "Plugins": [
+    {
+      "Name": "EnhancedInput",
+      "Enabled": true,
+    },
+    {
+      "Name": "PluginBrowser",
+      "Enabled": true,
+    },
+  ],
+  "Modules": [
+    {
+      "Name": "Rureal",
+      "Type": "Runtime",
+      "LoadingPhase": "Default",
+    },
+    {
+      "Name": "RurealBinds",
+      "Type": "Runtime",
+      "LoadingPhase": "Default",
+    },
+    {
+      "Name": "RurealAsyncBlueprint",
+      "Type": "UncookedOnly",
+      "LoadingPhase": "PostDefault",
+    },
+    {
+      "Name": "RurealEditor",
+      "Type": "Editor",
+      "LoadingPhase": "Default",
+    },
+    {
+      "Name": "RurealUtilities",
+      "Type": "Runtime",
+      "LoadingPhase": "Default",
+    },
+  ],
+  "PostBuildSteps": {
+    "Win64": [
+      "if exist \"$(ProjectDir)\\Rust\\Cargo.toml\" (cd /d \"$(PluginDir)\\Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\")",
+    ],
+    "Mac": [
+      "if [ -f \"$(ProjectDir)/Rust/Cargo.toml\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\"; fi",
+    ],
+    "Linux": [
+      "if [ -f \"$(ProjectDir)/Rust/Cargo.toml\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\"; fi",
+    ],
+  },
+}

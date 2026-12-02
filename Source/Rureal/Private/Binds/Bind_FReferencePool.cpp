@@ -1,0 +1,49 @@
+#include "RsBindsRegistry.h"
+
+#include "Internal/RsRuntimeAccess.h"
+#include "Runtime/RsReferencePool.h"
+#include "Runtime/RsRuntimeHost.h"
+
+DECLARE_RUREAL_BINDER(Bind_FReferencePool)
+{
+	bool AddStrong(uint64 ObjectId)
+	{
+		FRurealRuntimeHost* Host = RsGetRuntimeHost();
+		if (Host == nullptr)
+		{
+			return false;
+		}
+
+		UObject* Object = Host->ResolveObjectId(ObjectId);
+		if (!IsValid(Object))
+		{
+			return false;
+		}
+
+		Host->GetReferencePool().RegisterObject(Object);
+		return Host->GetReferencePool().AddStrong(ObjectId);
+	}
+
+	bool ReleaseStrong(uint64 ObjectId)
+	{
+		FRurealRuntimeHost* Host = RsGetRuntimeHost();
+		return Host != nullptr && Host->GetReferencePool().ReleaseStrong(ObjectId);
+	}
+
+	bool IsObjectValid(uint64 ObjectId)
+	{
+		FRurealRuntimeHost* Host = RsGetRuntimeHost();
+		return Host != nullptr && Host->GetReferencePool().IsObjectValid(ObjectId);
+	}
+
+	bool IsObjectAlive(uint64 ObjectId)
+	{
+		FRurealRuntimeHost* Host = RsGetRuntimeHost();
+		return Host != nullptr && ::IsValid(Host->ResolveObjectId(ObjectId));
+	}
+
+	BIND_RUREAL_FUNCTION(AddStrong)
+	BIND_RUREAL_FUNCTION(ReleaseStrong)
+	BIND_RUREAL_FUNCTION(IsObjectValid)
+	BIND_RUREAL_FUNCTION(IsObjectAlive)
+}

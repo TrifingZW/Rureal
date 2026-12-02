@@ -1,0 +1,19 @@
+[package]
+name = "rureal"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "Facade crate for Rureal scripting."
+
+[features]
+default = ["strict"]
+strict = ["rureal-core/strict"]
+balanced = ["rureal-core/balanced"]
+disengaged = ["rureal-core/disengaged"]
+
+[dependencies]
+rureal-sys = { workspace = true }
+rureal-core = { workspace = true }
+rureal-macros = { workspace = true }

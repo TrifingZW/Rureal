@@ -1,0 +1,8 @@
+[package]
+name = "rureal-sys"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "C ABI contract types between the Unreal host and Rureal dynamic libraries."

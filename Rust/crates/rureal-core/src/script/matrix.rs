@@ -1,0 +1,487 @@
+//! `FMatrix` 与 `FMatrix44f` 的反射包装。
+//!
+//! 引擎以四个平面表示 4x4 矩阵；本模块保留平面布局，按字段名称同步，并提供
+//! 矩阵乘法、转置、行列式、求逆与向量变换。
+
+use core::ffi::c_char;
+use core::ops::Mul;
+
+use rureal_sys as sys;
+
+use crate::script::class::StructSync;
+use crate::script::structure::{ScriptStructBlittable, ScriptStructInfo};
+use crate::script::value::{Path, RurealValue};
+use crate::script::vector4::{FVector4, FVector4f};
+
+/// 反射的 Unreal `FMatrix`（双精度，16 字节对齐）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C, align(16))]
+pub struct FMatrix {
+    pub x_plane: [f64; 4],
+    pub y_plane: [f64; 4],
+    pub z_plane: [f64; 4],
+    pub w_plane: [f64; 4],
+}
+
+impl Default for FMatrix {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl FMatrix {
+    /// 零矩阵。
+    pub const ZERO: Self = Self {
+        x_plane: [0.0; 4],
+        y_plane: [0.0; 4],
+        z_plane: [0.0; 4],
+        w_plane: [0.0; 4],
+    };
+
+    /// 单位矩阵。
+    pub const IDENTITY: Self = Self {
+        x_plane: [1.0, 0.0, 0.0, 0.0],
+        y_plane: [0.0, 1.0, 0.0, 0.0],
+        z_plane: [0.0, 0.0, 1.0, 0.0],
+        w_plane: [0.0, 0.0, 0.0, 1.0],
+    };
+
+    /// 由四行构造矩阵。
+    pub const fn from_rows(rows: [[f64; 4]; 4]) -> Self {
+        Self {
+            x_plane: rows[0],
+            y_plane: rows[1],
+            z_plane: rows[2],
+            w_plane: rows[3],
+        }
+    }
+
+    /// 按行展开的 4x4 值。
+    pub const fn to_rows(self) -> [[f64; 4]; 4] {
+        [self.x_plane, self.y_plane, self.z_plane, self.w_plane]
+    }
+
+    /// 读取一个元素。
+    pub fn get(self, row: usize, column: usize) -> Option<f64> {
+        if row >= 4 || column >= 4 {
+            return None;
+        }
+
+        Some(self.to_rows()[row][column])
+    }
+
+    /// 写入一个元素；越界时返回 `false`。
+    pub fn set(&mut self, row: usize, column: usize, value: f64) -> bool {
+        if row >= 4 || column >= 4 {
+            return false;
+        }
+
+        match row {
+            0 => self.x_plane[column] = value,
+            1 => self.y_plane[column] = value,
+            2 => self.z_plane[column] = value,
+            _ => self.w_plane[column] = value,
+        }
+        true
+    }
+
+    /// 矩阵转置。
+    pub fn transposed(self) -> Self {
+        let rows = self.to_rows();
+        let mut result = Self::ZERO;
+        for (row, source) in rows.iter().enumerate() {
+            for (column, value) in source.iter().enumerate() {
+                let _ = result.set(column, row, *value);
+            }
+        }
+        result
+    }
+
+    /// 矩阵行列式。
+    pub fn determinant(self) -> f64 {
+        let mut matrix = self.to_rows();
+        let mut determinant = 1.0;
+        for column in 0..4 {
+            let pivot = (column..4).find(|row| matrix[*row][column].abs() > f64::EPSILON);
+            let Some(pivot) = pivot else {
+                return 0.0;
+            };
+
+            if pivot != column {
+                matrix.swap(pivot, column);
+                determinant = -determinant;
+            }
+
+            let pivot_value = matrix[column][column];
+            determinant *= pivot_value;
+            for row in (column + 1)..4 {
+                let factor = matrix[row][column] / pivot_value;
+                for index in column..4 {
+                    matrix[row][index] -= factor * matrix[column][index];
+                }
+            }
+        }
+        determinant
+    }
+
+    /// 矩阵求逆；奇异矩阵返回 `None`。
+    pub fn inverse(self) -> Option<Self> {
+        let mut augmented = [[0.0; 8]; 4];
+        let rows = self.to_rows();
+        for row in 0..4 {
+            augmented[row][..4].copy_from_slice(&rows[row]);
+            augmented[row][4 + row] = 1.0;
+        }
+
+        for column in 0..4 {
+            let pivot = (column..4).find(|row| augmented[*row][column].abs() > f64::EPSILON)?;
+            if pivot != column {
+                augmented.swap(pivot, column);
+            }
+
+            let pivot_value = augmented[column][column];
+            for value in &mut augmented[column] {
+                *value /= pivot_value;
+            }
+
+            for row in 0..4 {
+                if row == column {
+                    continue;
+                }
+                let factor = augmented[row][column];
+                for index in 0..8 {
+                    augmented[row][index] -= factor * augmented[column][index];
+                }
+            }
+        }
+
+        let mut result = Self::ZERO;
+        for (row, values) in augmented.iter().enumerate() {
+            let _ = result.set(row, 0, values[4]);
+            let _ = result.set(row, 1, values[5]);
+            let _ = result.set(row, 2, values[6]);
+            let _ = result.set(row, 3, values[7]);
+        }
+        Some(result)
+    }
+
+    /// 将齐次向量按行向量约定变换（`V * M`）。
+    pub fn transform_vector4(self, vector: FVector4) -> FVector4 {
+        let rows = self.to_rows();
+        let values = [vector.x, vector.y, vector.z, vector.w];
+        let mut output = [0.0; 4];
+        for (column, output_value) in output.iter_mut().enumerate() {
+            *output_value = (0..4).map(|row| values[row] * rows[row][column]).sum();
+        }
+        FVector4::new(output[0], output[1], output[2], output[3])
+    }
+
+    /// 将位置点按行向量约定变换（`w = 1`，并执行透视除法）。
+    pub fn transform_position(self, vector: FVector4) -> FVector4 {
+        let transformed = self.transform_vector4(FVector4::new(vector.x, vector.y, vector.z, 1.0));
+        if transformed.w.abs() > f64::EPSILON {
+            transformed / transformed.w
+        } else {
+            transformed
+        }
+    }
+}
+
+impl Mul for FMatrix {
+    type Output = Self;
+
+    // 矩阵乘法需要同时索引左矩阵的行与右矩阵的列。
+    #[allow(clippy::needless_range_loop)]
+    fn mul(self, other: Self) -> Self {
+        let left = self.to_rows();
+        let right = other.to_rows();
+        let mut result = Self::ZERO;
+        for row in 0..4 {
+            for column in 0..4 {
+                let value = (0..4).map(|index| left[row][index] * right[index][column]).sum();
+                let _ = result.set(row, column, value);
+            }
+        }
+        result
+    }
+}
+
+impl StructSync for FMatrix {
+    fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
+        let path = Path::new(property_name);
+        self.x_plane = read_plane(object_id, &path, "XPlane");
+        self.y_plane = read_plane(object_id, &path, "YPlane");
+        self.z_plane = read_plane(object_id, &path, "ZPlane");
+        self.w_plane = read_plane(object_id, &path, "WPlane");
+    }
+
+    fn sync_to_host(&self, object_id: u64, property_name: &str) {
+        let path = Path::new(property_name);
+        write_plane(object_id, &path, "XPlane", self.x_plane);
+        write_plane(object_id, &path, "YPlane", self.y_plane);
+        write_plane(object_id, &path, "ZPlane", self.z_plane);
+        write_plane(object_id, &path, "WPlane", self.w_plane);
+    }
+}
+
+impl RurealValue for FMatrix {
+    const KIND: u32 = sys::SCRIPT_TYPE_STRUCT;
+
+    fn read_property(object_id: u64, path: &Path) -> Self {
+        Self {
+            x_plane: read_plane(object_id, path, "XPlane"),
+            y_plane: read_plane(object_id, path, "YPlane"),
+            z_plane: read_plane(object_id, path, "ZPlane"),
+            w_plane: read_plane(object_id, path, "WPlane"),
+        }
+    }
+
+    fn write_property(&self, object_id: u64, path: &Path) {
+        write_plane(object_id, path, "XPlane", self.x_plane);
+        write_plane(object_id, path, "YPlane", self.y_plane);
+        write_plane(object_id, path, "ZPlane", self.z_plane);
+        write_plane(object_id, path, "WPlane", self.w_plane);
+    }
+}
+
+impl ScriptStructInfo for FMatrix {
+    const ENGINE_NAME: &'static str = "Matrix";
+    const ENGINE_PATH: &'static str = "/Script/CoreUObject.Matrix";
+    const ENGINE_PATH_PTR: *const c_char = c"/Script/CoreUObject.Matrix".as_ptr();
+}
+
+impl ScriptStructBlittable for FMatrix {}
+
+/// 反射的 Unreal `FMatrix44f`（单精度，16 字节对齐）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C, align(16))]
+pub struct FMatrix44f {
+    pub x_plane: [f32; 4],
+    pub y_plane: [f32; 4],
+    pub z_plane: [f32; 4],
+    pub w_plane: [f32; 4],
+}
+
+impl Default for FMatrix44f {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl FMatrix44f {
+    /// 零矩阵。
+    pub const ZERO: Self = Self {
+        x_plane: [0.0; 4],
+        y_plane: [0.0; 4],
+        z_plane: [0.0; 4],
+        w_plane: [0.0; 4],
+    };
+
+    /// 单位矩阵。
+    pub const IDENTITY: Self = Self {
+        x_plane: [1.0, 0.0, 0.0, 0.0],
+        y_plane: [0.0, 1.0, 0.0, 0.0],
+        z_plane: [0.0, 0.0, 1.0, 0.0],
+        w_plane: [0.0, 0.0, 0.0, 1.0],
+    };
+
+    /// 由四行构造矩阵。
+    pub const fn from_rows(rows: [[f32; 4]; 4]) -> Self {
+        Self {
+            x_plane: rows[0],
+            y_plane: rows[1],
+            z_plane: rows[2],
+            w_plane: rows[3],
+        }
+    }
+
+    /// 按行展开的 4x4 值。
+    pub const fn to_rows(self) -> [[f32; 4]; 4] {
+        [self.x_plane, self.y_plane, self.z_plane, self.w_plane]
+    }
+
+    /// 矩阵转置。
+    pub fn transposed(self) -> Self {
+        let rows = self.to_rows();
+        let mut result = Self::ZERO;
+        for (row, source) in rows.iter().enumerate() {
+            for (column, value) in source.iter().enumerate() {
+                match column {
+                    0 => result.x_plane[row] = *value,
+                    1 => result.y_plane[row] = *value,
+                    2 => result.z_plane[row] = *value,
+                    _ => result.w_plane[row] = *value,
+                }
+            }
+        }
+        result
+    }
+
+    /// 将齐次向量按行向量约定变换（`V * M`）。
+    pub fn transform_vector4(self, vector: FVector4f) -> FVector4f {
+        let rows = self.to_rows();
+        let values = [vector.x, vector.y, vector.z, vector.w];
+        let mut output = [0.0; 4];
+        for (column, output_value) in output.iter_mut().enumerate() {
+            *output_value = (0..4).map(|row| values[row] * rows[row][column]).sum();
+        }
+        FVector4f::new(output[0], output[1], output[2], output[3])
+    }
+}
+
+impl Mul for FMatrix44f {
+    type Output = Self;
+
+    // 矩阵乘法需要同时索引左矩阵的行与右矩阵的列。
+    #[allow(clippy::needless_range_loop)]
+    fn mul(self, other: Self) -> Self {
+        let left = self.to_rows();
+        let right = other.to_rows();
+        let mut result = Self::ZERO;
+        for row in 0..4 {
+            for column in 0..4 {
+                let value = (0..4).map(|index| left[row][index] * right[index][column]).sum();
+                match column {
+                    0 => result.x_plane[row] = value,
+                    1 => result.y_plane[row] = value,
+                    2 => result.z_plane[row] = value,
+                    _ => result.w_plane[row] = value,
+                }
+            }
+        }
+        result
+    }
+}
+
+impl StructSync for FMatrix44f {
+    fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
+        let path = Path::new(property_name);
+        self.x_plane = read_plane_f32(object_id, &path, "XPlane");
+        self.y_plane = read_plane_f32(object_id, &path, "YPlane");
+        self.z_plane = read_plane_f32(object_id, &path, "ZPlane");
+        self.w_plane = read_plane_f32(object_id, &path, "WPlane");
+    }
+
+    fn sync_to_host(&self, object_id: u64, property_name: &str) {
+        let path = Path::new(property_name);
+        write_plane_f32(object_id, &path, "XPlane", self.x_plane);
+        write_plane_f32(object_id, &path, "YPlane", self.y_plane);
+        write_plane_f32(object_id, &path, "ZPlane", self.z_plane);
+        write_plane_f32(object_id, &path, "WPlane", self.w_plane);
+    }
+}
+
+impl RurealValue for FMatrix44f {
+    const KIND: u32 = sys::SCRIPT_TYPE_STRUCT;
+
+    fn read_property(object_id: u64, path: &Path) -> Self {
+        Self {
+            x_plane: read_plane_f32(object_id, path, "XPlane"),
+            y_plane: read_plane_f32(object_id, path, "YPlane"),
+            z_plane: read_plane_f32(object_id, path, "ZPlane"),
+            w_plane: read_plane_f32(object_id, path, "WPlane"),
+        }
+    }
+
+    fn write_property(&self, object_id: u64, path: &Path) {
+        write_plane_f32(object_id, path, "XPlane", self.x_plane);
+        write_plane_f32(object_id, path, "YPlane", self.y_plane);
+        write_plane_f32(object_id, path, "ZPlane", self.z_plane);
+        write_plane_f32(object_id, path, "WPlane", self.w_plane);
+    }
+}
+
+impl ScriptStructInfo for FMatrix44f {
+    const ENGINE_NAME: &'static str = "Matrix44f";
+    const ENGINE_PATH: &'static str = "/Script/CoreUObject.Matrix44f";
+    const ENGINE_PATH_PTR: *const c_char = c"/Script/CoreUObject.Matrix44f".as_ptr();
+}
+
+impl ScriptStructBlittable for FMatrix44f {}
+
+fn read_plane(object_id: u64, path: &Path, plane: &str) -> [f64; 4] {
+    [
+        f64::read_property(object_id, &path.with_field(plane).with_field("X")),
+        f64::read_property(object_id, &path.with_field(plane).with_field("Y")),
+        f64::read_property(object_id, &path.with_field(plane).with_field("Z")),
+        f64::read_property(object_id, &path.with_field(plane).with_field("W")),
+    ]
+}
+
+fn write_plane(object_id: u64, path: &Path, plane: &str, values: [f64; 4]) {
+    values[0].write_property(object_id, &path.with_field(plane).with_field("X"));
+    values[1].write_property(object_id, &path.with_field(plane).with_field("Y"));
+    values[2].write_property(object_id, &path.with_field(plane).with_field("Z"));
+    values[3].write_property(object_id, &path.with_field(plane).with_field("W"));
+}
+
+fn read_plane_f32(object_id: u64, path: &Path, plane: &str) -> [f32; 4] {
+    [
+        f32::read_property(object_id, &path.with_field(plane).with_field("X")),
+        f32::read_property(object_id, &path.with_field(plane).with_field("Y")),
+        f32::read_property(object_id, &path.with_field(plane).with_field("Z")),
+        f32::read_property(object_id, &path.with_field(plane).with_field("W")),
+    ]
+}
+
+fn write_plane_f32(object_id: u64, path: &Path, plane: &str, values: [f32; 4]) {
+    values[0].write_property(object_id, &path.with_field(plane).with_field("X"));
+    values[1].write_property(object_id, &path.with_field(plane).with_field("Y"));
+    values[2].write_property(object_id, &path.with_field(plane).with_field("Z"));
+    values[3].write_property(object_id, &path.with_field(plane).with_field("W"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_preserves_vectors() {
+        let vector = FVector4::new(1.0, 2.0, 3.0, 1.0);
+        assert_eq!(FMatrix::IDENTITY.transform_vector4(vector), vector);
+        assert_eq!(
+            FMatrix44f::IDENTITY.transform_vector4(FVector4f::new(1.0, 2.0, 3.0, 1.0)),
+            FVector4f::new(1.0, 2.0, 3.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn multiplication_and_transpose() {
+        let mut translation = FMatrix::IDENTITY;
+        assert!(translation.set(3, 0, 5.0));
+        let point = FMatrix::IDENTITY.transform_position(FVector4::new(1.0, 2.0, 3.0, 0.0));
+        let moved = translation.transform_position(point);
+        assert_eq!(moved, FVector4::new(6.0, 2.0, 3.0, 1.0));
+
+        let product = translation * FMatrix::IDENTITY;
+        assert_eq!(product, translation);
+        assert_eq!(product.transposed().transposed(), product);
+    }
+
+    #[test]
+    fn determinant_and_inverse() {
+        let matrix = FMatrix::from_rows([
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 3.0, 0.0, 0.0],
+            [0.0, 0.0, 4.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]);
+        assert_eq!(matrix.determinant(), 24.0);
+        let inverse = matrix.inverse().unwrap();
+        assert_eq!(inverse.get(0, 0), Some(0.5));
+        assert_eq!(inverse.get(1, 1), Some(1.0 / 3.0));
+        assert_eq!(inverse.get(2, 2), Some(0.25));
+
+        let singular = FMatrix::ZERO;
+        assert_eq!(singular.determinant(), 0.0);
+        assert!(singular.inverse().is_none());
+    }
+
+    #[test]
+    fn layout_matches_engine_sizes() {
+        assert_eq!(core::mem::size_of::<FMatrix>(), 128);
+        assert_eq!(core::mem::align_of::<FMatrix>(), 16);
+        assert_eq!(core::mem::size_of::<FMatrix44f>(), 64);
+        assert_eq!(core::mem::align_of::<FMatrix44f>(), 16);
+    }
+}

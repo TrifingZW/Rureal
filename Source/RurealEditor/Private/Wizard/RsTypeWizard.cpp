@@ -1,0 +1,256 @@
+#include "Wizard/RsTypeWizard.h"
+
+#include "Framework/Application/SlateApplication.h"
+#include "HAL/FileManager.h"
+#include "HotReload/RsHotReload.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Navigation/RsSourceCodeNavigation.h"
+#include "RurealEditor.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SComboBox.h"
+#include "Widgets/Input/SEditableTextBox.h"
+#include "Widgets/Layout/SBorder.h"
+#include "Widgets/SBoxPanel.h"
+#include "Widgets/SWindow.h"
+#include "Widgets/Text/STextBlock.h"
+
+#define LOCTEXT_NAMESPACE "RsTypeWizard"
+
+namespace
+{
+	TArray<TSharedPtr<FString>> MakeKinds()
+	{
+		return {
+			MakeShared<FString>(TEXT("actor")),
+			MakeShared<FString>(TEXT("component")),
+			MakeShared<FString>(TEXT("object")),
+			MakeShared<FString>(TEXT("struct")),
+			MakeShared<FString>(TEXT("enum")),
+			MakeShared<FString>(TEXT("interface")),
+			MakeShared<FString>(TEXT("subsystem")),
+			MakeShared<FString>(TEXT("player_controller")),
+			MakeShared<FString>(TEXT("game_mode")),
+			MakeShared<FString>(TEXT("widget")),
+			MakeShared<FString>(TEXT("save_game")),
+			MakeShared<FString>(TEXT("developer_settings")),
+			MakeShared<FString>(TEXT("async_action")),
+			MakeShared<FString>(TEXT("cheat_manager")),
+			MakeShared<FString>(TEXT("primary_data_asset")),
+			MakeShared<FString>(TEXT("replicated_object")),
+			MakeShared<FString>(TEXT("editor_subsystem")),
+		};
+	}
+
+	FString DetectDefaultModule()
+	{
+		const FString Workspace = FPaths::Combine(FPaths::ProjectDir(), TEXT("Rust"), TEXT("Cargo.toml"));
+		FString Contents;
+		if (!FFileHelper::LoadFileToString(Contents, *Workspace))
+		{
+			return TEXT("rureal_template");
+		}
+
+		int32 Members = Contents.Find(TEXT("members"));
+		if (Members == INDEX_NONE)
+		{
+			return TEXT("rureal_template");
+		}
+
+		const int32 QuoteStart = Contents.Find(TEXT("\""), ESearchCase::CaseSensitive, ESearchDir::FromStart, Members);
+		if (QuoteStart == INDEX_NONE)
+		{
+			return TEXT("rureal_template");
+		}
+		const int32 QuoteEnd = Contents.Find(TEXT("\""), ESearchCase::CaseSensitive, ESearchDir::FromStart, QuoteStart + 1);
+		if (QuoteEnd == INDEX_NONE || QuoteEnd <= QuoteStart + 1)
+		{
+			return TEXT("rureal_template");
+		}
+
+		return Contents.Mid(QuoteStart + 1, QuoteEnd - QuoteStart - 1);
+	}
+
+	FString ToPascal(const FString& Value)
+	{
+		FString Result;
+		bool bUppercase = true;
+		for (const TCHAR Character : Value)
+		{
+			if (Character == TEXT('_'))
+			{
+				bUppercase = true;
+				continue;
+			}
+			Result.AppendChar(bUppercase ? FChar::ToUpper(Character) : Character);
+			bUppercase = false;
+		}
+		return Result;
+	}
+
+	FString ToSnake(const FString& Value)
+	{
+		FString Result;
+		for (int32 Index = 0; Index < Value.Len(); ++Index)
+		{
+			const TCHAR Character = Value[Index];
+			if (FChar::IsUpper(Character))
+			{
+				if (Index > 0)
+				{
+					Result.AppendChar(TEXT('_'));
+				}
+				Result.AppendChar(FChar::ToLower(Character));
+			}
+			else
+			{
+				Result.AppendChar(Character);
+			}
+		}
+		return Result;
+	}
+}
+
+void FRsTypeWizard::Open(const TFunction<void(const FString&)>& OnCreated)
+{
+	const TSharedPtr<TArray<TSharedPtr<FString>>> Kinds = MakeShared<TArray<TSharedPtr<FString>>>(MakeKinds());
+	const TSharedPtr<FString> SelectedKind = MakeShared<FString>(TEXT("actor"));
+
+	TSharedPtr<SEditableTextBox> ModuleBox;
+	TSharedPtr<SEditableTextBox> NameBox;
+	TSharedPtr<TSharedPtr<SWindow>> WindowRef = MakeShared<TSharedPtr<SWindow>>();
+
+	TSharedPtr<SWindow> Window = SNew(SWindow)
+		.Title(LOCTEXT("Title", "Create Rust Type"))
+		.SizingRule(ESizingRule::Autosized)
+		.SupportsMinimize(false)
+		.SupportsMaximize(false)
+		[
+			SNew(SBorder)
+			.Padding(12.0f)
+			[
+				SNew(SVerticalBox)
+				+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 4.0f)
+				[
+					SNew(STextBlock).Text(LOCTEXT("ModuleLabel", "Module"))
+				]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 4.0f)
+				[
+					SAssignNew(ModuleBox, SEditableTextBox)
+					.Text(FText::FromString(DetectDefaultModule()))
+				]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 4.0f)
+				[
+					SNew(STextBlock).Text(LOCTEXT("TypeLabel", "Type name"))
+				]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 4.0f)
+				[
+					SAssignNew(NameBox, SEditableTextBox)
+					.Text(FText::FromString(TEXT("MyRustType")))
+				]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 4.0f)
+				[
+					SNew(STextBlock).Text(LOCTEXT("KindLabel", "Kind"))
+				]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 4.0f)
+				[
+					SNew(SComboBox<TSharedPtr<FString>>)
+					.OptionsSource(Kinds.Get())
+					.InitiallySelectedItem((*Kinds)[0])
+					.OnGenerateWidget_Lambda([](TSharedPtr<FString> Item)
+					{
+						return SNew(STextBlock).Text(FText::FromString(Item.IsValid() ? *Item : FString()));
+					})
+					.OnSelectionChanged_Lambda([SelectedKind](TSharedPtr<FString> Item, ESelectInfo::Type)
+					{
+						if (Item.IsValid())
+						{
+							*SelectedKind = *Item;
+						}
+					})
+					[
+						SNew(STextBlock).Text_Lambda([SelectedKind]()
+						{
+							return FText::FromString(*SelectedKind);
+						})
+					]
+				]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 8.0f)
+				[
+					SNew(SHorizontalBox)
+					+ SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 8.0f, 0.0f)
+					[
+						SNew(SButton)
+						.Text(LOCTEXT("Create", "Create"))
+						.OnClicked_Lambda([OnCreated, ModuleBox, NameBox, SelectedKind, WindowRef]()
+						{
+							const FString Module = ModuleBox->GetText().ToString().TrimStartAndEnd();
+							const FString Name = NameBox->GetText().ToString().TrimStartAndEnd();
+							const FString Kind = *SelectedKind;
+							if (Module.IsEmpty() || Name.IsEmpty())
+							{
+								UE_LOG(LogRurealEditor, Error, TEXT("Rust type wizard: module and type name are required."));
+								return FReply::Handled();
+							}
+
+							const FString SourcePath = FPaths::Combine(
+								FPaths::ProjectDir(),
+								TEXT("Rust"),
+								Module,
+								TEXT("src"),
+								FString::Printf(TEXT("%s.rs"), *ToSnake(ToPascal(Name))));
+							if (FPaths::FileExists(SourcePath))
+							{
+								UE_LOG(LogRurealEditor, Error,
+									TEXT("Rust type wizard: refusing to overwrite existing file %s."),
+									*SourcePath);
+								return FReply::Handled();
+							}
+
+							FString Message;
+							const FString Arguments = FString::Printf(
+								TEXT("new --module \"%s\" --class \"%s\" --kind %s"),
+								*Module,
+								*Name,
+								*Kind);
+							if (!RurealRunCargo(Arguments, Message))
+							{
+								UE_LOG(LogRurealEditor, Error, TEXT("Rust type creation failed:\n%s"), *Message);
+								return FReply::Handled();
+							}
+
+							if (OnCreated)
+							{
+								OnCreated(SourcePath);
+							}
+
+							FRsSourceCodeNavigation::OpenFile(SourcePath, 1);
+							if (WindowRef->IsValid())
+							{
+								(*WindowRef)->RequestDestroyWindow();
+							}
+							return FReply::Handled();
+						})
+					]
+					+ SHorizontalBox::Slot().AutoWidth()
+					[
+						SNew(SButton)
+						.Text(LOCTEXT("Cancel", "Cancel"))
+						.OnClicked_Lambda([WindowRef]()
+						{
+							if (WindowRef->IsValid())
+							{
+								(*WindowRef)->RequestDestroyWindow();
+							}
+							return FReply::Handled();
+						})
+					]
+				]
+			]
+		];
+
+	*WindowRef = Window;
+	FSlateApplication::Get().AddModalWindow(Window.ToSharedRef(), nullptr);
+}
+
+#undef LOCTEXT_NAMESPACE

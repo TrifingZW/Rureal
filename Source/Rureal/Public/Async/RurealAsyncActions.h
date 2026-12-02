@@ -1,0 +1,38 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Engine/CancellableAsyncAction.h"
+#include "Kismet/BlueprintAsyncActionBase.h"
+#include "RurealAsyncActions.generated.h"
+
+/** 供 Rust 脚本类派生的 Blueprint 异步动作基类。 */
+UCLASS(Blueprintable, BlueprintType, Abstract)
+class RUREAL_API URurealAsyncActionBase : public UBlueprintAsyncActionBase
+{
+	GENERATED_BODY()
+
+public:
+	virtual void Activate() override;
+
+protected:
+	UFUNCTION(BlueprintImplementableEvent, meta = (ScriptName = "ReceiveActivate"))
+	void ReceiveActivate();
+};
+
+/** 供 Rust 脚本类派生的可取消异步动作基类。 */
+UCLASS(Blueprintable, BlueprintType, Abstract)
+class RUREAL_API URurealCancellableAsyncAction : public UCancellableAsyncAction
+{
+	GENERATED_BODY()
+
+public:
+	virtual void Activate() override;
+	virtual void Cancel() override;
+
+protected:
+	UFUNCTION(BlueprintImplementableEvent, meta = (ScriptName = "ReceiveActivate"))
+	void ReceiveActivate();
+
+	UFUNCTION(BlueprintImplementableEvent, meta = (ScriptName = "ReceiveCancel"))
+	void ReceiveCancel();
+};

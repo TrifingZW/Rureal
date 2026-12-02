@@ -1,0 +1,17 @@
+[package]
+name = "rureal-core"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "Host-independent runtime core for Rureal script modules."
+
+[features]
+default = ["strict"]
+strict = []
+balanced = []
+disengaged = []
+
+[dependencies]
+rureal-sys = { workspace = true }

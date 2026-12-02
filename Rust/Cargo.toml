@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rureal",
+    "crates/rureal-sys",
+    "crates/rureal-core",
+    "crates/rureal-macros",
+    "crates/rureal-codegen",
+    "crates/rureal-engine",
+    "xtask",
+]
+
+[workspace.package]
+authors = ["TrifingZW <email@gmail.com>"]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+publish = false
+
+[workspace.dependencies]
+rureal-sys = { path = "crates/rureal-sys" }
+rureal-core = { path = "crates/rureal-core" }
+rureal-macros = { path = "crates/rureal-macros" }
+rureal-codegen = { path = "crates/rureal-codegen" }
