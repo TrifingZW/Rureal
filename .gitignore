@@ -1,3 +1,6 @@
+# Rust
+Rust/target/
+
 # Visual Studio 2015 user specific files
 .vs/
 
@@ -74,3 +77,19 @@ Plugins/**/Intermediate/*
 
 # Cache files for the editor to use
 DerivedDataCache/*
+
+# UAT automation script modules: Build/Scripts contains source (*.cs, *.csproj, *.props)
+# and must be tracked. Only its generated C# build output is ignored.
+!Build/Scripts/
+!Build/Scripts/**
+Build/Scripts/bin/
+Build/Scripts/obj/
+Build/Scripts/Intermediate/
+
+# UAT/UBT script-module build records
+Intermediate/ScriptModules/
+Intermediate/ScriptModules.UBT/
+
+# UBT plugin build output
+Source/RurealGlue/bin/
+Source/RurealGlue/obj/
