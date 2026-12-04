@@ -15,6 +15,8 @@ pub(crate) struct StageOptions {
     pub(crate) target_configuration: Option<String>,
     pub(crate) project_root: Option<PathBuf>,
     pub(crate) manifest: Option<PathBuf>,
+    pub(crate) dependencies: Vec<String>,
+    pub(crate) not_unloadable: bool,
 }
 
 impl StageOptions {
@@ -45,6 +47,8 @@ impl StageOptions {
             target_configuration: None,
             project_root: None,
             manifest: None,
+            dependencies: Vec::new(),
+            not_unloadable: false,
         };
 
         let mut index = 0;
@@ -90,6 +94,13 @@ impl StageOptions {
                         index += 1;
                     }
                 }
+                "--dependency" => {
+                    if let Some(value) = arguments.get(index + 1) {
+                        options.dependencies.push(value.clone());
+                        index += 1;
+                    }
+                }
+                "--not-unloadable" => options.not_unloadable = true,
                 other => eprintln!("warning: ignoring unknown argument '{other}'"),
             }
             index += 1;

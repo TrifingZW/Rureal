@@ -22,6 +22,15 @@ unsafe extern "C" fn run_task(payload: *mut c_void) {
     }
 }
 
+unsafe extern "C" fn destroy_task(payload: *mut c_void) {
+    if payload.is_null() {
+        return;
+    }
+
+    // SAFETY: 宿主在任务被取消时恰好调用一次。
+    drop(unsafe { Box::from_raw(payload as *mut Task) });
+}
+
 fn schedule(task: impl FnOnce() + Send + 'static, game_thread: bool) -> bool {
     let Some(reflection) = binds::reflection() else {
         return false;
@@ -30,20 +39,19 @@ fn schedule(task: impl FnOnce() + Send + 'static, game_thread: bool) -> bool {
     let boxed: Task = Box::new(task);
     let payload = Box::into_raw(Box::new(boxed));
 
-    // SAFETY: payload 是指向已装箱任务的精简指针，且恰好被跳板消费一次；
-    // 宿主契约保证要么回调被执行，要么调用返回 false。
+    // SAFETY: payload 是指向已装箱任务的指针，且宿主保证 run_task 与
+    // destroy_task 恰好调用其中一个：执行完成消费载荷，取消卸载时销毁载荷。
     let accepted = unsafe {
-        if game_thread {
-            (reflection.run_on_game_thread)(
-                run_task as *const () as *const c_void,
-                payload as *mut c_void,
-            )
+        let schedule = if game_thread {
+            reflection.schedule_game_thread
         } else {
-            (reflection.run_on_background_thread)(
-                run_task as *const () as *const c_void,
-                payload as *mut c_void,
-            )
-        }
+            reflection.schedule_background
+        };
+        schedule(
+            run_task as *const () as *const c_void,
+            destroy_task as *const () as *const c_void,
+            payload as *mut c_void,
+        )
     };
 
     if !accepted {
@@ -62,4 +70,12 @@ pub fn run_on_game_thread(task: impl FnOnce() + Send + 'static) -> bool {
 /// 在后台线程上调度 `task`。
 pub fn run_on_background(task: impl FnOnce() + Send + 'static) -> bool {
     schedule(task, false)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn scheduling_without_host_is_rejected() {
+        assert!(!super::run_on_game_thread(|| {}));
+    }
 }

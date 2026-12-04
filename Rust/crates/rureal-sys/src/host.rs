@@ -3,7 +3,7 @@
 use core::ffi::{c_char, c_void};
 
 /// 握手阶段协商的版本号；不一致时宿主会拒绝加载该库。
-pub const ABI_VERSION: i32 = 2;
+pub const ABI_VERSION: i32 = 3;
 
 /// 调用成功时导出函数返回该值。
 pub const RESULT_OK: i32 = 0;

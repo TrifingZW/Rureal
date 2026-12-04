@@ -44,10 +44,7 @@ public class EmitLoadOrder : BuildCommand
             throw new AutomationException($"No valid *.RurealLoad.json manifests found in {RuntimeDirectory}");
         }
 
-        Entries = Entries
-            .OrderBy(Entry => Entry.Priority)
-            .ThenBy(Entry => Entry.Name, StringComparer.Ordinal)
-            .ToList();
+        Entries = OrderEntries(Entries);
 
         string OutputPath = string.IsNullOrWhiteSpace(Output)
             ? Path.Combine(RuntimeDirectory, "RurealLoadOrder.json")
@@ -68,6 +65,12 @@ public class EmitLoadOrder : BuildCommand
                 Writer.WriteNumber("priority", Entry.Priority);
                 Writer.WriteBoolean("unloadable", Entry.Unloadable);
                 Writer.WriteString("manifest", Path.GetFileName(Entry.ManifestPath));
+                Writer.WriteStartArray("dependencies");
+                foreach (string Dependency in Entry.Dependencies)
+                {
+                    Writer.WriteStringValue(Dependency);
+                }
+                Writer.WriteEndArray();
                 Writer.WriteEndObject();
             }
             Writer.WriteEndArray();
@@ -101,12 +104,93 @@ public class EmitLoadOrder : BuildCommand
             bool Unloadable = Root.TryGetProperty("unloadable", out JsonElement UnloadableElement)
                 && UnloadableElement.ValueKind == JsonValueKind.True;
 
-            return new LoadEntry(ManifestPath, Name, Library, Priority, Unloadable);
+            List<string> Dependencies = new List<string>();
+            if (Root.TryGetProperty("dependencies", out JsonElement DependencyElement)
+                && DependencyElement.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement Dependency in DependencyElement.EnumerateArray())
+                {
+                    if (Dependency.ValueKind == JsonValueKind.String)
+                    {
+                        string? DependencyName = Dependency.GetString();
+                        if (!string.IsNullOrWhiteSpace(DependencyName))
+                        {
+                            Dependencies.Add(DependencyName);
+                        }
+                    }
+                }
+            }
+
+            return new LoadEntry(ManifestPath, Name, Library, Priority, Unloadable, Dependencies);
         }
         catch (Exception)
         {
             return null;
         }
+    }
+
+    private static List<LoadEntry> OrderEntries(List<LoadEntry> Entries)
+    {
+        Dictionary<string, LoadEntry> ByName = new Dictionary<string, LoadEntry>(StringComparer.Ordinal);
+        foreach (LoadEntry Entry in Entries)
+        {
+            if (!ByName.TryAdd(Entry.Name, Entry))
+            {
+                throw new AutomationException($"Duplicate Rureal module name: {Entry.Name}");
+            }
+        }
+
+        foreach (LoadEntry Entry in Entries)
+        {
+            foreach (string Dependency in Entry.Dependencies)
+            {
+                if (!ByName.ContainsKey(Dependency))
+                {
+                    throw new AutomationException($"Module '{Entry.Name}' depends on missing module '{Dependency}'.");
+                }
+            }
+        }
+
+        List<LoadEntry> Ordered = new List<LoadEntry>();
+        HashSet<string> Loaded = new HashSet<string>(StringComparer.Ordinal);
+        List<LoadEntry> Remaining = Entries
+            .OrderBy(Entry => Entry.Priority)
+            .ThenBy(Entry => Entry.Name, StringComparer.Ordinal)
+            .ToList();
+
+        while (Remaining.Count > 0)
+        {
+            List<LoadEntry> Ready = new List<LoadEntry>();
+            List<LoadEntry> Deferred = new List<LoadEntry>();
+            foreach (LoadEntry Entry in Remaining)
+            {
+                if (Entry.Dependencies.All(Dependency => Loaded.Contains(Dependency)))
+                {
+                    Ready.Add(Entry);
+                }
+                else
+                {
+                    Deferred.Add(Entry);
+                }
+            }
+
+            if (Ready.Count == 0)
+            {
+                string Cycle = string.Join(", ", Deferred.Select(Entry => Entry.Name));
+                throw new AutomationException($"Rureal module dependency cycle: {Cycle}");
+            }
+
+            foreach (LoadEntry Entry in Ready
+                         .OrderBy(Entry => Entry.Priority)
+                         .ThenBy(Entry => Entry.Name, StringComparer.Ordinal))
+            {
+                Ordered.Add(Entry);
+                Loaded.Add(Entry.Name);
+            }
+            Remaining = Deferred;
+        }
+
+        return Ordered;
     }
 
     private static string HostPlatform()
@@ -127,5 +211,6 @@ public class EmitLoadOrder : BuildCommand
         string Name,
         string Library,
         int Priority,
-        bool Unloadable);
+        bool Unloadable,
+        List<string> Dependencies);
 }

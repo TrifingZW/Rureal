@@ -1,8 +1,8 @@
 //! Rureal 脚本 crate 的构建编排。
 //!
 //! 用法：
-//!   cargo xtask stage [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--project <path>] [--manifest <path>]
-//!   cargo xtask watch [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--project <path>] [--manifest <path>]
+//!   cargo xtask stage [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--project <path>] [--manifest <path>]
+//!   cargo xtask watch [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--project <path>] [--manifest <path>]
 //!   cargo xtask generate [--project <path>]
 //!   cargo xtask new --module <name> [--class <name> --kind actor|component|object|struct|enum|interface|subsystem] [--project <path>]
 //!   cargo xtask new --plugin <name> [--project <path>]
@@ -77,10 +77,10 @@ fn print_help() {
     println!();
     println!("Usage:");
     println!(
-        "  cargo xtask stage [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--project <path>] [--manifest <path>]"
+        "  cargo xtask stage [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--project <path>] [--manifest <path>]"
     );
     println!(
-        "  cargo xtask watch [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--project <path>] [--manifest <path>]"
+        "  cargo xtask watch [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--project <path>] [--manifest <path>]"
     );
     println!("  cargo xtask generate [--project <path>]");
     println!(
@@ -98,6 +98,8 @@ fn print_help() {
     println!("  --versioned       Stage a versioned dylib and point the manifest at it");
     println!("  --editor          Build with RUREAL_WITH_EDITOR=1 for editor-only script code");
     println!("  --features <list> Forward a comma-separated cargo feature list");
+    println!("  --dependency <name> Declare a script module dependency; repeatable");
+    println!("  --not-unloadable  Mark the module as requiring a process restart to reload");
     println!("  --project <path>  Project root containing a *.uproject file");
     println!("  --manifest <path> Build a standalone plugin crate manifest");
     println!("  --class <name>    Add a script type to a newly created module");

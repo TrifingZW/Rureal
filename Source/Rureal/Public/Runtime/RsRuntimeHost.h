@@ -42,6 +42,7 @@ struct FRsLoadedModule
 	FString Name;
 	FString LibraryPath;
 	void* Handle = nullptr;
+	bool bUnloadable = true;
 	Rureal::Interop::FShutdownFn Shutdown = nullptr;
 	Rureal::Interop::FSelfTestPanicFn SelfTestPanic = nullptr;
 	Rureal::Interop::FSelfTestFn SelfTest = nullptr;
@@ -55,7 +56,8 @@ struct FRsManifestEntry
 	FString Name;
 	FString Library;
 	int32 Priority = 0;
-	bool bUnloadable = false;
+	bool bUnloadable = true;
+	TArray<FString> Dependencies;
 };
 
 /** 加载 Rureal 动态库并管理其生命周期。 */
@@ -188,6 +190,9 @@ public:
 	/** 存活脚本实例数量，不含类默认对象与原型对象。 */
 	int32 GetNumLiveScriptInstances() const;
 
+	/** 已加载且标记为不可卸载的模块名。 */
+	TArray<FString> GetNonUnloadableModules() const;
+
 	/** 已加载模块中当前正在进行的脚本调用总数。 */
 	int32 GetTotalActiveCalls() const;
 
@@ -223,6 +228,15 @@ private:
 
 	/** 读取目录中的每个清单文件；无法读取或非法的文件会记录日志并跳过。 */
 	void ScanManifests(const FString& Directory);
+
+	/** 优先读取显式加载顺序文件，缺失时按依赖拓扑排序清单。 */
+	TArray<FRsManifestEntry> BuildLoadOrder() const;
+
+	/** 读取 RurealLoadOrder.json；成功映射至少一个模块时返回 true。 */
+	bool TryReadLoadOrderFile(const FString& FilePath, TArray<FRsManifestEntry>& OutOrder) const;
+
+	/** 按清单 dependencies 做稳定拓扑排序；缺失依赖或环会被记录并跳过。 */
+	TArray<FRsManifestEntry> SortManifestsByDependencies() const;
 
 	/** 校验并加载单个清单；模块不可用时记录日志后返回 false。 */
 	bool LoadModule(const FRsManifestEntry& Manifest);

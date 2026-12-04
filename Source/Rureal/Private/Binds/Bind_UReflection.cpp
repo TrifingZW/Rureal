@@ -5,6 +5,7 @@
 #include "Containers/Utf8String.h"
 #include "Internal/RsRuntimeInternal.h"
 #include "Internal/RsRuntimeAccess.h"
+#include "Runtime/RsAsyncTaskTracker.h"
 #include "Runtime/RsRuntimeHost.h"
 
 #include "UObject/Class.h"
@@ -872,32 +873,14 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 		return true;
 	}
 
-	bool RunOnGameThread(void (*Callback)(void*), void* Payload)
+	bool ScheduleGameThread(void (*Callback)(void*), void (*Destroy)(void*), void* Payload)
 	{
-		if (Callback == nullptr)
-		{
-			return false;
-		}
-
-		AsyncTask(ENamedThreads::GameThread, [Callback, Payload]()
-		{
-			Callback(Payload);
-		});
-		return true;
+		return FRsAsyncTaskTracker::Get().ScheduleGameThread(Callback, Destroy, Payload);
 	}
 
-	bool RunOnBackgroundThread(void (*Callback)(void*), void* Payload)
+	bool ScheduleBackground(void (*Callback)(void*), void (*Destroy)(void*), void* Payload)
 	{
-		if (Callback == nullptr)
-		{
-			return false;
-		}
-
-		AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [Callback, Payload]()
-		{
-			Callback(Payload);
-		});
-		return true;
+		return FRsAsyncTaskTracker::Get().ScheduleBackground(Callback, Destroy, Payload);
 	}
 
 	BIND_RUREAL_FUNCTION(FindClass)
@@ -949,14 +932,35 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 	BIND_RUREAL_FUNCTION(CancelAsyncLoad)
 	BIND_RUREAL_FUNCTION(GetObjectPointer)
 	BIND_RUREAL_FUNCTION(Defer)
-	BIND_RUREAL_FUNCTION(RunOnGameThread)
-	BIND_RUREAL_FUNCTION(RunOnBackgroundThread)
+	BIND_RUREAL_FUNCTION(ScheduleGameThread)
+	BIND_RUREAL_FUNCTION(ScheduleBackground)
 }
 
 namespace Rureal::Interop
 {
-	void PrepareForModuleUnload()
+	bool PrepareForModuleUnload(double TimeoutSeconds)
 	{
+		if (!FRsAsyncTaskTracker::Get().PrepareForModuleUnload(TimeoutSeconds))
+		{
+			return false;
+		}
+
 		Bind_UReflection::ClearAllTimersAndDefers();
+		return true;
+	}
+
+	void ResetTaskTracker()
+	{
+		FRsAsyncTaskTracker::Get().Reset();
+	}
+
+	int32 GetPendingTaskCount()
+	{
+		return FRsAsyncTaskTracker::Get().GetPendingCount();
+	}
+
+	int32 GetRunningBackgroundTaskCount()
+	{
+		return FRsAsyncTaskTracker::Get().GetRunningBackgroundCount();
 	}
 }

@@ -135,8 +135,10 @@ pub(crate) struct ReflectionBinds {
         *mut c_void,
     ) -> u64,
     pub cancel_async_load: unsafe extern "C" fn(u64) -> bool,
-    pub run_on_game_thread: unsafe extern "C" fn(*const c_void, *mut c_void) -> bool,
-    pub run_on_background_thread: unsafe extern "C" fn(*const c_void, *mut c_void) -> bool,
+    pub schedule_game_thread:
+        unsafe extern "C" fn(*const c_void, *const c_void, *mut c_void) -> bool,
+    pub schedule_background:
+        unsafe extern "C" fn(*const c_void, *const c_void, *mut c_void) -> bool,
     pub register_script_class: unsafe extern "C" fn(*const sys::RsScriptClassDescriptor) -> bool,
     pub register_script_enum: unsafe extern "C" fn(*const sys::RsScriptEnumDescriptor) -> bool,
     pub register_script_struct: unsafe extern "C" fn(*const sys::RsScriptStructDescriptor) -> bool,
@@ -608,12 +610,12 @@ fn resolve_reflection(host: &Host) -> Option<ReflectionBinds> {
         "CancelAsyncLoad",
         8,
     );
-    let run_on_game_thread = resolve_binding::<
-        unsafe extern "C" fn(*const c_void, *mut c_void) -> bool,
-    >(host, "Bind_UReflection", "RunOnGameThread", 16);
-    let run_on_background_thread = resolve_binding::<
-        unsafe extern "C" fn(*const c_void, *mut c_void) -> bool,
-    >(host, "Bind_UReflection", "RunOnBackgroundThread", 16);
+    let schedule_game_thread = resolve_binding::<
+        unsafe extern "C" fn(*const c_void, *const c_void, *mut c_void) -> bool,
+    >(host, "Bind_UReflection", "ScheduleGameThread", 24);
+    let schedule_background = resolve_binding::<
+        unsafe extern "C" fn(*const c_void, *const c_void, *mut c_void) -> bool,
+    >(host, "Bind_UReflection", "ScheduleBackground", 24);
     let register_script_class = resolve_binding::<
         unsafe extern "C" fn(*const sys::RsScriptClassDescriptor) -> bool,
     >(host, "Bind_RsScript", "RegisterScriptClass", 8);
@@ -1256,11 +1258,11 @@ fn resolve_reflection(host: &Host) -> Option<ReflectionBinds> {
     if cancel_async_load.is_none() {
         missing.push_str(" Bind_UReflection.CancelAsyncLoad");
     }
-    if run_on_game_thread.is_none() {
-        missing.push_str(" Bind_UReflection.RunOnGameThread");
+    if schedule_game_thread.is_none() {
+        missing.push_str(" Bind_UReflection.ScheduleGameThread");
     }
-    if run_on_background_thread.is_none() {
-        missing.push_str(" Bind_UReflection.RunOnBackgroundThread");
+    if schedule_background.is_none() {
+        missing.push_str(" Bind_UReflection.ScheduleBackground");
     }
     if register_script_class.is_none() {
         missing.push_str(" Bind_RsScript.RegisterScriptClass");
@@ -1677,8 +1679,8 @@ fn resolve_reflection(host: &Host) -> Option<ReflectionBinds> {
         clear_timer: clear_timer.expect("checked above"),
         request_async_load: request_async_load.expect("checked above"),
         cancel_async_load: cancel_async_load.expect("checked above"),
-        run_on_game_thread: run_on_game_thread.expect("checked above"),
-        run_on_background_thread: run_on_background_thread.expect("checked above"),
+        schedule_game_thread: schedule_game_thread.expect("checked above"),
+        schedule_background: schedule_background.expect("checked above"),
         register_script_class: register_script_class.expect("checked above"),
         register_script_enum: register_script_enum.expect("checked above"),
         register_script_struct: register_script_struct.expect("checked above"),

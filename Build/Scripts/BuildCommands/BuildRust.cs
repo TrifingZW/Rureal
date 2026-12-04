@@ -10,6 +10,8 @@ namespace Rureal.Automation.BuildCommands;
 [Help("Versioned", "Stage a versioned dylib and point the manifest at it.")]
 [Help("Editor", "Build with RUREAL_WITH_EDITOR=1 for editor-only script code.")]
 [Help("Features=<List>", "Forward a comma-separated cargo feature list.")]
+[Help("Dependencies=<List>", "Comma-separated Rureal module dependencies.")]
+[Help("NotUnloadable", "Mark the module as requiring a process restart to reload.")]
 [Help("Package=<Name>", "Optional script crate to build; defaults to the project template crate.")]
 [Help("Manifest=<Path>", "Optional standalone plugin crate manifest.")]
 public class BuildRust : BuildCommand
@@ -20,13 +22,15 @@ public class BuildRust : BuildCommand
         string Package = ParseParamValue("Package", string.Empty);
         string Manifest = ParseParamValue("Manifest", string.Empty);
         string Features = ParseParamValue("Features", string.Empty);
+        string Dependencies = ParseParamValue("Dependencies", string.Empty);
         bool Release = ParseParam("Release");
         bool Offline = ParseParam("Offline");
         bool Versioned = ParseParam("Versioned");
         bool Editor = ParseParam("Editor");
+        bool NotUnloadable = ParseParam("NotUnloadable");
 
         RustProcess.Run(
             RustStage.GetPluginRustDirectory(ProjectRoot),
-            RustStage.BuildArguments(ProjectRoot, Package, Manifest, Release, Offline, Versioned, Editor, Features));
+            RustStage.BuildArguments(ProjectRoot, Package, Manifest, Release, Offline, Versioned, Editor, Features, Dependencies, NotUnloadable));
     }
 }

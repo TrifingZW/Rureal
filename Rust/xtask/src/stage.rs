@@ -102,9 +102,23 @@ pub(crate) fn stage(options: &StageOptions) -> Result<(), String> {
     }
 
     let manifest_path = runtime_dir.join(format!("{}.RurealLoad.json", package));
+    for dependency in &options.dependencies {
+        if !is_valid_module_name(dependency) {
+            return Err(format!("invalid dependency name: {dependency}"));
+        }
+    }
+    let dependencies = options
+        .dependencies
+        .iter()
+        .map(|dependency| format!("\"{}\"", json_escape(dependency)))
+        .collect::<Vec<_>>()
+        .join(", ");
     let manifest = format!(
-        "{{\n  \"schemaVersion\": {MANIFEST_SCHEMA_VERSION},\n  \"name\": \"{}\",\n  \"library\": \"{}\",\n  \"priority\": 100,\n  \"unloadable\": true\n}}\n",
-        package, staged_file_name
+        "{{\n  \"schemaVersion\": {MANIFEST_SCHEMA_VERSION},\n  \"name\": \"{}\",\n  \"library\": \"{}\",\n  \"priority\": 100,\n  \"unloadable\": {},\n  \"dependencies\": [{}]\n}}\n",
+        json_escape(&package),
+        json_escape(&staged_file_name),
+        if options.not_unloadable { "false" } else { "true" },
+        dependencies
     );
     fs::write(&manifest_path, manifest)
         .map_err(|error| format!("failed to write {}: {error}", manifest_path.display()))?;
@@ -279,6 +293,28 @@ pub(crate) fn prune_versioned_libraries(directory: &Path, library_name: &str, ke
     for path in staged.iter().take(staged.len() - keep) {
         let _ = fs::remove_file(path);
     }
+}
+
+fn is_valid_module_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+}
+
+fn json_escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
 }
 
 pub(crate) fn library_file_name(package: &str) -> String {

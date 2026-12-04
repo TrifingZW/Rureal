@@ -90,7 +90,9 @@ internal static class RustStage
         bool offline,
         bool versioned,
         bool editor,
-        string features)
+        string features,
+        string dependencies,
+        bool notUnloadable)
     {
         string Arguments = "xtask stage --project \"" + projectRoot + "\"";
         if (!string.IsNullOrWhiteSpace(package))
@@ -120,6 +122,17 @@ internal static class RustStage
         if (!string.IsNullOrWhiteSpace(features))
         {
             Arguments += " --features \"" + features + "\"";
+        }
+        if (!string.IsNullOrWhiteSpace(dependencies))
+        {
+            foreach (string Dependency in dependencies.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                Arguments += " --dependency \"" + Dependency + "\"";
+            }
+        }
+        if (notUnloadable)
+        {
+            Arguments += " --not-unloadable";
         }
         return Arguments;
     }

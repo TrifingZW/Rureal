@@ -3,13 +3,13 @@
 #include "CoreMinimal.h"
 
 /**
- * Rureal 宿主模块与 Rureal 动态库之间的 C ABI 契约（ABI v2）。
+ * Rureal 宿主模块与 Rureal 动态库之间的 C ABI 契约（ABI v3）。
  * 内存布局必须与 Plugins/Rureal/Rust/crates/rureal-sys/src/lib.rs 保持一致。
  */
 namespace Rureal::Interop
 {
 	/** 握手时协商的 ABI 版本。 */
-	constexpr int32 AbiVersion = 2;
+	constexpr int32 AbiVersion = 3;
 
 	/** 库导出函数返回的结果码。 */
 	enum class EResult : int32
@@ -81,11 +81,21 @@ namespace Rureal::Interop
 	using FActiveCallsFn = uint32 (*)();
 
 	/**
-	 * 释放全部脚本库注册的计时器、延迟回调与异步任务载荷。
+	 * 停止接收新任务、取消未开始任务并等待已开始的后台任务。
 	 *
-	 * 必须在卸载任何脚本动态库之前调用一次，因为回调指针位于这些库中。
+	 * 必须在卸载任何脚本动态库之前调用一次，因为任务载荷与回调位于这些库中。
+	 * 返回 false 表示仍有后台任务未结束，调用方不得卸载脚本库。
 	 */
-	RUREAL_API void PrepareForModuleUnload();
+	RUREAL_API bool PrepareForModuleUnload(double TimeoutSeconds = 5.0);
+
+	/** 在成功卸载或模块重新初始化后恢复任务接收。 */
+	RUREAL_API void ResetTaskTracker();
+
+	/** 当前仍被跟踪的脚本任务数。 */
+	RUREAL_API int32 GetPendingTaskCount();
+
+	/** 当前仍在执行的后台脚本任务数。 */
+	RUREAL_API int32 GetRunningBackgroundTaskCount();
 
 	/** 导出符号名称。 */
 	namespace Exports
