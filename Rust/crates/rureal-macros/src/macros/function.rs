@@ -177,7 +177,7 @@ pub(crate) fn expand_uapi(attributes: TokenStream, item: TokenStream) -> TokenSt
     let args = parse_macro_input!(attributes as FunctionArgs);
     let _enum_overrides = crate::types::enum_overrides(&args.enums);
 
-    let Some((_, trait_path, _)) = input.trait_.clone() else {
+    let Some((trait_path, _)) = input.trait_.clone() else {
         return syn::Error::new(input.span(), "#[uapi] requires a trait impl block")
             .to_compile_error()
             .into();
