@@ -11,6 +11,7 @@
 ## 零、分析口径
 
 - 规模：861 个被 Git 跟踪的文件；8 个 UE 模块；15 个托管库项目 + 2 个构建/工具项目；4 个 `.sln`。
+- 粒度层次：整体组成 → 总体架构 → 组件清单与逐组件解析。
 - 结论先行：UnrealSharp 的本质不是“C# 绑定生成器”，而是一套 **以 UE 反射元数据为总线、以 C ABI 函数指针为边界、以动态程序集为加载单元** 的脚本运行时。
 - 跨层接缝集中在 5 处：
   1. 托管运行时入口与回调表；
@@ -21,9 +22,22 @@
 
 ---
 
-## 一、总体架构
+## 一、整体组成
 
-### 1. 分层总览
+- **UE 引擎模块**: 提供 UObject、UClass、Blueprint、World、子系统与引擎运行能力。
+- **C# 运行时**: 承载 .NET 程序集、托管类型/对象/委托并执行用户逻辑。
+- **互操作层**: 通过 C ABI、函数指针、GCHandle、回调表与 Binds 连接原生与托管。
+- **类型系统**: 在 C# 类型元数据与 UE UClass/UStruct/UEnum/UInterface/UDelegate 之间双向映射。
+- **代码生成**: 按配置与类型翻译清单生成 UHT 引擎绑定、Roslyn 用户类型 Glue、RuntimeGlue 常量与模块工程。
+- **编辑器工具**: 提供菜单/向导、源码导航、资产动作、Blueprint 编译与热重载。
+- **构建与打包**: 通过 UAT 完成构建、解决方案、加载顺序、打包与安装。
+- **用户项目**: 持有 `Script/` 下的 C# 项目、模块、配置与生成文件。
+
+---
+
+## 二、总体架构
+
+### 1 分层总览
 
 ```text
 ┌──────────────────────────────── UE 宿主层（C++ / Editor / Game） ──────────────────────────────────────┐
@@ -92,7 +106,7 @@
 └────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 2. 原生宿主层：8 个 UE 模块
+### 2 原生宿主层：8 个 UE 模块
 
 | 模块                        | 类型 / 加载阶段            | 核心职责                                                                        | 关键关系                                 |
 | --------------------------- | -------------------------- | ------------------------------------------------------------------------------- | ---------------------------------------- |
@@ -107,7 +121,7 @@
 
 模块依赖主干：`Utilities` 与 `Binds` 是底层；`Core` 同时依赖两者；`Editor` 依赖 `Core/Binds/Utilities`；`Compiler` 与 `RuntimeGlue` 依赖 `Core/Editor/Utilities`；`Async` 依赖 `Core/Binds`；`AsyncBlueprint` 依赖 `Core`。`ForceAsEngineGlue=1` 的模块并入引擎 API 程序集；`SkipGlueGeneration=1` 的模块不生成 C# 绑定。
 
-### 3. 托管运行时层：程序集与构建产物
+### 3 托管运行时层：程序集与构建产物
 
 | 程序集 / 项目                                                | 运行时机     | 核心职责                                                                                                                              |
 | ------------------------------------------------------------ | ------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -125,7 +139,7 @@
 | 用户 `<User>.dll`                                            | 运行         | 用户 C# 类型与逻辑，优先级 0                                                                                                          |
 | `<Project>.RuntimeGlue`                                      | 构建/运行    | GameplayTags/AssetIds/StringTables/TraceChannel 生成项目                                                                              |
 
-### 4. 运行时对象模型与反射构造
+### 4 运行时对象模型与反射构造
 
 ```text
 托管侧                                 原生侧
@@ -145,7 +159,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 - `UCSBlueprint` 是 C# 类对应的伪 Blueprint 资产；`UCSSkeletonClass` 是编辑器骨架类；`TCSGetterSetterProperty` 把原生属性访问转发到 C# getter/setter。
 - `UCSClass` 的 CDO 采用延迟创建；普通编辑器下由 `FCSCompilerContext` 完成 Blueprint 编译/CDO/SCS，StandalonePIE/Game 由类编译器直接完成。
 
-### 5. 跨层总线
+### 5 跨层总线
 
 | 总线            | 方向          | 载体                                             | 用途                                                                |
 | --------------- | ------------- | ------------------------------------------------ | ------------------------------------------------------------------- |
@@ -156,14 +170,14 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 | 加载顺序清单    | 构建 → 运行时 | `*.LoadOrder.json`                               | 程序集优先级与拓扑加载顺序                                          |
 | 构建产物        | UAT → 磁盘    | `.dll`、`.csproj`、`.sln`、`launchSettings.json` | 运行时加载与 IDE 调试                                               |
 
-### 6. 生命周期分层
+### 6 生命周期分层
 
 - **构建期**：UHT 插件导出 C# 绑定 → UAT 构建引擎 API/模块 Glue/用户程序集 → 生成加载顺序清单与工程文件。
 - **启动期**：`UnrealSharpCore` 启动 hostfxr → `UnrealSharp.Plugins.Main` 注册回调 → `UCSManager` 扫描清单并按优先级加载 → 程序集模块初始化器注册类型 → 原生编译 UClass/UStruct/... → Blueprint 编译器重编译受影响类。
 - **编辑期**：`UnrealSharp.Editor` 加载解决方案；文件监听触发 Roslyn 增量编译/EnC 或程序集重载；刷新 Blueprint、结构体、蓝图动作与放置模式。
 - **打包期**：发布自包含引擎 API、Glue 与用户程序集，复制或生成加载顺序清单，写安装标志。
 
-### 7. 架构不变量
+### 7 架构不变量
 
 - UE 反射是引擎 API 的唯一事实来源；托管类型必须通过 JSON 元数据注册为 UE 反射类型。
 - 原生/托管跨边界只允许指针、基本数值、`NativeBool` 与平凡可拷贝结构；复杂类型通过显式 Marshaller。
@@ -173,7 +187,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 
 ---
 
-## 二、组件扁平清单
+## 三、组件扁平清单
 
 | #   | 组件                           | 位置                                                                                  | 语言/产物      | 核心职责                                                        |
 | --- | ------------------------------ | ------------------------------------------------------------------------------------- | -------------- | --------------------------------------------------------------- |
@@ -213,7 +227,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 
 ---
 
-## 三、逐组件解析
+## 四、逐组件解析
 
 ### 1 构建与交付层
 
@@ -703,7 +717,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 
 ---
 
-## 四、端到端流程
+## 五、端到端流程
 
 ### 1 冷启动
 
@@ -809,7 +823,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 
 ---
 
-## 五、跨组件契约
+## 六、跨组件契约
 
 ### 1 命名
 
@@ -877,7 +891,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 
 ---
 
-## 六、边界情况全集（核对清单）
+## 七、边界情况全集（核对清单）
 
 ### 构建/平台
 
@@ -981,7 +995,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 
 ---
 
-## 七、自检与覆盖说明
+## 八、自检与覆盖说明
 
 - 已覆盖 8 个 UE 模块、15 个托管库项目（含 2 个测试项目）、2 个构建/工具项目、4 个 `.sln`、`Build/Scripts` 28 个文件（27 个 `.cs` + 1 个 `.csproj`）、4 个配置文件、7 个模板文件、4 个图标资源。
 - 数量口径：55 个原生 Binds 仅指 `Source/UnrealSharpCore/Private/Binds` 的 `.cpp`；52 个托管 Binds 镜像 = `UnrealSharp/Interop` 45 + `UnrealSharp.Core/Interop` 7，全 `Managed` 下 `Bind_*.cs` 共 56；原生 `Private/Extensions` 29 个 `.cpp`、`Public/Extensions` 34 个文件（合计 63）；26 个 `Managed/.../CoreUObject` 手写扩展；58 个 `Managed/UnrealSharp/UnrealSharp/Extensions` 文件。
