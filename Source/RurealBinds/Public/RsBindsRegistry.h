@@ -2,6 +2,8 @@
 
 #include "CoreMinimal.h"
 
+#include <type_traits>
+
 DECLARE_LOG_CATEGORY_EXTERN(LogRurealBinds, Log, All);
 
 /** 一个已注册的扁平 C API 函数。 */
@@ -45,11 +47,18 @@ private:
 	static TMap<FName, TArray<FRsBoundFunction>>& GetStorage();
 };
 
+/** 跨 ABI 参数大小：引用按指针大小计，其他类型按值大小计。 */
+template <typename T>
+struct TRurealAbiSize
+{
+	static constexpr int32 Value = std::is_reference_v<T> ? sizeof(void*) : sizeof(T);
+};
+
 /** 函数签名的参数大小总和（不含返回值）。 */
 template <typename ReturnType, typename... ArgumentTypes>
 constexpr int32 GetRurealFunctionSize(ReturnType (*)(ArgumentTypes...))
 {
-	return (0 + ... + static_cast<int32>(sizeof(ArgumentTypes)));
+	return (0 + ... + static_cast<int32>(TRurealAbiSize<ArgumentTypes>::Value));
 }
 
 #define DECLARE_RUREAL_BINDER(BinderName) \

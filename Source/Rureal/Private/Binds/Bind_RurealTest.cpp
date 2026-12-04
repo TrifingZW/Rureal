@@ -9,6 +9,16 @@
 
 namespace
 {
+	void RurealReferenceSizeProbe(const FString& Value, int32 Count)
+	{
+		(void)Value;
+		(void)Count;
+	}
+
+	static_assert(
+		GetRurealFunctionSize(&RurealReferenceSizeProbe) == sizeof(void*) + sizeof(int32),
+		"Rureal Binds must count reference parameters as pointers.");
+
 	int32 WriteUtf8Result(const FString& Value, ANSICHAR* Out, int32 OutCapacity)
 	{
 		if (Out == nullptr || OutCapacity <= 0)
