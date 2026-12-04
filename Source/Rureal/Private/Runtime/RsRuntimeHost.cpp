@@ -375,26 +375,13 @@ bool FRurealRuntimeHost::TryReadLoadOrderFile(const FString& FilePath, TArray<FR
 		return false;
 	}
 
-	TArray<FRsManifestEntry> Remaining;
-	for (const FRsManifestEntry& Manifest : Manifests)
+	if (Added.Num() != Manifests.Num())
 	{
-		if (!Added.Contains(Manifest.Name))
-		{
-			Remaining.Add(Manifest);
-		}
-	}
-	Remaining.Sort([](const FRsManifestEntry& A, const FRsManifestEntry& B)
-	{
-		if (A.Priority != B.Priority)
-		{
-			return A.Priority < B.Priority;
-		}
-		return A.Name < B.Name;
-	});
-	for (const FRsManifestEntry& Manifest : Remaining)
-	{
-		UE_LOG(LogRureal, Warning, TEXT("Rureal load order omitted module '%s'; appending it."), *Manifest.Name);
-		OutOrder.Add(Manifest);
+		UE_LOG(LogRureal, Warning,
+			TEXT("Rureal load order covers %d/%d manifest(s); falling back to dependency order."),
+			Added.Num(), Manifests.Num());
+		OutOrder.Reset();
+		return false;
 	}
 
 	return true;
