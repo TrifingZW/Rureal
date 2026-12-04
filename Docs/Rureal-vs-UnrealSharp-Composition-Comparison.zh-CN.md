@@ -4,12 +4,11 @@
 > 对比基线：`UnrealSharp` 组件分析文档，源码快照 `a7bdb8d1`  
 > 文档目的：回答“整体组成 Rureal 和 UnrealSharp 是否有所不同”，并在组件粒度给出完整映射、结构性差异、边界情况与证据索引。  
 > 分析口径：UnrealSharp 侧数据来自现有 `UnrealSharp-Component-Analysis.zh-CN.md`；Rureal 侧按当前仓库的 `.uplugin`、`Source/`、`Rust/`、`Build/`、`Templates/` 及关键 C++/Rust 实现逐项核对。  
-> 交叉核对：2026-12-05 完成多轮交叉审查并修订；本文只讨论组成与实现结构，不评价工程质量或性能优劣。  
 > 路径约定：下文路径除特别说明外，均相对 `Rureal` 仓库根目录。
 
 ---
 
-## 零、结论先行
+## 一、结论先行
 
 **是，Rureal 与 UnrealSharp 的整体组成有实质性不同。**
 
@@ -26,106 +25,7 @@
 
 ---
 
-## 一、规模与分层总览
-
-### 1. 规模对比
-
-| 维度 | UnrealSharp（按分析文档） | Rureal（按当前仓库） |
-|---|---|---|
-| Git 跟踪文件 | 861 个 | 约 260 个 |
-| UE 原生模块 | 8 个 | 5 个 |
-| 托管运行时项目 | 15 个库项目 + 2 个构建/工具项目 | **0 个**（无 .NET 游戏运行时；另有 2 个 C# 构建工具项目） |
-| Rust 工作区 | 无 | 6 个 crate + `xtask` |
-| 用户脚本载体 | C# 程序集（.NET 10） | Rust cdylib |
-| 引擎 API 生成 | UHT 插件 → C# partial 类 | UHT 导出器 → JSON → Rust 代码生成 |
-| 用户类型生成 | Roslyn Source Generator | Rust 过程宏 + 链接段描述符 |
-| 互操作总线 | hostfxr、GCHandle、9 个托管回调 + 2 个插件回调、Binds | 直接加载 dylib、C ABI HostTable、描述符内函数指针、对象 ID/引用池 |
-| 构建 | MSBuild/dotnet/UAT/`.sln` | Cargo/`xtask`/UAT/UBT PostBuildSteps |
-| 加载单元 | 程序集 + ALC + `*.LoadOrder.json` | 动态库 + `*.RurealLoad.json` |
-| 热重载 | Roslyn EnC + 程序集重载 | Cargo 重建 + dylib 整体重载，无 EnC |
-| 编辑器 | 原生编辑器模块 + 托管 `UnrealSharp.Editor` | 仅原生 `RurealEditor` |
-| RuntimeGlue | 有 | **无对应组件** |
-
-### 2. 分层总览
-
-| 层 | UnrealSharp | Rureal |
-|---|---|---|
-| 宿主/原生层 | 8 个 UE 模块：Utilities、Binds、Core、Editor、Compiler、Async、AsyncBlueprint、RuntimeGlue | 5 个 UE 模块：Rureal、RurealBinds、RurealUtilities、RurealEditor、RurealAsyncBlueprint；另有 `RurealGlue` UHT 导出器项目 |
-| 运行时层 | .NET 10 CLR、15 个托管库、程序集/ALC、GCHandle、Marshaller | 无 CLR；`rureal-core` 静态链接进每个脚本 cdylib；对象 ID、引用池、实例旁表、panic 边界 |
-| 类型/反射层 | 运行时 JSON 注册、`FCSManagedTypeDefinition`、类型编译器、属性/函数工厂 | 编译期静态 C 描述符、宿主注册函数、`URs*` UE 类型包装、属性/函数创建辅助函数 |
-| 代码生成层 | UHT 插件生成 C# API；Roslyn 生成用户类型 partial 与注册 JSON；Analyzer/CodeFixer/RuntimeGlue | UHT 插件生成反射 JSON；`rureal-codegen` 生成 Rust；过程宏生成用户类型描述符；`xtask check` 做静态检查 |
-| 构建/加载层 | MSBuild/dotnet/UAT、`.sln`、LoadOrder 优先级 100/0、自包含或共享 .NET | Cargo/`xtask`、UBT PostBuildSteps、`.RurealLoad.json`、dylib 直接加载；脚本运行时无 .NET 依赖，但 UBT/UAT 工具链仍用 .NET |
-| 编辑器层 | 原生 `UnrealSharpEditor` + 托管 `UnrealSharp.Editor`（Roslyn/MSBuildWorkspace/EnC） | 原生 `RurealEditor`（含蓝图编译器、热重载、向导、诊断），无托管编辑器 |
-
-### 3. Rureal 的实际组成清单
-
-- `Rureal.uplugin`：5 个 UE 模块。
-- `Source/Rureal`：核心运行时、脚本类型、异步动作、扩展、`Bind_*` 的大部分实现。
-- `Source/RurealBinds`：扁平 C API 注册表。
-- `Source/RurealUtilities`：路径约定与 Rust 工具链探测。
-- `Source/RurealEditor`：编辑器集成、蓝图编译器、热重载、诊断。
-- `Source/RurealAsyncBlueprint`：K2 异步节点。
-- `Source/RurealGlue`：C# 写的 UHT 反射 JSON 导出器，不是 UE 运行时模块。
-- `Build/Scripts`：C# 写的 UAT 构建命令，是 `cargo xtask` 的薄包装。
-- `Rust/crates`：`rureal`、`rureal-sys`、`rureal-core`、`rureal-macros`、`rureal-codegen`、`rureal-engine`。
-- `Rust/xtask`：`stage`、`watch`、`generate`、`new`、`check`。
-- `Templates/Blank`、`Templates/RustOnly`：C++/Rust 联合插件与 RustOnly 插件模板。
-
----
-
-## 二、组件级映射（对照 UnrealSharp 的 33 个组件）
-
-### 1. 构建与代码生成层
-
-| UnrealSharp 组件 | Rureal 对应物 | 判断 |
-|---|---|---|
-| 插件描述与 8 模块图 | `Rureal.uplugin` 的 5 模块 + `RurealGlue` UHT 项目 | 模块数减少；Compiler/Async 被折叠；无 RuntimeGlue |
-| MSBuild 共享契约 | `Rust/Cargo.toml`、`Cargo.lock`、`rustfmt.toml`、`.cargo/config.toml` | 托管构建契约消失，改为 Cargo 工作区；仅构建工具保留 csproj |
-| UAT 自动化脚本 | `Build/Scripts` 的 `BuildRust`、`StageRureal`、`EmitLoadOrder`、`GenerateRustProject`、`RustProcess` | 更薄，核心是转调 `cargo xtask`，没有 `BuildSolution`/`PackageProject` 等完整流水线 |
-| 工程/解决方案脚手架 | `xtask new` + `Templates/Blank`、`Templates/RustOnly` + 编辑器向导 | 不生成 `.sln`/`.csproj`；生成 `.uproject`、`Build.cs`、`Cargo.toml` |
-| 配置与类型翻译清单 | `RurealGlue/Exporter/TypeMapping.cs` 硬编码 + `rureal-codegen` 校验；编辑器设置只覆盖热重载/导航 | **没有** UnrealSharp 的 `Default.UnrealSharpTypes.json` 式可配置类型清单 |
-| UHT 引擎绑定生成器 | `RurealGlue` 导出 `*.rureal.json`；`rureal-codegen` 生成 Rust | 输出从 C# 改为 JSON→Rust；覆盖类/函数/白名单结构体，未生成属性访问器/引擎枚举/接口/委托 |
-| 属性翻译器与命名映射 | `TypeMapping.cs` + `render.rs` + `rust_ident` | 没有完整的 PropertyTranslator 体系；命名清洗也更轻 |
-| 用户类型 Roslyn 生成器 | `rureal-macros` 的 `#[uclass]`/`#[ufunction]`/`#[uapi]` 等 + 链接段 shard | C# attributes/Roslyn → Rust attributes/过程宏 |
-| 分析器/CodeFixer/扩展生成器 | `xtask check` 静态检查 + 宏编译期错误 | 没有 Roslyn Analyzer/CodeFixer；检查范围更窄 |
-| 运行时 Glue 生成器 | **无** | 缺少 GameplayTags/AssetIds/StringTables/TraceChannel 常量生成 |
-
-### 2. 运行时与互操作层
-
-| UnrealSharp 组件 | Rureal 对应物 | 判断 |
-|---|---|---|
-| Binds ABI/注册表 | `RurealBinds` + `rureal-core/src/binding/binds.rs` | 仍是“名字 + 参数大小”注册表，但规模更小；ABI 版本显式握手 |
-| 托管 Core | `rureal-core` | 容器、引用、字符串、异步、静态变量、反射调用集中在一个 crate |
-| 托管插件加载 | `FRurealRuntimeHost` + 每模块 `entry/shutdown` | 程序集/ALC → 动态库/模块 |
-| 托管 API 库 | `rureal-engine` 生成绑定 + `rureal` 门面 + 手写 math/input/transform 等 | 没有独立 API DLL，作为 Cargo 依赖静态链接 |
-| 日志与静态变量 | `rureal-core` 的日志与 `GameStaticVar`/`WorldStaticVar` | 折叠进 core；没有独立可选程序集 |
-| 托管编辑器 | **无** | 编辑器能力全部在 C++ `RurealEditor` |
-| .NET Host | **无** | 改为 `FPlatformProcess::GetDllHandle` + C ABI HostTable |
-| CSManager | `FRurealRuntimeHost` + `FRsReferencePool` + `FRsInstanceTable` | 用对象 ID、强引用计数和实例旁表管理生命周期 |
-| CSManagedAssembly | `FRsLoadedModule` + 每模块 shard 注册 | 没有程序集级类型注册表；注册直接进入宿主全局表 |
-| ReflectionData/JSON | `RsInterop.h` / `rureal-sys` 的 C 描述符 | **运行时不再解析反射 JSON**；只解析加载清单 JSON，反射 JSON 只存在于构建期 |
-| ManagedTypeDefinition/编译队列 | `PendingScriptClasses` + 结构体依赖重试 | 有延迟注册/依赖重试；没有类型元数据级脏标记传播图，Blueprint 重编译另有 `ERsClassDirtyFlags` |
-| 类型编译器与 UE 类型包装 | `URsClass`、`URsEnum`、`URsScriptStruct`、`URsInterface`、`URsFunction` + 注册函数 | 没有 Compiler 类层次，逻辑集中在 `RsScriptClasses.cpp` / `RsScriptDescriptors.cpp` |
-| 属性/函数工厂与调用 thunk | `CreateScriptProperty*` + `URsFunction::InvokeRust` | 没有 Factory/GeneratorManager 体系 |
-| 默认组件/SCS | 描述符 `Components` + SCS 构建 + `ComponentOverrides` | 功能对应，实现位置和粒度不同 |
-| 原生 Binds | 约 11 个 `Bind_*.cpp` | 比 UnrealSharp 的 55 个文件小得多；更多依赖反射调用 |
-| 扩展桥 | `Extensions` + `rureal-core/src/binding/extensions.rs` | 有 CheatManager/DataAsset/Replication/Subsystems/GameplayTag 等，但无 RuntimeGlue |
-| 编辑器模块 | `RurealEditor` | 资产动作、源码导航、菜单、向导、设置、诊断都在一个模块 |
-| 热重载子系统 | `RsHotReloadSubsystem` + `RsHotReload.cpp` | Cargo 重建 + dylib 重载；无 EnC |
-| 蓝图编译器 | `RurealEditor/Private/Compiler` | 折叠进 Editor 模块，没有独立 `RurealCompiler` 模块 |
-| 异步模型 | `RurealAsyncActions` + `RurealAsyncBlueprint` + core 的 executor/async_task | 没有 C# async 源生成器；用 Rust Future + 游戏线程执行器 |
-| 共享原生工具 | `RurealUtilities` | 只有路径和 Rust 工具链探测，范围明显更窄 |
-
-### 3. 测试与遗留
-
-| UnrealSharp 组件 | Rureal 对应物 | 判断 |
-|---|---|---|
-| 测试 | Rust `#[cfg(test)]` + UE Automation/Smoke/Benchmark | 没有 C# 生成器夹具/xUnit；验证方式不同 |
-| 遗留/风险 | 见下文“边界与薄弱点” | Rureal 也有自己的遗留点，不是零负担 |
-
----
-
-## 三、结构性差异
+## 二、结构性差异
 
 ### 1. 运行时底座：共享 CLR vs 每模块静态链接的 Rust 核心
 
@@ -275,7 +175,7 @@ Rureal 插件仓库**没有 `Config/` 类型翻译清单**；`xtask new --game` 
 
 ---
 
-## 四、Rureal 保留的 UnrealSharp 能力骨架
+## 三、Rureal 保留的 UnrealSharp 能力骨架
 
 尽管实现不同，Rureal 在能力域上确实高度对应 UnrealSharp：
 
@@ -291,7 +191,7 @@ Rureal 插件仓库**没有 `Config/` 类型翻译清单**；`xtask new --game` 
 
 ---
 
-## 五、边界情况与薄弱点
+## 四、边界情况与薄弱点
 
 ### 1. Rureal 侧
 
@@ -321,7 +221,7 @@ Rureal 插件仓库**没有 `Config/` 类型翻译清单**；`xtask new --game` 
 
 ---
 
-## 六、最终判断
+## 五、最终判断
 
 **整体组成确实不同，而且差异是结构性的，不是改名或换语言语法那么简单。**
 
@@ -333,128 +233,3 @@ Rureal 插件仓库**没有 `Config/` 类型翻译清单**；`xtask new --game` 
 两者在“能力清单”上高度对应，在“组件实现和跨层契约”上明显不同。Rureal 不是 UnrealSharp 的逐行移植，而是以 UnrealSharp 为能力基线、以 gdext 为 API 风格参考，重新实现的一套 Rust 原生脚本方案。
 
 ---
-
-## 七、证据索引
-
-### Rureal 组成与模块
-
-- `Rureal.uplugin`
-- `Source/Rureal/Rureal.Build.cs`
-- `Source/RurealBinds/RurealBinds.Build.cs`
-- `Source/RurealEditor/RurealEditor.Build.cs`
-- `Source/RurealUtilities/RurealUtilities.Build.cs`
-- `Source/RurealAsyncBlueprint/RurealAsyncBlueprint.Build.cs`
-- `Source/RurealGlue/Program.cs`
-- `Source/RurealGlue/RurealGlue.ubtplugin.csproj`
-
-### 互操作与元数据
-
-- `Source/Rureal/Public/Interop/RsInterop.h`
-- `Source/RurealBinds/Public/RsBindsRegistry.h`
-- `Rust/crates/rureal-sys/src/lib.rs`
-- `Rust/crates/rureal-sys/src/host.rs`
-- `Rust/crates/rureal-sys/src/script.rs`
-- `Rust/crates/rureal-sys/src/descriptor.rs`
-
-### 运行时与生命周期
-
-- `Source/Rureal/Private/Runtime/RsRuntimeHost.cpp`
-- `Source/Rureal/Public/Runtime/RsRuntimeHost.h`
-- `Source/Rureal/Private/Runtime/RsScriptClasses.cpp`
-- `Source/Rureal/Private/Runtime/RsScriptDescriptors.cpp`
-- `Source/Rureal/Private/Runtime/RsRuntimeSupport.cpp`
-- `Source/Rureal/Private/Internal/RsRuntimeInternal.h`
-- `Source/Rureal/Public/Runtime/RsReferencePool.h`
-- `Source/Rureal/Public/Runtime/RsInstanceTable.h`
-- `Rust/crates/rureal-core/src/lib.rs`
-- `Rust/crates/rureal-core/src/runtime/instance.rs`
-- `Rust/crates/rureal-core/src/runtime/storage.rs`
-- `Rust/crates/rureal-core/src/runtime/async_task.rs`
-- `Rust/crates/rureal-core/src/runtime/executor.rs`
-- `Rust/crates/rureal-core/src/script/registry.rs`
-- `Rust/crates/rureal-core/src/script/class.rs`
-- `Rust/crates/rureal-core/src/binding/extensions.rs`
-- `Rust/crates/rureal-core/src/runtime/static_vars.rs`
-- `Source/Rureal/Private/Binds/Bind_UReflection.cpp`
-
-### 代码生成与构建
-
-- `Source/RurealGlue/Exporter/ReflectionExporter.cs`
-- `Source/RurealGlue/Exporter/TypeMapping.cs`
-- `Rust/crates/rureal-codegen/src/generator.rs`
-- `Rust/crates/rureal-codegen/src/render.rs`
-- `Rust/crates/rureal-engine/build.rs`
-- `Rust/xtask/src/stage.rs`
-- `Rust/xtask/src/options.rs`
-- `Rust/xtask/src/generate.rs`
-- `Rust/xtask/src/check.rs`
-- `Rust/xtask/src/scaffold.rs`
-- `Build/Scripts/BuildCommands/BuildRust.cs`
-- `Build/Scripts/BuildCommands/StageRureal.cs`
-- `Build/Scripts/BuildCommands/EmitLoadOrder.cs`
-- `Build/Scripts/BuildCommands/GenerateRustProject.cs`
-- `Build/Scripts/BuildCommands/RustProcess.cs`
-
-### 编辑器与热重载
-
-- `Source/RurealEditor/Private/RurealEditor.cpp`
-- `Source/RurealEditor/Private/HotReload/RsHotReload.cpp`
-- `Source/RurealEditor/Private/HotReload/RsHotReloadSubsystem.cpp`
-- `Source/RurealEditor/Private/Compiler/RsBlueprintCompiler.cpp`
-- `Source/RurealEditor/Private/Compiler/RsCompilerContext.h`
-- `Source/RurealEditor/Private/Diagnostics/RsAutomationTests.cpp`
-- `Source/RurealEditor/Private/Diagnostics/RsBlueprintSmoke.cpp`
-- `Source/RurealEditor/Private/Diagnostics/RsPIESmoke.cpp`
-- `Source/RurealEditor/Private/Diagnostics/RsBenchmark.cpp`
-
-### 模板与项目脚手架
-
-- `Templates/Blank/README.md`
-- `Templates/Blank/Rust/PLUGIN_NAME/Cargo.toml`
-- `Templates/Blank/Rust/PLUGIN_NAME/src/lib.rs`
-- `Templates/RustOnly/README.md`
-- `Templates/RustOnly/Rust/PLUGIN_NAME/Cargo.toml`
-- `Templates/RustOnly/Rust/PLUGIN_NAME/src/lib.rs`
-
-### 对比基线
-
-- `Docs/UnrealSharp-Component-Analysis.zh-CN.md`
-
----
-
-## 八、核对清单（自检）
-
-- [x] Rureal 的 5 个 UE 模块与 `Rureal.uplugin` 逐一核对。
-- [x] `RurealGlue` 确认是 UHT 导出器项目，不是 UE 运行时模块。
-- [x] Rust 工作区 6 个 crate + `xtask` 与 `Rust/Cargo.toml` 核对。
-- [x] `rureal-core` 确认静态链接进脚本 cdylib，而非独立共享运行时。
-- [x] ABI 版本、HostTable、脚本描述符、类型描述符与 `RsInterop.h`/`rureal-sys` 双向核对。
-- [x] 对象 ID、引用池、实例旁表、删除监听器、claim 计数与实现核对。
-- [x] 脚本类/结构体/枚举/接口/委托的注册与等待/重试逻辑核对。
-- [x] 区分 `URsClass` 的 Blueprint 重编译脏标记与类型元数据级脏传播。
-- [x] UHT JSON 导出、`rureal-codegen`、`rureal-engine/build.rs` 的构建顺序核对。
-- [x] 区分“反射 JSON 只在构建期”与“运行时仍解析加载清单 JSON”。
-- [x] `.RurealLoad.json` 扫描、优先级排序、`RurealLoadOrder.json` 是否被消费核对。
-- [x] `BuildRust`/`StageRureal` 重复实现、`unloadable` 未使用核对。
-- [x] 热重载的监听范围、防抖、PIE 推迟、存活实例限制、备份回滚核对。
-- [x] `PostBuildSteps` 的 `Rust/Cargo.toml` 条件与 `Rureal.Build.cs` 的 `RuntimeDependencies` 核对。
-- [x] `Shipping`/`Test` 的 release profile、`RUREAL_WITH_EDITOR` 与 `Config/` 生成内容核对。
-- [x] 编辑器模块、蓝图编译器、向导、资产动作、诊断命令核对。
-- [x] 平台投放、Windows x86_64 限制、UE 5.8 默认模板核对。
-- [x] 类型覆盖限制与 README “Limitations” 交叉核对。
-- [x] UnrealSharp 侧的 8 模块、15 托管库、LoadOrder、EnC、RuntimeGlue 等数据以现有分析文档为准。
-- [x] 本次只新增并修订该文档，未修改任何既有文件。
-
----
-
-## 九、复核修订记录
-
-本轮交叉审查修正了以下容易误读的表述：
-
-1. “运行时不再解析 JSON” → “不解析反射 JSON；运行时仍解析 `.RurealLoad.json` 加载清单”。
-2. “配置与类型翻译清单”中的“编辑器设置”与类型翻译解耦：编辑器设置只覆盖热重载/导航。
-3. UHT 导出覆盖范围从“只覆盖函数和白名单结构体”修正为“覆盖类/函数/白名单结构体，未生成属性访问器/引擎枚举/接口/委托”。
-4. “没有脏标记传播”修正为“没有类型元数据级脏标记传播图；Blueprint 重编译另有 `ERsClassDirtyFlags`”。
-5. 补充 `PostBuildSteps` 的 `Rust/Cargo.toml` 条件、`Rureal.Build.cs` 的 `RuntimeDependencies`、`Shipping`/`Test` 的 release profile 和 `RUREAL_WITH_EDITOR`。
-6. 精确化 `xtask new --game` 的 5.8 默认值，以及生成项目 `Config/` 的实际内容。
-7. 精确化 `rureal-core/src/binding/extensions.rs` 路径；区分引擎绑定类型映射、脚本描述符与宿主 C++ 的运行时属性创建（`RsRuntimeSupport.cpp`）。
