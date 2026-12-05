@@ -379,11 +379,33 @@ impl FunctionLayout {
     }
 }
 
+/// 小型调用参数使用栈内缓冲区，避免零/少参数调用每次分配堆内存。
+enum CallWords {
+    Inline([u64; 4]),
+    Heap(Vec<u64>),
+}
+
+impl CallWords {
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        match self {
+            Self::Inline(words) => words.as_mut_ptr() as *mut u8,
+            Self::Heap(words) => words.as_mut_ptr() as *mut u8,
+        }
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            Self::Inline(words) => words.as_ptr() as *const u8,
+            Self::Heap(words) => words.as_ptr() as *const u8,
+        }
+    }
+}
+
 /// 单次调用的参数缓冲区；drop 时销毁参数。
 pub struct CallBuffer {
     function: *mut c_void,
     parms_size: i32,
-    words: Vec<u64>,
+    words: CallWords,
 }
 
 impl CallBuffer {
@@ -408,10 +430,14 @@ impl CallBuffer {
 
         // 无参函数仍需要一个有效的缓冲区地址供反射调用使用。
         let word_count = (parms_size as usize).div_ceil(8) + 1;
-        let mut words = vec![0u64; word_count];
+        let mut words = if word_count <= 4 {
+            CallWords::Inline([0; 4])
+        } else {
+            CallWords::Heap(vec![0u64; word_count])
+        };
 
         // SAFETY: 缓冲区足够容纳该函数的参数。
-        unsafe { (reflection.initialize_params)(function, words.as_mut_ptr() as *mut u8) };
+        unsafe { (reflection.initialize_params)(function, words.as_mut_ptr()) };
 
         Some(Self {
             function,
@@ -422,15 +448,15 @@ impl CallBuffer {
 
     /// 提供给自行管理调用的宿主的原始参数缓冲区。
     pub fn raw_params(&mut self) -> *mut u8 {
-        self.words.as_mut_ptr() as *mut u8
+        self.words.as_mut_ptr()
     }
 
     fn base(&mut self) -> *mut u8 {
-        self.words.as_mut_ptr() as *mut u8
+        self.words.as_mut_ptr()
     }
 
     fn base_const(&self) -> *const u8 {
-        self.words.as_ptr() as *const u8
+        self.words.as_ptr()
     }
 
     fn span_ok(&self, offset: i32, size: usize) -> bool {
@@ -1328,9 +1354,7 @@ impl Drop for CallBuffer {
     fn drop(&mut self) {
         if let Some(reflection) = binds::reflection() {
             // SAFETY: 该缓冲区由 `CallBuffer::new` 初始化。
-            unsafe {
-                (reflection.destroy_params)(self.function, self.words.as_mut_ptr() as *mut u8)
-            };
+            unsafe { (reflection.destroy_params)(self.function, self.words.as_mut_ptr()) };
         }
     }
 }
