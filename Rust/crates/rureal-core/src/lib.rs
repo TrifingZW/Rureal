@@ -607,21 +607,11 @@ pub(crate) fn report_error_structured(code: i32, category: i32, message: &str, c
         let message = to_c_string(message);
         let context = to_c_string(context);
         // SAFETY: 回调属于宿主；所有字符串生命周期覆盖本次调用。
-        unsafe {
-            report(
-                crate_name.as_ptr(),
-                code,
-                category,
-                message.as_ptr(),
-                context.as_ptr(),
-            )
-        };
+        unsafe { report(crate_name.as_ptr(), code, category, message.as_ptr(), context.as_ptr()) };
         return;
     }
 
-    with_host(|host| {
-        host.report_error(code, &format!("[{category}] {message} ({context})"))
-    });
+    with_host(|host| host.report_error(code, &format!("[{category}] {message} ({context})")));
 }
 
 /// 该路径与 [`async_task::run_on_game_thread`] 共用 panic 隔离。
@@ -691,9 +681,7 @@ mod tests {
     #[test]
     fn host_capabilities_are_empty_without_host() {
         assert_eq!(crate::host_capabilities(), 0);
-        assert!(!crate::host_has_capability(
-            rureal_sys::CAPABILITY_TASK_SCHEDULER_V2
-        ));
+        assert!(!crate::host_has_capability(rureal_sys::CAPABILITY_TASK_SCHEDULER_V2));
     }
 
     #[test]

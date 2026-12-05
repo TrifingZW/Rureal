@@ -117,7 +117,11 @@ pub(crate) fn stage(options: &StageOptions) -> Result<(), String> {
         "{{\n  \"schemaVersion\": {MANIFEST_SCHEMA_VERSION},\n  \"name\": \"{}\",\n  \"library\": \"{}\",\n  \"priority\": 100,\n  \"unloadable\": {},\n  \"dependencies\": [{}]\n}}\n",
         json_escape(&package),
         json_escape(&staged_file_name),
-        if options.not_unloadable { "false" } else { "true" },
+        if options.not_unloadable {
+            "false"
+        } else {
+            "true"
+        },
         dependencies
     );
     fs::write(&manifest_path, manifest)

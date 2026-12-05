@@ -1965,13 +1965,10 @@ pub(crate) fn host_capabilities() -> u64 {
         return 0;
     }
 
-    let value = resolve_optional::<unsafe extern "C" fn() -> u64>(
-        "Bind_RurealHost",
-        "GetCapabilities",
-        0,
-    )
-    .map(|get| unsafe { get() })
-    .unwrap_or(0);
+    let value =
+        resolve_optional::<unsafe extern "C" fn() -> u64>("Bind_RurealHost", "GetCapabilities", 0)
+            .map(|get| unsafe { get() })
+            .unwrap_or(0);
     let _ = CAPABILITIES.set(value);
     value
 }

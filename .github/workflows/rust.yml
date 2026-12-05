@@ -1,0 +1,27 @@
+name: Rust Interop
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path Rust/Cargo.toml -- --check
+
+      - name: Test host-independent crates
+        run: >
+          cargo test --manifest-path Rust/Cargo.toml
+          -p rureal-sys
+          -p rureal-core
+          -p rureal-macros
+          -p rureal-codegen
+
+      - name: Check xtask
+        run: cargo check --manifest-path Rust/Cargo.toml -p xtask
