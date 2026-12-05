@@ -1,8 +1,6 @@
 #include "Runtime/RsRuntimeHost.h"
 #include "Runtime/RsObjectId.h"
 
-#include <cstddef>
-
 #include "Async/RurealAsyncActions.h"
 #include "Binds/RsScriptAccess.h"
 #include "Internal/RsRuntimeInternal.h"
@@ -27,6 +25,8 @@
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UObjectHash.h"
 #include "UObject/UnrealType.h"
+
+#include <cstddef>
 
 using Rureal::Internal::ApplyScriptMetadata;
 using Rureal::Internal::ApplyScriptPropertyFlags;
