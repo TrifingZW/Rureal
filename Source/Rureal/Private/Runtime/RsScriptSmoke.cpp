@@ -767,10 +767,8 @@ void FRurealRuntimeHost::RunScriptActorSmokeTest()
 		{
 			alignas(16) uint8 ParameterBuffer[64] = {};
 			Actor->ProcessEvent(ProbeFunction, ParameterBuffer);
-			UE_LOG(LogRureal, Log, TEXT("Script smoke: ActorProbe() returned %.3f (direct binding %llu hit / %llu attempt)."),
-				ReturnProperty->GetPropertyValue_InContainer(ParameterBuffer),
-				static_cast<unsigned long long>(Rureal::Interop::GetFastPathHits()),
-				static_cast<unsigned long long>(Rureal::Interop::GetFastPathAttempts()));
+			UE_LOG(LogRureal, Log, TEXT("Script smoke: ActorProbe() returned %.3f."),
+				ReturnProperty->GetPropertyValue_InContainer(ParameterBuffer));
 		}
 	}
 
