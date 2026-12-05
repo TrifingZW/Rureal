@@ -15,6 +15,16 @@ jobs:
       - name: Check formatting
         run: cargo fmt --manifest-path Rust/Cargo.toml -- --check
 
+      - name: Clippy host-independent crates
+        run: >
+          cargo clippy --manifest-path Rust/Cargo.toml
+          -p rureal-sys
+          -p rureal-core
+          -p rureal-macros
+          -p rureal-codegen
+          -p xtask
+          --all-targets -- -D warnings
+
       - name: Test host-independent crates
         run: >
           cargo test --manifest-path Rust/Cargo.toml
