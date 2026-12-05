@@ -101,8 +101,8 @@ public class EmitLoadOrder : BuildCommand
             int Priority = Root.TryGetProperty("priority", out JsonElement PriorityElement)
                 ? PriorityElement.GetInt32()
                 : 100;
-            bool Unloadable = Root.TryGetProperty("unloadable", out JsonElement UnloadableElement)
-                && UnloadableElement.ValueKind == JsonValueKind.True;
+            bool Unloadable = !Root.TryGetProperty("unloadable", out JsonElement UnloadableElement)
+                || UnloadableElement.ValueKind != JsonValueKind.False;
 
             List<string> Dependencies = new List<string>();
             if (Root.TryGetProperty("dependencies", out JsonElement DependencyElement)
