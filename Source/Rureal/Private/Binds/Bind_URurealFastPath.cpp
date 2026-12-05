@@ -116,6 +116,7 @@ namespace Rureal::Interop
 	{
 		if (GEngine == nullptr)
 		{
+			UE_LOG(LogRureal, Error, TEXT("Fast path self-test failed: GEngine is unavailable."));
 			return false;
 		}
 
@@ -139,6 +140,7 @@ namespace Rureal::Interop
 
 		if (World == nullptr)
 		{
+			UE_LOG(LogRureal, Error, TEXT("Fast path self-test failed: no game, PIE or editor world is available."));
 			return false;
 		}
 
@@ -151,6 +153,7 @@ namespace Rureal::Interop
 			SpawnParameters);
 		if (Actor == nullptr)
 		{
+			UE_LOG(LogRureal, Error, TEXT("Fast path self-test failed: could not spawn a transient actor."));
 			return false;
 		}
 
