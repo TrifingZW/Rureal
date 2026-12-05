@@ -117,6 +117,9 @@ namespace Rureal::Interop
 	/** 当前仍在执行的后台脚本任务数。 */
 	RUREAL_API int32 GetRunningBackgroundTaskCount();
 
+	/** 任务跟踪器自检：取消排队任务、等待后台任务、Reset 后可继续调度。 */
+	RUREAL_API bool RunTaskLifecycleSelfTest();
+
 	/** 导出符号名称。 */
 	namespace Exports
 	{

@@ -4,8 +4,11 @@
 #include "HAL/Event.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
+#include "Interop/RsInterop.h"
 #include "Misc/ScopeLock.h"
 #include "Rureal.h"
+
+#include <atomic>
 
 struct FRsAsyncTaskTracker::FTask
 {
@@ -184,7 +187,7 @@ bool FRsAsyncTaskTracker::PrepareForModuleUnload(double TimeoutSeconds)
 				check(BackgroundPending > 0);
 				--BackgroundPending;
 			}
-			if (Task->Destroy != nullptr && Task->Payload != nullptr)
+			if (Task->Destroy != nullptr)
 			{
 				PayloadsToDestroy.Emplace(Task->Destroy, Task->Payload);
 			}
@@ -204,7 +207,7 @@ bool FRsAsyncTaskTracker::PrepareForModuleUnload(double TimeoutSeconds)
 	// Destroy 回调属于脚本库，必须在库仍加载时调用；放在锁外避免用户析构重入锁。
 	for (const TPair<FTaskFunction, void*>& Payload : PayloadsToDestroy)
 	{
-		if (Payload.Key != nullptr && Payload.Value != nullptr)
+		if (Payload.Key != nullptr)
 		{
 			Payload.Key(Payload.Value);
 		}
@@ -255,7 +258,7 @@ void FRsAsyncTaskTracker::Reset()
 				check(BackgroundPending > 0);
 				--BackgroundPending;
 			}
-			if (Task->Destroy != nullptr && Task->Payload != nullptr)
+			if (Task->Destroy != nullptr)
 			{
 				PayloadsToDestroy.Emplace(Task->Destroy, Task->Payload);
 			}
@@ -274,9 +277,95 @@ void FRsAsyncTaskTracker::Reset()
 
 	for (const TPair<FTaskFunction, void*>& Payload : PayloadsToDestroy)
 	{
-		if (Payload.Key != nullptr && Payload.Value != nullptr)
+		if (Payload.Key != nullptr)
 		{
 			Payload.Key(Payload.Value);
 		}
 	}
+}
+
+namespace
+{
+	std::atomic<int32> GTaskSelfTestCallbacks{0};
+	std::atomic<int32> GTaskSelfTestDestroys{0};
+	std::atomic<bool> GTaskSelfTestScheduled{false};
+	std::atomic<bool> GTaskSelfTestScheduleAccepted{false};
+	std::atomic<bool> GTaskSelfTestBackgroundStarted{false};
+
+	void TaskSelfTestCallback(void*)
+	{
+		++GTaskSelfTestCallbacks;
+	}
+
+	void TaskSelfTestDestroy(void*)
+	{
+		++GTaskSelfTestDestroys;
+	}
+
+	void TaskSelfTestBackgroundCallback(void*)
+	{
+		GTaskSelfTestBackgroundStarted.store(true);
+		FPlatformProcess::Sleep(0.05f);
+		++GTaskSelfTestCallbacks;
+	}
+}
+
+bool Rureal::Interop::RunTaskLifecycleSelfTest()
+{
+	FRsAsyncTaskTracker& Tracker = FRsAsyncTaskTracker::Get();
+	Tracker.Reset();
+
+	// 从后台线程投递 game-thread 任务，确保它在游戏线程上处于排队而非内联执行状态。
+	GTaskSelfTestScheduled.store(false);
+	GTaskSelfTestScheduleAccepted.store(false);
+	const int32 GameCallbacksBefore = GTaskSelfTestCallbacks.load();
+	const int32 GameDestroysBefore = GTaskSelfTestDestroys.load();
+	AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [&Tracker]()
+	{
+		GTaskSelfTestScheduleAccepted.store(
+			Tracker.ScheduleGameThread(TaskSelfTestCallback, TaskSelfTestDestroy, nullptr));
+		GTaskSelfTestScheduled.store(true);
+	});
+	for (int32 Attempt = 0; Attempt < 1000 && !GTaskSelfTestScheduled.load(); ++Attempt)
+	{
+		FPlatformProcess::Sleep(0.001f);
+	}
+	const bool bGameDrained = Tracker.PrepareForModuleUnload(2.0);
+	const bool bGamePassed = GTaskSelfTestScheduleAccepted.load()
+		&& bGameDrained
+		&& GTaskSelfTestCallbacks.load() == GameCallbacksBefore
+		&& GTaskSelfTestDestroys.load() == GameDestroysBefore + 1;
+	UE_LOG(LogRureal, Log,
+		TEXT("Task self-test detail: game accepted=%d scheduled=%d drained=%d callbacks %d->%d destroys %d->%d."),
+		GTaskSelfTestScheduleAccepted.load() ? 1 : 0,
+		GTaskSelfTestScheduled.load() ? 1 : 0,
+		bGameDrained ? 1 : 0,
+		GameCallbacksBefore,
+		GTaskSelfTestCallbacks.load(),
+		GameDestroysBefore,
+		GTaskSelfTestDestroys.load());
+	Tracker.Reset();
+
+	// 等待后台任务真正开始后再卸载，验证 Prepare 会等待运行中的任务而不是取消它。
+	GTaskSelfTestBackgroundStarted.store(false);
+	const int32 BackgroundCallbacksBefore = GTaskSelfTestCallbacks.load();
+	const int32 BackgroundDestroysBefore = GTaskSelfTestDestroys.load();
+	const bool bBackgroundAccepted = Tracker.ScheduleBackground(TaskSelfTestBackgroundCallback, TaskSelfTestDestroy, nullptr);
+	for (int32 Attempt = 0; Attempt < 1000 && !GTaskSelfTestBackgroundStarted.load(); ++Attempt)
+	{
+		FPlatformProcess::Sleep(0.001f);
+	}
+	const bool bBackgroundDrained = Tracker.PrepareForModuleUnload(5.0);
+	const bool bBackgroundPassed = bBackgroundAccepted
+		&& bBackgroundDrained
+		&& GTaskSelfTestCallbacks.load() == BackgroundCallbacksBefore + 1
+		&& GTaskSelfTestDestroys.load() == BackgroundDestroysBefore;
+	Tracker.Reset();
+
+	const bool bPassed = bGamePassed && bBackgroundPassed;
+	UE_LOG(LogRureal, Log,
+		TEXT("Task self-test: game-thread cancel=%s background wait=%s."),
+		bGamePassed ? TEXT("passed") : TEXT("failed"),
+		bBackgroundPassed ? TEXT("passed") : TEXT("failed"));
+	return bPassed;
 }

@@ -89,6 +89,11 @@ void FRurealModule::RegisterConsoleCommands()
 		FConsoleCommandDelegate::CreateStatic(&FRurealModule::ConsoleDumpCapabilities)));
 
 	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
+		TEXT("rureal.TestTasks"),
+		TEXT("Exercises task cancellation, background draining and tracker reset."),
+		FConsoleCommandDelegate::CreateStatic(&FRurealModule::ConsoleTestTasks)));
+
+	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
 		TEXT("rureal.TestPanic"),
 		TEXT("Invokes every loaded module's panic containment self-test; the editor must keep running."),
 		FConsoleCommandDelegate::CreateStatic(&FRurealModule::ConsoleTestPanic)));
@@ -167,6 +172,14 @@ void FRurealModule::ConsoleDumpCapabilities()
 		(Capabilities & Rureal::Interop::Capabilities::ReentrancyGuard) != 0 ? TEXT("yes") : TEXT("no"));
 	UE_LOG(LogRureal, Log, TEXT("  host diagnostics: %s"),
 		(Capabilities & Rureal::Interop::Capabilities::HostDiagnostics) != 0 ? TEXT("yes") : TEXT("no"));
+}
+
+void FRurealModule::ConsoleTestTasks()
+{
+	if (!Rureal::Interop::RunTaskLifecycleSelfTest())
+	{
+		UE_LOG(LogRureal, Error, TEXT("Task self-test failed; see the preceding log for details."));
+	}
 }
 
 void FRurealModule::ConsoleTestPanic()
