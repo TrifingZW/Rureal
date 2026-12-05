@@ -1060,13 +1060,76 @@ mod tests {
             super_path: None,
             functions: Vec::new(),
         };
-        let function = FunctionDef {
-            name: "K2_GetActorLocation".to_string(),
-            is_static: false,
-            params: Vec::new(),
+        let cases = [
+            ("K2_GetActorLocation", "FVector"),
+            ("K2_GetActorRotation", "FRotator"),
+            ("GetActorScale3D", "FVector"),
+            ("GetVelocity", "FVector"),
+        ];
+        for (name, struct_name) in cases {
+            let function = FunctionDef {
+                name: name.to_string(),
+                is_static: false,
+                params: Vec::new(),
+                output: Some(TypeRef::Struct(struct_name.to_string())),
+            };
+            assert!(
+                fast_path_expression(&class, &function).is_some(),
+                "{name} should use the direct binding"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_path_rejects_non_actor_shapes() {
+        let actor = ClassDef {
+            name: "AActor".to_string(),
+            path: "/Script/Engine.Actor".to_string(),
+            super_path: None,
+            functions: Vec::new(),
+        };
+        let other_class = ClassDef {
+            name: "AMyActor".to_string(),
+            path: "/Script/Game.MyActor".to_string(),
+            super_path: None,
+            functions: Vec::new(),
+        };
+        let getter = |name: &str, is_static: bool, params: Vec<ParamDef>| FunctionDef {
+            name: name.to_string(),
+            is_static,
+            params,
             output: Some(TypeRef::Struct("FVector".to_string())),
         };
-        assert!(fast_path_expression(&class, &function).is_some());
+
+        assert!(
+            fast_path_expression(&other_class, &getter("K2_GetActorLocation", false, Vec::new()))
+                .is_none()
+        );
+        assert!(
+            fast_path_expression(&actor, &getter("K2_GetActorLocation", true, Vec::new()))
+                .is_none()
+        );
+        assert!(
+            fast_path_expression(
+                &actor,
+                &getter(
+                    "K2_GetActorLocation",
+                    false,
+                    vec![ParamDef {
+                        name: "Unused".to_string(),
+                        ty: TypeRef::Int32,
+                        is_out: false,
+                        is_const: false,
+                        is_ref: false,
+                    }],
+                ),
+            )
+            .is_none()
+        );
+
+        let mut wrong_output = getter("K2_GetActorLocation", false, Vec::new());
+        wrong_output.output = Some(TypeRef::Int32);
+        assert!(fast_path_expression(&actor, &wrong_output).is_none());
     }
 
     #[test]
