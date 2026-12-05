@@ -5,7 +5,9 @@
 //!   cargo xtask watch [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--unloadable] [--project <path>] [--manifest <path>]
 //!   cargo xtask generate [--project <path>]
 //!   cargo xtask new --module <name> [--class <name> --kind actor|component|object|struct|enum|interface|subsystem] [--project <path>]
+//!   cargo xtask new --module <name> --list-kinds
 //!   cargo xtask new --plugin <name> [--project <path>]
+//!   cargo xtask new --game <name> [--destination <path>]
 //!
 //! `stage` 构建项目脚本 crate，并将动态库及其 `*.RurealLoad.json` 清单投放到
 //! `<project>/Binaries/Rust/<Platform>/`。
@@ -100,7 +102,7 @@ fn print_help() {
     println!("  --features <list> Forward a comma-separated cargo feature list");
     println!("  --dependency <name> Declare a script module dependency; repeatable");
     println!("  --not-unloadable  Mark the module as requiring a process restart to reload");
-    println!("  --unloadable     Force the module back to unloadable");
+    println!("  --unloadable      Force the module back to unloadable");
     println!("  --project <path>  Project root containing a *.uproject file");
     println!("  --manifest <path> Build a standalone plugin crate manifest");
     println!("  --class <name>    Add a script type to a newly created module");
