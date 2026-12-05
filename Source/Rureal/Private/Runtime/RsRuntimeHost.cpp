@@ -102,6 +102,7 @@ void FRurealRuntimeHost::Shutdown()
 	ScriptObjects.Reset();
 
 	ShutdownScriptClasses();
+	ScriptExtensions.Reset();
 
 	for (int32 Index = LoadedModules.Num() - 1; Index >= 0; --Index)
 	{
@@ -230,6 +231,28 @@ void FRurealRuntimeHost::DumpModules() const
 			*Module.Name,
 			Module.bUnloadable ? TEXT("true") : TEXT("false"),
 			*Module.LibraryPath);
+	}
+
+	for (const Rureal::Interop::FRsScriptExtension& Extension : ScriptExtensions)
+	{
+		UE_LOG(LogRureal, Log, TEXT("  extension scope=%u kind=%u owner=%s data=%d byte(s)"),
+			Extension.Scope,
+			Extension.Kind,
+			Extension.OwnerPath != nullptr ? UTF8_TO_TCHAR(Extension.OwnerPath) : TEXT("<null>"),
+			Extension.DataSize);
+
+		if (Extension.Scope == static_cast<uint32>(Rureal::Interop::EScriptExtensionScope::Module)
+			&& Extension.Kind == Rureal::Interop::ScriptExtensionKinds::ModuleInfo
+			&& Extension.DataSize >= static_cast<int32>(sizeof(Rureal::Interop::FRsModuleInfoExtension)))
+		{
+			const Rureal::Interop::FRsModuleInfoExtension* Info = static_cast<const Rureal::Interop::FRsModuleInfoExtension*>(Extension.Data);
+			if (Info != nullptr && Info->ModuleName != nullptr)
+			{
+				UE_LOG(LogRureal, Log, TEXT("    module info: %s version %s"),
+					UTF8_TO_TCHAR(Info->ModuleName),
+					Info->ModuleVersion != nullptr ? UTF8_TO_TCHAR(Info->ModuleVersion) : TEXT("<unknown>"));
+			}
+		}
 	}
 }
 

@@ -93,10 +93,11 @@ namespace Rureal::Interop
 		constexpr uint64 HostDiagnostics = 1ull << 6;
 		constexpr uint64 StructuredErrors = 1ull << 7;
 		constexpr uint64 ClassModuleInfo = 1ull << 8;
+		constexpr uint64 DescriptorExtensions = 1ull << 9;
 
 		constexpr uint64 All = TaskSchedulerV2 | ModuleDependencies | LoadOrderFile
 			| UnloadableModules | TaskDiagnostics | ReentrancyGuard | HostDiagnostics
-			| StructuredErrors | ClassModuleInfo;
+			| StructuredErrors | ClassModuleInfo | DescriptorExtensions;
 	}
 
 	/** 当前宿主实现的能力集合。 */
@@ -419,6 +420,41 @@ namespace Rureal::Interop
 	{
 		constexpr uint64 ModuleInfo = 1ull << 0;
 	}
+
+	/** 通用描述符扩展的作用域。 */
+	enum class EScriptExtensionScope : uint32
+	{
+		Module = 1,
+		Class = 2,
+		Function = 3,
+		Property = 4,
+	};
+
+	/** 通用描述符扩展记录；按 Scope + OwnerPath + Kind 解释 Data。 */
+	struct FRsScriptExtension
+	{
+		uint32 Scope = 0;
+		uint32 Kind = 0;
+		int32 Size = 0;
+		int32 DataSize = 0;
+		const ANSICHAR* OwnerPath = nullptr;
+		const void* Data = nullptr;
+	};
+
+	namespace ScriptExtensionKinds
+	{
+		/** Data 指向 FRsModuleInfoExtension。 */
+		constexpr uint32 ModuleInfo = 1;
+	}
+
+	/** 模块信息扩展载荷。 */
+	struct FRsModuleInfoExtension
+	{
+		int32 SchemaVersion = 1;
+		int32 Pad = 0;
+		const ANSICHAR* ModuleName = nullptr;
+		const ANSICHAR* ModuleVersion = nullptr;
+	};
 
 	/** 导出给宿主的 Rust 脚本类描述符。 */
 	struct FRsScriptClassDescriptor

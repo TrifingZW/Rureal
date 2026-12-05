@@ -118,6 +118,9 @@ public:
 	/** 将类的委托属性绑定到匹配的 Rust 函数。 */
 	bool RegisterScriptDelegateImpl(const ANSICHAR* ClassName, const ANSICHAR* PropertyName);
 
+	/** 注册按作用域/所有者键控的通用描述符扩展。 */
+	bool RegisterScriptExtensions(const Rureal::Interop::FRsScriptExtension* Extensions, int32 Count);
+
 	/** 按短名查找已注册的脚本枚举、结构体或接口。 */
 	UEnum* FindScriptEnum(const FName& EnumName) const;
 	UScriptStruct* FindScriptStruct(const FName& StructName) const;
@@ -300,4 +303,5 @@ private:
 
 	TArray<FRsManifestEntry> Manifests;
 	TArray<FRsLoadedModule> LoadedModules;
+	TArray<Rureal::Interop::FRsScriptExtension> ScriptExtensions;
 };

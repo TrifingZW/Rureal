@@ -697,18 +697,76 @@ bool FRurealRuntimeHost::RegisterScriptDelegateImpl(const ANSICHAR* ClassName, c
 		Properties.Add(DelegatePropertyName);
 	}
 
-	if (URsClass* ScriptClass = FindScriptClass(ScriptClassName))
+	if (URsClass* const* ScriptClass = ScriptClasses.Find(ScriptClassName); ScriptClass != nullptr && *ScriptClass != nullptr)
 	{
-		for (TPair<uint64, TWeakObjectPtr<UObject>>& Pair : ScriptObjects)
+		for (const TPair<uint64, TWeakObjectPtr<UObject>>& Pair : ScriptObjects)
 		{
-			if (UObject* Object = Pair.Value.Get(); Object != nullptr && Object->IsA(ScriptClass))
+			if (UObject* Object = Pair.Value.Get(); Object != nullptr && Object->IsA(*ScriptClass))
 			{
-				BindDelegatesForObject(Object, ScriptClass);
+				BindDelegatesForObject(Object, *ScriptClass);
 			}
 		}
 	}
 
 	UE_LOG(LogRureal, Log, TEXT("Script delegate implementation registered: %s::%s."), *ScriptClassName.ToString(), *DelegatePropertyName.ToString());
+	return true;
+}
+
+bool FRurealRuntimeHost::RegisterScriptExtensions(const Rureal::Interop::FRsScriptExtension* Extensions, int32 Count)
+{
+	if (Count < 0 || (Count > 0 && Extensions == nullptr))
+	{
+		UE_LOG(LogRureal, Error, TEXT("Script extensions rejected: invalid table."));
+		return false;
+	}
+
+	for (int32 Index = 0; Index < Count; ++Index)
+	{
+		const Rureal::Interop::FRsScriptExtension& Extension = Extensions[Index];
+		if (Extension.Size < static_cast<int32>(sizeof(Rureal::Interop::FRsScriptExtension))
+			|| Extension.DataSize < 0
+			|| Extension.OwnerPath == nullptr
+			|| Extension.Data == nullptr
+			|| Extension.Scope < static_cast<uint32>(Rureal::Interop::EScriptExtensionScope::Module)
+			|| Extension.Scope > static_cast<uint32>(Rureal::Interop::EScriptExtensionScope::Property)
+			|| Extension.Kind == 0)
+		{
+			UE_LOG(LogRureal, Error, TEXT("Script extension rejected: malformed record at index %d."), Index);
+			return false;
+		}
+
+		if (Extension.Scope == static_cast<uint32>(Rureal::Interop::EScriptExtensionScope::Module)
+			&& Extension.Kind == Rureal::Interop::ScriptExtensionKinds::ModuleInfo)
+		{
+			if (Extension.DataSize < static_cast<int32>(sizeof(Rureal::Interop::FRsModuleInfoExtension)))
+			{
+				UE_LOG(LogRureal, Error, TEXT("Script module-info extension rejected: payload too small."));
+				return false;
+			}
+			const Rureal::Interop::FRsModuleInfoExtension* Info = static_cast<const Rureal::Interop::FRsModuleInfoExtension*>(Extension.Data);
+			if (Info->SchemaVersion != 1 || Info->ModuleName == nullptr)
+			{
+				UE_LOG(LogRureal, Error, TEXT("Script module-info extension rejected: unsupported schema or missing name."));
+				return false;
+			}
+		}
+	}
+
+	for (int32 Index = 0; Index < Count; ++Index)
+	{
+		const Rureal::Interop::FRsScriptExtension& Extension = Extensions[Index];
+		ScriptExtensions.Add(Extension);
+
+		if (Extension.Scope == static_cast<uint32>(Rureal::Interop::EScriptExtensionScope::Module)
+			&& Extension.Kind == Rureal::Interop::ScriptExtensionKinds::ModuleInfo)
+		{
+			const Rureal::Interop::FRsModuleInfoExtension* Info = static_cast<const Rureal::Interop::FRsModuleInfoExtension*>(Extension.Data);
+			UE_LOG(LogRureal, Log, TEXT("Script module info: %s version %s."),
+				UTF8_TO_TCHAR(Info->ModuleName),
+				Info->ModuleVersion != nullptr ? UTF8_TO_TCHAR(Info->ModuleVersion) : TEXT("<unknown>"));
+		}
+	}
+
 	return true;
 }
 

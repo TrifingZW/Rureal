@@ -464,6 +464,8 @@ pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i3
         }
     }
 
+    register_module_extension();
+
     state.host.log(
         sys::LOG_INFO,
         &format!(
@@ -612,6 +614,49 @@ pub(crate) fn report_error_structured(code: i32, category: i32, message: &str, c
     }
 
     with_host(|host| host.report_error(code, &format!("[{category}] {message} ({context})")));
+}
+
+/// 注册当前模块的通用扩展；宿主不支持时静默跳过。
+pub(crate) fn register_module_extension() {
+    type RegisterFn = unsafe extern "C" fn(*const sys::RsScriptExtension, i32) -> bool;
+    let Some(register) =
+        binds::resolve_optional::<RegisterFn>("Bind_RsScript", "RegisterScriptExtensions", 12)
+    else {
+        return;
+    };
+    let Some(state) = state() else {
+        return;
+    };
+
+    let Ok(name) = CString::new(state.metadata.crate_name) else {
+        return;
+    };
+    let Ok(version) = CString::new(state.metadata.crate_version) else {
+        return;
+    };
+    let name = name.into_raw();
+    let version = version.into_raw();
+
+    // 扩展记录与载荷的生命周期与模块一致；与描述符一样有意泄漏。
+    let info = Box::into_raw(Box::new(sys::RsModuleInfoExtension {
+        schema_version: 1,
+        pad: 0,
+        module_name: name,
+        module_version: version,
+    }));
+    let extension = Box::into_raw(Box::new(sys::RsScriptExtension {
+        scope: sys::SCRIPT_EXTENSION_SCOPE_MODULE,
+        kind: sys::SCRIPT_EXTENSION_MODULE_INFO,
+        size: core::mem::size_of::<sys::RsScriptExtension>() as i32,
+        data_size: core::mem::size_of::<sys::RsModuleInfoExtension>() as i32,
+        owner_path: name,
+        data: info as *const core::ffi::c_void,
+    }));
+
+    // SAFETY: 指针在模块生命周期内有效。
+    if !unsafe { register(extension, 1) } {
+        log_error("module extension registration failed; see host log for details");
+    }
 }
 
 /// 该路径与 [`async_task::run_on_game_thread`] 共用 panic 隔离。

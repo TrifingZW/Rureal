@@ -631,6 +631,12 @@ using namespace Rureal::Script;
 		return Host != nullptr && Host->RegisterScriptClass(Descriptor);
 	}
 
+	bool RegisterScriptExtensions(const Rureal::Interop::FRsScriptExtension* Extensions, int32 Count)
+	{
+		FRurealRuntimeHost* Host = RsGetRuntimeHost();
+		return Host != nullptr && Host->RegisterScriptExtensions(Extensions, Count);
+	}
+
 	bool RegisterScriptEnum(const Rureal::Interop::FRsScriptEnumDescriptor* Descriptor)
 	{
 		FRurealRuntimeHost* Host = RsGetRuntimeHost();
@@ -1412,6 +1418,7 @@ using namespace Rureal::Script;
 		return true;
 	}
 	BIND_RUREAL_FUNCTION(RegisterScriptClass)
+	BIND_RUREAL_FUNCTION(RegisterScriptExtensions)
 	BIND_RUREAL_FUNCTION(RegisterScriptEnum)
 	BIND_RUREAL_FUNCTION(RegisterScriptStruct)
 	BIND_RUREAL_FUNCTION(RegisterScriptInterface)

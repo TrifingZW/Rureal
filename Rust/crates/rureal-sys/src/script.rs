@@ -12,6 +12,43 @@ pub const SCRIPT_MIN_ABI_VERSION: i32 = 22;
 /// 脚本类描述符可选特性位。
 pub const SCRIPT_CLASS_FEATURE_MODULE_INFO: u64 = 1 << 0;
 
+/// 通用描述符扩展作用域。
+pub const SCRIPT_EXTENSION_SCOPE_MODULE: u32 = 1;
+pub const SCRIPT_EXTENSION_SCOPE_CLASS: u32 = 2;
+pub const SCRIPT_EXTENSION_SCOPE_FUNCTION: u32 = 3;
+pub const SCRIPT_EXTENSION_SCOPE_PROPERTY: u32 = 4;
+
+/// 已知扩展类型。
+pub const SCRIPT_EXTENSION_MODULE_INFO: u32 = 1;
+
+/// 按作用域与所有者路径键控的通用扩展记录。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RsScriptExtension {
+    pub scope: u32,
+    pub kind: u32,
+    pub size: i32,
+    pub data_size: i32,
+    pub owner_path: *const c_char,
+    pub data: *const core::ffi::c_void,
+}
+
+/// 模块信息扩展载荷。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RsModuleInfoExtension {
+    pub schema_version: i32,
+    pub pad: i32,
+    pub module_name: *const c_char,
+    pub module_version: *const c_char,
+}
+
+const _: () = {
+    let pointer = core::mem::size_of::<usize>();
+    assert!(core::mem::size_of::<RsScriptExtension>() == pointer * 2 + 16);
+    assert!(core::mem::size_of::<RsModuleInfoExtension>() == pointer * 2 + 8);
+};
+
 /// 脚本函数描述符使用的函数标志。
 pub const SCRIPT_FUNCTION_CALLABLE: u32 = 1;
 pub const SCRIPT_FUNCTION_EVENT: u32 = 2;

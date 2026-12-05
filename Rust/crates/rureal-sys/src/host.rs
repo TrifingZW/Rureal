@@ -15,6 +15,7 @@ pub const CAPABILITY_REENTRANCY_GUARD: u64 = 1 << 5;
 pub const CAPABILITY_HOST_DIAGNOSTICS: u64 = 1 << 6;
 pub const CAPABILITY_STRUCTURED_ERRORS: u64 = 1 << 7;
 pub const CAPABILITY_CLASS_MODULE_INFO: u64 = 1 << 8;
+pub const CAPABILITY_DESCRIPTOR_EXTENSIONS: u64 = 1 << 9;
 
 /// 结构化错误类别；与宿主日志分类保持一致。
 pub const ERROR_CATEGORY_RUNTIME: i32 = 1;
