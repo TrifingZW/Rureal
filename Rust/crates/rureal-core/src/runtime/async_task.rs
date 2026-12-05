@@ -3,8 +3,6 @@
 use core::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use rureal_sys as sys;
-
 use crate::binds;
 
 type Task = Box<dyn FnOnce() + Send + 'static>;
@@ -34,10 +32,6 @@ unsafe extern "C" fn destroy_task(payload: *mut c_void) {
 }
 
 fn schedule(task: impl FnOnce() + Send + 'static, game_thread: bool) -> bool {
-    if !crate::host_has_capability(sys::CAPABILITY_TASK_SCHEDULER_V2) {
-        return false;
-    }
-
     let Some(reflection) = binds::reflection() else {
         return false;
     };
