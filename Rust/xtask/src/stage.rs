@@ -102,13 +102,37 @@ pub(crate) fn stage(options: &StageOptions) -> Result<(), String> {
     }
 
     let manifest_path = runtime_dir.join(format!("{}.RurealLoad.json", package));
-    for dependency in &options.dependencies {
+
+    // 未显式指定依赖/不可卸载语义时，保留旧清单元数据，避免热重载或 UBT 重建
+    // 在没有携带参数的情况下把已有配置清空。
+    let mut dependencies = options.dependencies.clone();
+    let mut unloadable = !options.not_unloadable;
+    if let Ok(existing) = fs::read_to_string(&manifest_path) {
+        if let Ok(serde_json::Value::Object(root)) =
+            serde_json::from_str::<serde_json::Value>(&existing)
+        {
+            if options.dependencies.is_empty() {
+                if let Some(items) = root.get("dependencies").and_then(|value| value.as_array()) {
+                    dependencies = items
+                        .iter()
+                        .filter_map(|value| value.as_str().map(str::to_string))
+                        .filter(|value| !value.is_empty())
+                        .collect();
+                }
+            }
+            if !options.not_unloadable {
+                unloadable =
+                    root.get("unloadable").and_then(|value| value.as_bool()).unwrap_or(true);
+            }
+        }
+    }
+
+    for dependency in &dependencies {
         if !is_valid_module_name(dependency) {
             return Err(format!("invalid dependency name: {dependency}"));
         }
     }
-    let dependencies = options
-        .dependencies
+    let dependencies = dependencies
         .iter()
         .map(|dependency| format!("\"{}\"", json_escape(dependency)))
         .collect::<Vec<_>>()
@@ -117,10 +141,10 @@ pub(crate) fn stage(options: &StageOptions) -> Result<(), String> {
         "{{\n  \"schemaVersion\": {MANIFEST_SCHEMA_VERSION},\n  \"name\": \"{}\",\n  \"library\": \"{}\",\n  \"priority\": 100,\n  \"unloadable\": {},\n  \"dependencies\": [{}]\n}}\n",
         json_escape(&package),
         json_escape(&staged_file_name),
-        if options.not_unloadable {
-            "false"
-        } else {
+        if unloadable {
             "true"
+        } else {
+            "false"
         },
         dependencies
     );
