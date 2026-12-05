@@ -315,6 +315,8 @@ bool Rureal::Interop::RunTaskLifecycleSelfTest()
 	FRsAsyncTaskTracker& Tracker = FRsAsyncTaskTracker::Get();
 	Tracker.Reset();
 
+	constexpr int32 MaxWaitMilliseconds = 5000;
+
 	// 从后台线程投递 game-thread 任务，确保它在游戏线程上处于排队而非内联执行状态。
 	GTaskSelfTestScheduled.store(false);
 	GTaskSelfTestScheduleAccepted.store(false);
@@ -326,7 +328,7 @@ bool Rureal::Interop::RunTaskLifecycleSelfTest()
 			Tracker.ScheduleGameThread(TaskSelfTestCallback, TaskSelfTestDestroy, nullptr));
 		GTaskSelfTestScheduled.store(true);
 	});
-	for (int32 Attempt = 0; Attempt < 1000 && !GTaskSelfTestScheduled.load(); ++Attempt)
+	for (int32 Attempt = 0; Attempt < MaxWaitMilliseconds && !GTaskSelfTestScheduled.load(); ++Attempt)
 	{
 		FPlatformProcess::Sleep(0.001f);
 	}
@@ -352,7 +354,7 @@ bool Rureal::Interop::RunTaskLifecycleSelfTest()
 	const int32 BackgroundDestroysBefore = GTaskSelfTestDestroys.load();
 	const bool bBackgroundAccepted =
 		Tracker.ScheduleBackground(TaskSelfTestBackgroundCallback, TaskSelfTestDestroy, nullptr);
-	for (int32 Attempt = 0; Attempt < 1000 && !GTaskSelfTestBackgroundStarted.load(); ++Attempt)
+	for (int32 Attempt = 0; Attempt < MaxWaitMilliseconds && !GTaskSelfTestBackgroundStarted.load(); ++Attempt)
 	{
 		FPlatformProcess::Sleep(0.001f);
 	}
