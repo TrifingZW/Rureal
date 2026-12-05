@@ -439,6 +439,23 @@ bool FRurealRuntimeHost::TryReadLoadOrderFile(const FString& FilePath, TArray<FR
 		return false;
 	}
 
+	TSet<FString> Scanned;
+	for (const FRsManifestEntry& Manifest : OutOrder)
+	{
+		for (const FString& Dependency : Manifest.Dependencies)
+		{
+			if (!Scanned.Contains(Dependency))
+			{
+				UE_LOG(LogRureal, Warning,
+					TEXT("Rureal load order places '%s' before dependency '%s'; falling back to dependency order."),
+					*Manifest.Name, *Dependency);
+				OutOrder.Reset();
+				return false;
+			}
+		}
+		Scanned.Add(Manifest.Name);
+	}
+
 	return true;
 }
 

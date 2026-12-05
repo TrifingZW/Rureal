@@ -1,8 +1,8 @@
 //! Rureal 脚本 crate 的构建编排。
 //!
 //! 用法：
-//!   cargo xtask stage [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--project <path>] [--manifest <path>]
-//!   cargo xtask watch [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--project <path>] [--manifest <path>]
+//!   cargo xtask stage [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--unloadable] [--project <path>] [--manifest <path>]
+//!   cargo xtask watch [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--unloadable] [--project <path>] [--manifest <path>]
 //!   cargo xtask generate [--project <path>]
 //!   cargo xtask new --module <name> [--class <name> --kind actor|component|object|struct|enum|interface|subsystem] [--project <path>]
 //!   cargo xtask new --plugin <name> [--project <path>]
@@ -77,10 +77,10 @@ fn print_help() {
     println!();
     println!("Usage:");
     println!(
-        "  cargo xtask stage [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--project <path>] [--manifest <path>]"
+        "  cargo xtask stage [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--unloadable] [--project <path>] [--manifest <path>]"
     );
     println!(
-        "  cargo xtask watch [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--project <path>] [--manifest <path>]"
+        "  cargo xtask watch [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--unloadable] [--project <path>] [--manifest <path>]"
     );
     println!("  cargo xtask generate [--project <path>]");
     println!(

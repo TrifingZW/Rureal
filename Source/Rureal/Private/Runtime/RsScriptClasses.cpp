@@ -351,7 +351,8 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		return false;
 	}
 
-	const bool bHasModuleInfo = Descriptor->Size >= static_cast<int32>(sizeof(Rureal::Interop::FRsScriptClassDescriptor));
+	const bool bHasModuleInfo = Descriptor->AbiVersion >= Rureal::Interop::ModuleInfoAbiVersion
+		&& Descriptor->Size >= static_cast<int32>(sizeof(Rureal::Interop::FRsScriptClassDescriptor));
 
 	const FString ClassName = Descriptor->ClassName != nullptr ? FString(UTF8_TO_TCHAR(Descriptor->ClassName)) : FString();
 	const FString BasePath = Descriptor->BaseClassPath != nullptr ? FString(UTF8_TO_TCHAR(Descriptor->BaseClassPath)) : FString();
@@ -1145,12 +1146,16 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		UE_LOG(LogRureal, Log, TEXT("Script subsystem activated: %s."), *ClassName);
 	}
 
+	FString ModuleSuffix;
+	if (!Compiled->ModuleName.IsEmpty())
+	{
+		ModuleSuffix = FString::Printf(TEXT(", module=%s version=%s"), *Compiled->ModuleName, *Compiled->ModuleVersion);
+	}
+
 	UE_LOG(LogRureal, Log, TEXT("Script class registered: %s (%d function(s)%s)."),
 		*ClassName,
 		Compiled->FunctionBindings.Num(),
-		Compiled->ModuleName.IsEmpty()
-			? TEXT("")
-			: *FString::Printf(TEXT(", module=%s version=%s"), *Compiled->ModuleName, *Compiled->ModuleVersion));
+		*ModuleSuffix);
 	return true;
 }
 

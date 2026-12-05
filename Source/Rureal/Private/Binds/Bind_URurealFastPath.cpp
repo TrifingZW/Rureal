@@ -3,9 +3,9 @@
 #include "Rureal.h"
 #include "Runtime/RsRuntimeHost.h"
 
-#include "GameFramework/Actor.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
+#include "GameFramework/Actor.h"
 
 #include <atomic>
 
@@ -14,6 +14,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealFastPath)
 {
 	std::atomic<uint64> GFastPathHits{0};
 	std::atomic<uint64> GFastPathAttempts{0};
+
 	AActor* ResolveActor(void* Object)
 	{
 		if (Object == nullptr)
@@ -141,7 +142,10 @@ namespace Rureal::Interop
 			return false;
 		}
 
-		AActor* Actor = World->SpawnActor<AActor>(AActor::StaticClass(), FTransform::Identity, FActorSpawnParameters());
+		AActor* Actor = World->SpawnActor<AActor>(
+			AActor::StaticClass(),
+			FTransform::Identity,
+			FActorSpawnParameters());
 		if (Actor == nullptr)
 		{
 			return false;

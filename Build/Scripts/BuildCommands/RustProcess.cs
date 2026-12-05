@@ -126,7 +126,9 @@ internal static class RustStage
         }
         if (!string.IsNullOrWhiteSpace(dependencies))
         {
-            foreach (string Dependency in dependencies.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            foreach (string Dependency in dependencies.Split(
+                         ',',
+                         StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
                 Arguments += " --dependency \"" + Dependency + "\"";
             }

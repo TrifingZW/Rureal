@@ -573,9 +573,6 @@ pub fn self_test_impl(op: u32, arg: u64) -> i32 {
     }
 }
 
-/// 将 `task` 调度到游戏线程的下一个任务。
-///
-/// 仅支持普通函数指针；闭包需改写为模块级函数，捕获的状态存放于模块存储中。
 /// 宿主通过 `Bind_RurealHost` 暴露的可选能力集合。
 pub fn host_capabilities() -> u64 {
     binds::host_capabilities()
@@ -660,6 +657,9 @@ pub(crate) fn register_module_extension() {
     }
 }
 
+/// 将 `task` 调度到游戏线程的下一个任务。
+///
+/// 仅支持普通函数指针；闭包需改写为模块级函数，捕获的状态存放于模块存储中。
 /// 该路径与 [`async_task::run_on_game_thread`] 共用 panic 隔离。
 pub fn defer(task: fn()) -> bool {
     async_task::run_on_game_thread(task)

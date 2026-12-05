@@ -33,6 +33,17 @@ public class StageRureal : BuildCommand
 
         RustProcess.Run(
             RustStage.GetPluginRustDirectory(ProjectRoot),
-            RustStage.BuildArguments(ProjectRoot, Package, Manifest, Release, Offline, Versioned, Editor, Features, Dependencies, NotUnloadable, Unloadable));
+            RustStage.BuildArguments(
+                ProjectRoot,
+                Package,
+                Manifest,
+                Release,
+                Offline,
+                Versioned,
+                Editor,
+                Features,
+                Dependencies,
+                NotUnloadable,
+                Unloadable));
     }
 }

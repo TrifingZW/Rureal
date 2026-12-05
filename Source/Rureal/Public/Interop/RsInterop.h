@@ -22,6 +22,18 @@ namespace Rureal::Interop
 		RegistrationFailed = -5,
 	};
 
+	/** 结构化错误类别；数值与 rureal-sys 保持一致。 */
+	enum class EScriptErrorCategory : int32
+	{
+		Runtime = 1,
+		Abi = 2,
+		Registration = 3,
+		Call = 4,
+		Task = 5,
+		Module = 6,
+		Panic = 7,
+	};
+
 	/** 传给宿主日志回调的日志级别。 */
 	enum class ELogLevel : uint8
 	{
@@ -150,6 +162,9 @@ namespace Rureal::Interop
 
 	/** 宿主仍接受的最低脚本类描述符版本。 */
 	constexpr int32 MinScriptAbiVersion = 22;
+
+	/** 首次提供模块信息可选尾部的描述符版本。 */
+	constexpr int32 ModuleInfoAbiVersion = 23;
 
 	/** 脚本函数描述符使用的函数标志。 */
 	enum class EScriptFunctionFlags : uint32

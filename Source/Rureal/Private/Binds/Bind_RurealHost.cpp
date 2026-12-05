@@ -8,18 +8,27 @@ DECLARE_RUREAL_BINDER(Bind_RurealHost)
 {
 	const TCHAR* CategoryName(int32 Category)
 	{
-		switch (Category)
+		switch (static_cast<Rureal::Interop::EScriptErrorCategory>(Category))
 		{
-		case 1: return TEXT("runtime");
-		case 2: return TEXT("abi");
-		case 3: return TEXT("registration");
-		case 4: return TEXT("call");
-		case 5: return TEXT("task");
-		case 6: return TEXT("module");
-		case 7: return TEXT("panic");
-		default: return TEXT("unknown");
+		case Rureal::Interop::EScriptErrorCategory::Runtime:
+			return TEXT("runtime");
+		case Rureal::Interop::EScriptErrorCategory::Abi:
+			return TEXT("abi");
+		case Rureal::Interop::EScriptErrorCategory::Registration:
+			return TEXT("registration");
+		case Rureal::Interop::EScriptErrorCategory::Call:
+			return TEXT("call");
+		case Rureal::Interop::EScriptErrorCategory::Task:
+			return TEXT("task");
+		case Rureal::Interop::EScriptErrorCategory::Module:
+			return TEXT("module");
+		case Rureal::Interop::EScriptErrorCategory::Panic:
+			return TEXT("panic");
+		default:
+			return TEXT("unknown");
 		}
 	}
+
 	int32 GetAbiVersion()
 	{
 		return Rureal::Interop::AbiVersion;
@@ -40,7 +49,12 @@ DECLARE_RUREAL_BINDER(Bind_RurealHost)
 		return Rureal::Interop::GetRunningBackgroundTaskCount();
 	}
 
-	void ReportErrorV2(const ANSICHAR* CrateName, int32 Code, int32 Category, const ANSICHAR* Message, const ANSICHAR* Context)
+	void ReportErrorV2(
+		const ANSICHAR* CrateName,
+		int32 Code,
+		int32 Category,
+		const ANSICHAR* Message,
+		const ANSICHAR* Context)
 	{
 		const FString MessageText = Message != nullptr ? FString(UTF8_TO_TCHAR(Message)) : FString();
 		const FString ContextText = Context != nullptr && *Context != '\0'

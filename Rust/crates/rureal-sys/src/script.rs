@@ -1,6 +1,6 @@
 //! 脚本类与类型描述符。
 
-use core::ffi::c_char;
+use core::ffi::{c_char, c_void};
 
 // 脚本类与类型描述符
 
@@ -30,7 +30,7 @@ pub struct RsScriptExtension {
     pub size: i32,
     pub data_size: i32,
     pub owner_path: *const c_char,
-    pub data: *const core::ffi::c_void,
+    pub data: *const c_void,
 }
 
 /// 模块信息扩展载荷。

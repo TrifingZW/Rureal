@@ -350,7 +350,8 @@ bool Rureal::Interop::RunTaskLifecycleSelfTest()
 	GTaskSelfTestBackgroundStarted.store(false);
 	const int32 BackgroundCallbacksBefore = GTaskSelfTestCallbacks.load();
 	const int32 BackgroundDestroysBefore = GTaskSelfTestDestroys.load();
-	const bool bBackgroundAccepted = Tracker.ScheduleBackground(TaskSelfTestBackgroundCallback, TaskSelfTestDestroy, nullptr);
+	const bool bBackgroundAccepted =
+		Tracker.ScheduleBackground(TaskSelfTestBackgroundCallback, TaskSelfTestDestroy, nullptr);
 	for (int32 Attempt = 0; Attempt < 1000 && !GTaskSelfTestBackgroundStarted.load(); ++Attempt)
 	{
 		FPlatformProcess::Sleep(0.001f);
