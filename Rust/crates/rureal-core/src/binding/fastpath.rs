@@ -13,9 +13,7 @@ type ActorVectorFn = unsafe extern "C" fn(*mut c_void, *mut f64, *mut f64, *mut 
 fn resolve(name: &str) -> Option<ActorVectorFn> {
     let result = binds::resolve_optional::<ActorVectorFn>("Bind_URurealFastPath", name, 32);
     if result.is_none() {
-        crate::log_warn(&format!(
-            "fastpath binding missing: Bind_URurealFastPath.{name}"
-        ));
+        crate::log_warn(&format!("fastpath binding missing: Bind_URurealFastPath.{name}"));
     }
     result
 }
