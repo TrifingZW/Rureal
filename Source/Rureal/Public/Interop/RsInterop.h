@@ -19,6 +19,7 @@ namespace Rureal::Interop
 		AbiMismatch = -2,
 		EntryFailed = -3,
 		Panic = -4,
+		RegistrationFailed = -5,
 	};
 
 	/** 传给宿主日志回调的日志级别。 */

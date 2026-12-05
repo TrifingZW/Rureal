@@ -34,6 +34,8 @@ pub const RESULT_ABI_MISMATCH: i32 = -2;
 pub const RESULT_ENTRY_FAILED: i32 = -3;
 /// 在外部边界处捕获到了 panic。
 pub const RESULT_PANIC: i32 = -4;
+/// 脚本类型注册失败。
+pub const RESULT_REGISTRATION_FAILED: i32 = -5;
 
 /// 传给 [`LogFn`] 的日志级别常量。
 pub const LOG_TRACE: u8 = 0;

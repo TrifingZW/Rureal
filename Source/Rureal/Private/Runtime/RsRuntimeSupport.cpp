@@ -402,6 +402,8 @@ namespace Rureal::Internal
 			return TEXT("ABI mismatch");
 		case Rureal::Interop::EResult::EntryFailed:
 			return TEXT("entry failed");
+		case Rureal::Interop::EResult::RegistrationFailed:
+			return TEXT("registration failed");
 		case Rureal::Interop::EResult::Panic:
 			return TEXT("panic contained");
 		default:

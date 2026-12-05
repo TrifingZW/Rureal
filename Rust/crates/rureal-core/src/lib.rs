@@ -380,7 +380,12 @@ pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i3
     if let Some(reflection) = binds::reflection() {
         for shard in registry::collect_enums() {
             if !unsafe { (reflection.register_script_enum)(shard.descriptor) } {
-                log_error("script enum registration failed; see host log for details");
+                report_error_structured(
+                    sys::RESULT_REGISTRATION_FAILED,
+                    sys::ERROR_CATEGORY_REGISTRATION,
+                    "script enum registration failed",
+                    "entry",
+                );
             }
         }
 
@@ -396,8 +401,11 @@ pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i3
             }
 
             if deferred.len() == count {
-                log_error(
+                report_error_structured(
+                    sys::RESULT_REGISTRATION_FAILED,
+                    sys::ERROR_CATEGORY_REGISTRATION,
                     "script struct registration failed; unresolved struct dependencies or unsupported fields",
+                    "entry",
                 );
                 break;
             }
@@ -406,13 +414,23 @@ pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i3
 
         for shard in registry::collect_delegates() {
             if !unsafe { (reflection.register_script_delegate)(shard.descriptor) } {
-                log_error("script delegate registration failed; see host log for details");
+                report_error_structured(
+                    sys::RESULT_REGISTRATION_FAILED,
+                    sys::ERROR_CATEGORY_REGISTRATION,
+                    "script delegate registration failed",
+                    "entry",
+                );
             }
         }
 
         for shard in registry::collect_interfaces() {
             if !unsafe { (reflection.register_script_interface)(shard.descriptor) } {
-                log_error("script interface registration failed; see host log for details");
+                report_error_structured(
+                    sys::RESULT_REGISTRATION_FAILED,
+                    sys::ERROR_CATEGORY_REGISTRATION,
+                    "script interface registration failed",
+                    "entry",
+                );
             }
         }
 
@@ -420,7 +438,12 @@ pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i3
             // SAFETY: 描述符及其函数表在模块生命周期内保持有效。
             let accepted = unsafe { (reflection.register_script_class)(descriptor) };
             if !accepted {
-                log_error("script class registration failed; see host log for details");
+                report_error_structured(
+                    sys::RESULT_REGISTRATION_FAILED,
+                    sys::ERROR_CATEGORY_REGISTRATION,
+                    "script class registration failed",
+                    "entry",
+                );
             }
         }
 
@@ -431,8 +454,11 @@ pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i3
             if !unsafe {
                 (reflection.register_script_delegate_impl)(class_name.as_ptr(), shard.property_name)
             } {
-                log_error(
-                    "script delegate implementation registration failed; see host log for details",
+                report_error_structured(
+                    sys::RESULT_REGISTRATION_FAILED,
+                    sys::ERROR_CATEGORY_REGISTRATION,
+                    "script delegate implementation registration failed",
+                    "entry",
                 );
             }
         }
