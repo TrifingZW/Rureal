@@ -92,7 +92,8 @@ internal static class RustStage
         bool editor,
         string features,
         string dependencies,
-        bool notUnloadable)
+        bool notUnloadable,
+        bool unloadable)
     {
         string Arguments = "xtask stage --project \"" + projectRoot + "\"";
         if (!string.IsNullOrWhiteSpace(package))
@@ -133,6 +134,10 @@ internal static class RustStage
         if (notUnloadable)
         {
             Arguments += " --not-unloadable";
+        }
+        if (unloadable)
+        {
+            Arguments += " --unloadable";
         }
         return Arguments;
     }

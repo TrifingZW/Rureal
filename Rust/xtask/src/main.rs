@@ -100,6 +100,7 @@ fn print_help() {
     println!("  --features <list> Forward a comma-separated cargo feature list");
     println!("  --dependency <name> Declare a script module dependency; repeatable");
     println!("  --not-unloadable  Mark the module as requiring a process restart to reload");
+    println!("  --unloadable     Force the module back to unloadable");
     println!("  --project <path>  Project root containing a *.uproject file");
     println!("  --manifest <path> Build a standalone plugin crate manifest");
     println!("  --class <name>    Add a script type to a newly created module");

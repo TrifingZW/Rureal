@@ -106,7 +106,7 @@ pub(crate) fn stage(options: &StageOptions) -> Result<(), String> {
     // 未显式指定依赖/不可卸载语义时，保留旧清单元数据，避免热重载或 UBT 重建
     // 在没有携带参数的情况下把已有配置清空。
     let mut dependencies = options.dependencies.clone();
-    let mut unloadable = !options.not_unloadable;
+    let mut unloadable = options.unloadable_override.unwrap_or(true);
     if let Ok(existing) = fs::read_to_string(&manifest_path) {
         if let Ok(serde_json::Value::Object(root)) =
             serde_json::from_str::<serde_json::Value>(&existing)
@@ -120,7 +120,7 @@ pub(crate) fn stage(options: &StageOptions) -> Result<(), String> {
                         .collect();
                 }
             }
-            if !options.not_unloadable {
+            if options.unloadable_override.is_none() {
                 unloadable =
                     root.get("unloadable").and_then(|value| value.as_bool()).unwrap_or(true);
             }

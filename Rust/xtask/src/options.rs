@@ -16,7 +16,7 @@ pub(crate) struct StageOptions {
     pub(crate) project_root: Option<PathBuf>,
     pub(crate) manifest: Option<PathBuf>,
     pub(crate) dependencies: Vec<String>,
-    pub(crate) not_unloadable: bool,
+    pub(crate) unloadable_override: Option<bool>,
 }
 
 impl StageOptions {
@@ -48,7 +48,7 @@ impl StageOptions {
             project_root: None,
             manifest: None,
             dependencies: Vec::new(),
-            not_unloadable: false,
+            unloadable_override: None,
         };
 
         let mut index = 0;
@@ -100,7 +100,8 @@ impl StageOptions {
                         index += 1;
                     }
                 }
-                "--not-unloadable" => options.not_unloadable = true,
+                "--not-unloadable" => options.unloadable_override = Some(false),
+                "--unloadable" => options.unloadable_override = Some(true),
                 other => eprintln!("warning: ignoring unknown argument '{other}'"),
             }
             index += 1;

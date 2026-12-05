@@ -12,6 +12,7 @@ namespace Rureal.Automation.BuildCommands;
 [Help("Features=<List>", "Forward a comma-separated cargo feature list.")]
 [Help("Dependencies=<List>", "Comma-separated Rureal module dependencies.")]
 [Help("NotUnloadable", "Mark the module as requiring a process restart to reload.")]
+[Help("Unloadable", "Force the module back to unloadable.")]
 [Help("Package=<Name>", "Optional script crate to stage; defaults to the project template crate.")]
 [Help("Manifest=<Path>", "Optional standalone plugin crate manifest.")]
 public class StageRureal : BuildCommand
@@ -28,9 +29,10 @@ public class StageRureal : BuildCommand
         bool Versioned = ParseParam("Versioned");
         bool Editor = ParseParam("Editor");
         bool NotUnloadable = ParseParam("NotUnloadable");
+        bool Unloadable = ParseParam("Unloadable");
 
         RustProcess.Run(
             RustStage.GetPluginRustDirectory(ProjectRoot),
-            RustStage.BuildArguments(ProjectRoot, Package, Manifest, Release, Offline, Versioned, Editor, Features, Dependencies, NotUnloadable));
+            RustStage.BuildArguments(ProjectRoot, Package, Manifest, Release, Offline, Versioned, Editor, Features, Dependencies, NotUnloadable, Unloadable));
     }
 }
