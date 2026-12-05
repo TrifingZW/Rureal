@@ -142,10 +142,13 @@ namespace Rureal::Interop
 			return false;
 		}
 
+		// 自检只读取坐标；用 Transient 标记避免在编辑器世界中留下事务记录或弄脏地图。
+		FActorSpawnParameters SpawnParameters;
+		SpawnParameters.ObjectFlags |= RF_Transient;
 		AActor* Actor = World->SpawnActor<AActor>(
 			AActor::StaticClass(),
 			FTransform::Identity,
-			FActorSpawnParameters());
+			SpawnParameters);
 		if (Actor == nullptr)
 		{
 			return false;
