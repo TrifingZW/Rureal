@@ -307,13 +307,12 @@ pub fn guard_invoke<R>(action: impl FnOnce() -> R) -> Option<R> {
         Ok(value) => Some(value),
         Err(payload) => {
             let message = panic_payload_message(payload.as_ref());
-            log_error(&format!("script invocation panicked: {message}"));
-            with_host(|host| {
-                host.report_error(
-                    sys::RESULT_PANIC,
-                    &format!("script invocation panic contained: {message}"),
-                )
-            });
+            report_error_structured(
+                sys::RESULT_PANIC,
+                sys::ERROR_CATEGORY_PANIC,
+                &format!("script invocation panic contained: {message}"),
+                "guard_invoke",
+            );
             None
         }
     }
@@ -520,12 +519,12 @@ pub fn panic_self_test_impl() -> i32 {
         Ok(()) => sys::RESULT_OK,
         Err(payload) => {
             let message = panic_payload_message(payload.as_ref());
-            with_host(|host| {
-                host.report_error(
-                    sys::RESULT_PANIC,
-                    &format!("self-test panic contained: {message}"),
-                )
-            });
+            report_error_structured(
+                sys::RESULT_PANIC,
+                sys::ERROR_CATEGORY_PANIC,
+                &format!("self-test panic contained: {message}"),
+                "panic_self_test",
+            );
             sys::RESULT_PANIC
         }
     }
@@ -556,6 +555,47 @@ pub fn host_capabilities() -> u64 {
 /// 宿主是否声明了某项可选能力。
 pub fn host_has_capability(capability: u64) -> bool {
     host_capabilities() & capability != 0
+}
+
+type ReportErrorV2Fn = unsafe extern "C" fn(
+    *const core::ffi::c_char,
+    i32,
+    i32,
+    *const core::ffi::c_char,
+    *const core::ffi::c_char,
+);
+
+/// 通过可选 `Bind_RurealHost.ReportErrorV2` 上报结构化错误；缺失时回退旧回调。
+pub(crate) fn report_error_structured(code: i32, category: i32, message: &str, context: &str) {
+    if crate::state().is_none() {
+        return;
+    }
+
+    static REPORT: OnceLock<Option<ReportErrorV2Fn>> = OnceLock::new();
+    let report = *REPORT.get_or_init(|| {
+        binds::resolve_optional::<ReportErrorV2Fn>("Bind_RurealHost", "ReportErrorV2", 32)
+    });
+
+    if let Some(report) = report {
+        let crate_name = to_c_string(current_crate_name());
+        let message = to_c_string(message);
+        let context = to_c_string(context);
+        // SAFETY: 回调属于宿主；所有字符串生命周期覆盖本次调用。
+        unsafe {
+            report(
+                crate_name.as_ptr(),
+                code,
+                category,
+                message.as_ptr(),
+                context.as_ptr(),
+            )
+        };
+        return;
+    }
+
+    with_host(|host| {
+        host.report_error(code, &format!("[{category}] {message} ({context})"))
+    });
 }
 
 /// 该路径与 [`async_task::run_on_game_thread`] 共用 panic 隔离。
@@ -628,5 +668,15 @@ mod tests {
         assert!(!crate::host_has_capability(
             rureal_sys::CAPABILITY_TASK_SCHEDULER_V2
         ));
+    }
+
+    #[test]
+    fn structured_errors_without_host_are_ignored() {
+        crate::report_error_structured(
+            rureal_sys::RESULT_INVALID_ARGUMENT,
+            rureal_sys::ERROR_CATEGORY_RUNTIME,
+            "test",
+            "unit",
+        );
     }
 }

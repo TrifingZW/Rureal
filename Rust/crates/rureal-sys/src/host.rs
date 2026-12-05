@@ -13,6 +13,16 @@ pub const CAPABILITY_UNLOADABLE_MODULES: u64 = 1 << 3;
 pub const CAPABILITY_TASK_DIAGNOSTICS: u64 = 1 << 4;
 pub const CAPABILITY_REENTRANCY_GUARD: u64 = 1 << 5;
 pub const CAPABILITY_HOST_DIAGNOSTICS: u64 = 1 << 6;
+pub const CAPABILITY_STRUCTURED_ERRORS: u64 = 1 << 7;
+
+/// 结构化错误类别；与宿主日志分类保持一致。
+pub const ERROR_CATEGORY_RUNTIME: i32 = 1;
+pub const ERROR_CATEGORY_ABI: i32 = 2;
+pub const ERROR_CATEGORY_REGISTRATION: i32 = 3;
+pub const ERROR_CATEGORY_CALL: i32 = 4;
+pub const ERROR_CATEGORY_TASK: i32 = 5;
+pub const ERROR_CATEGORY_MODULE: i32 = 6;
+pub const ERROR_CATEGORY_PANIC: i32 = 7;
 
 /// 调用成功时导出函数返回该值。
 pub const RESULT_OK: i32 = 0;

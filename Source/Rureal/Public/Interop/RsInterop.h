@@ -90,9 +90,11 @@ namespace Rureal::Interop
 		constexpr uint64 TaskDiagnostics = 1ull << 4;
 		constexpr uint64 ReentrancyGuard = 1ull << 5;
 		constexpr uint64 HostDiagnostics = 1ull << 6;
+		constexpr uint64 StructuredErrors = 1ull << 7;
 
 		constexpr uint64 All = TaskSchedulerV2 | ModuleDependencies | LoadOrderFile
-			| UnloadableModules | TaskDiagnostics | ReentrancyGuard | HostDiagnostics;
+			| UnloadableModules | TaskDiagnostics | ReentrancyGuard | HostDiagnostics
+			| StructuredErrors;
 	}
 
 	/** 当前宿主实现的能力集合。 */
