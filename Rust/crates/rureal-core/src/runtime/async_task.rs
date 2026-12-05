@@ -7,6 +7,7 @@ use crate::binds;
 
 type Task = Box<dyn FnOnce() + Send + 'static>;
 
+/// 任务执行跳板：消费载荷并隔离任务内 panic。
 unsafe extern "C" fn run_task(payload: *mut c_void) {
     if payload.is_null() {
         return;
@@ -22,6 +23,7 @@ unsafe extern "C" fn run_task(payload: *mut c_void) {
     }
 }
 
+/// 任务取消跳板：释放载荷，不进入任务代码。
 unsafe extern "C" fn destroy_task(payload: *mut c_void) {
     if payload.is_null() {
         return;

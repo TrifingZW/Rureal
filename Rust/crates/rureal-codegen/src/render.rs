@@ -727,6 +727,9 @@ pub(crate) fn render_layout_function(
     Ok(())
 }
 
+/// 为高频 Actor getter 生成直接绑定表达式。
+///
+/// 仅对精确匹配的引擎类与签名生效；不匹配时返回 `None`，调用方回退到反射路径。
 fn fast_path_expression(class: &ClassDef, function: &FunctionDef) -> Option<&'static str> {
     if class.path != "/Script/Engine.Actor" || function.is_static || !function.params.is_empty() {
         return None;
