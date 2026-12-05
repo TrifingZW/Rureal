@@ -204,6 +204,35 @@ void FRurealRuntimeHost::LogStatus() const
 	}
 }
 
+void FRurealRuntimeHost::DumpModules() const
+{
+	const FString LoadOrderPath = FPaths::Combine(RuntimeRootDir, TEXT("RurealLoadOrder.json"));
+	UE_LOG(LogRureal, Log, TEXT("Rureal modules: ABI %d, capabilities 0x%llx, load order file: %s."),
+		Rureal::Interop::AbiVersion,
+		static_cast<unsigned long long>(Rureal::Interop::GetHostCapabilities()),
+		FPaths::FileExists(LoadOrderPath) ? TEXT("present") : TEXT("absent"));
+	UE_LOG(LogRureal, Log, TEXT("Rureal modules: %d pending script task(s), %d running background task(s)."),
+		Rureal::Interop::GetPendingTaskCount(), Rureal::Interop::GetRunningBackgroundTaskCount());
+
+	for (const FRsManifestEntry& Manifest : Manifests)
+	{
+		UE_LOG(LogRureal, Log, TEXT("  manifest '%s': priority=%d unloadable=%s dependencies=[%s] (%s)"),
+			*Manifest.Name,
+			Manifest.Priority,
+			Manifest.bUnloadable ? TEXT("true") : TEXT("false"),
+			*FString::Join(Manifest.Dependencies, TEXT(", ")),
+			*Manifest.ManifestPath);
+	}
+
+	for (const FRsLoadedModule& Module : LoadedModules)
+	{
+		UE_LOG(LogRureal, Log, TEXT("  loaded '%s': unloadable=%s (%s)"),
+			*Module.Name,
+			Module.bUnloadable ? TEXT("true") : TEXT("false"),
+			*Module.LibraryPath);
+	}
+}
+
 void FRurealRuntimeHost::ScanManifests(const FString& Directory)
 {
 	TArray<FString> ManifestFiles;

@@ -5,6 +5,15 @@ use core::ffi::{c_char, c_void};
 /// 握手阶段协商的版本号；不一致时宿主会拒绝加载该库。
 pub const ABI_VERSION: i32 = 3;
 
+/// 宿主通过 `Bind_RurealHost.GetCapabilities` 暴露的可选能力。
+pub const CAPABILITY_TASK_SCHEDULER_V2: u64 = 1 << 0;
+pub const CAPABILITY_MODULE_DEPENDENCIES: u64 = 1 << 1;
+pub const CAPABILITY_LOAD_ORDER_FILE: u64 = 1 << 2;
+pub const CAPABILITY_UNLOADABLE_MODULES: u64 = 1 << 3;
+pub const CAPABILITY_TASK_DIAGNOSTICS: u64 = 1 << 4;
+pub const CAPABILITY_REENTRANCY_GUARD: u64 = 1 << 5;
+pub const CAPABILITY_HOST_DIAGNOSTICS: u64 = 1 << 6;
+
 /// 调用成功时导出函数返回该值。
 pub const RESULT_OK: i32 = 0;
 /// 缺少必需的指针或取值。

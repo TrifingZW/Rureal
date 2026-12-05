@@ -79,6 +79,16 @@ void FRurealModule::RegisterConsoleCommands()
 		FConsoleCommandDelegate::CreateStatic(&FRurealModule::ConsoleDumpBoundFunctions)));
 
 	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
+		TEXT("rureal.DumpModules"),
+		TEXT("Lists staged manifests, dependencies, loaded modules and task counts."),
+		FConsoleCommandDelegate::CreateStatic(&FRurealModule::ConsoleDumpModules)));
+
+	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
+		TEXT("rureal.DumpCapabilities"),
+		TEXT("Prints the host capability bits negotiated through Bind_RurealHost."),
+		FConsoleCommandDelegate::CreateStatic(&FRurealModule::ConsoleDumpCapabilities)));
+
+	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
 		TEXT("rureal.TestPanic"),
 		TEXT("Invokes every loaded module's panic containment self-test; the editor must keep running."),
 		FConsoleCommandDelegate::CreateStatic(&FRurealModule::ConsoleTestPanic)));
@@ -132,6 +142,31 @@ void FRurealModule::ConsoleDumpScriptTypes()
 void FRurealModule::ConsoleDumpBoundFunctions()
 {
 	FRsBindsRegistry::DumpRegisteredFunctions();
+}
+
+void FRurealModule::ConsoleDumpModules()
+{
+	FRurealModule::Get().GetRuntimeHost().DumpModules();
+}
+
+void FRurealModule::ConsoleDumpCapabilities()
+{
+	const uint64 Capabilities = Rureal::Interop::GetHostCapabilities();
+	UE_LOG(LogRureal, Log, TEXT("Rureal host capabilities: 0x%llx"), static_cast<unsigned long long>(Capabilities));
+	UE_LOG(LogRureal, Log, TEXT("  task scheduler v2: %s"),
+		(Capabilities & Rureal::Interop::Capabilities::TaskSchedulerV2) != 0 ? TEXT("yes") : TEXT("no"));
+	UE_LOG(LogRureal, Log, TEXT("  module dependencies: %s"),
+		(Capabilities & Rureal::Interop::Capabilities::ModuleDependencies) != 0 ? TEXT("yes") : TEXT("no"));
+	UE_LOG(LogRureal, Log, TEXT("  load order file: %s"),
+		(Capabilities & Rureal::Interop::Capabilities::LoadOrderFile) != 0 ? TEXT("yes") : TEXT("no"));
+	UE_LOG(LogRureal, Log, TEXT("  unloadable modules: %s"),
+		(Capabilities & Rureal::Interop::Capabilities::UnloadableModules) != 0 ? TEXT("yes") : TEXT("no"));
+	UE_LOG(LogRureal, Log, TEXT("  task diagnostics: %s"),
+		(Capabilities & Rureal::Interop::Capabilities::TaskDiagnostics) != 0 ? TEXT("yes") : TEXT("no"));
+	UE_LOG(LogRureal, Log, TEXT("  reentrancy guard: %s"),
+		(Capabilities & Rureal::Interop::Capabilities::ReentrancyGuard) != 0 ? TEXT("yes") : TEXT("no"));
+	UE_LOG(LogRureal, Log, TEXT("  host diagnostics: %s"),
+		(Capabilities & Rureal::Interop::Capabilities::HostDiagnostics) != 0 ? TEXT("yes") : TEXT("no"));
 }
 
 void FRurealModule::ConsoleTestPanic()

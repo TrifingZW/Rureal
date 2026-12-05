@@ -442,10 +442,11 @@ pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i3
     state.host.log(
         sys::LOG_INFO,
         &format!(
-            "runtime online: crate={} version={} abi={} engine={}",
+            "runtime online: crate={} version={} abi={} capabilities=0x{:x} engine={}",
             state.metadata.crate_name,
             state.metadata.crate_version,
             sys::ABI_VERSION,
+            crate::host_capabilities(),
             state.host.engine_version()
         ),
     );
@@ -547,6 +548,16 @@ pub fn self_test_impl(op: u32, arg: u64) -> i32 {
 /// 将 `task` 调度到游戏线程的下一个任务。
 ///
 /// 仅支持普通函数指针；闭包需改写为模块级函数，捕获的状态存放于模块存储中。
+/// 宿主通过 `Bind_RurealHost` 暴露的可选能力集合。
+pub fn host_capabilities() -> u64 {
+    binds::host_capabilities()
+}
+
+/// 宿主是否声明了某项可选能力。
+pub fn host_has_capability(capability: u64) -> bool {
+    host_capabilities() & capability != 0
+}
+
 /// 该路径与 [`async_task::run_on_game_thread`] 共用 panic 隔离。
 pub fn defer(task: fn()) -> bool {
     async_task::run_on_game_thread(task)
@@ -609,5 +620,13 @@ mod tests {
     #[test]
     fn guard_invoke_contains_panics() {
         assert!(crate::guard_invoke(|| panic!("contained")).is_none());
+    }
+
+    #[test]
+    fn host_capabilities_are_empty_without_host() {
+        assert_eq!(crate::host_capabilities(), 0);
+        assert!(!crate::host_has_capability(
+            rureal_sys::CAPABILITY_TASK_SCHEDULER_V2
+        ));
     }
 }

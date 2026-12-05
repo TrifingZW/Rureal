@@ -1954,3 +1954,24 @@ pub(crate) fn resolve_optional<T: Copy>(
 ) -> Option<T> {
     crate::state().and_then(|state| resolve_binding(&state.host, binder, function, param_size))
 }
+
+/// 查询宿主通过 `Bind_RurealHost` 暴露的可选能力。
+pub(crate) fn host_capabilities() -> u64 {
+    static CAPABILITIES: OnceLock<u64> = OnceLock::new();
+    if let Some(value) = CAPABILITIES.get() {
+        return *value;
+    }
+    if crate::state().is_none() {
+        return 0;
+    }
+
+    let value = resolve_optional::<unsafe extern "C" fn() -> u64>(
+        "Bind_RurealHost",
+        "GetCapabilities",
+        0,
+    )
+    .map(|get| unsafe { get() })
+    .unwrap_or(0);
+    let _ = CAPABILITIES.set(value);
+    value
+}

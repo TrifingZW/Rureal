@@ -33,6 +33,8 @@ private:
 	static void ConsoleStatus();
 	static void ConsoleDumpScriptTypes();
 	static void ConsoleDumpBoundFunctions();
+	static void ConsoleDumpModules();
+	static void ConsoleDumpCapabilities();
 	static void ConsoleTestPanic();
 	static void ConsoleTestGc();
 	static void ConsoleTestReentrancy();

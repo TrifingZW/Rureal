@@ -80,6 +80,24 @@ namespace Rureal::Interop
 	/** 导出签名：当前正在进行的脚本调用数量。 */
 	using FActiveCallsFn = uint32 (*)();
 
+	/** 宿主与模块之间通过 Binds 协商的可选能力。 */
+	namespace Capabilities
+	{
+		constexpr uint64 TaskSchedulerV2 = 1ull << 0;
+		constexpr uint64 ModuleDependencies = 1ull << 1;
+		constexpr uint64 LoadOrderFile = 1ull << 2;
+		constexpr uint64 UnloadableModules = 1ull << 3;
+		constexpr uint64 TaskDiagnostics = 1ull << 4;
+		constexpr uint64 ReentrancyGuard = 1ull << 5;
+		constexpr uint64 HostDiagnostics = 1ull << 6;
+
+		constexpr uint64 All = TaskSchedulerV2 | ModuleDependencies | LoadOrderFile
+			| UnloadableModules | TaskDiagnostics | ReentrancyGuard | HostDiagnostics;
+	}
+
+	/** 当前宿主实现的能力集合。 */
+	RUREAL_API uint64 GetHostCapabilities();
+
 	/**
 	 * 停止接收新任务、取消未开始任务并等待已开始的后台任务。
 	 *

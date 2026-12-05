@@ -157,6 +157,9 @@ public:
 	/** 以 Log 级别列出全部已注册脚本类及其函数、属性。 */
 	void DumpScriptTypes() const;
 
+	/** 以 Log 级别列出清单、依赖、已加载模块与任务计数。 */
+	void DumpModules() const;
+
 	/** 桥接到垃圾回收器的引用池。 */
 	FRsReferencePool& GetReferencePool()
 	{
