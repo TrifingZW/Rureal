@@ -107,23 +107,21 @@ pub(crate) fn stage(options: &StageOptions) -> Result<(), String> {
     // 在没有携带参数的情况下把已有配置清空。
     let mut dependencies = options.dependencies.clone();
     let mut unloadable = options.unloadable_override.unwrap_or(true);
-    if let Ok(existing) = fs::read_to_string(&manifest_path) {
-        if let Ok(serde_json::Value::Object(root)) =
+    if let Ok(existing) = fs::read_to_string(&manifest_path)
+        && let Ok(serde_json::Value::Object(root)) =
             serde_json::from_str::<serde_json::Value>(&existing)
+    {
+        if options.dependencies.is_empty()
+            && let Some(items) = root.get("dependencies").and_then(|value| value.as_array())
         {
-            if options.dependencies.is_empty() {
-                if let Some(items) = root.get("dependencies").and_then(|value| value.as_array()) {
-                    dependencies = items
-                        .iter()
-                        .filter_map(|value| value.as_str().map(str::to_string))
-                        .filter(|value| !value.is_empty())
-                        .collect();
-                }
-            }
-            if options.unloadable_override.is_none() {
-                unloadable =
-                    root.get("unloadable").and_then(|value| value.as_bool()).unwrap_or(true);
-            }
+            dependencies = items
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .filter(|value| !value.is_empty())
+                .collect();
+        }
+        if options.unloadable_override.is_none() {
+            unloadable = root.get("unloadable").and_then(|value| value.as_bool()).unwrap_or(true);
         }
     }
 
