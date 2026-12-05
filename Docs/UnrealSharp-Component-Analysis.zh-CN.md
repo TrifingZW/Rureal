@@ -1,28 +1,8 @@
 # UnrealSharp 组成分析
 
-> 分析对象：`UnrealSharp` 插件源码  
-> 源码快照：`a7bdb8d1`  
-> 文档目的：在“组件”粒度上完整拆解 UnrealSharp 的组成、原理、数据流与边界。  
-> 分析口径：以“可独立决策、可整体保留/替换/重写的组件”为粒度；同一组件内重复的 `.h/.cpp`、`Bind_*` 镜像文件按文件组处理，不逐行展开生成代码。
-> 交叉核对：2026-12-04 按源码逐条复核并修订；已修正构建顺序、字段名、热重载条件、异步/编辑器行为与统计口径。
+UnrealSharp 将 C# 类型注册到 Unreal Engine 的反射系统，并支持 C++ 与 C# 双向调用。本文说明各组件的职责与依赖关系，以及它们在代码生成、启动、热重载和打包流程中的作用。
 
----
-
-## 零、分析口径
-
-- 规模：861 个被 Git 跟踪的文件；8 个 UE 模块；15 个托管库项目 + 2 个构建/工具项目；4 个 `.sln`。
-- 粒度层次：整体组成 → 总体架构 → 组件清单与逐组件解析。
-- 结论先行：UnrealSharp 的本质不是“C# 绑定生成器”，而是一套 **以 UE 反射元数据为总线、以 C ABI 函数指针为边界、以动态程序集为加载单元** 的脚本运行时。
-- 跨层接缝集中在 5 处：
-  1. 托管运行时入口与回调表；
-  2. 用户类型元数据的生产者；
-  3. 托管对象/方法/委托的创建与分派；
-  4. 热重载机制；
-  5. 构建与编辑器工具链。
-
----
-
-## 一、整体组成
+## 整体组成
 
 - **UE 引擎模块**: 提供 UObject、UClass、Blueprint、World、子系统与引擎运行能力。
 - **C# 运行时**: 承载 .NET 程序集、托管类型/对象/委托并执行用户逻辑。
@@ -35,9 +15,9 @@
 
 ---
 
-## 二、总体架构
+## 总体架构
 
-### 1 分层总览
+### 分层总览
 
 ```text
 ┌──────────────────────────────── UE 宿主层（C++ / Editor / Game） ──────────────────────────────────────┐
@@ -52,7 +32,7 @@
 │ └─ UnrealSharpRuntimeGlue     GameplayTags/AssetIds/StringTables/TraceChannel 代码生成                 │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────┘
                                              ▲
-                                             │ 1) 反射 JSON  2) 托管回调表  3) Binds 函数指针  4) 加载顺序
+                                             │ 反射 JSON、托管回调表、Binds 函数指针、加载顺序
                                              ▼
 ┌──────────────────────────────── 托管运行时层（.NET 10） ───────────────────────────────────────────────┐
 │ Managed/UnrealSharp/                                                                                   │
@@ -106,7 +86,7 @@
 └────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 2 原生宿主层：8 个 UE 模块
+### 原生宿主层：8 个 UE 模块
 
 | 模块                        | 类型 / 加载阶段            | 核心职责                                                                        | 关键关系                                 |
 | --------------------------- | -------------------------- | ------------------------------------------------------------------------------- | ---------------------------------------- |
@@ -121,7 +101,7 @@
 
 模块依赖主干：`Utilities` 与 `Binds` 是底层；`Core` 同时依赖两者；`Editor` 依赖 `Core/Binds/Utilities`；`Compiler` 与 `RuntimeGlue` 依赖 `Core/Editor/Utilities`；`Async` 依赖 `Core/Binds`；`AsyncBlueprint` 依赖 `Core`。`ForceAsEngineGlue=1` 的模块并入引擎 API 程序集；`SkipGlueGeneration=1` 的模块不生成 C# 绑定。
 
-### 3 托管运行时层：程序集与构建产物
+### 托管运行时层：程序集与构建产物
 
 | 程序集 / 项目                                                | 运行时机     | 核心职责                                                                                                                              |
 | ------------------------------------------------------------ | ------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -139,7 +119,7 @@
 | 用户 `<User>.dll`                                            | 运行         | 用户 C# 类型与逻辑，优先级 0                                                                                                          |
 | `<Project>.RuntimeGlue`                                      | 构建/运行    | GameplayTags/AssetIds/StringTables/TraceChannel 生成项目                                                                              |
 
-### 4 运行时对象模型与反射构造
+### 运行时对象模型与反射构造
 
 ```text
 托管侧                                 原生侧
@@ -159,7 +139,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 - `UCSBlueprint` 是 C# 类对应的伪 Blueprint 资产；`UCSSkeletonClass` 是编辑器骨架类；`TCSGetterSetterProperty` 把原生属性访问转发到 C# getter/setter。
 - `UCSClass` 的 CDO 采用延迟创建；普通编辑器下由 `FCSCompilerContext` 完成 Blueprint 编译/CDO/SCS，StandalonePIE/Game 由类编译器直接完成。
 
-### 5 跨层总线
+### 跨层总线
 
 | 总线            | 方向          | 载体                                             | 用途                                                                |
 | --------------- | ------------- | ------------------------------------------------ | ------------------------------------------------------------------- |
@@ -170,14 +150,14 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 | 加载顺序清单    | 构建 → 运行时 | `*.LoadOrder.json`                               | 程序集优先级与拓扑加载顺序                                          |
 | 构建产物        | UAT → 磁盘    | `.dll`、`.csproj`、`.sln`、`launchSettings.json` | 运行时加载与 IDE 调试                                               |
 
-### 6 生命周期分层
+### 生命周期分层
 
 - **构建期**：UHT 插件导出 C# 绑定 → UAT 构建引擎 API/模块 Glue/用户程序集 → 生成加载顺序清单与工程文件。
 - **启动期**：`UnrealSharpCore` 启动 hostfxr → `UnrealSharp.Plugins.Main` 注册回调 → `UCSManager` 扫描清单并按优先级加载 → 程序集模块初始化器注册类型 → 原生编译 UClass/UStruct/... → Blueprint 编译器重编译受影响类。
 - **编辑期**：`UnrealSharp.Editor` 加载解决方案；文件监听触发 Roslyn 增量编译/EnC 或程序集重载；刷新 Blueprint、结构体、蓝图动作与放置模式。
 - **打包期**：发布自包含引擎 API、Glue 与用户程序集，复制或生成加载顺序清单，写安装标志。
 
-### 7 架构不变量
+### 架构不变量
 
 - UE 反射是引擎 API 的唯一事实来源；托管类型必须通过 JSON 元数据注册为 UE 反射类型。
 - 原生/托管跨边界只允许指针、基本数值、`NativeBool` 与平凡可拷贝结构；复杂类型通过显式 Marshaller。
@@ -187,7 +167,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 
 ---
 
-## 三、组件扁平清单
+## 组件扁平清单
 
 | #   | 组件                           | 位置                                                                                  | 语言/产物      | 核心职责                                                        |
 | --- | ------------------------------ | ------------------------------------------------------------------------------------- | -------------- | --------------------------------------------------------------- |
@@ -227,9 +207,9 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 
 ---
 
-## 四、逐组件解析
+## 逐组件解析
 
-### 1 构建与交付层
+### 构建与交付层
 
 #### 1. 插件描述与模块图
 
@@ -298,7 +278,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 
 ---
 
-### 2 代码生成层
+### 代码生成层
 
 #### 6. UHT 引擎绑定生成器
 
@@ -374,7 +354,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 
 ---
 
-### 3 托管运行时层
+### 托管运行时层
 
 #### 11. Binds ABI/注册表
 
@@ -463,7 +443,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 
 ---
 
-### 4 原生运行时层
+### 原生运行时层
 
 #### 17. .NET Host
 
@@ -684,7 +664,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 
 ---
 
-### 5 测试与遗留
+### 测试与遗留
 
 #### 32. 测试
 
@@ -699,133 +679,133 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 
 这些是不建议继承的负担：
 
-1. 根 `UnrealSharp.sln` 引用了不存在的项目：
-   - `Managed/UnrealSharp/UnrealSharp.EditorSourceGenerators/...`
-   - `Managed/UnrealSharpPrograms/UnrealSharpBuildTool/...`
-     实际构建不使用该 sln。
-2. `Managed/UnrealSharp/UnrealSharp/UnrealSharp.sln` 是冗余的单项目 sln；UAT 以目录形式执行 `dotnet build Managed/UnrealSharp`，目录中的 `UnrealSharp.sln` 会被 dotnet 使用，但仓库源码没有显式引用它。
-3. `UnrealSharp.AOT.props` 为空；`PackageProject` 明确拒绝 `NativeAOT`；`NATIVE_AOT` 宏没有实际实现。
-4. `ExportedFunctionsManager` 在当前仓库中未被调用；实际函数指针解析由 `NativeBinds.TryGetBoundFunction` + 生成的静态构造完成，需确认后删除。
-5. `ModuleFactory` 向 `GenerateProject` 传了 `ProjectRoot` 参数，但 `GenerateProject` 不解析 `ProjectRoot`，该参数被忽略。
-6. `UnrealSharp.StaticVars` 未加入 `UnrealSharp.Shared.props`，是可选库；用户需手动引用。
-7. `BuildToolProcess.WaitForExit()` 没有超时，异常情况下可能挂起构建。
-8. `Config/DefaultUnrealSharp.ini` 保留旧 `CSharpForUE` 重定向，属于历史兼容。
-9. `UnrealSharp.sln` 与 `Managed/UnrealSharp/UnrealSharp.sln` 的 GUID/项目集合不一致，容易误导 IDE。
-10. `UnrealSharp.Core` csproj 的 `NoWarn` 包含 `CS8500`，说明存在指针/泛型警告被压制，迁移时需重新审视。
-11. 第 4 个 `.sln` 是 `Source/UnrealSharpManagedGlue/UnrealSharpManagedGlue.sln`，仅包含 Automation 与 UHT 插件项目；前文遗留清单只讨论了根 sln 与 `Managed` 下的两个 sln。
-12. 安装版检测存在两个不同标志：UAT 侧用 `Binaries/UnrealSharp/InstalledUnrealSharp.flag`，打包输出用 `UnrealSharpBuild.flag`；文档此前只提到后者。
+- 根 `UnrealSharp.sln` 引用了不存在的项目：
+  - `Managed/UnrealSharp/UnrealSharp.EditorSourceGenerators/...`
+  - `Managed/UnrealSharpPrograms/UnrealSharpBuildTool/...`
+    实际构建不使用该 sln。
+- `Managed/UnrealSharp/UnrealSharp/UnrealSharp.sln` 是冗余的单项目 sln；UAT 以目录形式执行 `dotnet build Managed/UnrealSharp`，目录中的 `UnrealSharp.sln` 会被 dotnet 使用，但仓库源码没有显式引用它。
+- `UnrealSharp.AOT.props` 为空；`PackageProject` 明确拒绝 `NativeAOT`；`NATIVE_AOT` 宏没有实际实现。
+- `ExportedFunctionsManager` 在当前仓库中未被调用；实际函数指针解析由 `NativeBinds.TryGetBoundFunction` + 生成的静态构造完成，需确认后删除。
+- `ModuleFactory` 向 `GenerateProject` 传了 `ProjectRoot` 参数，但 `GenerateProject` 不解析 `ProjectRoot`，该参数被忽略。
+- `UnrealSharp.StaticVars` 未加入 `UnrealSharp.Shared.props`，是可选库；用户需手动引用。
+- `BuildToolProcess.WaitForExit()` 没有超时，异常情况下可能挂起构建。
+- `Config/DefaultUnrealSharp.ini` 保留旧 `CSharpForUE` 重定向，属于历史兼容。
+- `UnrealSharp.sln` 与 `Managed/UnrealSharp/UnrealSharp.sln` 的 GUID/项目集合不一致，容易误导 IDE。
+- `UnrealSharp.Core` csproj 的 `NoWarn` 包含 `CS8500`，说明存在指针/泛型警告被压制，迁移时需重新审视。
+- 除根目录的解决方案和 `Managed` 下的两个解决方案外，仓库还包含 `Source/UnrealSharpManagedGlue/UnrealSharpManagedGlue.sln`，其中只有 Automation 与 UHT 插件项目。
+- 安装版检测存在两个不同标志：UAT 侧用 `Binaries/UnrealSharp/InstalledUnrealSharp.flag`，打包输出用 `UnrealSharpBuild.flag`；文档此前只提到后者。
 
 ---
 
-## 五、端到端流程
+## 端到端流程
 
-### 1 冷启动
+### 冷启动
 
-1. `UnrealSharpCore::StartupModule`（编辑器）：
-   - `VerifyCSharpEnvironment()` 找 .NET SDK；
-   - `BuildUserSolution()` 通过 UAT 构建用户解决方案；
-   - `InitializeManagedRuntime()` 启动 hostfxr；
-   - `UCSManager::Initialize()`。
-2. `UnrealSharp.Plugins.Main.InitializeUnrealSharp`：
-   - 设置工作目录；
-   - 保存插件回调、托管回调、Binds 查找函数。
-3. `UCSManager::InitialAssemblyLoad`：
-   - 扫描 `Binaries/Managed/net10.0/*.LoadOrder.json`；
-   - 按 `Priority` 降序加载；
-   - `GlueCode`（优先级 100）先于 `UserCode`（优先级 0）。
-4. `UCSManagedAssembly::LoadAssembly`：
-   - 调用 `PluginLoader.LoadPlugin`；
-   - 托管程序集模块初始化器执行；
-   - 每个生成类型的 `[ModuleInitializer]` 调用 `RegisterManagedType`；
-   - 原生解析 JSON，创建/更新 UClass/UStruct/UEnum/UInterface/UDelegate；
-   - 延迟编译，生成属性/函数/CDO；
-   - `FUnrealSharpCompilerModule` 重编译受影响的 Blueprint。
-5. `UnrealSharpEditorModule` 监听 `UCSManager` 初始化完成后加载 `UnrealSharp.Editor`，注册编辑器回调。
-6. `UCSHotReloadSubsystem` 异步加载托管解决方案，开始监听脚本目录。
+- `UnrealSharpCore::StartupModule`（编辑器）：
+  - `VerifyCSharpEnvironment()` 找 .NET SDK；
+  - `BuildUserSolution()` 通过 UAT 构建用户解决方案；
+  - `InitializeManagedRuntime()` 启动 hostfxr；
+  - `UCSManager::Initialize()`。
+- `UnrealSharp.Plugins.Main.InitializeUnrealSharp`：
+  - 设置工作目录；
+  - 保存插件回调、托管回调、Binds 查找函数。
+- `UCSManager::InitialAssemblyLoad`：
+  - 扫描 `Binaries/Managed/net10.0/*.LoadOrder.json`；
+  - 按 `Priority` 降序加载；
+  - `GlueCode`（优先级 100）先于 `UserCode`（优先级 0）。
+- `UCSManagedAssembly::LoadAssembly`：
+  - 调用 `PluginLoader.LoadPlugin`；
+  - 托管程序集模块初始化器执行；
+  - 每个生成类型的 `[ModuleInitializer]` 调用 `RegisterManagedType`；
+  - 原生解析 JSON，创建/更新 UClass/UStruct/UEnum/UInterface/UDelegate；
+  - 延迟编译，生成属性/函数/CDO；
+  - `FUnrealSharpCompilerModule` 重编译受影响的 Blueprint。
+- `UnrealSharpEditorModule` 监听 `UCSManager` 初始化完成后加载 `UnrealSharp.Editor`，注册编辑器回调。
+- `UCSHotReloadSubsystem` 异步加载托管解决方案，开始监听脚本目录。
 
-### 2 引擎绑定生成
+### 引擎绑定生成
 
-1. UBT 运行 UHT，加载 `UnrealSharpManagedGlue`。
-2. `PackageExporter` 遍历 UHT 包/类型，按头文件时间戳判断增量。
-3. 各 Exporter 生成 `.generated.cs`，写入：
-   - 引擎模块：`<Plugin>/Intermediate/UnrealSharp/UHT/<TargetType>/<Module>/`；
-   - 项目/插件模块：`<ModuleRoot>/Intermediate/UnrealSharp/UHT/<TargetType>/<Module>/`；
-   - 例外：带 `ExtendModule` 扩展的引擎模块会改写到项目 `Intermediate/UnrealSharp/UHT/<TargetType>/<Module>/`。
-4. 清理旧文件后，若引擎 Glue 变化且目标是 Editor：通过同进程反射执行 `BuildSolution` 重建 `UnrealSharp.dll`（不是启动 UAT 进程）。
-5. `ModuleFactory` 为需要项目级 Glue 的模块生成/更新 `.csproj`；若项目依赖变化或 Glue 变脏且目标是 Editor，执行 `BuildUserGlue`；仅 `AddReferences=true` 时把 Glue DLL 引用写回用户项目。
-6. 生成用户解决方案 `Script/Managed<Project>.sln`。
-7. 注：`PreprocessorExporter` 生成的 `UE5Rules.Defines.props` 目前主要由 `UnrealSharp.csproj` 导入。
+- UBT 运行 UHT，加载 `UnrealSharpManagedGlue`。
+- `PackageExporter` 遍历 UHT 包/类型，按头文件时间戳判断增量。
+- 各 Exporter 生成 `.generated.cs`，写入：
+  - 引擎模块：`<Plugin>/Intermediate/UnrealSharp/UHT/<TargetType>/<Module>/`；
+  - 项目/插件模块：`<ModuleRoot>/Intermediate/UnrealSharp/UHT/<TargetType>/<Module>/`；
+  - 例外：带 `ExtendModule` 扩展的引擎模块会改写到项目 `Intermediate/UnrealSharp/UHT/<TargetType>/<Module>/`。
+- 清理旧文件后，若引擎 Glue 变化且目标是 Editor：通过同进程反射执行 `BuildSolution` 重建 `UnrealSharp.dll`（不是启动 UAT 进程）。
+- `ModuleFactory` 为需要项目级 Glue 的模块生成/更新 `.csproj`；若项目依赖变化或 Glue 变脏且目标是 Editor，执行 `BuildUserGlue`；仅 `AddReferences=true` 时把 Glue DLL 引用写回用户项目。
+- 生成用户解决方案 `Script/Managed<Project>.sln`。
+- 注：`PreprocessorExporter` 生成的 `UE5Rules.Defines.props` 目前主要由 `UnrealSharp.csproj` 导入。
 
-### 3 用户类型注册
+### 用户类型注册
 
-1. 用户写 `[UClass] partial class AMyActor : AActor`。
-2. `UnrealTypeDiscoveryGenerator` 生成：
-   - partial 成员与属性访问器；
-   - `NativeTypePtr`、静态构造中的偏移/函数指针；
-   - `Invoke_<Function>` 分派方法；
-   - `[ModuleInitializer]` 注册类，内含 JSON。
-3. 编译成用户 DLL。
-4. 运行时 `RegisterManagedType` 把 JSON 交给原生。
-5. 原生编译器构造 UClass，注册到包，创建属性/函数/SCS，绑定/静态链接，最后创建延迟 CDO 与最终 CDO（普通编辑器下 CDO/SCS 主要由 Blueprint 编译器完成；Game/StandalonePIE 才由类编译器直接完成）。
-6. 原生对象创建时，`ManagedObjectConstructor` 调用托管构造函数，C# 对象与原生对象互相绑定。
+- 用户写 `[UClass] partial class AMyActor : AActor`。
+- `UnrealTypeDiscoveryGenerator` 生成：
+  - partial 成员与属性访问器；
+  - `NativeTypePtr`、静态构造中的偏移/函数指针；
+  - `Invoke_<Function>` 分派方法；
+  - `[ModuleInitializer]` 注册类，内含 JSON。
+- 编译成用户 DLL。
+- 运行时 `RegisterManagedType` 把 JSON 交给原生。
+- 原生编译器构造 UClass，注册到包，创建属性/函数/SCS，绑定/静态链接，最后创建延迟 CDO 与最终 CDO（普通编辑器下 CDO/SCS 主要由 Blueprint 编译器完成；Game/StandalonePIE 才由类编译器直接完成）。
+- 原生对象创建时，`ManagedObjectConstructor` 调用托管构造函数，C# 对象与原生对象互相绑定。
 
-### 4 C# → C++ 调用
+### C# → C++ 调用
 
-1. 生成的静态构造解析 `UFunction` 指针、参数大小、参数偏移。
-2. 调用时 `stackalloc` 参数缓冲区，`CallInitializeFunctionParams` 初始化。
-3. 各 Marshaller 把 C# 值写入偏移。
-4. 调用生成包装 `Bind_UObject.CallInvokeNativeFunction` / `CallInvokeNativeFunctionOutParms` / `CallInvokeNativeStaticFunction` / `CallInvokeNativeNetFunction`；其底层原生 binder 是 `Bind_UObject.InvokeNativeFunction*`。
-5. 原生侧 `UFunction::Invoke` 或 `ProcessEvent` 执行；处理 out/ref/返回值。
-6. 托管侧从缓冲区读回 out/ref/返回值；`finally` 中销毁参数缓冲区。
+- 生成的静态构造解析 `UFunction` 指针、参数大小、参数偏移。
+- 调用时 `stackalloc` 参数缓冲区，`CallInitializeFunctionParams` 初始化。
+- 各 Marshaller 把 C# 值写入偏移。
+- 调用生成包装 `Bind_UObject.CallInvokeNativeFunction` / `CallInvokeNativeFunctionOutParms` / `CallInvokeNativeStaticFunction` / `CallInvokeNativeNetFunction`；其底层原生 binder 是 `Bind_UObject.InvokeNativeFunction*`。
+- 原生侧 `UFunction::Invoke` 或 `ProcessEvent` 执行；处理 out/ref/返回值。
+- 托管侧从缓冲区读回 out/ref/返回值；`finally` 中销毁参数缓冲区。
 
-### 5 C++ → C# 调用
+### C++ → C# 调用
 
-1. 原生函数在创建/静态链接时解析并缓存 `Invoke_<Name>` 的 `MethodHandle`；编辑器下全量重载导致句柄失效时，首次调用前懒更新。
-2. 无参函数走 `UCSFunctionBase::InvokeManagedMethod`；有参函数走 `UCSFunction_Params::InvokeManagedMethod_Params`（先复制 Blueprint/ProcessEvent 参数、处理 out/ref），再进入基类调用托管 `InvokeManagedMethod` 回调。
-3. 托管 `UnmanagedCallbacks.InvokeManagedMethod`：
-   - 从 GCHandle 取方法指针和对象；
-   - 调用生成的 `Invoke_<Name>`。
-4. 生成的 `Invoke_<Name>`：
-   - 从原生参数缓冲区读参数；
-   - 调用用户方法或 `_Implementation`；
-   - 写回 out/ref/返回值。
-5. 异常被捕获并写回字符串，原生转成蓝图脚本异常。
+- 原生函数在创建/静态链接时解析并缓存 `Invoke_<Name>` 的 `MethodHandle`；编辑器下全量重载导致句柄失效时，首次调用前懒更新。
+- 无参函数走 `UCSFunctionBase::InvokeManagedMethod`；有参函数走 `UCSFunction_Params::InvokeManagedMethod_Params`（先复制 Blueprint/ProcessEvent 参数、处理 out/ref），再进入基类调用托管 `InvokeManagedMethod` 回调。
+- 托管 `UnmanagedCallbacks.InvokeManagedMethod`：
+  - 从 GCHandle 取方法指针和对象；
+  - 调用生成的 `Invoke_<Name>`。
+- 生成的 `Invoke_<Name>`：
+  - 从原生参数缓冲区读参数；
+  - 调用用户方法或 `_Implementation`；
+  - 写回 out/ref/返回值。
+- 异常被捕获并写回字符串，原生转成蓝图脚本异常。
 
-### 6 热重载
+### 热重载
 
-1. 文件监听器发现 `.cs` 变化，聚合 0.1 秒。
-2. 标记脏文件 → 托管 `IncrementalCompilationManager`。
-3. 重新解析语法树、重跑源生成器、更新依赖项目编译引用。
-4. 输出新 DLL/PDB，并重新生成 `UserCode.LoadOrder.json`。
-5. 尝试 Roslyn EnC：允许普通方法体、属性访问器体；实现中另有受限的方法增删/签名变化分支（具体以源码为准），但构造函数、`[UModule]` 类、特性/泛型/隐藏成员等不可补丁。
-6. 非播放会话中补丁失败则完整重载；PIE/SIE 中失败则保留待处理变更并推迟。
-7. 完整重载：按依赖顺序卸载旧程序集（仅 collectible）；逆序加载；重新注册类型/重建 CDO；重编译受影响 Blueprint；仅新类型时刷新放置模式；仅有 `ReloadedTypes` 时刷新动作/结构体并 GC。
-8. PIE/SIE 中只允许原地补丁；自动模式下推迟到 PIE 结束，`Off` 模式等待手动触发。
+- 文件监听器发现 `.cs` 变化，聚合 0.1 秒。
+- 标记脏文件 → 托管 `IncrementalCompilationManager`。
+- 重新解析语法树、重跑源生成器、更新依赖项目编译引用。
+- 输出新 DLL/PDB，并重新生成 `UserCode.LoadOrder.json`。
+- 尝试 Roslyn EnC：允许普通方法体、属性访问器体；实现中另有受限的方法增删/签名变化分支（具体以源码为准），但构造函数、`[UModule]` 类、特性/泛型/隐藏成员等不可补丁。
+- 非播放会话中补丁失败则完整重载；PIE/SIE 中失败则保留待处理变更并推迟。
+- 完整重载：按依赖顺序卸载旧程序集（仅 collectible）；逆序加载；重新注册类型/重建 CDO；重编译受影响 Blueprint；仅新类型时刷新放置模式；仅有 `ReloadedTypes` 时刷新动作/结构体并 GC。
+- PIE/SIE 中只允许原地补丁；自动模式下推迟到 PIE 结束，`Off` 模式等待手动触发。
 
-### 7 打包
+### 打包
 
-1. 编辑器“Package Project”选择打包目录。
-2. UAT `PackageProject`：
-   - 清理输出；
-   - 发布引擎绑定程序集（自包含，按 RID）；
-   - 源码版构建 Glue 并生成 `GlueCode.LoadOrder.json`；安装版复制已有 `GlueCode.LoadOrder.json` 及对应 DLL/PDB；
-   - 生成/构建用户解决方案；
-   - 生成 `UserCode.LoadOrder.json`；
-   - 写 `UnrealSharpBuild.flag`。
-3. 运行时按加载顺序清单加载。
+- 编辑器“Package Project”选择打包目录。
+- UAT `PackageProject`：
+  - 清理输出；
+  - 发布引擎绑定程序集（自包含，按 RID）；
+  - 源码版构建 Glue 并生成 `GlueCode.LoadOrder.json`；安装版复制已有 `GlueCode.LoadOrder.json` 及对应 DLL/PDB；
+  - 生成/构建用户解决方案；
+  - 生成 `UserCode.LoadOrder.json`；
+  - 写 `UnrealSharpBuild.flag`。
+- 运行时按加载顺序清单加载。
 
-### 8 运行时 Glue
+### 运行时 Glue
 
-1. `UnrealSharpRuntimeGlue` 启动时把 `Script/<Project>.RuntimeGlue` 注册为托管项目。
-2. 生成器扫描 AssetManager/GameplayTags/StringTables/CollisionProfile。
-3. 写 `.cs` 文件（内容不变则跳过）。
-4. 项目被 UAT 构建/加载，用户可直接使用生成的常量类。
+- `UnrealSharpRuntimeGlue` 启动时把 `Script/<Project>.RuntimeGlue` 注册为托管项目。
+- 生成器扫描 AssetManager/GameplayTags/StringTables/CollisionProfile。
+- 写 `.cs` 文件（内容不变则跳过）。
+- 项目被 UAT 构建/加载，用户可直接使用生成的常量类。
 
 ---
 
-## 六、跨组件契约
+## 跨组件契约
 
-### 1 命名
+### 命名
 
 - 托管命名空间：`UnrealSharp.<ModuleShortName>`。
 - C# 类型名保留 UE 前缀：`AActor`、`UObject`、`IInterface`、`FStruct`、`EEnum`。
@@ -842,7 +822,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
   - 函数名去掉 `K2_`/`BP_` 前缀和 `_Implementation` 后缀；
   - 弃用属性去掉 `_DEPRECATED` 后缀。
 
-### 2 反射 JSON
+### 反射 JSON
 
 按对象层级划分：
 
@@ -851,7 +831,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 - 默认组件属性额外有 `DefaultComponent`（托管标记，原生不读取）、`IsRootComponent`、`AttachmentComponent`、`AttachmentSocket`。
 - 函数对象：`FunctionFlags`、`ReturnValue`、`Properties`（参数列表）。
 
-### 3 原生/托管 ABI
+### 原生/托管 ABI
 
 - 只允许：
   - 基本数值、指针、`NativeBool`（1 字节）；
@@ -863,7 +843,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 - 字符串：UE `TCHAR` 在所有平台都是 16 位；hostfxr 的 host 字符在 Windows 为 UTF-16、Unix 为 UTF-8。`FString/FText/FName` 的专用路径使用 UTF-16 指针 + 长度；但部分名字查询 bind 仍直接声明 `string`，依赖 .NET 默认编组（Windows ANSI / Unix UTF-8），只保证 ASCII 名称安全。
 - 结构体初始化：原生回调字段名 `InitializeStructure`，托管实现为 `UnmanagedCallbacks.InitializeStruct`；托管 `ToNative(buffer)` 写入默认值。
 
-### 4 句柄与生命周期
+### 句柄与生命周期
 
 - 原生 `FGCHandle` 包装托管 `GCHandle`；`AssemblyHandle` 用于在 ALC 中释放强引用。
 - `GCHandleUtilities` 以 ALC 为键维护强引用，支持 collectible 卸载；`Dispose`/`Free`/`FreeAssembly` 会清理强引用表，但 `UnmanagedCallbacks.FreeHandle` 只释放 GCHandle，不清理强引用表。
@@ -872,7 +852,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 - 用户 C# 对象由 `RuntimeHelpers.GetUninitializedObject` 创建，构造函数在原生对象存在后执行；找不到默认构造函数时 `UnrealSharpObject.Create` 返回 `IntPtr.Zero`，原生随后 Fatal。
 - CDO 创建延迟，避免构造函数递归；Blueprint 编译器负责后续重实例化。
 
-### 5 加载顺序
+### 加载顺序
 
 - `*.LoadOrder.json`：
   - `Priority`：高者先加载；
@@ -882,7 +862,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 - Glue 优先级 100，用户代码 0。
 - 运行时 `UCSManager` 按优先级加载；热重载按依赖顺序卸载/逆序加载。
 
-### 6 错误模型
+### 错误模型
 
 - 托管异常在回调边界捕获，写入 UTF-8/UTF-16 错误缓冲。
 - 原生 `UCSFunctionBase::InvokeManagedMethod` 把错误转成 `FBlueprintExceptionInfo`；UE 5.6+ 才根据 `bCrashOnException`（默认 true）在 `FatalError`/`UserRaisedError` 间选择，低版本一律 `FatalError`。
@@ -891,7 +871,7 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 
 ---
 
-## 七、边界情况全集（核对清单）
+## 边界情况全集（核对清单）
 
 ### 构建/平台
 
@@ -992,14 +972,3 @@ UnrealSharpObject <── FGCHandle / FCSObjectID ──► UObject
 - [x] PIE 结束取消
 - [x] 卸载前等待活动任务
 - [x] 世界上下文失效
-
----
-
-## 八、自检与覆盖说明
-
-- 已覆盖 8 个 UE 模块、15 个托管库项目（含 2 个测试项目）、2 个构建/工具项目、4 个 `.sln`、`Build/Scripts` 28 个文件（27 个 `.cs` + 1 个 `.csproj`）、4 个配置文件、7 个模板文件、4 个图标资源。
-- 数量口径：55 个原生 Binds 仅指 `Source/UnrealSharpCore/Private/Binds` 的 `.cpp`；52 个托管 Binds 镜像 = `UnrealSharp/Interop` 45 + `UnrealSharp.Core/Interop` 7，全 `Managed` 下 `Bind_*.cs` 共 56；原生 `Private/Extensions` 29 个 `.cpp`、`Public/Extensions` 34 个文件（合计 63）；26 个 `Managed/.../CoreUObject` 手写扩展；58 个 `Managed/UnrealSharp/UnrealSharp/Extensions` 文件。
-- 已核对所有跨层数据契约：命名、JSON schema、C ABI、GCHandle、加载顺序、错误模型。
-- 已核对所有主要边界：Editor/Game、UE 5.6–5.8、源码/安装、自包含/共享运行时、PIE/热重载、CDO/骨架类/Blueprint 子类、默认组件/SCS、容器/字符串/委托/异步；UE 5.6–5.8 条件编译已核对构建/工具层与编辑器层，异步/编译器/RuntimeGlue 模块未发现版本分支。
-- 已标注不建议继承的历史遗留：根 sln 缺失项目、冗余 sln、空 AOT、未使用 `ExportedFunctionsManager`、被忽略的 `ProjectRoot` 参数、可选 StaticVars。
-- 本文档只做源码分析，未修改任何源码文件。
