@@ -379,23 +379,34 @@ impl FunctionLayout {
     }
 }
 
+/// 与 UE 参数帧对齐要求一致的缓冲区字块。
+///
+/// 引擎参数可能包含 `alignas(16)` 的值类型（如 `FVector4`、`FMatrix`、`FQuat`），
+/// 因此缓冲区不能只按 `u64` 对齐。
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct AlignedWords<const N: usize>([u64; N]);
+
 /// 小型调用参数使用栈内缓冲区，避免零/少参数调用每次分配堆内存。
 enum CallWords {
-    Inline([u64; 4]),
-    Heap(Vec<u64>),
+    Inline(AlignedWords<4>),
+    Heap(Vec<u128>),
 }
+
+// `Vec<u128>` 为堆缓冲区提供 16 字节对齐；Rureal 仅支持 64 位 UE 目标。
+const _: () = assert!(core::mem::align_of::<u128>() >= 16);
 
 impl CallWords {
     fn as_mut_ptr(&mut self) -> *mut u8 {
         match self {
-            Self::Inline(words) => words.as_mut_ptr() as *mut u8,
+            Self::Inline(words) => words.0.as_mut_ptr() as *mut u8,
             Self::Heap(words) => words.as_mut_ptr() as *mut u8,
         }
     }
 
     fn as_ptr(&self) -> *const u8 {
         match self {
-            Self::Inline(words) => words.as_ptr() as *const u8,
+            Self::Inline(words) => words.0.as_ptr() as *const u8,
             Self::Heap(words) => words.as_ptr() as *const u8,
         }
     }
@@ -431,9 +442,9 @@ impl CallBuffer {
         // 无参函数仍需要一个有效的缓冲区地址供反射调用使用。
         let word_count = (parms_size as usize).div_ceil(8) + 1;
         let mut words = if word_count <= 4 {
-            CallWords::Inline([0; 4])
+            CallWords::Inline(AlignedWords([0; 4]))
         } else {
-            CallWords::Heap(vec![0u64; word_count])
+            CallWords::Heap(vec![0u128; word_count.div_ceil(2)])
         };
 
         // SAFETY: 缓冲区足够容纳该函数的参数。
@@ -1379,4 +1390,18 @@ pub fn assert_struct_size(struct_path: &str, expected: usize) -> bool {
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn call_buffers_are_sixteen_byte_aligned() {
+        let mut inline = CallWords::Inline(AlignedWords([0; 4]));
+        assert_eq!(inline.as_mut_ptr() as usize % 16, 0);
+
+        let mut heap = CallWords::Heap(vec![0u128; 2]);
+        assert_eq!(heap.as_mut_ptr() as usize % 16, 0);
+    }
 }
