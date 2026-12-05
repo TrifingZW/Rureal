@@ -146,7 +146,7 @@ bool FRurealRuntimeHost::ReloadModules()
 
 	if (!Rureal::Interop::PrepareForModuleUnload(5.0))
 	{
-		UE_LOG(LogRureal, Error, TEXT("Rureal reload refused: script background tasks did not drain."));
+		UE_LOG(LogRureal, Error, TEXT("Rureal reload refused: script tasks did not drain or unload was requested from inside a game-thread task."));
 		Rureal::Interop::ResetTaskTracker();
 		return false;
 	}

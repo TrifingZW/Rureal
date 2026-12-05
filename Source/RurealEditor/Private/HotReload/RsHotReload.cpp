@@ -439,7 +439,7 @@ bool RurealRunHotReload()
 	if (!Rureal::Interop::PrepareForModuleUnload(5.0))
 	{
 		UE_LOG(LogRurealHotReload, Error,
-			TEXT("Hot reload aborted: script background tasks did not drain; try again once they finish."));
+			TEXT("Hot reload aborted: script tasks did not drain, or unload was requested from inside a game-thread task; try again once they finish."));
 		Rureal::Interop::ResetTaskTracker();
 		return false;
 	}
