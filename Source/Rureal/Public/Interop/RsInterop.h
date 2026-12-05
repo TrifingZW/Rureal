@@ -92,10 +92,11 @@ namespace Rureal::Interop
 		constexpr uint64 ReentrancyGuard = 1ull << 5;
 		constexpr uint64 HostDiagnostics = 1ull << 6;
 		constexpr uint64 StructuredErrors = 1ull << 7;
+		constexpr uint64 ClassModuleInfo = 1ull << 8;
 
 		constexpr uint64 All = TaskSchedulerV2 | ModuleDependencies | LoadOrderFile
 			| UnloadableModules | TaskDiagnostics | ReentrancyGuard | HostDiagnostics
-			| StructuredErrors;
+			| StructuredErrors | ClassModuleInfo;
 	}
 
 	/** 当前宿主实现的能力集合。 */
@@ -134,7 +135,10 @@ namespace Rureal::Interop
 
 	// 脚本类与类型描述符
 
-	constexpr int32 ScriptAbiVersion = 22;
+	constexpr int32 ScriptAbiVersion = 23;
+
+	/** 宿主仍接受的最低脚本类描述符版本。 */
+	constexpr int32 MinScriptAbiVersion = 22;
 
 	/** 脚本函数描述符使用的函数标志。 */
 	enum class EScriptFunctionFlags : uint32
@@ -410,6 +414,12 @@ namespace Rureal::Interop
 		constexpr uint32 Override = 1;
 	}
 
+	/** 脚本类描述符可选特性位。 */
+	namespace ScriptClassFeatures
+	{
+		constexpr uint64 ModuleInfo = 1ull << 0;
+	}
+
 	/** 导出给宿主的 Rust 脚本类描述符。 */
 	struct FRsScriptClassDescriptor
 	{
@@ -432,6 +442,11 @@ namespace Rureal::Interop
 		const FRsScriptMetadataEntry* Metadata = nullptr;
 		int32 MetadataCount = 0;
 		const ANSICHAR* ConfigName = nullptr;
+
+		// ABI 23 可选尾部：旧模块可以省略这些字段，用 Size 判断是否可读。
+		const ANSICHAR* ModuleName = nullptr;
+		const ANSICHAR* ModuleVersion = nullptr;
+		uint64 FeatureFlags = 0;
 	};
 
 	/** 枚举、结构体与接口描述符使用的 ABI 版本。 */

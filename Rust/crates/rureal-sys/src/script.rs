@@ -5,7 +5,12 @@ use core::ffi::c_char;
 // 脚本类与类型描述符
 
 /// 交给宿主的脚本类描述符版本。
-pub const SCRIPT_ABI_VERSION: i32 = 22;
+pub const SCRIPT_ABI_VERSION: i32 = 23;
+/// 宿主仍接受的最低脚本类描述符版本。
+pub const SCRIPT_MIN_ABI_VERSION: i32 = 22;
+
+/// 脚本类描述符可选特性位。
+pub const SCRIPT_CLASS_FEATURE_MODULE_INFO: u64 = 1 << 0;
 
 /// 脚本函数描述符使用的函数标志。
 pub const SCRIPT_FUNCTION_CALLABLE: u32 = 1;
@@ -317,6 +322,10 @@ pub struct RsScriptClassDescriptor {
     pub metadata_count: i32,
     /// 自定义配置文件名称；null 表示沿用基类。
     pub config_name: *const c_char,
+    /// ABI 23 可选尾部：模块名与版本；旧模块可以省略。
+    pub module_name: *const c_char,
+    pub module_version: *const c_char,
+    pub feature_flags: u64,
 }
 
 const _: () = {

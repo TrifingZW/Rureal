@@ -369,6 +369,11 @@ pub(crate) fn expand(attributes: TokenStream, item: TokenStream) -> TokenStream 
                     metadata: #class_metadata_ptr,
                     metadata_count: #class_metadata_count as i32,
                     config_name: #config_name,
+                    module_name: concat!(env!("CARGO_PKG_NAME"), "\0").as_ptr()
+                        as *const ::core::ffi::c_char,
+                    module_version: concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr()
+                        as *const ::core::ffi::c_char,
+                    feature_flags: ::rureal::sys::SCRIPT_CLASS_FEATURE_MODULE_INFO,
                 };
 
             impl ::rureal::core::script::ScriptClass for #struct_name {

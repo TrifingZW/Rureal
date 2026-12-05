@@ -1,6 +1,8 @@
 #include "Runtime/RsRuntimeHost.h"
 #include "Runtime/RsObjectId.h"
 
+#include <cstddef>
+
 #include "Async/RurealAsyncActions.h"
 #include "Binds/RsScriptAccess.h"
 #include "Internal/RsRuntimeInternal.h"
@@ -333,13 +335,23 @@ void FRurealRuntimeHost::ProcessPendingScriptClasses()
 
 bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClassDescriptor* Descriptor)
 {
+	constexpr int32 BaseDescriptorSize = static_cast<int32>(offsetof(Rureal::Interop::FRsScriptClassDescriptor, ModuleName));
 	if (Descriptor == nullptr
-		|| Descriptor->AbiVersion != Rureal::Interop::ScriptAbiVersion
-		|| Descriptor->Size != static_cast<int32>(sizeof(Rureal::Interop::FRsScriptClassDescriptor)))
+		|| Descriptor->AbiVersion < Rureal::Interop::MinScriptAbiVersion
+		|| Descriptor->AbiVersion > Rureal::Interop::ScriptAbiVersion
+		|| Descriptor->Size < BaseDescriptorSize)
 	{
-		UE_LOG(LogRureal, Error, TEXT("Script class rejected: descriptor ABI/size mismatch."));
+		UE_LOG(LogRureal, Error,
+			TEXT("Script class rejected: descriptor ABI/size mismatch (abi %d, size %d; supported %d-%d, base %d)."),
+			Descriptor != nullptr ? Descriptor->AbiVersion : -1,
+			Descriptor != nullptr ? Descriptor->Size : -1,
+			Rureal::Interop::MinScriptAbiVersion,
+			Rureal::Interop::ScriptAbiVersion,
+			BaseDescriptorSize);
 		return false;
 	}
+
+	const bool bHasModuleInfo = Descriptor->Size >= static_cast<int32>(sizeof(Rureal::Interop::FRsScriptClassDescriptor));
 
 	const FString ClassName = Descriptor->ClassName != nullptr ? FString(UTF8_TO_TCHAR(Descriptor->ClassName)) : FString();
 	const FString BasePath = Descriptor->BaseClassPath != nullptr ? FString(UTF8_TO_TCHAR(Descriptor->BaseClassPath)) : FString();
@@ -435,6 +447,12 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 	FRsCompiledScriptClass* Compiled = new FRsCompiledScriptClass();
 	Compiled->Class = NewClass;
 	Compiled->Descriptor = Descriptor;
+	if (bHasModuleInfo)
+	{
+		Compiled->ModuleName = Descriptor->ModuleName != nullptr ? FString(UTF8_TO_TCHAR(Descriptor->ModuleName)) : FString();
+		Compiled->ModuleVersion = Descriptor->ModuleVersion != nullptr ? FString(UTF8_TO_TCHAR(Descriptor->ModuleVersion)) : FString();
+		Compiled->FeatureFlags = Descriptor->FeatureFlags;
+	}
 
 	// 此后的任何失败都必须释放构建了一半的类及其持有的绑定；
 	// 这样重试时能从干净的包状态开始。
@@ -1127,7 +1145,12 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		UE_LOG(LogRureal, Log, TEXT("Script subsystem activated: %s."), *ClassName);
 	}
 
-	UE_LOG(LogRureal, Log, TEXT("Script class registered: %s (%d function(s))."), *ClassName, Compiled->FunctionBindings.Num());
+	UE_LOG(LogRureal, Log, TEXT("Script class registered: %s (%d function(s)%s)."),
+		*ClassName,
+		Compiled->FunctionBindings.Num(),
+		Compiled->ModuleName.IsEmpty()
+			? TEXT("")
+			: *FString::Printf(TEXT(", module=%s version=%s"), *Compiled->ModuleName, *Compiled->ModuleVersion));
 	return true;
 }
 
@@ -1219,6 +1242,14 @@ void FRurealRuntimeHost::DumpScriptTypes() const
 			*ScriptClass->GetName(),
 			*Pair.Key.ToString(),
 			*GetPathNameSafe(ScriptClass->GetSuperClass()));
+
+		if (FRsCompiledScriptClass* const* Compiled = CompiledClasses.Find(ScriptClass); Compiled != nullptr && *Compiled != nullptr)
+		{
+			UE_LOG(LogRureal, Log, TEXT("    module %s version %s flags=0x%llx"),
+				(*Compiled)->ModuleName.IsEmpty() ? TEXT("<legacy>") : *(*Compiled)->ModuleName,
+				(*Compiled)->ModuleVersion.IsEmpty() ? TEXT("<legacy>") : *(*Compiled)->ModuleVersion,
+				static_cast<unsigned long long>((*Compiled)->FeatureFlags));
+		}
 
 		for (TFieldIterator<UFunction> Function(ScriptClass); Function; ++Function)
 		{

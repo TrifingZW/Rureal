@@ -18,6 +18,9 @@ struct FRsCompiledScriptClass
 	URsClass* Class = nullptr;
 	const Rureal::Interop::FRsScriptClassDescriptor* Descriptor = nullptr;
 	TArray<FRsRustFunctionBinding*> FunctionBindings;
+	FString ModuleName;
+	FString ModuleVersion;
+	uint64 FeatureFlags = 0;
 };
 
 /** 将脚本对象删除事件回传给其所属的库。 */
