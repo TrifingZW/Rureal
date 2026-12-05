@@ -163,20 +163,32 @@ void FRurealModule::ConsoleDumpCapabilities()
 {
 	const uint64 Capabilities = Rureal::Interop::GetHostCapabilities();
 	UE_LOG(LogRureal, Log, TEXT("Rureal host capabilities: 0x%llx"), static_cast<unsigned long long>(Capabilities));
-	UE_LOG(LogRureal, Log, TEXT("  task scheduler v2: %s"),
-		(Capabilities & Rureal::Interop::Capabilities::TaskSchedulerV2) != 0 ? TEXT("yes") : TEXT("no"));
-	UE_LOG(LogRureal, Log, TEXT("  module dependencies: %s"),
-		(Capabilities & Rureal::Interop::Capabilities::ModuleDependencies) != 0 ? TEXT("yes") : TEXT("no"));
-	UE_LOG(LogRureal, Log, TEXT("  load order file: %s"),
-		(Capabilities & Rureal::Interop::Capabilities::LoadOrderFile) != 0 ? TEXT("yes") : TEXT("no"));
-	UE_LOG(LogRureal, Log, TEXT("  unloadable modules: %s"),
-		(Capabilities & Rureal::Interop::Capabilities::UnloadableModules) != 0 ? TEXT("yes") : TEXT("no"));
-	UE_LOG(LogRureal, Log, TEXT("  task diagnostics: %s"),
-		(Capabilities & Rureal::Interop::Capabilities::TaskDiagnostics) != 0 ? TEXT("yes") : TEXT("no"));
-	UE_LOG(LogRureal, Log, TEXT("  reentrancy guard: %s"),
-		(Capabilities & Rureal::Interop::Capabilities::ReentrancyGuard) != 0 ? TEXT("yes") : TEXT("no"));
-	UE_LOG(LogRureal, Log, TEXT("  host diagnostics: %s"),
-		(Capabilities & Rureal::Interop::Capabilities::HostDiagnostics) != 0 ? TEXT("yes") : TEXT("no"));
+
+	struct FCapabilityEntry
+	{
+		uint64 Bit;
+		const TCHAR* Label;
+	};
+
+	static constexpr FCapabilityEntry Entries[] = {
+		{Rureal::Interop::Capabilities::TaskSchedulerV2, TEXT("task scheduler v2")},
+		{Rureal::Interop::Capabilities::ModuleDependencies, TEXT("module dependencies")},
+		{Rureal::Interop::Capabilities::LoadOrderFile, TEXT("load order file")},
+		{Rureal::Interop::Capabilities::UnloadableModules, TEXT("unloadable modules")},
+		{Rureal::Interop::Capabilities::TaskDiagnostics, TEXT("task diagnostics")},
+		{Rureal::Interop::Capabilities::ReentrancyGuard, TEXT("reentrancy guard")},
+		{Rureal::Interop::Capabilities::HostDiagnostics, TEXT("host diagnostics")},
+		{Rureal::Interop::Capabilities::StructuredErrors, TEXT("structured errors")},
+		{Rureal::Interop::Capabilities::ClassModuleInfo, TEXT("class module info")},
+		{Rureal::Interop::Capabilities::DescriptorExtensions, TEXT("descriptor extensions")},
+		{Rureal::Interop::Capabilities::DirectBindings, TEXT("direct bindings")},
+	};
+
+	for (const FCapabilityEntry& Entry : Entries)
+	{
+		UE_LOG(LogRureal, Log, TEXT("  %s: %s"), Entry.Label,
+			(Capabilities & Entry.Bit) != 0 ? TEXT("yes") : TEXT("no"));
+	}
 }
 
 void FRurealModule::ConsoleTestTasks()
