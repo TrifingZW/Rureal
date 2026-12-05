@@ -157,10 +157,11 @@ internal static class RustStage
     /// </summary>
     public static string NormalizeProjectRoot(string project)
     {
-        if (project.EndsWith(".uproject", System.StringComparison.OrdinalIgnoreCase))
+        string FullPath = Path.GetFullPath(project);
+        if (FullPath.EndsWith(".uproject", System.StringComparison.OrdinalIgnoreCase))
         {
-            return Path.GetDirectoryName(Path.GetFullPath(project)) ?? project;
+            return Path.GetDirectoryName(FullPath) ?? FullPath;
         }
-        return project;
+        return FullPath;
     }
 }
