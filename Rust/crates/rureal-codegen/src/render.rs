@@ -727,6 +727,28 @@ pub(crate) fn render_layout_function(
     Ok(())
 }
 
+fn fast_path_expression(class: &ClassDef, function: &FunctionDef) -> Option<&'static str> {
+    if class.path != "/Script/Engine.Actor" || function.is_static || !function.params.is_empty() {
+        return None;
+    }
+
+    match (function.name.as_str(), function.output.as_ref()) {
+        ("K2_GetActorLocation", Some(TypeRef::Struct(name))) if name == "FVector" => Some(
+            "if let Some((x, y, z)) = rureal_core::fastpath::actor_location(self.raw()) { return Some(FVector::new(x, y, z)); }",
+        ),
+        ("K2_GetActorRotation", Some(TypeRef::Struct(name))) if name == "FRotator" => Some(
+            "if let Some((pitch, yaw, roll)) = rureal_core::fastpath::actor_rotation(self.raw()) { return Some(FRotator::new(pitch, yaw, roll)); }",
+        ),
+        ("GetActorScale3D", Some(TypeRef::Struct(name))) if name == "FVector" => Some(
+            "if let Some((x, y, z)) = rureal_core::fastpath::actor_scale3d(self.raw()) { return Some(FVector::new(x, y, z)); }",
+        ),
+        ("GetVelocity", Some(TypeRef::Struct(name))) if name == "FVector" => Some(
+            "if let Some((x, y, z)) = rureal_core::fastpath::actor_velocity(self.raw()) { return Some(FVector::new(x, y, z)); }",
+        ),
+        _ => None,
+    }
+}
+
 pub(crate) fn render_function(
     output: &mut String,
     class: &ClassDef,
@@ -753,6 +775,10 @@ pub(crate) fn render_function(
 
     let _ = writeln!(output, "    /// 调用 `{}::{}()`。", class.name, function.name);
     let _ = writeln!(output, "    pub fn {}({}) -> {} {{", method, params.join(", "), output_type);
+
+    if let Some(fast_path) = fast_path_expression(class, function) {
+        let _ = writeln!(output, "        {fast_path}");
+    }
 
     let _ = writeln!(output, "        let layout = {layout_name}().as_ref()?;");
     output.push_str("        let mut call = CallBuffer::new(layout)?;\n");
@@ -1025,6 +1051,23 @@ pub(crate) fn read_expression(ty: &TypeRef) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::model::{ClassDef, FunctionDef, ParamDef, StructDef, TypeRef};
+
+    #[test]
+    fn actor_getters_use_fast_path() {
+        let class = ClassDef {
+            name: "AActor".to_string(),
+            path: "/Script/Engine.Actor".to_string(),
+            super_path: None,
+            functions: Vec::new(),
+        };
+        let function = FunctionDef {
+            name: "K2_GetActorLocation".to_string(),
+            is_static: false,
+            params: Vec::new(),
+            output: Some(TypeRef::Struct("FVector".to_string())),
+        };
+        assert!(fast_path_expression(&class, &function).is_some());
+    }
 
     #[test]
     fn renders_extended_scalar_types() {

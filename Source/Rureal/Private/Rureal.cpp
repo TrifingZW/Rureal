@@ -94,6 +94,11 @@ void FRurealModule::RegisterConsoleCommands()
 		FConsoleCommandDelegate::CreateStatic(&FRurealModule::ConsoleTestTasks)));
 
 	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
+		TEXT("rureal.TestFastPath"),
+		TEXT("Exercises the direct Actor location/rotation/scale/velocity bindings."),
+		FConsoleCommandDelegate::CreateStatic(&FRurealModule::ConsoleTestFastPath)));
+
+	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
 		TEXT("rureal.TestPanic"),
 		TEXT("Invokes every loaded module's panic containment self-test; the editor must keep running."),
 		FConsoleCommandDelegate::CreateStatic(&FRurealModule::ConsoleTestPanic)));
@@ -179,6 +184,14 @@ void FRurealModule::ConsoleTestTasks()
 	if (!Rureal::Interop::RunTaskLifecycleSelfTest())
 	{
 		UE_LOG(LogRureal, Error, TEXT("Task self-test failed; see the preceding log for details."));
+	}
+}
+
+void FRurealModule::ConsoleTestFastPath()
+{
+	if (!Rureal::Interop::RunFastPathSelfTest())
+	{
+		UE_LOG(LogRureal, Error, TEXT("Fast path self-test failed."));
 	}
 }
 

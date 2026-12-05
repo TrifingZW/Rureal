@@ -94,10 +94,11 @@ namespace Rureal::Interop
 		constexpr uint64 StructuredErrors = 1ull << 7;
 		constexpr uint64 ClassModuleInfo = 1ull << 8;
 		constexpr uint64 DescriptorExtensions = 1ull << 9;
+		constexpr uint64 DirectBindings = 1ull << 10;
 
 		constexpr uint64 All = TaskSchedulerV2 | ModuleDependencies | LoadOrderFile
 			| UnloadableModules | TaskDiagnostics | ReentrancyGuard | HostDiagnostics
-			| StructuredErrors | ClassModuleInfo | DescriptorExtensions;
+			| StructuredErrors | ClassModuleInfo | DescriptorExtensions | DirectBindings;
 	}
 
 	/** 当前宿主实现的能力集合。 */
@@ -119,6 +120,15 @@ namespace Rureal::Interop
 
 	/** 当前仍在执行的后台脚本任务数。 */
 	RUREAL_API int32 GetRunningBackgroundTaskCount();
+
+	/** 直接绑定命中次数。 */
+	RUREAL_API uint64 GetFastPathHits();
+
+	/** 直接绑定尝试次数。 */
+	RUREAL_API uint64 GetFastPathAttempts();
+
+	/** 在临时 Actor 上验证四个直接绑定。 */
+	RUREAL_API bool RunFastPathSelfTest();
 
 	/** 任务跟踪器自检：取消排队任务、等待后台任务、Reset 后可继续调度。 */
 	RUREAL_API bool RunTaskLifecycleSelfTest();

@@ -6,4 +6,5 @@
 pub(crate) mod binds;
 pub mod engine;
 pub mod extensions;
+pub mod fastpath;
 pub mod object;

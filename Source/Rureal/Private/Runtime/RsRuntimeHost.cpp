@@ -214,6 +214,9 @@ void FRurealRuntimeHost::DumpModules() const
 		FPaths::FileExists(LoadOrderPath) ? TEXT("present") : TEXT("absent"));
 	UE_LOG(LogRureal, Log, TEXT("Rureal modules: %d pending script task(s), %d running background task(s)."),
 		Rureal::Interop::GetPendingTaskCount(), Rureal::Interop::GetRunningBackgroundTaskCount());
+	UE_LOG(LogRureal, Log, TEXT("Rureal modules: %llu direct binding hit(s), %llu attempt(s)."),
+		static_cast<unsigned long long>(Rureal::Interop::GetFastPathHits()),
+		static_cast<unsigned long long>(Rureal::Interop::GetFastPathAttempts()));
 
 	for (const FRsManifestEntry& Manifest : Manifests)
 	{

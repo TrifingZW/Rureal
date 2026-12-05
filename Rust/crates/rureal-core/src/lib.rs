@@ -24,6 +24,7 @@ pub mod script;
 pub(crate) use binding::binds;
 pub use binding::engine;
 pub use binding::extensions;
+pub use binding::fastpath;
 pub use binding::object;
 
 pub use runtime::api;
