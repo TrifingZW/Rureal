@@ -1,0 +1,42 @@
+name: Unreal Build Matrix
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: rureal-win64-ue58
+            platform: Win64
+            target: RurealTemplateEditor
+            configuration: Development
+          - runner: rureal-win64-ue58
+            platform: Win64
+            target: RurealTemplateEditor
+            configuration: Shipping
+          - runner: rureal-win64-ue58
+            platform: Win64
+            target: RurealTemplateGame
+            configuration: Development
+          - runner: rureal-win64-ue58
+            platform: Win64
+            target: RurealTemplateGame
+            configuration: Shipping
+
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Unreal target
+        shell: pwsh
+        env:
+          RUREAL_PROJECT: ${{ vars.RUREAL_PROJECT }}
+          RUREAL_UE_ROOT: ${{ vars.RUREAL_UE_ROOT }}
+        run: |
+          $Project = if ($env:RUREAL_PROJECT) { $env:RUREAL_PROJECT } else { "D:\UnrealProjects\RurealTemplate\RurealTemplate.uproject" }
+          $Engine = if ($env:RUREAL_UE_ROOT) { $env:RUREAL_UE_ROOT } else { "C:\Program Files\Epic Games\UE_5.8\Engine" }
+          & "$Engine\Build\BatchFiles\Build.bat" ${{ matrix.target }} ${{ matrix.platform }} ${{ matrix.configuration }} "-Project=$Project" -WaitMutex
