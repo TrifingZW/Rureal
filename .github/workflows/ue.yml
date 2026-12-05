@@ -19,11 +19,11 @@ jobs:
             configuration: Shipping
           - runner: rureal-win64-ue58
             platform: Win64
-            target: RurealTemplateGame
+            target: RurealTemplate
             configuration: Development
           - runner: rureal-win64-ue58
             platform: Win64
-            target: RurealTemplateGame
+            target: RurealTemplate
             configuration: Shipping
 
     runs-on: ${{ matrix.runner }}
