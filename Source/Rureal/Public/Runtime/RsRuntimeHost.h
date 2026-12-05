@@ -238,10 +238,10 @@ private:
 	/** 读取目录中的每个清单文件；无法读取或非法的文件会记录日志并跳过。 */
 	void ScanManifests(const FString& Directory);
 
-	/** 优先读取显式加载顺序文件，缺失时按依赖拓扑排序清单。 */
+	/** 优先读取显式加载顺序文件，缺失或未完整覆盖清单时按依赖拓扑排序。 */
 	TArray<FRsManifestEntry> BuildLoadOrder() const;
 
-	/** 读取 RurealLoadOrder.json；成功映射至少一个模块时返回 true。 */
+	/** 读取 RurealLoadOrder.json；完整覆盖全部清单且依赖顺序有效时返回 true。 */
 	bool TryReadLoadOrderFile(const FString& FilePath, TArray<FRsManifestEntry>& OutOrder) const;
 
 	/** 按清单 dependencies 做稳定拓扑排序；缺失依赖或环会被记录并跳过。 */

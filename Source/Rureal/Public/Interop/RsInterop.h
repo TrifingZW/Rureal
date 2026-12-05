@@ -4,7 +4,7 @@
 
 /**
  * Rureal 宿主模块与 Rureal 动态库之间的 C ABI 契约（ABI v3）。
- * 内存布局必须与 Plugins/Rureal/Rust/crates/rureal-sys/src/lib.rs 保持一致。
+ * 内存布局必须与 Plugins/Rureal/Rust/crates/rureal-sys 中的 C 结构体定义保持一致。
  */
 namespace Rureal::Interop
 {
@@ -120,7 +120,8 @@ namespace Rureal::Interop
 	 * 停止接收新任务、取消未开始任务并等待已开始的后台任务。
 	 *
 	 * 必须在卸载任何脚本动态库之前调用一次，因为任务载荷与回调位于这些库中。
-	 * 返回 false 表示仍有后台任务未结束，调用方不得卸载脚本库。
+	 * 返回 false 表示仍有后台任务未结束、调用线程不正确，或当前正在游戏线程
+	 * 任务内部请求卸载；调用方不得卸载脚本库。
 	 */
 	RUREAL_API bool PrepareForModuleUnload(double TimeoutSeconds = 5.0);
 
