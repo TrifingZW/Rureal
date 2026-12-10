@@ -8,6 +8,12 @@ namespace RsPaths
 	/** `<Project>/Binaries/Rust/<Platform>/` */
 	RUREALUTILITIES_API FString GetRuntimeRootDir();
 
+	/** 当前可执行文件的构建配置名（Development/Shipping/...）。 */
+	RUREALUTILITIES_API FString GetRuntimeConfigurationName();
+
+	/** 当前可执行文件的目标类型名（Editor/Game/Client/Server）。 */
+	RUREALUTILITIES_API FString GetRuntimeTargetTypeName();
+
 	/** `<Project>/Rust/` */
 	RUREALUTILITIES_API FString GetProjectRustDir();
 
