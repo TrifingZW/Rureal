@@ -15,7 +15,7 @@ public static class Program
     /// </summary>
     [UhtExporter(
         Name = "RurealGlue",
-        Description = "Exports Rureal reflection JSON (schema v1).",
+        Description = "Exports versioned Rureal reflection JSON.",
         Options = UhtExporterOptions.Default,
         ModuleName = "Engine")]
     private static void Main(IUhtExportFactory Factory)

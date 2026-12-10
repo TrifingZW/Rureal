@@ -1,197 +1,153 @@
+using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using EpicGames.Core;
 using EpicGames.UHT.Types;
 
 namespace RurealGlue.Exporter;
 
-/// <summary>将 UHT 属性类型映射为生成器理解的 JSON kind 名称。</summary>
+/// <summary>Maps UHT property shapes to the shared reflection type rules.</summary>
 internal static class TypeMapping
 {
-    /// <summary>
-    /// 函数的每个参数及返回值是否都能映射为受支持的 JSON kind。
-    /// </summary>
-    public static bool IsSupported(UhtFunction Function, ISet<string> exportedStructs)
-    {
-        // CustomThunk 函数使用通配参数与引擎生成的跳板，无法通过反射参数帧稳定调用。
-        if ((Function.FunctionExportFlags & UhtFunctionExportFlags.CustomThunk) != 0)
-        {
-            return false;
-        }
+    private const int UhtMirrorField = 64;
+    private const int PropertyReplacement = 256;
+    private const int PropertyReplacementHash = 512;
+    private const int MaxReplacementDepth = 32;
+    private static readonly Dictionary<string, (string ReflectionName, int Traits)> Rules = LoadRules();
 
-        foreach (UhtProperty Parameter in Function.Properties)
+    private static Dictionary<string, (string, int)> LoadRules()
+    {
+        const string Resource = "RurealGlue.ScriptTypeRules";
+        const string Prefix = "RUREAL_SCRIPT_TYPE(";
+        using var Stream = typeof(TypeMapping).Assembly.GetManifestResourceStream(Resource)
+            ?? throw new InvalidOperationException($"Missing embedded type rules '{Resource}'");
+        using var Reader = new StreamReader(Stream);
+        var Result = new Dictionary<string, (string, int)>(StringComparer.Ordinal);
+        while (Reader.ReadLine() is { } Line)
         {
-            if (HasAllFlags(Parameter.PropertyFlags, EPropertyFlags.ReturnParm))
+            Line = Line.Trim();
+            if (Line.Length == 0 || Line.StartsWith("//", StringComparison.Ordinal))
             {
                 continue;
             }
-
-            if (!IsSupportedProperty(Parameter, allowContainer: true, exportedStructs))
+            if (!Line.StartsWith(Prefix, StringComparison.Ordinal) || !Line.EndsWith(')'))
             {
-                return false;
+                throw new InvalidDataException($"Invalid script type rule: {Line}");
             }
+            string[] Fields = Line[Prefix.Length..^1].Split(',', StringSplitOptions.TrimEntries);
+            if (Fields.Length != 6 || Fields[3].Length < 2 || Fields[3][0] != '"' || Fields[3][^1] != '"')
+            {
+                throw new InvalidDataException($"Invalid script type rule: {Line}");
+            }
+            Result.Add(Fields[0], (Fields[3][1..^1], int.Parse(Fields[5], CultureInfo.InvariantCulture)));
         }
-
-        return Function.ReturnProperty == null
-            || IsSupportedProperty(Function.ReturnProperty, allowContainer: true, exportedStructs);
+        return Result;
     }
 
-    /// <summary>判断单个属性能否由生成器表达；容器仅允许作为参数与非容器元素。</summary>
-    public static bool IsSupportedProperty(
-        UhtProperty Property,
-        bool allowContainer,
-        ISet<string> exportedStructs)
+    internal static string ReflectionName(string TypeClass) => Rules[TypeClass].ReflectionName;
+
+    internal static bool IsMirrorField(UhtProperty Property)
     {
-        if (!TryGetKind(Property, out string Kind, out string? TypeName))
+        // The UHT mirror filter treats byte-backed enums as byte storage.
+        string? TypeClass = Property is UhtByteProperty ? "UInt8" : Classify(Property).TypeClass;
+        return TypeClass != null && (Rules[TypeClass].Traits & UhtMirrorField) != 0;
+    }
+
+    internal static bool TryGetKind(
+        UhtProperty Property, bool ForCallFrame, bool IsContainerElement, out string Kind, out UhtType? Named)
+    {
+        // Preserve the native kind in call signatures when the property cannot use the aliased frame codec.
+        if (ForCallFrame && Property is (UhtAnsiStrProperty or UhtVerseClassProperty))
+        {
+            Kind = string.Empty;
+            Named = null;
+            return false;
+        }
+
+        // A top-level FByteProperty uses the byte codec, even when its UEnum is declared wider.
+        // Keep enum identity inside containers, where the host cannot detach enum-backed leaves.
+        if (ForCallFrame && !IsContainerElement && Property is UhtByteProperty)
+        {
+            Kind = ReflectionName("UInt8");
+            Named = null;
+            return true;
+        }
+
+        var Rule = Classify(Property);
+        Named = Rule.Named;
+        Kind = Rule.TypeClass is { } TypeClass ? ReflectionName(TypeClass) : string.Empty;
+        return Rule.TypeClass != null;
+    }
+
+    internal static bool IsPropertyReplacementUnsupported(UhtProperty Property)
+        => !SupportsPropertyReplacement(Property, Depth: 1);
+
+    private static bool SupportsPropertyReplacement(UhtProperty Property, int Depth, bool NeedsHash = false)
+    {
+        // ANSI strings and Verse classes use distinct FProperty classes despite their export spelling.
+        if (Depth > MaxReplacementDepth || !string.IsNullOrEmpty(Property.ArrayDimensions)
+            || Property is UhtAnsiStrProperty or UhtVerseClassProperty
+            || Property.PropertyFlags.HasAnyFlags(EPropertyFlags.BlueprintReadOnly)
+            || Property.PropertyExportFlags.HasAnyFlags(UhtPropertyExportFlags.SetterFound)
+            || Property.MetaData.ContainsKey("BlueprintSetter"))
         {
             return false;
         }
 
-        switch (Property)
+        // The runtime checks sparse struct fields only when named by a replacement value.
+        return Property switch
         {
-            case UhtArrayProperty Array:
-                return allowContainer && !IsContainer(Array.ValueProperty) && IsSupportedElement(Array.ValueProperty);
-            case UhtSetProperty Set:
-                return allowContainer && !IsContainer(Set.ValueProperty) && IsSupportedElement(Set.ValueProperty);
-            case UhtMapProperty Map:
-                return allowContainer
-                    && !IsContainer(Map.KeyProperty)
-                    && !IsContainer(Map.ValueProperty)
-                    && IsSupportedElement(Map.KeyProperty)
-                    && IsSupportedElement(Map.ValueProperty);
-            case UhtStructProperty:
-                return TypeName != null && exportedStructs.Contains(TypeName);
-            default:
-                return true;
-        }
+            UhtOptionalProperty Optional => HasReplacementTraits("Optional", NeedsHash)
+                && SupportsPropertyReplacement(Optional.ValueProperty, Depth + 1, NeedsHash),
+            UhtArrayProperty Array => HasReplacementTraits("Array", NeedsHash)
+                && SupportsPropertyReplacement(Array.ValueProperty, Depth + 1),
+            UhtSetProperty Set => HasReplacementTraits("Set", NeedsHash)
+                && SupportsPropertyReplacement(Set.ValueProperty, Depth + 1, NeedsHash: true),
+            UhtMapProperty Map => HasReplacementTraits("Map", NeedsHash)
+                && SupportsPropertyReplacement(Map.KeyProperty, Depth + 1, NeedsHash: true)
+                && SupportsPropertyReplacement(Map.ValueProperty, Depth + 1),
+            _ => Classify(Property).TypeClass is { } TypeClass && HasReplacementTraits(TypeClass, NeedsHash),
+        };
     }
 
-    private static bool IsContainer(UhtProperty Property)
+    private static bool HasReplacementTraits(string TypeClass, bool NeedsHash)
     {
-        return Property is UhtArrayProperty or UhtSetProperty or UhtMapProperty;
+        int Required = NeedsHash ? PropertyReplacement | PropertyReplacementHash : PropertyReplacement;
+        return (Rules[TypeClass].Traits & Required) == Required;
     }
 
-    private static bool IsSupportedElement(UhtProperty Property)
+    private static (string? TypeClass, UhtType? Named) Classify(UhtProperty Property) => Property switch
     {
-        if (!TryGetKind(Property, out string Kind, out _))
-        {
-            return false;
-        }
-
-        return Kind is not ("array" or "set" or "map" or "struct" or "delegate");
-    }
-
-    /// <summary>将单个 UHT 属性映射为 JSON kind 名称及可选的类型名。</summary>
-    public static bool TryGetKind(UhtProperty Property, out string Kind, out string? TypeName)
-    {
-        Kind = string.Empty;
-        TypeName = null;
-
-        switch (Property)
-        {
-            case UhtDoubleProperty:
-                Kind = "double";
-                return true;
-            case UhtLargeWorldCoordinatesRealProperty:
-                Kind = "double";
-                return true;
-            case UhtFloatProperty:
-                Kind = "float";
-                return true;
-            case UhtBoolProperty:
-                Kind = "bool";
-                return true;
-            case UhtByteProperty:
-                Kind = "uint8";
-                return true;
-            case UhtIntProperty:
-                Kind = "int32";
-                return true;
-            case UhtInt64Property:
-                Kind = "int64";
-                return true;
-            case UhtUInt64Property:
-                Kind = "uint64";
-                return true;
-            case UhtInt16Property:
-                Kind = "int16";
-                return true;
-            case UhtUInt16Property:
-                Kind = "uint16";
-                return true;
-            case UhtInt8Property:
-                Kind = "int8";
-                return true;
-            case UhtStrProperty:
-                Kind = "string";
-                return true;
-            case UhtNameProperty:
-                Kind = "name";
-                return true;
-            case UhtTextProperty:
-                Kind = "text";
-                return true;
-            case UhtUtf8StrProperty:
-                Kind = "utf8_string";
-                return true;
-            case UhtArrayProperty:
-                Kind = "array";
-                return true;
-            case UhtSetProperty:
-                Kind = "set";
-                return true;
-            case UhtMapProperty:
-                Kind = "map";
-                return true;
-            case UhtEnumProperty EnumProperty:
-                Kind = "enum";
-                TypeName = EnumProperty.Enum.SourceName;
-                return true;
-            case UhtSoftClassProperty SoftClassProperty:
-                Kind = "soft_class";
-                TypeName = SoftClassProperty.Class.SourceName;
-                return true;
-            case UhtSoftObjectProperty SoftObjectProperty:
-                Kind = "soft_object";
-                TypeName = SoftObjectProperty.Class.SourceName;
-                return true;
-            case UhtClassProperty ClassProperty:
-                Kind = "class";
-                TypeName = ClassProperty.Class.SourceName;
-                return true;
-            case UhtWeakObjectPtrProperty WeakObjectProperty:
-                Kind = "object";
-                TypeName = WeakObjectProperty.Class.SourceName;
-                return true;
-            case UhtLazyObjectPtrProperty LazyObjectProperty:
-                Kind = "object";
-                TypeName = LazyObjectProperty.Class.SourceName;
-                return true;
-            case UhtInterfaceProperty InterfaceProperty:
-                Kind = "interface";
-                TypeName = InterfaceProperty.InterfaceClass?.SourceName;
-                return true;
-            case UhtStructProperty StructProperty:
-                Kind = "struct";
-                TypeName = StructProperty.ScriptStruct.SourceName;
-                return true;
-            case UhtObjectProperty ObjectProperty:
-                Kind = "object";
-                TypeName = ObjectProperty.Class.SourceName;
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    /// <summary><paramref name="Flags"/> 中的每个标志是否都已设置。</summary>
-    public static bool HasAllFlags(EFunctionFlags Value, EFunctionFlags Flags)
-    {
-        return (Value & Flags) == Flags;
-    }
-
-    /// <summary><paramref name="Flags"/> 中的每个标志是否都已设置。</summary>
-    public static bool HasAllFlags(EPropertyFlags Value, EPropertyFlags Flags)
-    {
-        return (Value & Flags) == Flags;
-    }
+        UhtDoubleProperty => ("Double", null),
+        // UE constructs FDoubleProperty for both codegen flags.
+        UhtLargeWorldCoordinatesRealProperty => ("Double", null),
+        UhtFloatProperty => ("Float", null),
+        UhtBoolProperty => ("Bool", null),
+        UhtByteProperty { Enum: not null } Byte => ("Enum", Byte.Enum),
+        UhtByteProperty => ("UInt8", null),
+        UhtIntProperty => ("Int32", null),
+        UhtUInt32Property => ("UInt32", null),
+        UhtInt64Property => ("Int64", null),
+        UhtUInt64Property => ("UInt64", null),
+        UhtInt16Property => ("Int16", null),
+        UhtUInt16Property => ("UInt16", null),
+        UhtInt8Property => ("Int8", null),
+        UhtStrProperty => ("String", null),
+        UhtAnsiStrProperty => ("String", null),
+        UhtNameProperty => ("Name", null),
+        UhtTextProperty => ("Text", null),
+        UhtUtf8StrProperty => ("Utf8String", null),
+        UhtEnumProperty EnumProperty => ("Enum", EnumProperty.Enum),
+        UhtFieldPathProperty => ("FieldPath", null),
+        UhtSoftClassProperty SoftClass => ("SoftClass", SoftClass.Class),
+        UhtSoftObjectProperty SoftObject => ("SoftObject", SoftObject.Class),
+        UhtClassProperty Class => ("Class", Class.Class),
+        UhtInterfaceProperty Interface => ("Interface", Interface.InterfaceClass),
+        UhtWeakObjectPtrProperty Weak => ("WeakObject", Weak.Class),
+        UhtLazyObjectPtrProperty Lazy => ("LazyObject", Lazy.Class),
+        UhtStructProperty Struct => ("Struct", Struct.ScriptStruct),
+        UhtObjectProperty Object => ("Object", Object.Class),
+        _ => (null, null),
+    };
 }

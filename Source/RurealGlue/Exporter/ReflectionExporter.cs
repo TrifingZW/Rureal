@@ -13,15 +13,43 @@ namespace RurealGlue.Exporter;
 /// <summary>
 /// 遍历 UHT 会话中的全部包，为每个模块写入 Rust 绑定 JSON。
 ///
-/// 类全部导出以保持继承闭包完整；函数只保留生成器可安全往返的签名；
-/// 结构体只导出字段全为定长数值、可按字节镜像的类型。
+/// schema v2 记录完整类型路径、继承与接口、属性、枚举、委托签名、参数方向、
+/// 调用类别和元数据；不可表达的成员保留原 UHT 种类并交给生成器逐成员隔离。
 /// </summary>
 internal static class ReflectionExporter
 {
-    private static readonly HashSet<string> MirroredFieldKinds = new(StringComparer.Ordinal)
-    {
-        "double", "float", "bool", "uint8", "int32", "int64", "uint64", "int16", "uint16", "int8",
-    };
+    private const uint PropertyEdit = 1;
+    private const uint PropertyBlueprintVisible = 2;
+    private const uint PropertyBlueprintReadOnly = 4;
+    private const uint PropertyBlueprintAssignable = 16;
+    private const uint PropertyReplicated = 32;
+    private const uint PropertyAdvancedDisplay = 512;
+    private const uint PropertyExposeOnSpawn = 1024;
+    private const uint PropertySaveGame = 2048;
+    private const uint PropertyTransient = 4096;
+    private const uint PropertyDuplicateTransient = 8192;
+    private const uint PropertyNoClear = 16384;
+    private const uint PropertyFieldNotify = 32768;
+    private const uint PropertyBlueprintInternalUseOnly = 65536;
+    private const uint PropertyConfig = 1 << 17;
+    private const uint PropertyInstanced = 1 << 18;
+    private const uint PropertyExport = 1 << 19;
+    private const uint PropertyEditFixedSize = 1 << 20;
+    private const uint PropertyEditConst = 1 << 21;
+    private const uint PropertyAssetRegistrySearchable = 1 << 22;
+
+    private static readonly string[] ParameterDirections = LoadParameterDirections();
+
+    private static readonly string[] WildcardMetadataKeys =
+    [
+        "CustomStructureParam",
+        "ArrayParm",
+        "ArrayTypeDependentParams",
+        "MapParam",
+        "MapKeyParam",
+        "MapValueParam",
+        "SetParam",
+    ];
 
     /// <summary>
     /// 可按字节镜像的结构体白名单。
@@ -58,6 +86,10 @@ internal static class ReflectionExporter
         "FTimespan",
     };
 
+    private const string MirrorFixtureClassPath = "/Script/RurealTemplate.RurealMirrorReplacementFixture";
+    private const string MirrorReadOnlyFixturePath = "/Script/RurealTemplate.RurealMirrorReadOnlyFixture";
+    private const string MirrorReplacementUnsupportedFixturePath = "/Script/RurealTemplate.RurealMirrorReplacementUnsupportedFixture";
+
     private static readonly object ExportLock = new();
 
     public static void Export(IUhtExportFactory Factory)
@@ -93,13 +125,16 @@ internal static class ReflectionExporter
             List<UhtScriptStruct> Structs = Corpus.Structs
                 .Where(Struct => ModulePackages.Contains(Struct.Package))
                 .ToList();
+            List<UhtEnum> Enums = Corpus.Enums
+                .Where(Enum => ModulePackages.Contains(Enum.Package))
+                .ToList();
 
-            if (Classes.Count == 0 && Structs.Count == 0)
+            if (Classes.Count == 0 && Structs.Count == 0 && Enums.Count == 0)
             {
                 continue;
             }
 
-            byte[] Json = BuildModuleJson(ModuleName, Classes, Structs, Corpus);
+            byte[] Json = BuildModuleJson(ModuleName, Classes, Structs, Enums);
             WriteIfChanged(Path.Combine(OutputDirectory, $"{ModuleName}.rureal.json"), Json);
             WrittenModules.Add(ModuleName);
         }
@@ -121,9 +156,7 @@ internal static class ReflectionExporter
         public required List<UhtPackage> Packages { get; init; }
         public required List<UhtClass> Classes { get; init; }
         public required List<UhtScriptStruct> Structs { get; init; }
-        public required Dictionary<string, string> ClassNames { get; init; }
-        public required Dictionary<string, string> StructNames { get; init; }
-        public required HashSet<string> StructNameSet { get; init; }
+        public required List<UhtEnum> Enums { get; init; }
     }
 
     private static ExportCorpus Collect(IUhtExportFactory Factory)
@@ -131,6 +164,7 @@ internal static class ReflectionExporter
         List<UhtPackage> Packages = [];
         List<UhtClass> Classes = [];
         List<UhtScriptStruct> Structs = [];
+        List<UhtEnum> Enums = [];
         HashSet<UhtType> Visited = new(ReferenceEqualityComparer.Instance);
 
         foreach (UhtModule Module in Factory.Session.Modules)
@@ -144,90 +178,60 @@ internal static class ReflectionExporter
 
                 foreach (UhtType Child in Package.Children)
                 {
-                    Walk(Child, Classes, Structs, Visited);
+                    Walk(Child, Classes, Structs, Enums, Visited);
                 }
             }
         }
 
-        Dictionary<string, int> ClassNameCounts = [];
-        foreach (UhtClass Class in Classes)
-        {
-            ClassNameCounts[Class.SourceName] = ClassNameCounts.GetValueOrDefault(Class.SourceName) + 1;
-        }
-
-        Dictionary<string, string> ClassNames = new(StringComparer.Ordinal);
-        foreach (UhtClass Class in Classes)
-        {
-            string Name = ClassNameCounts[Class.SourceName] > 1
-                ? $"{GetModuleShortName(Class.Package)}_{Class.SourceName}"
-                : Class.SourceName;
-            ClassNames[GetPath(Class)] = Name;
-        }
-
-        Dictionary<string, string> StructNames = new(StringComparer.Ordinal);
-        List<UhtScriptStruct> MirroredStructs = [];
-        foreach (UhtScriptStruct Struct in Structs)
-        {
-            if (!IsMirrorableStruct(Struct))
-            {
-                continue;
-            }
-
-            string Path = GetPath(Struct);
-            if (StructNames.ContainsKey(Path))
-            {
-                continue;
-            }
-
-            // 结构体名在生成的 Rust 类型中被直接引用；重名时跳过后出现的类型。
-            if (StructNames.Values.Contains(Struct.SourceName, StringComparer.Ordinal))
-            {
-                Factory.Session.LogWarning($"RurealGlue: skip duplicate struct name {Struct.SourceName} ({Path})");
-                continue;
-            }
-
-            StructNames[Path] = Struct.SourceName;
-            MirroredStructs.Add(Struct);
-        }
-
-        HashSet<string> StructNameSet = new(StructNames.Values, StringComparer.Ordinal);
         return new ExportCorpus
         {
             Packages = Packages,
             Classes = Classes,
-            Structs = MirroredStructs,
-            ClassNames = ClassNames,
-            StructNames = StructNames,
-            StructNameSet = StructNameSet,
+            Structs = Structs,
+            Enums = Enums,
         };
     }
 
-    private static void Walk(UhtType Type, List<UhtClass> Classes, List<UhtScriptStruct> Structs, HashSet<UhtType> Visited)
+    private static void Walk(
+        UhtType Type,
+        List<UhtClass> Classes,
+        List<UhtScriptStruct> Structs,
+        List<UhtEnum> Enums,
+        HashSet<UhtType> Visited)
     {
         if (!Visited.Add(Type))
         {
             return;
         }
 
-        if (Type is UhtClass Class && !IsInterface(Class))
+        switch (Type)
         {
-            Classes.Add(Class);
-        }
-        else if (Type is UhtScriptStruct Struct)
-        {
-            Structs.Add(Struct);
+            // `NativeInterface` 是 UINTERFACE 的 I 前缀影子类，不是运行时 UClass；
+            // 导出它会与 `U` 类产生同一反射路径。
+            case UhtClass Class when Class.ClassType is UhtClassType.Class or UhtClassType.Interface
+                && !string.IsNullOrEmpty(Class.EngineName)
+                && (GetPath(Class) != MirrorFixtureClassPath || IsMirrorFixtureEditorTarget(Class)):
+                Classes.Add(Class);
+                break;
+            case UhtScriptStruct Struct when !string.IsNullOrEmpty(Struct.EngineName)
+                && IsMirrorableStruct(Struct):
+                Structs.Add(Struct);
+                break;
+            case UhtEnum Enum when !string.IsNullOrEmpty(Enum.EngineName):
+                Enums.Add(Enum);
+                break;
         }
 
         foreach (UhtType Child in Type.Children)
         {
-            Walk(Child, Classes, Structs, Visited);
+            Walk(Child, Classes, Structs, Enums, Visited);
         }
     }
 
     private static bool IsInterface(UhtClass Class)
     {
-        return (Class.ClassFlags & EClassFlags.Interface) != 0
-            || Class.ClassType == UhtClassType.Interface;
+        return Class.ClassType == UhtClassType.Interface
+            || (Class.ClassFlags & EClassFlags.Interface) != 0;
     }
 
     private static string GetModuleShortName(UhtPackage Package)
@@ -237,10 +241,21 @@ internal static class ReflectionExporter
         return Separator >= 0 ? SourceName[(Separator + 1)..] : SourceName;
     }
 
+    private static bool IsMirrorFixtureEditorTarget(UhtType Type)
+        => string.Equals(Type.Session.Manifest?.TargetName, "RurealTemplateEditor", StringComparison.Ordinal);
+
+    // The fixture exception is limited to known two-int layouts in the project's Editor export.
+    private static bool IsEditorMirrorFixture(UhtScriptStruct Struct)
+        => IsMirrorFixtureEditorTarget(Struct)
+            && (GetPath(Struct) is MirrorReadOnlyFixturePath or MirrorReplacementUnsupportedFixturePath)
+            && Struct.Super == null
+            && Struct.Properties.Count() == 2
+            && Struct.Properties.All(Property => Property is UhtIntProperty);
+
     /// <summary>仅镜像字段全为定长数值的结构体；位域布尔与引用字段会破坏布局。</summary>
     private static bool IsMirrorableStruct(UhtScriptStruct Struct)
     {
-        if (!MirroredStructNames.Contains(Struct.SourceName) || !Struct.Properties.Any())
+        if ((!MirroredStructNames.Contains(Struct.SourceName) && !IsEditorMirrorFixture(Struct)) || !Struct.Properties.Any())
         {
             return false;
         }
@@ -252,13 +267,8 @@ internal static class ReflectionExporter
 
         foreach (UhtProperty Property in Struct.Properties)
         {
-            if (!TypeMapping.TryGetKind(Property, out string Kind, out _)
-                || !MirroredFieldKinds.Contains(Kind))
-            {
-                return false;
-            }
-
-            if (Kind == "bool")
+            if (!string.IsNullOrEmpty(Property.ArrayDimensions)
+                || !TypeMapping.IsMirrorField(Property))
             {
                 return false;
             }
@@ -271,7 +281,7 @@ internal static class ReflectionExporter
         string Module,
         List<UhtClass> Classes,
         List<UhtScriptStruct> Structs,
-        ExportCorpus Corpus)
+        List<UhtEnum> Enums)
     {
         using var Stream = new MemoryStream();
         using (var Writer = new Utf8JsonWriter(Stream, new JsonWriterOptions
@@ -282,21 +292,27 @@ internal static class ReflectionExporter
         {
             Writer.WriteStartObject();
             Writer.WriteNumber("schemaVersion", ReflectionSpecs.SchemaVersion);
+            Writer.WriteNumber("irVersion", ReflectionSpecs.IrVersion);
             Writer.WriteString("module", Module);
 
             Writer.WriteStartArray("classes");
-            foreach (UhtClass Class in Classes
-                         .OrderBy(Item => Corpus.ClassNames[GetPath(Item)], StringComparer.Ordinal))
+            foreach (UhtClass Class in Classes.OrderBy(GetPath, StringComparer.Ordinal))
             {
-                WriteClass(Writer, Class, Corpus);
+                WriteClass(Writer, Class);
             }
             Writer.WriteEndArray();
 
             Writer.WriteStartArray("structs");
-            foreach (UhtScriptStruct Struct in Structs
-                         .OrderBy(Item => Corpus.StructNames[GetPath(Item)], StringComparer.Ordinal))
+            foreach (UhtScriptStruct Struct in Structs.OrderBy(GetPath, StringComparer.Ordinal))
             {
-                WriteStruct(Writer, Struct, Corpus);
+                WriteStruct(Writer, Struct);
+            }
+            Writer.WriteEndArray();
+
+            Writer.WriteStartArray("enums");
+            foreach (UhtEnum Enum in Enums.OrderBy(GetPath, StringComparer.Ordinal))
+            {
+                WriteEnum(Writer, Enum);
             }
             Writer.WriteEndArray();
 
@@ -306,116 +322,388 @@ internal static class ReflectionExporter
         return Stream.ToArray();
     }
 
-    private static void WriteClass(Utf8JsonWriter Writer, UhtClass Class, ExportCorpus Corpus)
+    private static void WriteClass(Utf8JsonWriter Writer, UhtClass Class)
     {
         Writer.WriteStartObject();
-        Writer.WriteString("name", Corpus.ClassNames[GetPath(Class)]);
+        Writer.WriteString("name", Class.SourceName);
         Writer.WriteString("path", GetPath(Class));
         if (Class.Super != null)
         {
             Writer.WriteString("super", GetPath(Class.Super));
         }
+        Writer.WriteBoolean("isInterface", IsInterface(Class));
 
-        Writer.WriteStartArray("functions");
-        foreach (UhtFunction Function in Class.Functions.OrderBy(Item => Item.SourceName, StringComparer.Ordinal))
+        Writer.WriteStartArray("interfaces");
+        HashSet<string> Interfaces = new(StringComparer.OrdinalIgnoreCase);
+        foreach (UhtStruct Base in Class.Bases)
         {
-            if (ShouldSkipFunction(Function) || !TypeMapping.IsSupported(Function, Corpus.StructNameSet))
+            if (Base is not UhtClass BaseClass || BaseClass == Class.Super || !IsInterface(BaseClass))
             {
                 continue;
             }
+            string Path = GetPath(BaseClass);
+            if (Interfaces.Add(Path))
+            {
+                Writer.WriteStringValue(Path);
+            }
+        }
+        Writer.WriteEndArray();
 
+        Writer.WriteStartArray("properties");
+        foreach (UhtProperty Property in Class.Properties
+                     .Where(Item => !string.IsNullOrEmpty(Item.SourceName))
+                     .OrderBy(Item => Item.SourceName, StringComparer.Ordinal))
+        {
+            WriteProperty(Writer, Property);
+        }
+        Writer.WriteEndArray();
+
+        Writer.WriteStartArray("functions");
+        foreach (UhtFunction Function in Class.Functions
+                     .Where(IsExportedFunction)
+                     .OrderBy(Item => Item.SourceName, StringComparer.Ordinal))
+        {
             WriteFunction(Writer, Function);
         }
         Writer.WriteEndArray();
 
+        WriteMetadata(Writer, Class.MetaData);
         Writer.WriteEndObject();
     }
 
-    private static bool ShouldSkipFunction(UhtFunction Function)
+    /// <summary>
+    /// 委托签名函数不是可调用方法；它们只作为委托属性的签名出现。
+    /// </summary>
+    private static bool IsExportedFunction(UhtFunction Function)
     {
-        if ((Function.FunctionExportFlags & UhtFunctionExportFlags.CustomThunk) != 0)
+        if (Function.FunctionType != UhtFunctionType.Function)
         {
-            return true;
+            return false;
         }
 
-        // 纯蓝图事件没有原生调用语义；BlueprintCallable 的事件仍可作为普通函数调用。
-        if ((Function.FunctionFlags & EFunctionFlags.BlueprintEvent) != 0
-            && (Function.FunctionFlags & EFunctionFlags.BlueprintCallable) == 0)
+        if (Function.FunctionFlags.HasAnyFlags(EFunctionFlags.Delegate | EFunctionFlags.MulticastDelegate))
         {
-            return true;
+            return false;
         }
 
-        if ((Function.FunctionFlags & EFunctionFlags.Delegate) != 0)
-        {
-            return true;
-        }
-
-        return false;
+        return !string.IsNullOrEmpty(Function.SourceName);
     }
 
     private static void WriteFunction(Utf8JsonWriter Writer, UhtFunction Function)
     {
+        bool CustomThunk = Function.FunctionExportFlags.HasAnyFlags(UhtFunctionExportFlags.CustomThunk);
+        bool Wildcard = HasMetadataKey(Function.MetaData, WildcardMetadataKeys);
+        bool IsRpc = HasAnyNetworkFlag(Function.FunctionFlags);
+        bool IsEvent = Function.FunctionFlags.HasAnyFlags(EFunctionFlags.BlueprintEvent | EFunctionFlags.Event);
+        bool IsStatic = Function.FunctionFlags.HasAnyFlags(EFunctionFlags.Static);
+        // 没有原生入口的函数只能经 ProcessEvent 或专用适配器调用；生成器隔离它们，
+        // 不能把本地原生调用路径伪装成等价语义。
+        bool IsNative = Function.FunctionFlags.HasAnyFlags(EFunctionFlags.Native);
+
+        string Kind = CustomThunk
+            ? "custom_thunk"
+            : Wildcard
+                ? "wildcard"
+                : IsRpc
+                    ? "rpc"
+                    : IsEvent
+                        ? "blueprint_event"
+                        : !IsNative && !IsStatic
+                            ? "native"
+                            : IsStatic
+                                ? "static"
+                                : "normal";
+
         Writer.WriteStartObject();
         Writer.WriteString("name", Function.SourceName);
-        Writer.WriteBoolean("static", TypeMapping.HasAllFlags(Function.FunctionFlags, EFunctionFlags.Static));
+        Writer.WriteBoolean("static", IsStatic);
+        Writer.WriteNumber("flags", (uint)Function.FunctionFlags);
+        Writer.WriteString("kind", Kind);
+        Writer.WriteString("callspace", GetCallSpace(Function.FunctionFlags));
+        if (CustomThunk)
+        {
+            Writer.WriteBoolean("customThunk", true);
+        }
+        if (Wildcard)
+        {
+            Writer.WriteBoolean("wildcard", true);
+        }
 
         if (Function.ReturnProperty != null)
         {
             Writer.WritePropertyName("return");
-            WriteType(Writer, Function.ReturnProperty);
+            WriteType(Writer, Function.ReturnProperty, ForCallFrame: true);
         }
 
         Writer.WriteStartArray("params");
         foreach (UhtProperty Parameter in Function.Properties)
         {
-            if (TypeMapping.HasAllFlags(Parameter.PropertyFlags, EPropertyFlags.ReturnParm))
+            if (Parameter.PropertyFlags.HasAnyFlags(EPropertyFlags.ReturnParm))
             {
                 continue;
             }
-
-            Writer.WriteStartObject();
-            Writer.WriteString("name", Parameter.SourceName);
-            Writer.WritePropertyName("type");
-            WriteType(Writer, Parameter);
-            if (TypeMapping.HasAllFlags(Parameter.PropertyFlags, EPropertyFlags.OutParm))
-            {
-                Writer.WriteBoolean("out", true);
-            }
-            if (TypeMapping.HasAllFlags(Parameter.PropertyFlags, EPropertyFlags.ConstParm))
-            {
-                Writer.WriteBoolean("const", true);
-            }
-            if (TypeMapping.HasAllFlags(Parameter.PropertyFlags, EPropertyFlags.ReferenceParm))
-            {
-                Writer.WriteBoolean("ref", true);
-            }
-            Writer.WriteEndObject();
+            WriteParameter(Writer, Parameter);
         }
         Writer.WriteEndArray();
 
+        WriteMetadata(Writer, Function.MetaData);
         Writer.WriteEndObject();
     }
 
-    private static void WriteStruct(Utf8JsonWriter Writer, UhtScriptStruct Struct, ExportCorpus Corpus)
+    private static string[] LoadParameterDirections()
+    {
+        const string Resource = "RurealGlue.UeParamDirections";
+        using var Stream = typeof(ReflectionExporter).Assembly.GetManifestResourceStream(Resource)
+            ?? throw new InvalidOperationException($"Missing embedded parameter directions '{Resource}'");
+        using var Reader = new StreamReader(Stream);
+        const string Prefix = "RUREAL_UE_PARAM_DIRECTION(";
+        var Directions = new List<string>(8);
+        while (Reader.ReadLine() is { } Line)
+        {
+            Line = Line.Trim();
+            if (Line.Length == 0 || Line.StartsWith("//", StringComparison.Ordinal))
+            {
+                continue;
+            }
+            if (!Line.StartsWith(Prefix, StringComparison.Ordinal) || !Line.EndsWith(')'))
+            {
+                throw new InvalidDataException($"Invalid parameter direction row '{Line}'");
+            }
+            string[] Fields = Line[Prefix.Length..^1].Split(',', StringSplitOptions.TrimEntries);
+            if (Fields.Length != 2 || !int.TryParse(Fields[0], out int Index) || Index != Directions.Count ||
+                Fields[1] is not ("in" or "out" or "inout" or "const_ref"))
+            {
+                throw new InvalidDataException($"Invalid parameter direction row '{Line}'");
+            }
+            Directions.Add(Fields[1]);
+        }
+        if (Directions.Count != 8)
+        {
+            throw new InvalidDataException($"Invalid embedded parameter directions '{Resource}'");
+        }
+        return Directions.ToArray();
+    }
+
+    private static void WriteParameter(Utf8JsonWriter Writer, UhtProperty Parameter)
+    {
+        bool IsOut = Parameter.PropertyFlags.HasAnyFlags(EPropertyFlags.OutParm);
+        bool IsRef = Parameter.PropertyFlags.HasAnyFlags(EPropertyFlags.ReferenceParm);
+        bool IsConst = Parameter.PropertyFlags.HasAnyFlags(EPropertyFlags.ConstParm);
+
+        // The shared table uses out/ref/const as bits 0/1/2, independent of UE and ABI flag values.
+        int DirectionIndex = (IsOut ? 1 : 0) | (IsRef ? 2 : 0) | (IsConst ? 4 : 0);
+
+        Writer.WriteStartObject();
+        Writer.WriteString("name", Parameter.SourceName);
+        Writer.WritePropertyName("type");
+        WriteType(Writer, Parameter, ForCallFrame: true);
+        Writer.WriteString("direction", ParameterDirections[DirectionIndex]);
+        if (IsOut)
+        {
+            Writer.WriteBoolean("out", true);
+        }
+        if (IsRef)
+        {
+            Writer.WriteBoolean("ref", true);
+        }
+        if (IsConst)
+        {
+            Writer.WriteBoolean("const", true);
+        }
+        WriteMetadata(Writer, Parameter.MetaData);
+        Writer.WriteEndObject();
+    }
+
+    private static void WriteProperty(Utf8JsonWriter Writer, UhtProperty Property)
     {
         Writer.WriteStartObject();
-        Writer.WriteString("name", Corpus.StructNames[GetPath(Struct)]);
+        Writer.WriteString("name", Property.SourceName);
+        Writer.WriteNumber("flags", MapPropertyFlags(Property));
+        if (Property.PropertyFlags.HasAllFlags(EPropertyFlags.BlueprintVisible | EPropertyFlags.BlueprintReadOnly))
+        {
+            Writer.WriteBoolean("readOnly", true);
+        }
+
+        string Getter = Property.MetaData.GetValueOrDefault("BlueprintGetter");
+        if (!string.IsNullOrEmpty(Getter))
+        {
+            Writer.WriteString("getter", Getter);
+        }
+        string Setter = Property.MetaData.GetValueOrDefault("BlueprintSetter");
+        if (!string.IsNullOrEmpty(Setter))
+        {
+            Writer.WriteString("setter", Setter);
+        }
+
+        Writer.WritePropertyName("type");
+        WriteType(Writer, Property);
+        if (TypeMapping.IsPropertyReplacementUnsupported(Property))
+        {
+            Writer.WriteBoolean("propertyReplacementUnsupported", true);
+        }
+
+        if (TryGetDelegateSignature(Property, out UhtFunction? Signature) && Signature != null)
+        {
+            Writer.WritePropertyName("delegateSignature");
+            WriteDelegateSignature(Writer, Signature);
+        }
+
+        WriteMetadata(Writer, Property.MetaData);
+        Writer.WriteEndObject();
+    }
+
+    private static uint MapPropertyFlags(UhtProperty Property)
+    {
+        uint Flags = 0;
+        EPropertyFlags Native = Property.PropertyFlags;
+
+        if (Native.HasAnyFlags(EPropertyFlags.Edit))
+        {
+            Flags |= PropertyEdit;
+        }
+        if (Native.HasAnyFlags(EPropertyFlags.BlueprintVisible))
+        {
+            Flags |= PropertyBlueprintVisible;
+        }
+        if (Native.HasAnyFlags(EPropertyFlags.BlueprintReadOnly))
+        {
+            Flags |= PropertyBlueprintReadOnly;
+        }
+        if (Native.HasAnyFlags(EPropertyFlags.BlueprintAssignable))
+        {
+            Flags |= PropertyBlueprintAssignable;
+        }
+        if (Native.HasAnyFlags(EPropertyFlags.Net))
+        {
+            Flags |= PropertyReplicated;
+        }
+        if (Native.HasAnyFlags(EPropertyFlags.AdvancedDisplay))
+        {
+            Flags |= PropertyAdvancedDisplay;
+        }
+        if (Native.HasAnyFlags(EPropertyFlags.ExposeOnSpawn))
+        {
+            Flags |= PropertyExposeOnSpawn;
+        }
+        if (Native.HasAnyFlags(EPropertyFlags.SaveGame))
+        {
+            Flags |= PropertySaveGame;
+        }
+        if (Native.HasAnyFlags(EPropertyFlags.Transient))
+        {
+            Flags |= PropertyTransient;
+        }
+        if (Native.HasAnyFlags(EPropertyFlags.DuplicateTransient))
+        {
+            Flags |= PropertyDuplicateTransient;
+        }
+        if (Native.HasAnyFlags(EPropertyFlags.NoClear))
+        {
+            Flags |= PropertyNoClear;
+        }
+        if (Native.HasAnyFlags(EPropertyFlags.Config))
+        {
+            Flags |= PropertyConfig;
+        }
+        if (Native.HasAnyFlags(EPropertyFlags.InstancedReference))
+        {
+            Flags |= PropertyInstanced;
+        }
+        if (Native.HasAnyFlags(EPropertyFlags.ExportObject))
+        {
+            Flags |= PropertyExport;
+        }
+        if (Native.HasAnyFlags(EPropertyFlags.EditFixedSize))
+        {
+            Flags |= PropertyEditFixedSize;
+        }
+        if (Native.HasAnyFlags(EPropertyFlags.EditConst))
+        {
+            Flags |= PropertyEditConst;
+        }
+        if (Native.HasAnyFlags(EPropertyFlags.AssetRegistrySearchable))
+        {
+            Flags |= PropertyAssetRegistrySearchable;
+        }
+        if (Property.MetaData.ContainsKey("FieldNotify"))
+        {
+            Flags |= PropertyFieldNotify;
+        }
+        if (Property.MetaData.ContainsKey("BlueprintInternalUseOnly"))
+        {
+            Flags |= PropertyBlueprintInternalUseOnly;
+        }
+
+        return Flags;
+    }
+
+    private static bool TryGetDelegateSignature(UhtProperty Property, out UhtFunction? Signature)
+    {
+        switch (Property)
+        {
+            case UhtDelegateProperty Single:
+                Signature = Single.Function;
+                return Signature != null;
+            case UhtMulticastDelegateProperty Multicast:
+                Signature = Multicast.Function;
+                return Signature != null;
+            default:
+                Signature = null;
+                return false;
+        }
+    }
+
+    private static void WriteDelegateSignature(Utf8JsonWriter Writer, UhtFunction Function)
+    {
+        Writer.WriteStartObject();
+        Writer.WriteStartArray("params");
+        foreach (UhtProperty Parameter in Function.Properties)
+        {
+            if (Parameter.PropertyFlags.HasAnyFlags(EPropertyFlags.ReturnParm))
+            {
+                continue;
+            }
+            WriteParameter(Writer, Parameter);
+        }
+        Writer.WriteEndArray();
+        if (Function.ReturnProperty != null)
+        {
+            Writer.WritePropertyName("return");
+            WriteType(Writer, Function.ReturnProperty, ForCallFrame: true);
+        }
+        Writer.WriteEndObject();
+    }
+
+    private static void WriteStruct(Utf8JsonWriter Writer, UhtScriptStruct Struct)
+    {
+        Writer.WriteStartObject();
+        Writer.WriteString("name", Struct.SourceName);
         Writer.WriteString("path", GetPath(Struct));
 
         List<UhtProperty> Fields = [];
         CollectStructFields(Struct, Fields);
 
         Writer.WriteStartArray("fields");
-        foreach (UhtProperty Property in Fields)
+        foreach (UhtProperty Property in Fields.Where(Item => !string.IsNullOrEmpty(Item.SourceName)))
         {
-            TypeMapping.TryGetKind(Property, out string Kind, out _);
             Writer.WriteStartObject();
             Writer.WriteString("name", Property.SourceName);
-            Writer.WriteString("kind", Kind);
+            Writer.WritePropertyName("type");
+            WriteType(Writer, Property);
+            if (Property.PropertyFlags.HasAnyFlags(EPropertyFlags.BlueprintReadOnly))
+            {
+                Writer.WriteBoolean("readOnly", true);
+            }
+            else if (TypeMapping.IsPropertyReplacementUnsupported(Property))
+            {
+                Writer.WriteBoolean("propertyReplacementUnsupported", true);
+            }
+            WriteMetadata(Writer, Property.MetaData);
             Writer.WriteEndObject();
         }
         Writer.WriteEndArray();
 
+        WriteMetadata(Writer, Struct.MetaData);
         Writer.WriteEndObject();
     }
 
@@ -429,41 +717,194 @@ internal static class ReflectionExporter
         Fields.AddRange(Struct.Properties);
     }
 
-    private static void WriteType(Utf8JsonWriter Writer, UhtProperty Property)
+    private static void WriteEnum(Utf8JsonWriter Writer, UhtEnum Enum)
+    {
+        string Underlying = Enum.UnderlyingType switch
+        {
+            UhtEnumUnderlyingType.Int8 => "int8",
+            UhtEnumUnderlyingType.Uint8 => "uint8",
+            UhtEnumUnderlyingType.Int16 => "int16",
+            UhtEnumUnderlyingType.Uint16 => "uint16",
+            UhtEnumUnderlyingType.Uint32 => "uint32",
+            UhtEnumUnderlyingType.Int64 => "int64",
+            UhtEnumUnderlyingType.Uint64 => "uint64",
+            _ => "int32",
+        };
+        bool IsUnsigned = Underlying is "uint8" or "uint16" or "uint32" or "uint64";
+
+        Writer.WriteStartObject();
+        Writer.WriteString("name", Enum.SourceName);
+        Writer.WriteString("path", GetPath(Enum));
+        Writer.WriteString("underlying", Underlying);
+        Writer.WriteBoolean("flags", Enum.EnumFlags.HasAnyFlags(EEnumFlags.Flags));
+
+        Writer.WriteStartArray("values");
+        for (int Index = 0; Index < Enum.EnumValues.Count; ++Index)
+        {
+            UhtEnumValue Value = Enum.EnumValues[Index];
+            // 未解析的自动最大项没有可验证数值；无符号枚举不能记录 -1 占位。
+            if (string.IsNullOrEmpty(Value.Name)
+                || (Value.Name == Enum.GeneratedMaxName && Enum.GeneratedMaxValue == null))
+            {
+                continue;
+            }
+            if (Value.Value < 0 && IsUnsigned)
+            {
+                continue;
+            }
+
+            Writer.WriteStartObject();
+            Writer.WriteString("name", Value.Name);
+            Writer.WriteNumber("value", Value.Value);
+            WriteMetadata(Writer, Enum.MetaData, Index);
+            Writer.WriteEndObject();
+        }
+        Writer.WriteEndArray();
+
+        WriteMetadata(Writer, Enum.MetaData);
+        Writer.WriteEndObject();
+    }
+
+    private static void WriteType(
+        Utf8JsonWriter Writer, UhtProperty Property, bool ForCallFrame = false, bool IsContainerElement = false)
     {
         Writer.WriteStartObject();
 
-        switch (Property)
+        // 固定数组没有可表达的逐元素类型树；交给生成器按稳定原因码隔离。
+        if (!string.IsNullOrEmpty(Property.ArrayDimensions))
         {
-            case UhtArrayProperty Array:
-                Writer.WriteString("kind", "array");
-                Writer.WritePropertyName("inner");
-                WriteType(Writer, Array.ValueProperty);
-                Writer.WriteEndObject();
-                return;
-            case UhtSetProperty Set:
-                Writer.WriteString("kind", "set");
-                Writer.WritePropertyName("inner");
-                WriteType(Writer, Set.ValueProperty);
-                Writer.WriteEndObject();
-                return;
-            case UhtMapProperty Map:
-                Writer.WriteString("kind", "map");
-                Writer.WritePropertyName("key");
-                WriteType(Writer, Map.KeyProperty);
-                Writer.WritePropertyName("value");
-                WriteType(Writer, Map.ValueProperty);
-                Writer.WriteEndObject();
-                return;
+            Writer.WriteString("kind", "fixed_array");
+            Writer.WriteEndObject();
+            return;
         }
 
-        TypeMapping.TryGetKind(Property, out string Kind, out string? TypeName);
-        Writer.WriteString("kind", Kind);
-        if (TypeName != null)
+        if (WriteContainerType(Writer, Property, ForCallFrame))
         {
-            Writer.WriteString("name", TypeName);
+            Writer.WriteEndObject();
+            return;
         }
+
+        if (TypeMapping.TryGetKind(Property, ForCallFrame, IsContainerElement, out string Kind, out UhtType? Named))
+        {
+            Writer.WriteString("kind", Kind);
+            if (Named != null)
+            {
+                Writer.WriteString("path", GetPath(Named));
+                Writer.WriteString("name", Named.SourceName);
+            }
+            Writer.WriteEndObject();
+            return;
+        }
+
+        switch (Property)
+        {
+            case UhtDelegateProperty:
+                Writer.WriteString("kind", "delegate");
+                Writer.WriteString("delegateKind", "single");
+                break;
+            case UhtMulticastSparseDelegateProperty:
+                Writer.WriteString("kind", "delegate");
+                Writer.WriteString("delegateKind", "sparse");
+                break;
+            case UhtMulticastDelegateProperty:
+                Writer.WriteString("kind", "delegate");
+                Writer.WriteString("delegateKind", "multicast");
+                break;
+            default:
+                Writer.WriteString("kind", Property.EngineClassName);
+                break;
+        }
+
         Writer.WriteEndObject();
+    }
+
+    private static bool WriteContainerType(Utf8JsonWriter Writer, UhtProperty Property, bool ForCallFrame)
+    {
+        switch (Property)
+        {
+            case UhtOptionalProperty Optional:
+                Writer.WriteString("kind", TypeMapping.ReflectionName("Optional"));
+                Writer.WritePropertyName("inner");
+                WriteType(Writer, Optional.ValueProperty, ForCallFrame, IsContainerElement: true);
+                return true;
+            case UhtArrayProperty Array:
+                Writer.WriteString("kind", TypeMapping.ReflectionName("Array"));
+                Writer.WritePropertyName("inner");
+                WriteType(Writer, Array.ValueProperty, ForCallFrame, IsContainerElement: true);
+                return true;
+            case UhtSetProperty Set:
+                Writer.WriteString("kind", TypeMapping.ReflectionName("Set"));
+                Writer.WritePropertyName("inner");
+                WriteType(Writer, Set.ValueProperty, ForCallFrame, IsContainerElement: true);
+                return true;
+            case UhtMapProperty Map:
+                Writer.WriteString("kind", TypeMapping.ReflectionName("Map"));
+                Writer.WritePropertyName("key");
+                WriteType(Writer, Map.KeyProperty, ForCallFrame, IsContainerElement: true);
+                Writer.WritePropertyName("value");
+                WriteType(Writer, Map.ValueProperty, ForCallFrame, IsContainerElement: true);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static bool HasAnyNetworkFlag(EFunctionFlags Flags)
+    {
+        return Flags.HasAnyFlags(EFunctionFlags.Net | EFunctionFlags.NetServer
+            | EFunctionFlags.NetClient | EFunctionFlags.NetMulticast);
+    }
+
+    private static string GetCallSpace(EFunctionFlags Flags)
+    {
+        if (Flags.HasAnyFlags(EFunctionFlags.NetServer))
+        {
+            return "server";
+        }
+        if (Flags.HasAnyFlags(EFunctionFlags.NetClient))
+        {
+            return "client";
+        }
+        if (Flags.HasAnyFlags(EFunctionFlags.NetMulticast))
+        {
+            return "net_multicast";
+        }
+        return "local";
+    }
+
+    private static bool HasMetadataKey(UhtMetaData MetaData, IReadOnlyCollection<string> Keys)
+    {
+        return Keys.Any(Key => MetaData.ContainsKey(Key));
+    }
+
+    private static void WriteMetadata(Utf8JsonWriter Writer, UhtMetaData MetaData, int NameIndex = UhtMetaData.IndexNone)
+    {
+        SortedList<UhtMetaDataKey, string>? Dictionary = MetaData.Dictionary;
+        if (Dictionary == null)
+        {
+            return;
+        }
+
+        bool Started = false;
+        foreach (KeyValuePair<UhtMetaDataKey, string> Pair in Dictionary)
+        {
+            if (Pair.Key.Index != NameIndex
+                || string.IsNullOrEmpty(Pair.Key.Name)
+                || string.IsNullOrEmpty(Pair.Value))
+            {
+                continue;
+            }
+            if (!Started)
+            {
+                Writer.WriteStartObject("metadata");
+                Started = true;
+            }
+            Writer.WriteString(Pair.Key.Name, Pair.Value);
+        }
+        if (Started)
+        {
+            Writer.WriteEndObject();
+        }
     }
 
     private static string GetPath(UhtType Type)
@@ -472,6 +913,7 @@ internal static class ReflectionExporter
         {
             UhtClass Class => Class.EngineName,
             UhtScriptStruct Struct => Struct.EngineName,
+            UhtEnum Enum => Enum.EngineName,
             _ => Type.SourceName,
         };
         return $"{Type.Package.SourceName}.{Name}";
@@ -484,8 +926,22 @@ internal static class ReflectionExporter
             return;
         }
 
-        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-        File.WriteAllBytes(FilePath, Content);
+        string DirectoryPath = Path.GetDirectoryName(FilePath)!;
+        Directory.CreateDirectory(DirectoryPath);
+        // Publish atomically so a crash or full disk cannot leave a truncated snapshot.
+        string TempPath = Path.Combine(DirectoryPath, $".{Path.GetFileName(FilePath)}.{Environment.ProcessId}.tmp");
+        try
+        {
+            File.WriteAllBytes(TempPath, Content);
+            File.Move(TempPath, FilePath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(TempPath))
+            {
+                File.Delete(TempPath);
+            }
+        }
         Console.WriteLine($"[RurealGlue] wrote {FilePath}");
     }
 }

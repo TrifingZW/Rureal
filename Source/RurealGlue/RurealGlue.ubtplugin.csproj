@@ -14,6 +14,10 @@
     </PropertyGroup>
 
     <ItemGroup>
+        <EmbeddedResource Include="../../Rust/crates/rureal-sys/script_types.inl"
+                          LogicalName="RurealGlue.ScriptTypeRules" />
+        <EmbeddedResource Include="../../Rust/crates/rureal-sys/ue_param_directions.inl"
+                          LogicalName="RurealGlue.UeParamDirections" />
         <Reference Include="EpicGames.Build">
             <HintPath>$(EngineDir)\Binaries\DotNET\UnrealBuildTool\EpicGames.Build.dll</HintPath>
         </Reference>
