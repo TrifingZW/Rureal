@@ -5,8 +5,6 @@
 #include "Interop/RsInterop.h"
 #include "RsClass.generated.h"
 
-class FCustomPropertyConditionState;
-
 /** 需要依赖蓝图重新编译的结构性变更。 */
 enum class ERsClassDirtyFlags : uint8
 {
@@ -77,8 +75,8 @@ public:
 	/** 所属蓝图被复制时重建生成的类。 */
 	virtual void PostDuplicate(bool bDuplicateForPIE) override;
 
-	/** 向复制系统报告自定义生命周期条件的激活状态。 */
-	virtual void GetReplicatedCustomConditionState(FCustomPropertyConditionState& OutActiveState) const override;
+	/** 在创建复制布局之前禁用没有实例钩子的自定义复制属性。 */
+	virtual void Link(FArchive& Ar, bool bRelinkExistingProperties) override;
 
 	/** 类被清除时重置延迟构造状态。 */
 	virtual void PurgeClass(bool bRecompilingOnLoad) override;
@@ -91,11 +89,6 @@ public:
 	/** 类默认对象创建期间为 true。 */
 	bool bDeferredCreation = false;
 
-	/** Rust 侧自定义复制条件回调。 */
-	Rureal::Interop::FScriptCustomReplicationFn CustomReplication = nullptr;
-
-	/** 回调掩码位对应的属性复制索引。 */
-	TArray<uint16> CustomReplicationIndices;
 
 private:
 	/** 来自 Rust 描述符的逻辑类名。 */

@@ -1,4 +1,4 @@
-#include "RsBindsRegistry.h"
+#include "RsKeyedBinding.h"
 
 #include "Internal/RsRuntimeAccess.h"
 #include "Runtime/RsReferencePool.h"
@@ -42,8 +42,6 @@ DECLARE_RUREAL_BINDER(Bind_FReferencePool)
 		return Host != nullptr && ::IsValid(Host->ResolveObjectId(ObjectId));
 	}
 
-	BIND_RUREAL_FUNCTION(AddStrong)
-	BIND_RUREAL_FUNCTION(ReleaseStrong)
-	BIND_RUREAL_FUNCTION(IsObjectValid)
-	BIND_RUREAL_FUNCTION(IsObjectAlive)
+#include "../../../../Rust/crates/rureal-core/reflection_bindings_reference_pool.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_freferencepool.inl"
 }

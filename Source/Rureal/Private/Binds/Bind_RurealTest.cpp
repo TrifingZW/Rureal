@@ -1,4 +1,4 @@
-#include "RsBindsRegistry.h"
+#include "RsKeyedBinding.h"
 
 #include "Rureal.h"
 #include "Internal/RsRuntimeAccess.h"
@@ -92,7 +92,5 @@ DECLARE_RUREAL_BINDER(Bind_RurealTest)
 		return WriteUtf8Result(Value, Out, OutCapacity);
 	}
 
-	BIND_RUREAL_FUNCTION(DestroyObject)
-	BIND_RUREAL_FUNCTION(RoundTripFName)
-	BIND_RUREAL_FUNCTION(RoundTripString)
+#include "../../../../Rust/crates/rureal-core/reflection_bindings_test.inl"
 }

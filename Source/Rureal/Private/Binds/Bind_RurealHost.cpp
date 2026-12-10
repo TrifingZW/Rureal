@@ -1,4 +1,4 @@
-#include "RsBindsRegistry.h"
+#include "RsKeyedBinding.h"
 
 #include "Interop/RsInterop.h"
 #include "Internal/RsRuntimeInternal.h"
@@ -69,11 +69,8 @@ DECLARE_RUREAL_BINDER(Bind_RurealHost)
 		Rureal::Internal::HostErrorCallback(CrateName, Utf8.Get(), Code);
 	}
 
-	BIND_RUREAL_FUNCTION(GetAbiVersion)
-	BIND_RUREAL_FUNCTION(GetCapabilities)
-	BIND_RUREAL_FUNCTION(GetPendingTaskCount)
-	BIND_RUREAL_FUNCTION(GetRunningBackgroundTaskCount)
-	BIND_RUREAL_FUNCTION(ReportErrorV2)
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_rurealhost.inl"
+#include "../../../../Rust/crates/rureal-core/reflection_bindings_host.inl"
 }
 
 namespace Rureal::Interop

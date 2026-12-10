@@ -37,5 +37,5 @@ public:
 
 private:
 	/** 分派已准备好的参数缓冲区，并将 Rust panic 映射为脚本异常。 */
-	static void DispatchRust(UObject* ObjectToInvokeOn, FFrame& Stack, uint8* Params, uint8* ReturnAddress);
+	static bool DispatchRust(UObject* ObjectToInvokeOn, FFrame& Stack, uint8* Params, uint8* ReturnAddress);
 };

@@ -1,6 +1,6 @@
 #include "Binds/RsScriptAccess.h"
 #include "Runtime/RsObjectId.h"
-#include "RsBindsRegistry.h"
+#include "RsKeyedBinding.h"
 
 #include "Internal/RsRuntimeAccess.h"
 #include "Rureal.h"
@@ -21,7 +21,9 @@ using namespace Rureal::Script;
 		const ANSICHAR* PropertyPath,
 		const ANSICHAR* FieldName,
 		uint8** OutData,
-		bool bForWrite)
+		bool bForWrite,
+		bool bKeepOptionalWrapper = false,
+		bool bDeferOptionalTextWrite = false)
 	{
 		if (Object == nullptr || PropertyPath == nullptr || FieldName == nullptr)
 		{
@@ -38,7 +40,7 @@ using namespace Rureal::Script;
 
 		FProperty* TopProperty = FindFProperty<FProperty>(Object->GetClass(), FName(*Segments[0]));
 		FStructProperty* TopStruct = CastField<FStructProperty>(TopProperty);
-		if (TopStruct == nullptr || TopStruct->Struct == nullptr)
+		if (!CanAccessPropertyStorage(TopStruct, bForWrite) || TopStruct->Struct == nullptr)
 		{
 			return nullptr;
 		}
@@ -48,7 +50,7 @@ using namespace Rureal::Script;
 		for (int32 Index = 1; Index < Segments.Num(); ++Index)
 		{
 			FStructProperty* InnerProperty = FindFProperty<FStructProperty>(Struct, FName(*Segments[Index]));
-			if (InnerProperty == nullptr || InnerProperty->Struct == nullptr)
+			if (!CanAccessPropertyStorage(InnerProperty, bForWrite) || InnerProperty->Struct == nullptr)
 			{
 				return nullptr;
 			}
@@ -58,13 +60,14 @@ using namespace Rureal::Script;
 		}
 
 		FProperty* Field = FindFProperty<FProperty>(Struct, FName(UTF8_TO_TCHAR(FieldName)));
-		if (Field == nullptr)
+		if (!CanAccessPropertyStorage(Field, bForWrite))
 		{
 			return nullptr;
 		}
 
 		uint8* Data = Field->ContainerPtrToValuePtr<uint8>(StructData);
-		if (FOptionalProperty* Optional = CastField<FOptionalProperty>(Field))
+		if (FOptionalProperty* Optional = CastField<FOptionalProperty>(Field);
+			Optional != nullptr && !bKeepOptionalWrapper && !(bDeferOptionalTextWrite && IsOptionalTextProperty(Optional)))
 		{
 			if (bForWrite)
 			{
@@ -89,25 +92,61 @@ using namespace Rureal::Script;
 	double GetStructFieldNumber(uint64 ObjectId, const ANSICHAR* PropertyName, const ANSICHAR* FieldName, uint32 Kind)
 	{
 		uint8* Data = nullptr;
-		FProperty* Property = FindStructField(ResolveObject(ObjectId), PropertyName, FieldName, &Data, false);
-		if (Property == nullptr || Data == nullptr)
-		{
-			return 0.0;
-		}
-
+		FProperty* Property = FindStructField(ResolveObject(ObjectId), PropertyName, FieldName, &Data, false, /*bKeepOptionalWrapper=*/true);
 		return GetValueNumber(Property, Data, Kind);
 	}
 
 	bool SetStructFieldNumber(uint64 ObjectId, const ANSICHAR* PropertyName, const ANSICHAR* FieldName, uint32 Kind, double Value)
 	{
 		uint8* Data = nullptr;
-		FProperty* Property = FindStructField(ResolveObject(ObjectId), PropertyName, FieldName, &Data, true);
+		FProperty* Property = FindStructField(ResolveObject(ObjectId), PropertyName, FieldName, &Data, true, /*bKeepOptionalWrapper=*/true);
 		if (Property == nullptr || Data == nullptr)
 		{
 			return false;
 		}
 
 		return SetValueNumber(Property, Data, Kind, Value);
+	}
+
+	uint64 GetStructFieldBits(uint64 ObjectId, const ANSICHAR* PropertyName, const ANSICHAR* FieldName, uint32 Kind)
+	{
+		uint8* Data = nullptr;
+		FProperty* Property = FindStructField(ResolveObject(ObjectId), PropertyName, FieldName, &Data, false);
+		if (Property == nullptr || Data == nullptr)
+		{
+			return 0;
+		}
+
+		return GetValueBits(Property, Data, Kind);
+	}
+
+	bool GetStructFieldBitsChecked(uint64 ObjectId, const ANSICHAR* PropertyName, const ANSICHAR* FieldName, uint32 Kind, uint64* OutValue)
+	{
+		if (OutValue == nullptr)
+		{
+			return false;
+		}
+
+		uint8* Data = nullptr;
+		FProperty* Property = FindStructField(ResolveObject(ObjectId), PropertyName, FieldName, &Data, false);
+		if (Property == nullptr || Data == nullptr)
+		{
+			return false;
+		}
+
+		return TryGetValueBits(Property, Data, Kind, *OutValue);
+	}
+
+	bool SetStructFieldBits(uint64 ObjectId, const ANSICHAR* PropertyName, const ANSICHAR* FieldName, uint32 Kind, uint64 Value)
+	{
+		uint8* Data = nullptr;
+		FProperty* Property = FindStructField(ResolveObject(ObjectId), PropertyName, FieldName, &Data, true, /*bKeepOptionalWrapper=*/true);
+		if (Property == nullptr || Data == nullptr)
+		{
+			return false;
+		}
+
+		return SetValueBits(Property, Data, Kind, Value);
 	}
 
 	int32 GetStructFieldString(uint64 ObjectId, const ANSICHAR* PropertyName, const ANSICHAR* FieldName, ANSICHAR* Out, int32 Capacity)
@@ -125,7 +164,7 @@ using namespace Rureal::Script;
 	bool SetStructFieldString(uint64 ObjectId, const ANSICHAR* PropertyName, const ANSICHAR* FieldName, const ANSICHAR* Value)
 	{
 		uint8* Data = nullptr;
-		FProperty* Property = FindStructField(ResolveObject(ObjectId), PropertyName, FieldName, &Data, true);
+		FProperty* Property = FindStructField(ResolveObject(ObjectId), PropertyName, FieldName, &Data, true, /*bKeepOptionalWrapper=*/false, /*bDeferOptionalTextWrite=*/true);
 		if (Property == nullptr || Data == nullptr || Value == nullptr)
 		{
 			return false;
@@ -156,12 +195,8 @@ using namespace Rureal::Script;
 			return false;
 		}
 
-		return SetObjectOnValue(Property, Data, ResolveObject(Value));
+		return SetObjectIdOnValue(Property, Data, Value);
 	}
-	BIND_RUREAL_FUNCTION(GetStructFieldNumber)
-	BIND_RUREAL_FUNCTION(SetStructFieldNumber)
-	BIND_RUREAL_FUNCTION(GetStructFieldString)
-	BIND_RUREAL_FUNCTION(SetStructFieldString)
-	BIND_RUREAL_FUNCTION(GetStructFieldObject)
-	BIND_RUREAL_FUNCTION(SetStructFieldObject)
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_rsscript_structs.inl"
+#include "../../../../Rust/crates/rureal-core/reflection_bindings_structs.inl"
 }

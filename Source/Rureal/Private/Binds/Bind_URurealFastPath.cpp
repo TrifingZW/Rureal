@@ -1,4 +1,4 @@
-#include "RsBindsRegistry.h"
+#include "RsKeyedBinding.h"
 
 #include "Rureal.h"
 #include "Runtime/RsRuntimeHost.h"
@@ -94,10 +94,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealFastPath)
 		return true;
 	}
 
-	BIND_RUREAL_FUNCTION(GetActorLocation)
-	BIND_RUREAL_FUNCTION(GetActorRotation)
-	BIND_RUREAL_FUNCTION(GetActorScale3D)
-	BIND_RUREAL_FUNCTION(GetVelocity)
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealfastpath.inl"
 }
 
 namespace Rureal::Interop

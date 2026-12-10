@@ -1,4 +1,4 @@
-#include "RsBindsRegistry.h"
+#include "RsKeyedBinding.h"
 
 #include "Internal/RsRuntimeAccess.h"
 #include "Runtime/RsInstanceTable.h"
@@ -14,7 +14,7 @@ DECLARE_RUREAL_BINDER(Bind_RsInstanceTable)
 			return;
 		}
 
-		Host->GetInstanceTable().RegisterDeletionCallback(reinterpret_cast<FRsInstanceTable::FOnObjectDeletedFn>(Callback));
+		Host->RegisterInstanceDeletionCallback(reinterpret_cast<FRsInstanceTable::FOnObjectDeletedFn>(Callback));
 	}
 
 	void UnregisterDeletionCallback(void* Callback)
@@ -25,7 +25,7 @@ DECLARE_RUREAL_BINDER(Bind_RsInstanceTable)
 			return;
 		}
 
-		Host->GetInstanceTable().UnregisterDeletionCallback(reinterpret_cast<FRsInstanceTable::FOnObjectDeletedFn>(Callback));
+		Host->UnregisterInstanceDeletionCallback(reinterpret_cast<FRsInstanceTable::FOnObjectDeletedFn>(Callback));
 	}
 
 	bool Attach(uint64 ObjectId, void* Storage)
@@ -46,9 +46,5 @@ DECLARE_RUREAL_BINDER(Bind_RsInstanceTable)
 		return Host != nullptr ? Host->GetInstanceTable().Find(ObjectId) : nullptr;
 	}
 
-	BIND_RUREAL_FUNCTION(RegisterDeletionCallback)
-	BIND_RUREAL_FUNCTION(UnregisterDeletionCallback)
-	BIND_RUREAL_FUNCTION(Attach)
-	BIND_RUREAL_FUNCTION(Detach)
-	BIND_RUREAL_FUNCTION(Find)
+#include "../../../../Rust/crates/rureal-core/reflection_bindings_instance_table.inl"
 }

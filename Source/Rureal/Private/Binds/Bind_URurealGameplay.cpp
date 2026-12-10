@@ -1,7 +1,8 @@
-#include "RsBindsRegistry.h"
+#include "RsKeyedBinding.h"
 #include "Runtime/RsObjectId.h"
 
 #include "Internal/RsRuntimeAccess.h"
+#include "Rureal.h"
 #include "Runtime/RsRuntimeHost.h"
 
 #include "Blueprint/UserWidget.h"
@@ -17,6 +18,7 @@
 #include "Misc/PackageName.h"
 #include "UObject/CoreNetTypes.h"
 #include "UObject/Package.h"
+#include "UObject/UObjectGlobals.h"
 
 namespace RurealGameplay
 {
@@ -37,6 +39,69 @@ namespace RurealGameplay
 			? GEngine->GetWorldFromContextObject(WorldContext, EGetWorldErrorMode::ReturnNull)
 			: nullptr;
 	}
+
+	// Returns true when the registration is known to be ineffective. UE itself only emits ensure
+	// messages for these cases, so a script would otherwise see a successful call with no traffic.
+	bool RejectSubObjectRegistration(
+		const TCHAR* Function,
+		const UObject* Host,
+		UObject* SubObject,
+		int32 Condition,
+		bool bHostReplicated,
+		bool bUsesRegisteredSubObjectList)
+	{
+		if (!IsValid(SubObject))
+		{
+			UE_LOG(LogRureal, Warning, TEXT("rureal-subobject-rejected: missing-object function=%s host=%s"),
+				Function, *GetNameSafe(Host));
+			return true;
+		}
+		if (SubObject->HasAnyFlags(RF_ArchetypeObject | RF_ClassDefaultObject))
+		{
+			UE_LOG(LogRureal, Warning,
+				TEXT("rureal-subobject-rejected: archetype-object function=%s host=%s subobject=%s"),
+				Function, *GetNameSafe(Host), *GetNameSafe(SubObject));
+			return true;
+		}
+		if (!bUsesRegisteredSubObjectList)
+		{
+			UE_LOG(LogRureal, Warning,
+				TEXT("rureal-subobject-rejected: registration-disabled function=%s host=%s subobject=%s"),
+				Function, *GetNameSafe(Host), *GetNameSafe(SubObject));
+			return true;
+		}
+		if (!bHostReplicated)
+		{
+			UE_LOG(LogRureal, Warning,
+				TEXT("rureal-subobject-rejected: host-replication-disabled function=%s host=%s subobject=%s"),
+				Function, *GetNameSafe(Host), *GetNameSafe(SubObject));
+			return true;
+		}
+		if (Condition < static_cast<int32>(COND_None) || Condition >= static_cast<int32>(COND_Max))
+		{
+			UE_LOG(LogRureal, Warning,
+				TEXT("rureal-subobject-rejected: invalid-condition function=%s host=%s condition=%d"),
+				Function, *GetNameSafe(Host), Condition);
+			return true;
+		}
+		if (static_cast<ELifetimeCondition>(Condition) == COND_Custom)
+		{
+			// Engine subobject registries do not support COND_Custom; it would be accepted by the
+			// public API but no instance hook can ever activate it.
+			UE_LOG(LogRureal, Warning,
+				TEXT("rureal-subobject-rejected: custom-condition-unsupported function=%s host=%s subobject=%s"),
+				Function, *GetNameSafe(Host), *GetNameSafe(SubObject));
+			return true;
+		}
+		if (!SubObject->IsSupportedForNetworking())
+		{
+			UE_LOG(LogRureal, Warning,
+				TEXT("rureal-subobject-rejected: subobject-not-networkable function=%s host=%s subobject=%s"),
+				Function, *GetNameSafe(Host), *GetNameSafe(SubObject));
+			return true;
+		}
+		return false;
+	}
 }
 
 DECLARE_RUREAL_BINDER(Bind_URurealGameplay)
@@ -46,6 +111,11 @@ DECLARE_RUREAL_BINDER(Bind_URurealGameplay)
 		AActor* Actor = Cast<AActor>(RurealGameplay::ResolveObject(ActorId));
 		UObject* SubObject = RurealGameplay::ResolveObject(SubObjectId);
 		if (Actor == nullptr || SubObject == nullptr)
+		{
+			return false;
+		}
+		if (RurealGameplay::RejectSubObjectRegistration(TEXT("AddActorReplicatedSubObject"), Actor,
+			SubObject, Condition, Actor->GetIsReplicated(), Actor->IsUsingRegisteredSubObjectList()))
 		{
 			return false;
 		}
@@ -79,6 +149,14 @@ DECLARE_RUREAL_BINDER(Bind_URurealGameplay)
 		UActorComponent* Component = Cast<UActorComponent>(RurealGameplay::ResolveObject(ComponentId));
 		UObject* SubObject = RurealGameplay::ResolveObject(SubObjectId);
 		if (Component == nullptr || SubObject == nullptr)
+		{
+			return false;
+		}
+		const AActor* OwnerActor = Component->GetOwner();
+		const bool bUsesRegisteredSubObjectList = Component->IsUsingRegisteredSubObjectList()
+			&& OwnerActor != nullptr && OwnerActor->IsUsingRegisteredSubObjectList();
+		if (RurealGameplay::RejectSubObjectRegistration(TEXT("AddComponentReplicatedSubObject"),
+			Component, SubObject, Condition, Component->GetIsReplicated(), bUsesRegisteredSubObjectList))
 		{
 			return false;
 		}
@@ -433,39 +511,5 @@ DECLARE_RUREAL_BINDER(Bind_URurealGameplay)
 		return GameInstance != nullptr ? Rureal::Interop::MakeObjectId(GameInstance) : 0;
 	}
 
-	BIND_RUREAL_FUNCTION(AddActorReplicatedSubObject)
-	BIND_RUREAL_FUNCTION(RemoveActorReplicatedSubObject)
-	BIND_RUREAL_FUNCTION(IsActorReplicatedSubObjectRegistered)
-	BIND_RUREAL_FUNCTION(AddComponentReplicatedSubObject)
-	BIND_RUREAL_FUNCTION(RemoveComponentReplicatedSubObject)
-	BIND_RUREAL_FUNCTION(IsComponentReplicatedSubObjectRegistered)
-	BIND_RUREAL_FUNCTION(SetComponentIsReplicated)
-	BIND_RUREAL_FUNCTION(GetComponentIsReplicated)
-	BIND_RUREAL_FUNCTION(SetActorReplicates)
-	BIND_RUREAL_FUNCTION(GetActorReplicates)
-	BIND_RUREAL_FUNCTION(MarkActorNetworkAddressable)
-	BIND_RUREAL_FUNCTION(GetActorBounds)
-	BIND_RUREAL_FUNCTION(GetComponentByClass)
-	BIND_RUREAL_FUNCTION(GetComponentByName)
-	BIND_RUREAL_FUNCTION(GetLocalPlayer)
-	BIND_RUREAL_FUNCTION(GetOwningPlayerController)
-	BIND_RUREAL_FUNCTION(SetOwningPlayerController)
-	BIND_RUREAL_FUNCTION(GetOwningLocalPlayer)
-	BIND_RUREAL_FUNCTION(CreateWidget)
-	BIND_RUREAL_FUNCTION(GetWorldSettings)
-	BIND_RUREAL_FUNCTION(IsTemplate)
-	BIND_RUREAL_FUNCTION(IsInBlueprint)
-	BIND_RUREAL_FUNCTION(MarkAsGarbage)
-	BIND_RUREAL_FUNCTION(GetOuter)
-	BIND_RUREAL_FUNCTION(GetWorldType)
-	BIND_RUREAL_FUNCTION(ServerTravel)
-	BIND_RUREAL_FUNCTION(SeamlessTravel)
-	BIND_RUREAL_FUNCTION(RegisterMountPoint)
-	BIND_RUREAL_FUNCTION(UnRegisterMountPoint)
-	BIND_RUREAL_FUNCTION(MountPointExists)
-	BIND_RUREAL_FUNCTION(PrintString)
-	BIND_RUREAL_FUNCTION(GetWorldTimeSeconds)
-	BIND_RUREAL_FUNCTION(GetRealTimeSeconds)
-	BIND_RUREAL_FUNCTION(GetMapName)
-	BIND_RUREAL_FUNCTION(GetGameInstance)
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealgameplay.inl"
 }

@@ -1,6 +1,6 @@
 #include "Binds/RsScriptAccess.h"
 #include "Runtime/RsObjectId.h"
-#include "RsBindsRegistry.h"
+#include "RsKeyedBinding.h"
 
 #include "Internal/RsRuntimeAccess.h"
 #include "Rureal.h"
@@ -15,9 +15,10 @@ DECLARE_RUREAL_BINDER_CONTINUATION(Bind_RsScript)
 {
 using namespace Rureal::Script;
 
-	FArrayProperty* FindArrayProperty(UObject* Object, const ANSICHAR* PropertyName)
+	FArrayProperty* FindArrayProperty(UObject* Object, const ANSICHAR* PropertyName, bool bForWrite = false)
 	{
-		return CastField<FArrayProperty>(FindScriptProperty(Object, PropertyName));
+		FProperty* Property = FindScriptProperty(Object, PropertyName);
+		return CanAccessPropertyStorage(Property, bForWrite) ? CastField<FArrayProperty>(Property) : nullptr;
 	}
 
 	int32 GetArrayLength(uint64 ObjectId, const ANSICHAR* PropertyName)
@@ -36,7 +37,7 @@ using namespace Rureal::Script;
 	bool ResizeArray(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Length)
 	{
 		UObject* Object = ResolveObject(ObjectId);
-		FArrayProperty* Array = FindArrayProperty(Object, PropertyName);
+		FArrayProperty* Array = FindArrayProperty(Object, PropertyName, true);
 		if (Object == nullptr || Array == nullptr || Length < 0)
 		{
 			return false;
@@ -53,22 +54,17 @@ using namespace Rureal::Script;
 		FArrayProperty* Array = FindArrayProperty(Object, PropertyName);
 		if (Object == nullptr || Array == nullptr || Array->Inner == nullptr)
 		{
-			return 0.0;
+			return GetValueNumber(nullptr, nullptr, Kind);
 		}
 
 		FScriptArrayHelper Helper(Array, Array->ContainerPtrToValuePtr<void>(Object));
-		if (!Helper.IsValidIndex(Index))
-		{
-			return 0.0;
-		}
-
-		return GetValueNumber(Array->Inner, Helper.GetRawPtr(Index), Kind);
+		return GetValueNumber(Array->Inner, Helper.IsValidIndex(Index) ? Helper.GetRawPtr(Index) : nullptr, Kind);
 	}
 
 	bool SetArrayNumber(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, uint32 Kind, double Value)
 	{
 		UObject* Object = ResolveObject(ObjectId);
-		FArrayProperty* Array = FindArrayProperty(Object, PropertyName);
+		FArrayProperty* Array = FindArrayProperty(Object, PropertyName, true);
 		if (Object == nullptr || Array == nullptr || Array->Inner == nullptr)
 		{
 			return false;
@@ -104,7 +100,7 @@ using namespace Rureal::Script;
 	bool SetArrayString(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, const ANSICHAR* Value)
 	{
 		UObject* Object = ResolveObject(ObjectId);
-		FArrayProperty* Array = FindArrayProperty(Object, PropertyName);
+		FArrayProperty* Array = FindArrayProperty(Object, PropertyName, true);
 		if (Object == nullptr || Array == nullptr || Array->Inner == nullptr)
 		{
 			return false;
@@ -142,7 +138,7 @@ using namespace Rureal::Script;
 	bool SetArrayObject(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, uint64 Value)
 	{
 		UObject* Object = ResolveObject(ObjectId);
-		FArrayProperty* Array = FindArrayProperty(Object, PropertyName);
+		FArrayProperty* Array = FindArrayProperty(Object, PropertyName, true);
 		FObjectPropertyBase* Inner = Array != nullptr ? CastField<FObjectPropertyBase>(Array->Inner) : nullptr;
 		if (Object == nullptr || Array == nullptr || Inner == nullptr)
 		{
@@ -155,18 +151,19 @@ using namespace Rureal::Script;
 			return false;
 		}
 
-		Inner->SetObjectPropertyValue_InContainer(Helper.GetRawPtr(Index), ResolveObject(Value));
-		return true;
+		return SetObjectIdOnValue(Inner, Helper.GetRawPtr(Index), Value);
 	}
 
-	FMapProperty* FindMapProperty(UObject* Object, const ANSICHAR* PropertyName)
+	FMapProperty* FindMapProperty(UObject* Object, const ANSICHAR* PropertyName, bool bForWrite = false)
 	{
-		return CastField<FMapProperty>(FindScriptProperty(Object, PropertyName));
+		FProperty* Property = FindScriptProperty(Object, PropertyName);
+		return CanAccessPropertyStorage(Property, bForWrite) ? CastField<FMapProperty>(Property) : nullptr;
 	}
 
-	FSetProperty* FindSetProperty(UObject* Object, const ANSICHAR* PropertyName)
+	FSetProperty* FindSetProperty(UObject* Object, const ANSICHAR* PropertyName, bool bForWrite = false)
 	{
-		return CastField<FSetProperty>(FindScriptProperty(Object, PropertyName));
+		FProperty* Property = FindScriptProperty(Object, PropertyName);
+		return CanAccessPropertyStorage(Property, bForWrite) ? CastField<FSetProperty>(Property) : nullptr;
 	}
 
 	int32 GetMapLength(uint64 ObjectId, const ANSICHAR* PropertyName)
@@ -188,23 +185,14 @@ using namespace Rureal::Script;
 		FMapProperty* Map = FindMapProperty(Object, PropertyName);
 		if (Object == nullptr || Map == nullptr)
 		{
-			return 0.0;
+			return GetValueNumber(nullptr, nullptr, Kind);
 		}
 
 		FScriptMapHelper Helper(Map, Map->ContainerPtrToValuePtr<void>(Object));
 		const int32 Internal = Helper.FindInternalIndex(Index);
-		if (Internal == INDEX_NONE)
-		{
-			return 0.0;
-		}
-
 		FProperty* Property = bKey ? Helper.GetKeyProperty() : Helper.GetValueProperty();
-		uint8* Data = bKey ? Helper.GetKeyPtr(Internal) : Helper.GetValuePtr(Internal);
-		if (Property == nullptr || Data == nullptr)
-		{
-			return 0.0;
-		}
-
+		const uint8* Data = Internal != INDEX_NONE
+			? (bKey ? Helper.GetKeyPtr(Internal) : Helper.GetValuePtr(Internal)) : nullptr;
 		return GetValueNumber(Property, Data, Kind);
 	}
 
@@ -310,24 +298,12 @@ using namespace Rureal::Script;
 		FSetProperty* Set = FindSetProperty(Object, PropertyName);
 		if (Object == nullptr || Set == nullptr)
 		{
-			return 0.0;
+			return GetValueNumber(nullptr, nullptr, Kind);
 		}
 
 		FScriptSetHelper Helper(Set, Set->ContainerPtrToValuePtr<void>(Object));
 		const int32 Internal = Helper.FindInternalIndex(Index);
-		if (Internal == INDEX_NONE)
-		{
-			return 0.0;
-		}
-
-		FProperty* Property = Helper.GetElementProperty();
-		uint8* Data = Helper.GetElementPtr(Internal);
-		if (Property == nullptr || Data == nullptr)
-		{
-			return 0.0;
-		}
-
-		return GetValueNumber(Property, Data, Kind);
+		return GetValueNumber(Helper.GetElementProperty(), Internal == INDEX_NONE ? nullptr : Helper.GetElementPtr(Internal), Kind);
 	}
 
 	int32 GetSetElementString(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, ANSICHAR* Out, int32 Capacity)
@@ -386,7 +362,7 @@ using namespace Rureal::Script;
 	bool ClearMap(uint64 ObjectId, const ANSICHAR* PropertyName)
 	{
 		UObject* Object = ResolveObject(ObjectId);
-		FMapProperty* Map = FindMapProperty(Object, PropertyName);
+		FMapProperty* Map = FindMapProperty(Object, PropertyName, true);
 		if (Object == nullptr || Map == nullptr)
 		{
 			return false;
@@ -400,7 +376,7 @@ using namespace Rureal::Script;
 	bool ClearSet(uint64 ObjectId, const ANSICHAR* PropertyName)
 	{
 		UObject* Object = ResolveObject(ObjectId);
-		FSetProperty* Set = FindSetProperty(Object, PropertyName);
+		FSetProperty* Set = FindSetProperty(Object, PropertyName, true);
 		if (Object == nullptr || Set == nullptr)
 		{
 			return false;
@@ -414,7 +390,7 @@ using namespace Rureal::Script;
 	bool AddMapValue(uint64 ObjectId, const ANSICHAR* PropertyName, const Rureal::Interop::FRsScriptValue* KeyValue, const Rureal::Interop::FRsScriptValue* ValueValue)
 	{
 		UObject* Object = ResolveObject(ObjectId);
-		FMapProperty* Map = FindMapProperty(Object, PropertyName);
+		FMapProperty* Map = FindMapProperty(Object, PropertyName, true);
 		if (Object == nullptr || Map == nullptr || KeyValue == nullptr || ValueValue == nullptr)
 		{
 			return false;
@@ -450,7 +426,7 @@ using namespace Rureal::Script;
 	bool AddSetValue(uint64 ObjectId, const ANSICHAR* PropertyName, const Rureal::Interop::FRsScriptValue* Value)
 	{
 		UObject* Object = ResolveObject(ObjectId);
-		FSetProperty* Set = FindSetProperty(Object, PropertyName);
+		FSetProperty* Set = FindSetProperty(Object, PropertyName, true);
 		if (Object == nullptr || Set == nullptr || Value == nullptr)
 		{
 			return false;
@@ -476,27 +452,5 @@ using namespace Rureal::Script;
 		ElementProperty->DestroyValue(ElementBuffer.GetData());
 		return bApplied;
 	}
-	BIND_RUREAL_FUNCTION(GetArrayLength)
-	BIND_RUREAL_FUNCTION(ResizeArray)
-	BIND_RUREAL_FUNCTION(GetArrayNumber)
-	BIND_RUREAL_FUNCTION(SetArrayNumber)
-	BIND_RUREAL_FUNCTION(GetArrayString)
-	BIND_RUREAL_FUNCTION(SetArrayString)
-	BIND_RUREAL_FUNCTION(GetArrayObject)
-	BIND_RUREAL_FUNCTION(SetArrayObject)
-	BIND_RUREAL_FUNCTION(GetMapLength)
-	BIND_RUREAL_FUNCTION(GetMapKeyNumber)
-	BIND_RUREAL_FUNCTION(GetMapValueNumber)
-	BIND_RUREAL_FUNCTION(GetMapKeyString)
-	BIND_RUREAL_FUNCTION(GetMapValueString)
-	BIND_RUREAL_FUNCTION(GetMapKeyObject)
-	BIND_RUREAL_FUNCTION(GetMapValueObject)
-	BIND_RUREAL_FUNCTION(GetSetLength)
-	BIND_RUREAL_FUNCTION(GetSetElementNumber)
-	BIND_RUREAL_FUNCTION(GetSetElementString)
-	BIND_RUREAL_FUNCTION(GetSetElementObject)
-	BIND_RUREAL_FUNCTION(ClearMap)
-	BIND_RUREAL_FUNCTION(ClearSet)
-	BIND_RUREAL_FUNCTION(AddMapValue)
-	BIND_RUREAL_FUNCTION(AddSetValue)
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_rsscript_containers.inl"
 }

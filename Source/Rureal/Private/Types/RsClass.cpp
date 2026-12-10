@@ -4,24 +4,26 @@
 #include "Engine/SCS_Node.h"
 #include "Engine/SimpleConstructionScript.h"
 #include "Internal/RsRuntimeAccess.h"
-#include "Runtime/RsObjectId.h"
 #include "Runtime/RsRuntimeHost.h"
+#include "Rureal.h"
 #include "UObject/CoreNet.h"
+#include "UObject/UnrealType.h"
 
-void URsClass::GetReplicatedCustomConditionState(FCustomPropertyConditionState& OutActiveState) const
+void URsClass::Link(FArchive& Ar, bool bRelinkExistingProperties)
 {
-	Super::GetReplicatedCustomConditionState(OutActiveState);
+	Super::Link(Ar, bRelinkExistingProperties);
 
-	if (CustomReplication == nullptr || CustomReplicationIndices.IsEmpty())
+	// UE initializes COND_Custom on the replicated UObject, not on its UClass.
+	// Its default is active, so exclude these fields from replication entirely.
+	for (FProperty* Property : TFieldRange<FProperty>(this, EFieldIteratorFlags::ExcludeSuper))
 	{
-		return;
-	}
-
-	const uint32 Mask = CustomReplication(Rureal::Interop::MakeObjectId(this));
-	const int32 Count = FMath::Min(CustomReplicationIndices.Num(), 32);
-	for (int32 Index = 0; Index < Count; ++Index)
-	{
-		OutActiveState.SetActiveState(CustomReplicationIndices[Index], (Mask & (1u << Index)) != 0);
+		if (Property->HasAnyPropertyFlags(CPF_Net) && Property->GetBlueprintReplicationCondition() == COND_Custom)
+		{
+			Property->ClearPropertyFlags(CPF_Net | CPF_RepNotify);
+			Property->RepNotifyFunc = NAME_None;
+			UE_LOG(LogRureal, Warning, TEXT("Script class '%s': custom replication disabled for '%s' (no instance condition hook)."),
+				*GetName(), *Property->GetName());
+		}
 	}
 }
 

@@ -1,4 +1,4 @@
-#include "RsBindsRegistry.h"
+#include "RsKeyedBinding.h"
 
 #include "Internal/RsRuntimeAccess.h"
 #include "Runtime/RsRuntimeHost.h"
@@ -61,8 +61,5 @@ DECLARE_RUREAL_BINDER(Bind_URurealAsync)
 		return Action != nullptr && Action->IsActive();
 	}
 
-	BIND_RUREAL_FUNCTION(RegisterWithGameInstance)
-	BIND_RUREAL_FUNCTION(SetReadyToDestroy)
-	BIND_RUREAL_FUNCTION(Cancel)
-	BIND_RUREAL_FUNCTION(IsActive)
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealasync.inl"
 }

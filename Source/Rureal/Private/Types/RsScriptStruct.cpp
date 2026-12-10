@@ -3,6 +3,7 @@
 #include "CoreGlobals.h"
 #include "UObject/FieldIterator.h"
 #include "UObject/UObjectIterator.h"
+#include "UObject/TextProperty.h"
 #include "UObject/UnrealType.h"
 
 void URsScriptStruct::InitializeStruct(void* Dest, int32 ArrayDim) const

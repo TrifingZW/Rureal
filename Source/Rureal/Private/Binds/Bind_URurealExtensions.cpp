@@ -1,4 +1,4 @@
-#include "RsBindsRegistry.h"
+#include "RsKeyedBinding.h"
 
 #include "Internal/RsRuntimeInternal.h"
 #include "Internal/RsRuntimeAccess.h"
@@ -146,11 +146,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealInstancedStruct)
 		return true;
 	}
 
-	BIND_RUREAL_FUNCTION(GetSize)
-	BIND_RUREAL_FUNCTION(GetStructPath)
-	BIND_RUREAL_FUNCTION(ReadBytes)
-	BIND_RUREAL_FUNCTION(WriteBytes)
-	BIND_RUREAL_FUNCTION(Reset)
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealinstancedstruct.inl"
 }
 
 DECLARE_RUREAL_BINDER(Bind_URurealAssetManager)
@@ -211,10 +207,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealAssetManager)
 		return Manager->GetPrimaryAssetPath(Id).IsValid();
 	}
 
-	BIND_RUREAL_FUNCTION(GetAssetManager)
-	BIND_RUREAL_FUNCTION(GetPrimaryAssetIdList)
-	BIND_RUREAL_FUNCTION(GetPrimaryAssetPath)
-	BIND_RUREAL_FUNCTION(DoesPrimaryAssetExist)
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealassetmanager.inl"
 }
 
 DECLARE_RUREAL_BINDER(Bind_URurealDataTable)
@@ -285,10 +278,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealDataTable)
 		return Struct != nullptr ? RurealExtensions::CopyUtf8(Struct->GetPathName(), Out, Capacity) : 0;
 	}
 
-	BIND_RUREAL_FUNCTION(GetRowNames)
-	BIND_RUREAL_FUNCTION(DoesRowExist)
-	BIND_RUREAL_FUNCTION(CopyRow)
-	BIND_RUREAL_FUNCTION(GetRowStructPath)
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealdatatable.inl"
 }
 
 DECLARE_RUREAL_BINDER(Bind_URurealSubsystem)
@@ -319,10 +309,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealSubsystem)
 			RurealExtensions::FindClass(ClassPath));
 	}
 
-	BIND_RUREAL_FUNCTION(GetEngineSubsystem)
-	BIND_RUREAL_FUNCTION(GetGameInstanceSubsystem)
-	BIND_RUREAL_FUNCTION(GetLocalPlayerSubsystem)
-	BIND_RUREAL_FUNCTION(GetWorldSubsystem)
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealsubsystem.inl"
 }
 
 DECLARE_RUREAL_BINDER(Bind_URurealInput)
@@ -394,10 +381,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealInput)
 		return Component != nullptr && Component->RemoveBindingByHandle(Handle);
 	}
 
-	BIND_RUREAL_FUNCTION(BindAction)
-	BIND_RUREAL_FUNCTION(BindAxis)
-	BIND_RUREAL_FUNCTION(BindEnhancedAction)
-	BIND_RUREAL_FUNCTION(RemoveEnhancedBinding)
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealinput.inl"
 }
 
 DECLARE_RUREAL_BINDER(Bind_URurealGameplayTags)
@@ -435,8 +419,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealGameplayTags)
 			&& UGameplayTagsManager::Get().RequestGameplayTag(FName(UTF8_TO_TCHAR(TagName)), false).IsValid();
 	}
 
-	BIND_RUREAL_FUNCTION(AddTag)
-	BIND_RUREAL_FUNCTION(IsTagValid)
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealgameplaytags.inl"
 }
 
 DECLARE_RUREAL_BINDER(Bind_URurealStringTable)
@@ -525,12 +508,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealStringTable)
 		return Table->GetSourceString(FTextKey(UTF8_TO_TCHAR(Key)), Value);
 	}
 
-	BIND_RUREAL_FUNCTION(GetRegisteredTables)
-	BIND_RUREAL_FUNCTION(GetKeys)
-	BIND_RUREAL_FUNCTION(GetNamespace)
-	BIND_RUREAL_FUNCTION(GetEntry)
-	BIND_RUREAL_FUNCTION(IsRegisteredTable)
-	BIND_RUREAL_FUNCTION(IsRegisteredEntry)
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealstringtable.inl"
 }
 
 DECLARE_RUREAL_BINDER(Bind_URurealWorldLifecycle)
@@ -585,6 +563,9 @@ DECLARE_RUREAL_BINDER(Bind_URurealWorldLifecycle)
 			return nullptr;
 		}
 
+		// Ambiguous when several game or PIE worlds exist. Guessing could bind an
+		// async load to the wrong world, so callers fall back to an explicit world.
+		UWorld* OnlyWorld = nullptr;
 		for (const FWorldContext& Context : GEngine->GetWorldContexts())
 		{
 			if (Context.WorldType != EWorldType::Game && Context.WorldType != EWorldType::PIE)
@@ -592,13 +573,19 @@ DECLARE_RUREAL_BINDER(Bind_URurealWorldLifecycle)
 				continue;
 			}
 
-			if (UWorld* World = Context.World())
-		{
-				return World;
+			UWorld* const World = Context.World();
+			if (World == nullptr)
+			{
+				continue;
 			}
+			if (OnlyWorld != nullptr && OnlyWorld != World)
+			{
+				return nullptr;
+			}
+			OnlyWorld = World;
 		}
 
-		return nullptr;
+		return OnlyWorld;
 	}
 
 	void UnregisterWorldCleanup(FWorldCleanupFn Callback)
@@ -613,9 +600,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealWorldLifecycle)
 		WorldCleanupHandle.Reset();
 	}
 
-	BIND_RUREAL_FUNCTION(RegisterWorldCleanup)
-	BIND_RUREAL_FUNCTION(UnregisterWorldCleanup)
-	BIND_RUREAL_FUNCTION(GetCurrentWorld)
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealworldlifecycle.inl"
 }
 
 DECLARE_RUREAL_BINDER(Bind_URurealCoreUObject)
@@ -649,6 +634,5 @@ DECLARE_RUREAL_BINDER(Bind_URurealCoreUObject)
 		return true;
 	}
 
-	BIND_RUREAL_FUNCTION(MatrixFromRotator)
-	BIND_RUREAL_FUNCTION(ResolveSoftObjectPath)
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealcoreuobject.inl"
 }

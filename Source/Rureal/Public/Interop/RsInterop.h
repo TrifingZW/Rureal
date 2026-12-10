@@ -1,15 +1,19 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Interop/RsHostAbi.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
 
 /**
- * Rureal 宿主模块与 Rureal 动态库之间的 C ABI 契约（ABI v3）。
+ * Rureal 宿主模块与 Rureal 动态库之间的 C ABI 契约。
  * 内存布局必须与 Plugins/Rureal/Rust/crates/rureal-sys 中的 C 结构体定义保持一致。
  */
 namespace Rureal::Interop
 {
-	/** 握手时协商的 ABI 版本。 */
-	constexpr int32 AbiVersion = 3;
 
 	/** 库导出函数返回的结果码。 */
 	enum class EResult : int32
@@ -54,63 +58,19 @@ namespace Rureal::Interop
 		constexpr uint32 EngineCalls = 5;
 	}
 
-	/** 由宿主实现的 UTF-8 日志回调。 */
-	using FLogFn = void (*)(const ANSICHAR* CrateName, const ANSICHAR* Message, uint8 Level);
-
-	/** 由宿主实现的 UTF-8 错误回调。 */
-	using FErrorFn = void (*)(const ANSICHAR* CrateName, const ANSICHAR* Message, int32 Code);
-
-	/** 按名称查询宿主扁平 C API 注册表；名称为 UTF-8 编码。 */
-	using FGetBoundFunctionFn = void* (*)(const ANSICHAR* BinderName, const ANSICHAR* FunctionName, int32 ParameterSize);
-
-	/** 入口调用时传递给 Rureal 库的宿主能力表。 */
-	struct FRsHostTable
-	{
-		int32 AbiVersion = Rureal::Interop::AbiVersion;
-		int32 Size = 0;
-		const ANSICHAR* EngineVersion = nullptr;
-		const ANSICHAR* ProjectDir = nullptr;
-		FLogFn Log = nullptr;
-		FErrorFn ReportError = nullptr;
-		FGetBoundFunctionFn GetBoundFunction = nullptr;
-	};
-
-	/** 导出签名：查询 ABI 版本。 */
-	using FAbiVersionFn = int32 (*)();
-
-	/** 导出签名：模块入口。 */
-	using FEntryFn = int32 (*)(const FRsHostTable* Host);
-
-	/** 导出签名：模块关闭。 */
-	using FShutdownFn = void (*)();
-
-	/** 导出签名：panic 隔离自检。 */
-	using FSelfTestPanicFn = int32 (*)();
-
-	/** 导出签名：运行时自检（参见 SelfTest 操作码）。 */
-	using FSelfTestFn = int32 (*)(uint32 Op, uint64 Arg);
-
-	/** 导出签名：当前正在进行的脚本调用数量。 */
-	using FActiveCallsFn = uint32 (*)();
 
 	/** 宿主与模块之间通过 Binds 协商的可选能力。 */
 	namespace Capabilities
 	{
-		constexpr uint64 TaskSchedulerV2 = 1ull << 0;
-		constexpr uint64 ModuleDependencies = 1ull << 1;
-		constexpr uint64 LoadOrderFile = 1ull << 2;
-		constexpr uint64 UnloadableModules = 1ull << 3;
-		constexpr uint64 TaskDiagnostics = 1ull << 4;
-		constexpr uint64 ReentrancyGuard = 1ull << 5;
-		constexpr uint64 HostDiagnostics = 1ull << 6;
-		constexpr uint64 StructuredErrors = 1ull << 7;
-		constexpr uint64 ClassModuleInfo = 1ull << 8;
-		constexpr uint64 DescriptorExtensions = 1ull << 9;
-		constexpr uint64 DirectBindings = 1ull << 10;
+#define RUREAL_CAPABILITY(Name, Bit, Label) constexpr uint64 Name = 1ull << Bit;
+#include "../../../../Rust/crates/rureal-sys/capabilities.inl"
+#undef RUREAL_CAPABILITY
 
-		constexpr uint64 All = TaskSchedulerV2 | ModuleDependencies | LoadOrderFile
-			| UnloadableModules | TaskDiagnostics | ReentrancyGuard | HostDiagnostics
-			| StructuredErrors | ClassModuleInfo | DescriptorExtensions | DirectBindings;
+		constexpr uint64 All = 0
+#define RUREAL_CAPABILITY(Name, Bit, Label) | Name
+#include "../../../../Rust/crates/rureal-sys/capabilities.inl"
+#undef RUREAL_CAPABILITY
+			;
 	}
 
 	/** 当前宿主实现的能力集合。 */
@@ -146,26 +106,13 @@ namespace Rureal::Interop
 	/** 任务跟踪器自检：取消排队任务、等待后台任务、Reset 后可继续调度。 */
 	RUREAL_API bool RunTaskLifecycleSelfTest();
 
-	/** 导出符号名称。 */
-	namespace Exports
-	{
-		inline const TCHAR* AbiVersion = TEXT("rureal_abi_version");
-		inline const TCHAR* Entry = TEXT("rureal_entry");
-		inline const TCHAR* Shutdown = TEXT("rureal_shutdown");
-		inline const TCHAR* SelfTestPanic = TEXT("rureal_self_test_panic");
-		inline const TCHAR* SelfTest = TEXT("rureal_self_test");
-		inline const TCHAR* ActiveCalls = TEXT("rureal_active_calls");
-	}
+	/** 自检相邻位域 bool 写入不会改写其它位。 */
+	RUREAL_API bool RunBitfieldSelfTest();
+
 
 	// 脚本类与类型描述符
 
-	constexpr int32 ScriptAbiVersion = 23;
-
-	/** 宿主仍接受的最低脚本类描述符版本。 */
-	constexpr int32 MinScriptAbiVersion = 22;
-
-	/** 首次提供模块信息可选尾部的描述符版本。 */
-	constexpr int32 ModuleInfoAbiVersion = 23;
+	constexpr int32 ScriptAbiVersion = 24;
 
 	/** 脚本函数描述符使用的函数标志。 */
 	enum class EScriptFunctionFlags : uint32
@@ -189,12 +136,8 @@ namespace Rureal::Interop
 		BlueprintImplementableEvent = 65536,
 	};
 
-	/** 一个元数据键值对；键与值均为 UTF-8。 */
-	struct FRsScriptMetadataEntry
-	{
-		const ANSICHAR* Key = nullptr;
-		const ANSICHAR* Value = nullptr;
-	};
+	/** 元数据键值对；正文由共享 `script_descriptors.inl` 载荷段落生成。 */
+	struct FRsScriptMetadataEntry;
 
 	/** 宿主可识别的脚本类标志。 */
 	enum class EScriptClassFlags : uint32
@@ -225,37 +168,29 @@ namespace Rureal::Interop
 	/** 函数参数、属性与结构体字段共用的类型种类。 */
 	enum class EScriptTypeKind : uint32
 	{
-		Int32 = 1,
-		Float = 2,
-		Double = 3,
-		Bool = 4,
-		UInt8 = 5,
-		String = 6,
-		Name = 7,
-		Object = 8,
-		Struct = 9,
-		Delegate = 10,
-		Array = 11,
-		Map = 12,
-		Set = 13,
-		Interface = 14,
-		Enum = 15,
-		Class = 16,
-		Text = 17,
-		SoftObject = 18,
-		SoftClass = 19,
-		Optional = 20,
-		DelegateSingle = 21,
-		Int64 = 22,
-		UInt64 = 23,
-		Int16 = 24,
-		UInt16 = 25,
-		Int8 = 26,
-		WeakObject = 27,
-		Utf8String = 28,
-		LazyObject = 29,
-		FieldPath = 30,
+#define RUREAL_SCRIPT_TYPE(Kind, RustConstant, Tag, Reflection, Aliases, Traits) Kind = Tag,
+#include "../../../../Rust/crates/rureal-sys/script_types.inl"
+#undef RUREAL_SCRIPT_TYPE
 	};
+
+	namespace ScriptTypeRules
+	{
+		constexpr uint8 ScriptCall = 4;
+		constexpr uint8 FlatSignature = 8;
+		constexpr uint16 Known = 128;
+		constexpr uint16 PropertyReplacement = 256;
+		constexpr uint16 PropertyReplacementHash = 512;
+		constexpr uint16 TraitsFor(uint32 Tag)
+		{
+			switch (static_cast<EScriptTypeKind>(Tag))
+			{
+#define RUREAL_SCRIPT_TYPE(Kind, RustConstant, Tag, Reflection, Aliases, Traits) case EScriptTypeKind::Kind: return Traits | Known;
+#include "../../../../Rust/crates/rureal-sys/script_types.inl"
+#undef RUREAL_SCRIPT_TYPE
+			default: return 0;
+			}
+		}
+	}
 
 	/** 容器元素访问时的选择侧。 */
 	namespace PathSide
@@ -310,129 +245,25 @@ namespace Rureal::Interop
 		Const = 8,
 	};
 
-	/** 传入脚本跳板函数的一次函数调用缓冲区。 */
-	struct FRsScriptCallContext
-	{
-		uint8* Params = nullptr;
-		const int32* ParamOffsets = nullptr;
-		uint8* ReturnAddress = nullptr;
-		int32 Reserved = 0;
-		const void* Function = nullptr;
-	};
+	/** 传入脚本跳板函数的一次函数调用缓冲区；由共享清单生成。 */
+	struct FRsScriptCallContext;
 
-	/** 嵌套容器与接口值使用的递归类型描述。 */
-	struct FRsScriptTypeDescriptor
-	{
-		uint32 Kind = 0;
-		uint32 Pad = 0;
-		const ANSICHAR* TypePath = nullptr;
-		const FRsScriptTypeDescriptor* Inner = nullptr;
-		const FRsScriptTypeDescriptor* Key = nullptr;
-	};
+	static_assert(sizeof(void*) == 8);
 
-	/** 访问路径中的单个容器下降层级。 */
-	struct FRsScriptPathSegment
-	{
-		uint32 Kind = 0;
-		int32 Index = 0;
-		uint32 Side = 0;
-		uint32 Pad = 0;
-	};
-
-	/** 供嵌套容器访问器使用的属性路径。 */
-	struct FRsScriptAccessPath
-	{
-		const ANSICHAR* Property = nullptr;
-		const FRsScriptPathSegment* Segments = nullptr;
-		int32 SegmentCount = 0;
-		int32 Pad = 0;
-		const ANSICHAR* Field = nullptr;
-	};
+	/** 递归类型描述、路径段与访问路径载荷由共享清单生成。 */
 
 	/** 对单个对象调用脚本函数；成功返回零，发生已隔离的 panic 时返回非零。 */
-	using FScriptInvokeFn = int32 (*)(uint64 ObjectId, const FRsScriptCallContext* Context);
+	// FScriptInvokeFn / FScriptValidateFn / FScriptCustomReplicationFn /
+	// FScriptInstanceFn are generated from script_callbacks.inl in RsHostAbi.h.
 
-	/** RPC 校验函数；返回零表示通过，非零表示拒绝。 */
-	using FScriptValidateFn = int32 (*)(uint64 ObjectId, const FRsScriptCallContext* Context);
+	/** 参数载荷由共享 `script_descriptors.inl` 清单生成；此处仅为前置声明。 */
+	struct FRsScriptParamDescriptor;
 
-	/** 自定义复制条件回调；返回位掩码，第 i 位对应描述符顺序中的第 i 个自定义属性。 */
-	using FScriptCustomReplicationFn = uint32 (*)(uint64 ObjectId);
+	/** 脚本函数与属性载荷由共享 `script_descriptors.inl` 清单生成。 */
 
-	/** 创建或销毁脚本对象的 Rust 部分。 */
-	using FScriptInstanceFn = void (*)(uint64 ObjectId);
+	/** 类型擦除值与属性值节点载荷由共享清单生成。 */
 
-	/** 一个脚本函数参数或返回值。 */
-	struct FRsScriptParamDescriptor
-	{
-		const ANSICHAR* Name = nullptr;
-		uint32 Kind = 0;
-		uint32 Flags = 0;
-		const ANSICHAR* TypePath = nullptr;
-		const FRsScriptTypeDescriptor* TypeTree = nullptr;
-		const FRsScriptMetadataEntry* Metadata = nullptr;
-		int32 MetadataCount = 0;
-	};
-
-	/** 一个导出给宿主的脚本函数。 */
-	struct FRsScriptFunctionDescriptor
-	{
-		const ANSICHAR* Name = nullptr;
-		uint32 Flags = 0;
-		const FRsScriptParamDescriptor* Params = nullptr;
-		int32 ParamCount = 0;
-		FScriptInvokeFn Invoke = nullptr;
-		FScriptValidateFn Validate = nullptr;
-		const FRsScriptMetadataEntry* Metadata = nullptr;
-		int32 MetadataCount = 0;
-	};
-
-	/** 一个导出给宿主的脚本属性。 */
-	struct FRsScriptPropertyDescriptor
-	{
-		const ANSICHAR* Name = nullptr;
-		uint32 Kind = 0;
-		uint32 Flags = 0;
-		const ANSICHAR* TypePath = nullptr;
-		double DefaultValue = 0.0;
-		const ANSICHAR* DefaultString = nullptr;
-		uint32 Pad = 0;
-		uint32 InnerKind = 0;
-		const ANSICHAR* InnerTypePath = nullptr;
-		uint32 KeyKind = 0;
-		const ANSICHAR* KeyTypePath = nullptr;
-		uint32 ValueKind = 0;
-		const ANSICHAR* ValueTypePath = nullptr;
-		const FRsScriptTypeDescriptor* TypeTree = nullptr;
-		const ANSICHAR* RepNotify = nullptr;
-		const ANSICHAR* Getter = nullptr;
-		const ANSICHAR* Setter = nullptr;
-		const ANSICHAR* LifetimeCondition = nullptr;
-		const FRsScriptMetadataEntry* Metadata = nullptr;
-		int32 MetadataCount = 0;
-	};
-
-	/** 用于映射/集合写入的类型擦除值。 */
-	struct FRsScriptValue
-	{
-		uint32 Kind = 0;
-		uint32 Pad = 0;
-		double Number = 0.0;
-		const ANSICHAR* String = nullptr;
-		uint64 Object = 0;
-	};
-
-	/** 一个导出给宿主的默认组件。 */
-	struct FRsScriptComponentDescriptor
-	{
-		const ANSICHAR* Name = nullptr;
-		const ANSICHAR* ClassPath = nullptr;
-		uint32 Flags = 0;
-		uint32 Pad = 0;
-		const ANSICHAR* AttachmentComponent = nullptr;
-		const ANSICHAR* AttachmentSocket = nullptr;
-		const FRsScriptMetadataEntry* Metadata = nullptr;
-		int32 MetadataCount = 0;
-	};
+	/** 一个导出给宿主的默认组件；布局由共享清单生成。 */
 
 	/** 组件描述符标志。 */
 	namespace EScriptComponentFlags
@@ -456,16 +287,7 @@ namespace Rureal::Interop
 		Property = 4,
 	};
 
-	/** 通用描述符扩展记录；按 Scope + OwnerPath + Kind 解释 Data。 */
-	struct FRsScriptExtension
-	{
-		uint32 Scope = 0;
-		uint32 Kind = 0;
-		int32 Size = 0;
-		int32 DataSize = 0;
-		const ANSICHAR* OwnerPath = nullptr;
-		const void* Data = nullptr;
-	};
+	/** 通用描述符扩展记录；按 Scope + OwnerPath + Kind 解释 Data，布局由共享清单生成。 */
 
 	namespace ScriptExtensionKinds
 	{
@@ -473,46 +295,10 @@ namespace Rureal::Interop
 		constexpr uint32 ModuleInfo = 1;
 	}
 
-	/** 模块信息扩展载荷。 */
-	struct FRsModuleInfoExtension
-	{
-		int32 SchemaVersion = 1;
-		int32 Pad = 0;
-		const ANSICHAR* ModuleName = nullptr;
-		const ANSICHAR* ModuleVersion = nullptr;
-	};
-
-	/** 导出给宿主的 Rust 脚本类描述符。 */
-	struct FRsScriptClassDescriptor
-	{
-		int32 AbiVersion = 0;
-		int32 Size = 0;
-		const ANSICHAR* ClassName = nullptr;
-		const ANSICHAR* BaseClassPath = nullptr;
-		const FRsScriptFunctionDescriptor* Functions = nullptr;
-		int32 FunctionCount = 0;
-		const FRsScriptPropertyDescriptor* Properties = nullptr;
-		int32 PropertyCount = 0;
-		const FRsScriptComponentDescriptor* Components = nullptr;
-		int32 ComponentCount = 0;
-		FScriptInstanceFn CreateInstance = nullptr;
-		FScriptInstanceFn DestroyInstance = nullptr;
-		const ANSICHAR* const* Interfaces = nullptr;
-		int32 InterfaceCount = 0;
-		uint32 ClassFlags = 0;
-		FScriptCustomReplicationFn GetCustomReplicationState = nullptr;
-		const FRsScriptMetadataEntry* Metadata = nullptr;
-		int32 MetadataCount = 0;
-		const ANSICHAR* ConfigName = nullptr;
-
-		// ABI 23 可选尾部：旧模块可以省略这些字段，用 Size 判断是否可读。
-		const ANSICHAR* ModuleName = nullptr;
-		const ANSICHAR* ModuleVersion = nullptr;
-		uint64 FeatureFlags = 0;
-	};
+	/** 模块信息扩展载荷；布局由共享清单生成。 */
 
 	/** 枚举、结构体与接口描述符使用的 ABI 版本。 */
-	constexpr int32 ScriptTypeAbiVersion = 8;
+	constexpr int32 ScriptTypeAbiVersion = 9;
 
 	/** 宿主可识别的接口标志。 */
 	enum class EScriptInterfaceFlags : uint32
@@ -520,85 +306,352 @@ namespace Rureal::Interop
 		CannotImplementInBlueprint = 1 << 0,
 	};
 
-	/** 导出为蓝图多播委托签名的 Rust trait。 */
-	struct FRsScriptDelegateDescriptor
+	/**
+	 * 五个顶层脚本描述符（类、委托、接口、枚举、结构体）的固定头部与正文，
+	 * 以及所有指针载荷结构体，都由共享 `script_descriptors.inl` 清单生成。
+	 */
+
+	/** 一个枚举条目；布局由共享清单生成。 */
+
+	/** 导出为 UEnum 的 Rust 枚举由共享清单生成。 */
+
+	/** 导出为 UScriptStruct 的 Rust 结构体的单个字段；布局由共享清单生成。 */
+
+	/** 导出为 UScriptStruct 的 Rust 结构体由共享清单生成。 */
+
+	/** 共享固定前缀；ABI 或尺寸不匹配时只能读取这 8 字节。 */
+	struct FRsScriptDescriptorHeader
 	{
 		int32 AbiVersion = 0;
 		int32 Size = 0;
-		const ANSICHAR* Name = nullptr;
-		const ANSICHAR* Path = nullptr;
-		const FRsScriptParamDescriptor* Params = nullptr;
-		int32 ParamCount = 0;
-		const FRsScriptMetadataEntry* Metadata = nullptr;
-		int32 MetadataCount = 0;
 	};
 
-	/** 导出为蓝图接口的 Rust trait。 */
-	struct FRsScriptInterfaceDescriptor
+	static_assert(sizeof(FRsScriptDescriptorHeader) == 8);
+	static_assert(alignof(FRsScriptDescriptorHeader) == alignof(int32));
+
+	template <typename TDescriptor>
+	struct TScriptDescriptorAbi;
+
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_int32 int32
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_uint32 uint32
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_uint64 uint64
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_int64 int64
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_double double
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_utf8 const ANSICHAR*
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_utf8_array const ANSICHAR* const*
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptParamDescriptor const FRsScriptParamDescriptor*
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptFunctionDescriptor const FRsScriptFunctionDescriptor*
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptPropertyDescriptor const FRsScriptPropertyDescriptor*
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptComponentDescriptor const FRsScriptComponentDescriptor*
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptEnumValueDescriptor const FRsScriptEnumValueDescriptor*
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptStructFieldDescriptor const FRsScriptStructFieldDescriptor*
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptMetadataEntry const FRsScriptMetadataEntry*
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptTypeDescriptor const FRsScriptTypeDescriptor*
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptPathSegment const FRsScriptPathSegment*
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_uint8_ptr uint8*
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_int32_ptr const int32*
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_void_ptr const void*
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_inline_RsScriptValue FRsScriptValue
+	#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_fn_ScriptInstanceFn FScriptInstanceFn
+	#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_fn_ScriptInvokeFn FScriptInvokeFn
+	#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_fn_ScriptValidateFn FScriptValidateFn
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_fn_ScriptCustomReplicationFn FScriptCustomReplicationFn
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_ABI_class ScriptAbiVersion
+#define RUREAL_SCRIPT_DESCRIPTOR_CPP_ABI_type ScriptTypeAbiVersion
+
+	// 1) 固定头部、正文与已迁移的指针载荷。
+#define RUREAL_SCRIPT_DESCRIPTOR(Rust, Native, Abi, Size, Align, Doc) \
+	struct Native \
 	{
-		int32 AbiVersion = 0;
-		int32 Size = 0;
-		const ANSICHAR* Name = nullptr;
-		const ANSICHAR* Path = nullptr;
-		const FRsScriptFunctionDescriptor* Functions = nullptr;
-		int32 FunctionCount = 0;
-		uint32 Flags = 0;
-		const FRsScriptMetadataEntry* Metadata = nullptr;
-		int32 MetadataCount = 0;
+#define RUREAL_SCRIPT_DESCRIPTOR_FIELD(Rust, Type, RustField, NativeField, Offset, Doc) \
+	RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_##Type NativeField = {};
+#define RUREAL_SCRIPT_DESCRIPTOR_END() };
+#define RUREAL_SCRIPT_PAYLOAD(Rust, Native, Size, Align, Doc) \
+	struct Native \
+	{
+#define RUREAL_SCRIPT_PAYLOAD_FIELD(Rust, Type, RustField, NativeField, Offset, Doc) \
+	RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_##Type NativeField = {};
+#define RUREAL_SCRIPT_PAYLOAD_FIELD_DEFAULT(Rust, Type, RustField, NativeField, Offset, Default, Doc) \
+	RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_##Type NativeField = Default;
+#define RUREAL_SCRIPT_PAYLOAD_END() };
+#include "../../../../Rust/crates/rureal-sys/script_descriptors.inl"
+
+	// 2) 每个指针字段的可空、借用、所有权与释放责任来自同一共享清单。
+	// 编译期核对字段确实为指针、配对计数为 int32、配对存在性也为指针；
+	// 运行期按清单生成可空性/计数配对/存在性配对的校验表。
+	/** 共享指针契约的可空性与配对类别。 */
+	enum class EScriptPointerNullability : uint8
+	{
+		Nullable,
+		NonNull,
+		CountPaired,
+		Paired,
 	};
 
-	/** 一个枚举条目。 */
-	struct FRsScriptEnumValueDescriptor
+	/** 契约类别的稳定文本，用于诊断。 */
+	inline const TCHAR* GetScriptPointerNullabilityName(EScriptPointerNullability Value)
 	{
-		const ANSICHAR* Name = nullptr;
-		int64 Value = 0;
-		const FRsScriptMetadataEntry* Metadata = nullptr;
-		int32 MetadataCount = 0;
+		switch (Value)
+		{
+		case EScriptPointerNullability::NonNull:
+			return TEXT("NonNull");
+		case EScriptPointerNullability::CountPaired:
+			return TEXT("CountPaired");
+		case EScriptPointerNullability::Paired:
+			return TEXT("Paired");
+		case EScriptPointerNullability::Nullable:
+		default:
+			return TEXT("Nullable");
+		}
+	}
+
+	/** 无配对字段时的占位偏移。 */
+	constexpr uint32 NoScriptPointerPairing = static_cast<uint32>(-1);
+
+	/** 由共享契约行生成的一项运行期校验；偏移只描述当前 64 位布局。 */
+	struct FRsScriptPointerContract
+	{
+		const TCHAR* Field = nullptr;
+		uint32 Offset = 0;
+		uint32 PairingOffset = NoScriptPointerPairing;
+		EScriptPointerNullability Nullability = EScriptPointerNullability::Nullable;
 	};
 
-	/** 导出为 UEnum 的 Rust 枚举。 */
-	struct FRsScriptEnumDescriptor
+	/** 一次指针契约失败的位置与类别。 */
+	struct FRsScriptPointerViolation
 	{
-		int32 AbiVersion = 0;
-		int32 Size = 0;
-		const ANSICHAR* Name = nullptr;
-		const ANSICHAR* Path = nullptr;
-		const FRsScriptEnumValueDescriptor* Values = nullptr;
-		int32 ValueCount = 0;
-		int32 Pad = 0;
-		const FRsScriptMetadataEntry* Metadata = nullptr;
-		int32 MetadataCount = 0;
+		const TCHAR* Field = nullptr;
+		EScriptPointerNullability Nullability = EScriptPointerNullability::Nullable;
 	};
 
-	/** 导出为 UScriptStruct 的 Rust 结构体的单个字段。 */
-	struct FRsScriptStructFieldDescriptor
-	{
-		const ANSICHAR* Name = nullptr;
-		uint32 Kind = 0;
-		uint32 Flags = 0;
-		const ANSICHAR* TypePath = nullptr;
-		int32 Offset = 0;
-		int32 Pad = 0;
-		double DefaultValue = 0.0;
-		const ANSICHAR* DefaultString = nullptr;
-		const FRsScriptTypeDescriptor* TypeTree = nullptr;
-		const FRsScriptMetadataEntry* Metadata = nullptr;
-		int32 MetadataCount = 0;
-	};
+	/** 每个描述符或载荷结构体的契约表；仅对共享清单声明的类型特化。 */
+	template <typename TDescriptor>
+	struct TScriptPointerContracts;
 
-	/** 导出为 UScriptStruct 的 Rust 结构体。 */
-	struct FRsScriptStructDescriptor
-	{
-		int32 AbiVersion = 0;
-		int32 Size = 0;
-		const ANSICHAR* Name = nullptr;
-		const ANSICHAR* Path = nullptr;
-		int32 StructSize = 0;
-		int32 StructAlign = 0;
-		const FRsScriptStructFieldDescriptor* Fields = nullptr;
-		int32 FieldCount = 0;
-		int32 Pad = 0;
-		const FRsScriptMetadataEntry* Metadata = nullptr;
-		int32 MetadataCount = 0;
+#define RUREAL_SCRIPT_POINTER_NULLABILITY_Nullable Rureal::Interop::EScriptPointerNullability::Nullable
+#define RUREAL_SCRIPT_POINTER_NULLABILITY_NonNull Rureal::Interop::EScriptPointerNullability::NonNull
+#define RUREAL_SCRIPT_POINTER_NULLABILITY_CountPaired Rureal::Interop::EScriptPointerNullability::CountPaired
+#define RUREAL_SCRIPT_POINTER_NULLABILITY_Paired Rureal::Interop::EScriptPointerNullability::Paired
+
+#define RUREAL_SCRIPT_POINTER_PAIRING_ASSERT_Nullable(Native, NativeField)
+#define RUREAL_SCRIPT_POINTER_PAIRING_ASSERT_NonNull(Native, NativeField)
+#define RUREAL_SCRIPT_POINTER_PAIRING_ASSERT_CountPaired(Native, NativeField) \
+	static_assert(std::is_same_v<decltype(Native::NativeField), int32>, \
+		"Rureal CountPaired contract names a non-int32 count: " #Native "::" #NativeField);
+#define RUREAL_SCRIPT_POINTER_PAIRING_ASSERT_Paired(Native, NativeField) \
+	static_assert(std::is_pointer_v<decltype(Native::NativeField)>, \
+		"Rureal Paired contract names a non-pointer presence field: " #Native "::" #NativeField);
+
+#define RUREAL_SCRIPT_POINTER_CONTRACTS_BEGIN(Rust, Native)
+#define RUREAL_SCRIPT_POINTER_CONTRACT(Rust, Native, RustField, NativeField, Nullability, Borrow, Ownership, Release, Pairing, PairingNative) \
+	static_assert(std::is_pointer_v<decltype(Native::NativeField)>, \
+		"Rureal pointer contract names a non-pointer field: " #Native "::" #NativeField); \
+	RUREAL_SCRIPT_POINTER_PAIRING_ASSERT_##Nullability(Native, PairingNative)
+#define RUREAL_SCRIPT_POINTER_CONTRACTS_END()
+#include "../../../../Rust/crates/rureal-sys/script_pointer_contracts.inl"
+#undef RUREAL_SCRIPT_POINTER_CONTRACTS_BEGIN
+#undef RUREAL_SCRIPT_POINTER_CONTRACT
+#undef RUREAL_SCRIPT_POINTER_CONTRACTS_END
+
+	// 运行期校验表：只使用清单中的偏移与类别，不改变任何结构体布局或线格式。
+#define RUREAL_SCRIPT_POINTER_PAIRING_Nullable(Native, NativeField) NoScriptPointerPairing
+#define RUREAL_SCRIPT_POINTER_PAIRING_NonNull(Native, NativeField) NoScriptPointerPairing
+#define RUREAL_SCRIPT_POINTER_PAIRING_CountPaired(Native, NativeField) \
+	static_cast<uint32>(offsetof(Native, NativeField))
+#define RUREAL_SCRIPT_POINTER_PAIRING_Paired(Native, NativeField) \
+	static_cast<uint32>(offsetof(Native, NativeField))
+
+#define RUREAL_SCRIPT_POINTER_CONTRACTS_BEGIN(Rust, Native) \
+	template <> struct TScriptPointerContracts<Native> \
+	{ \
+		static constexpr FRsScriptPointerContract Rows[] = {
+#define RUREAL_SCRIPT_POINTER_CONTRACT(Rust, Native, RustField, NativeField, Nullability, Borrow, Ownership, Release, Pairing, PairingNative) \
+		FRsScriptPointerContract{TEXT(#NativeField), static_cast<uint32>(offsetof(Native, NativeField)), RUREAL_SCRIPT_POINTER_PAIRING_##Nullability(Native, PairingNative), RUREAL_SCRIPT_POINTER_NULLABILITY_##Nullability},
+#define RUREAL_SCRIPT_POINTER_CONTRACTS_END() \
+		}; \
+		static constexpr int32 Num = static_cast<int32>(sizeof(Rows) / sizeof(Rows[0])); \
 	};
+#include "../../../../Rust/crates/rureal-sys/script_pointer_contracts.inl"
+#undef RUREAL_SCRIPT_POINTER_CONTRACTS_BEGIN
+#undef RUREAL_SCRIPT_POINTER_CONTRACT
+#undef RUREAL_SCRIPT_POINTER_CONTRACTS_END
+
+#undef RUREAL_SCRIPT_POINTER_PAIRING_Nullable
+#undef RUREAL_SCRIPT_POINTER_PAIRING_NonNull
+#undef RUREAL_SCRIPT_POINTER_PAIRING_CountPaired
+#undef RUREAL_SCRIPT_POINTER_PAIRING_Paired
+#undef RUREAL_SCRIPT_POINTER_PAIRING_ASSERT_Nullable
+#undef RUREAL_SCRIPT_POINTER_PAIRING_ASSERT_NonNull
+#undef RUREAL_SCRIPT_POINTER_PAIRING_ASSERT_CountPaired
+#undef RUREAL_SCRIPT_POINTER_PAIRING_ASSERT_Paired
+#undef RUREAL_SCRIPT_POINTER_NULLABILITY_Nullable
+#undef RUREAL_SCRIPT_POINTER_NULLABILITY_NonNull
+#undef RUREAL_SCRIPT_POINTER_NULLABILITY_CountPaired
+#undef RUREAL_SCRIPT_POINTER_NULLABILITY_Paired
+
+	/** 只读取指针的机器字，不把函数指针或对象指针转换成其它指针类型。 */
+	inline bool ScriptPointerIsPresent(const uint8* Base, uint32 Offset)
+	{
+		std::uintptr_t Bits = 0;
+		std::memcpy(&Bits, Base + Offset, sizeof(Bits));
+		return Bits != 0;
+	}
+
+	/**
+	 * 按共享契约执行运行期可空性、计数配对和存在性配对校验。
+	 * 非空检查不证明指针可读、长度正确、对齐正确或寿命足够；
+	 * 这些仍由登记/调用路径在读取数据时负责。
+	 */
+	template <typename TDescriptor>
+	bool ValidateScriptPointerContracts(
+		const TDescriptor& Descriptor, FRsScriptPointerViolation& OutViolation)
+	{
+		static_assert(sizeof(std::uintptr_t) == sizeof(void*));
+		static_assert(std::is_trivially_copyable_v<TDescriptor>);
+
+		const uint8* const Base = reinterpret_cast<const uint8*>(&Descriptor);
+		for (int32 Index = 0; Index < TScriptPointerContracts<TDescriptor>::Num; ++Index)
+		{
+			const FRsScriptPointerContract& Contract = TScriptPointerContracts<TDescriptor>::Rows[Index];
+			if (Contract.Nullability == EScriptPointerNullability::Nullable)
+			{
+				continue;
+			}
+
+			const bool bPresent = ScriptPointerIsPresent(Base, Contract.Offset);
+			bool bValid = true;
+			switch (Contract.Nullability)
+			{
+			case EScriptPointerNullability::NonNull:
+				bValid = bPresent;
+				break;
+			case EScriptPointerNullability::CountPaired:
+			{
+				int32 Count = 0;
+				std::memcpy(&Count, Base + Contract.PairingOffset, sizeof(Count));
+				bValid = Count >= 0 && (Count == 0 || bPresent);
+				break;
+			}
+			case EScriptPointerNullability::Paired:
+				bValid = bPresent == ScriptPointerIsPresent(Base, Contract.PairingOffset);
+				break;
+			case EScriptPointerNullability::Nullable:
+			default:
+				break;
+			}
+
+			if (!bValid)
+			{
+				OutViolation.Field = Contract.Field;
+				OutViolation.Nullability = Contract.Nullability;
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// 3) 每个描述符的精确 ABI 家族；载荷没有独立 ABI 头部。
+#undef RUREAL_SCRIPT_DESCRIPTOR
+#undef RUREAL_SCRIPT_DESCRIPTOR_FIELD
+#undef RUREAL_SCRIPT_DESCRIPTOR_END
+#undef RUREAL_SCRIPT_PAYLOAD
+#undef RUREAL_SCRIPT_PAYLOAD_FIELD
+#undef RUREAL_SCRIPT_PAYLOAD_FIELD_DEFAULT
+#undef RUREAL_SCRIPT_PAYLOAD_END
+#define RUREAL_SCRIPT_DESCRIPTOR(Rust, Native, Abi, Size, Align, Doc) \
+	template <> struct TScriptDescriptorAbi<Native> \
+	{ \
+		static constexpr int32 Value = RUREAL_SCRIPT_DESCRIPTOR_CPP_ABI_##Abi; \
+	};
+#define RUREAL_SCRIPT_DESCRIPTOR_FIELD(Rust, Type, RustField, NativeField, Offset, Doc)
+#define RUREAL_SCRIPT_DESCRIPTOR_END()
+#define RUREAL_SCRIPT_PAYLOAD(Rust, Native, Size, Align, Doc)
+#define RUREAL_SCRIPT_PAYLOAD_FIELD(Rust, Type, RustField, NativeField, Offset, Doc)
+#define RUREAL_SCRIPT_PAYLOAD_FIELD_DEFAULT(Rust, Type, RustField, NativeField, Offset, Default, Doc)
+#define RUREAL_SCRIPT_PAYLOAD_END()
+#include "../../../../Rust/crates/rureal-sys/script_descriptors.inl"
+
+	// 4) 64 位布局断言；所有已声明载荷都由同一清单派生。
+#undef RUREAL_SCRIPT_DESCRIPTOR
+#undef RUREAL_SCRIPT_DESCRIPTOR_FIELD
+#undef RUREAL_SCRIPT_DESCRIPTOR_END
+#undef RUREAL_SCRIPT_PAYLOAD
+#undef RUREAL_SCRIPT_PAYLOAD_FIELD
+#undef RUREAL_SCRIPT_PAYLOAD_FIELD_DEFAULT
+#undef RUREAL_SCRIPT_PAYLOAD_END
+#define RUREAL_SCRIPT_DESCRIPTOR(Rust, Native, Abi, Size, Align, Doc) \
+	static_assert(std::is_same_v<Native, F##Rust>); \
+	static_assert(sizeof(Native) == Size); \
+	static_assert(alignof(Native) == Align);
+#define RUREAL_SCRIPT_DESCRIPTOR_FIELD(Rust, Type, RustField, NativeField, Offset, Doc) \
+	static_assert(offsetof(F##Rust, NativeField) == Offset);
+#define RUREAL_SCRIPT_DESCRIPTOR_END()
+#define RUREAL_SCRIPT_PAYLOAD(Rust, Native, Size, Align, Doc) \
+	static_assert(std::is_same_v<Native, F##Rust>); \
+	static_assert(sizeof(Native) == Size); \
+	static_assert(alignof(Native) == Align);
+#define RUREAL_SCRIPT_PAYLOAD_FIELD(Rust, Type, RustField, NativeField, Offset, Doc) \
+	static_assert(offsetof(F##Rust, NativeField) == Offset);
+#define RUREAL_SCRIPT_PAYLOAD_FIELD_DEFAULT(Rust, Type, RustField, NativeField, Offset, Default, Doc) \
+	static_assert(offsetof(F##Rust, NativeField) == Offset);
+#define RUREAL_SCRIPT_PAYLOAD_END()
+#include "../../../../Rust/crates/rureal-sys/script_descriptors.inl"
+
+#undef RUREAL_SCRIPT_DESCRIPTOR
+#undef RUREAL_SCRIPT_DESCRIPTOR_FIELD
+#undef RUREAL_SCRIPT_DESCRIPTOR_END
+#undef RUREAL_SCRIPT_PAYLOAD
+#undef RUREAL_SCRIPT_PAYLOAD_FIELD
+#undef RUREAL_SCRIPT_PAYLOAD_FIELD_DEFAULT
+#undef RUREAL_SCRIPT_PAYLOAD_END
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_int32
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_uint32
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_uint64
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_int64
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_double
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_utf8
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_utf8_array
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptParamDescriptor
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptFunctionDescriptor
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptPropertyDescriptor
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptComponentDescriptor
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptEnumValueDescriptor
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptStructFieldDescriptor
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptMetadataEntry
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptTypeDescriptor
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_desc_RsScriptPathSegment
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_uint8_ptr
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_int32_ptr
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_void_ptr
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_inline_RsScriptValue
+	#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_fn_ScriptInstanceFn
+	#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_fn_ScriptInvokeFn
+	#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_fn_ScriptValidateFn
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_TYPE_fn_ScriptCustomReplicationFn
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_ABI_class
+#undef RUREAL_SCRIPT_DESCRIPTOR_CPP_ABI_type
+
+	/**
+	 * 只复制固定 8 字节头部；仅当具体描述符的 ABI 与完整尺寸都精确匹配时，
+	 * 调用方才可以读取正文。
+	 */
+	template <typename TDescriptor>
+	inline bool TryReadScriptDescriptorHeader(
+		const TDescriptor* Descriptor, FRsScriptDescriptorHeader& Header)
+	{
+		static_assert(sizeof(FRsScriptDescriptorHeader) == 8);
+		static_assert(offsetof(TDescriptor, AbiVersion) == 0);
+		static_assert(offsetof(TDescriptor, Size) == 4);
+
+		if (Descriptor == nullptr)
+		{
+			Header.AbiVersion = -1;
+			Header.Size = -1;
+			return false;
+		}
+
+		std::memcpy(&Header, Descriptor, sizeof(Header));
+		return Header.AbiVersion == TScriptDescriptorAbi<TDescriptor>::Value
+			&& Header.Size == static_cast<int32>(sizeof(TDescriptor));
+	}
 }
