@@ -2,8 +2,10 @@
 
 #include "CoreMinimal.h"
 #include "Interop/RsInterop.h"
+#include "Misc/Optional.h"
 #include "Runtime/RsInstanceTable.h"
 #include "Runtime/RsReferencePool.h"
+#include "Serialization/AsyncLoadingEvents.h"
 #include "Types/RsClass.h"
 #include "Types/RsEnum.h"
 #include "Types/RsFunction.h"
@@ -16,7 +18,9 @@ class FRurealRuntimeHost;
 struct FRsCompiledScriptClass
 {
 	URsClass* Class = nullptr;
-	const Rureal::Interop::FRsScriptClassDescriptor* Descriptor = nullptr;
+	// Copying these addresses does not extend the lifetime of the owning DLL.
+	Rureal::Interop::FScriptInstanceFn CreateInstance = nullptr;
+	Rureal::Interop::FScriptInstanceFn DestroyInstance = nullptr;
 	TArray<FRsRustFunctionBinding*> FunctionBindings;
 	FString ModuleName;
 	FString ModuleVersion;
@@ -45,6 +49,8 @@ struct FRsLoadedModule
 	FString Name;
 	FString LibraryPath;
 	void* Handle = nullptr;
+	uint64 EntryId = 0;
+	uint64 TaskToken = 0;
 	bool bUnloadable = true;
 	Rureal::Interop::FShutdownFn Shutdown = nullptr;
 	Rureal::Interop::FSelfTestPanicFn SelfTestPanic = nullptr;
@@ -60,21 +66,24 @@ struct FRsManifestEntry
 	FString Library;
 	int32 Priority = 0;
 	bool bUnloadable = true;
+	bool bHasIdentity = false;
 	TArray<FString> Dependencies;
 };
+
+/** 脚本类完成注册后触发；编辑器层用于刷新蓝图动作数据库。 */
+DECLARE_MULTICAST_DELEGATE_OneParam(FRsScriptClassRegisteredEvent, UClass*);
 
 /** 加载 Rureal 动态库并管理其生命周期。 */
 class RUREAL_API FRurealRuntimeHost
 {
 public:
-	/** 扫描清单、加载库并完成 ABI 握手。失败仅记录日志，不视为致命错误。 */
-	void Initialize();
+	/** 脚本类注册完成（或热重载重建完成）后触发。 */
+	FRsScriptClassRegisteredEvent OnScriptClassRegistered;
+	/** 扫描清单并加载库；任一清单未能加载时返回 false。 */
+	bool Initialize();
 
-	/** 按加载的逆序调用关闭导出并释放库。 */
-	void Shutdown();
-
-	/** 在热重载卸载库之前失效所有函数绑定。 */
-	void PrepareForHotReload();
+	/** 按逆序关闭模块。重载模式拒绝活实例，并保留蓝图引用的类对象。 */
+	bool Shutdown(bool bForHotReload = false);
 
 	/** 释放热重载后未重新注册的脚本类。 */
 	void FinalizeHotReload();
@@ -100,8 +109,17 @@ public:
 	/** 针对代表性引擎函数验证反射调用通道。 */
 	void RunEngineCallSelfTest();
 
-	/** 注册一个 Rust 脚本类描述符；待引擎初始化后再编译。 */
+	/** 借用描述符；若排队，调用方须保持描述符及其引用的数据有效，直到队列处理或丢弃它。 */
 	bool RegisterScriptClass(const Rureal::Interop::FRsScriptClassDescriptor* Descriptor);
+
+	/** Game-thread only. False leaves ownership with the caller. True calls non-null Release(Owner)
+	 * exactly once: before returning on immediate success, or on queue completion, entry rollback,
+	 * or committed shutdown. The caller keeps the descriptor graph valid until release.
+	 * Release must return normally and must not drive the runtime lifecycle. Initialize, Shutdown,
+	 * and ReloadModules refuse reentry; registration is closed during rollback/shutdown.
+	 * Only descriptor data is covered. Compiled callback addresses and DLL lifetime are unchanged.
+	 */
+	bool RegisterScriptClassV2(const Rureal::Interop::FRsScriptClassDescriptor* Descriptor, void* Owner, void (*Release)(void*));
 
 	/** 注册一个 Rust 枚举描述符。 */
 	bool RegisterScriptEnum(const Rureal::Interop::FRsScriptEnumDescriptor* Descriptor);
@@ -184,6 +202,22 @@ public:
 		return InstanceTable;
 	}
 
+	// The Rust binding has no owner argument. Registration is scoped to
+	// synchronous entry; unregistration also works in that entry's shutdown hook.
+	void RegisterInstanceDeletionCallback(FRsInstanceTable::FOnObjectDeletedFn Callback);
+	void UnregisterInstanceDeletionCallback(FRsInstanceTable::FOnObjectDeletedFn Callback);
+
+	// Engine-managed callbacks cannot be staged by the entry transaction.
+	uint64 GetCallbackEntryId() const
+	{
+		return IsInGameThread() ? ActiveListenerEntryId : 0;
+	}
+
+	bool CanScheduleScriptCallbacks() const
+	{
+		return IsInGameThread() && ScriptInstanceTracker.IsValid() && !bRollingBackEntry;
+	}
+
 	/** 已加载 Rust 库的数量。 */
 	int32 GetNumLoadedModules() const
 	{
@@ -205,8 +239,6 @@ public:
 	/** 已加载模块中当前正在进行的脚本调用总数。 */
 	int32 GetTotalActiveCalls() const;
 
-	/** 等待直到没有正在进行的脚本调用；超时时记录日志。 */
-	bool WaitForScriptSafePoint(double TimeoutSeconds);
 
 	/** 某个脚本函数的调用次数；无法解析时返回零。 */
 	int32 GetFunctionInvokeCount(const FName& ClassName, const FName& FunctionName) const;
@@ -236,7 +268,7 @@ private:
 	friend class FRsScriptInstanceTracker;
 
 	/** 读取目录中的每个清单文件；无法读取或非法的文件会记录日志并跳过。 */
-	void ScanManifests(const FString& Directory);
+	bool ScanManifests(const FString& Directory);
 
 	/** 优先读取显式加载顺序文件，缺失或未完整覆盖清单时按依赖拓扑排序。 */
 	TArray<FRsManifestEntry> BuildLoadOrder() const;
@@ -247,8 +279,57 @@ private:
 	/** 按清单 dependencies 做稳定拓扑排序；缺失依赖或环会被记录并跳过。 */
 	TArray<FRsManifestEntry> SortManifestsByDependencies() const;
 
+	/** 校验清单声明的每个依赖都已实际加载；失败时返回首个缺失项。 */
+	static bool AreDependenciesLoaded(
+		const FRsManifestEntry& Manifest,
+		const TSet<FString>& LoadedNames,
+		FString& OutMissing);
+
 	/** 校验并加载单个清单；模块不可用时记录日志后返回 false。 */
 	bool LoadModule(const FRsManifestEntry& Manifest);
+
+	// Synchronous game-thread entry scope. Not an ownership record for arbitrary Rust calls.
+	struct FEntryReflection
+	{
+		struct FType
+		{
+			FName Name;
+			UField* Field;
+			bool bReused;
+		};
+		TArray<FType> Types;
+		TArray<TPair<UField*, ENotifyRegistrationType>> LoaderNotifications;
+		TArray<URsClass*> ScriptClassPublications;
+		TMap<FName, TArray<FName>> DelegateImpls;
+		TMap<FInterfaceProperty*, TWeakObjectPtr<UClass>> PreviousInterfaceProperties;
+	};
+	int32 RunModuleEntry(TFunctionRef<int32()> Entry, Rureal::Interop::FShutdownFn Shutdown, uint64* OutEntryId = nullptr, uint64 TaskToken = 0);
+	void PublishEntryReflection(FEntryReflection& Reflection);
+	void RollbackEntryReflection(const FEntryReflection& Reflection);
+	void NotifyAncillaryTypeRegistered(UField* Field, ENotifyRegistrationType Type);
+	bool CanRegisterAncillaryTypes() const;
+	FEntryReflection* EntryReflection = nullptr;
+	// Shared registration gate for failed-entry rollback and runtime shutdown.
+	bool bRollingBackEntry = false;
+	uint64 LastEntryId = 0;
+	uint64 ActiveListenerEntryId = 0;
+	void RefreshScriptDelegateBindings(const FName& ClassName);
+
+#if WITH_DEV_AUTOMATION_TESTS
+	friend class FRsFailedEntryListenersTest;
+	friend class FRsFailedEntryTasksTest;
+	friend class FRsFailedEntryReflectionTest;
+	friend class FRsScriptExtensionOwnershipTest;
+	friend class FRsFailedEntryScriptClassTest;
+	friend class FRsEntryClassNotificationTest;
+	friend class FRsScriptEnumDefaultsTest;
+	friend class FRsShutdownRegistrationTest;
+	friend class FRsOwnedScriptClassDescriptorTest;
+	friend class FRsRequiredTypedBindFixtureTest;
+	friend class FRsManifestDependencyTest;
+	friend class FRsDuplicateModuleLoadTest;
+	friend class FRsGeneratedNativeEventOverrideTest;
+#endif
 
 	/** 调用模块的关闭导出（若有）并释放库句柄。 */
 	void UnloadModule(FRsLoadedModule& Module);
@@ -261,17 +342,42 @@ private:
 	/** 清理已删除的重复类对应的编译注册映射。 */
 	void OnObjectDeleted(const UObjectBase* Object);
 
-	/** 删除宿主绑定记录并清空生成的类型注册表。 */
+	/** 撤销本次入口新增的类注册，包括共享绑定的副本。 */
+	void RollbackModuleScriptClasses(const TSet<FRsCompiledScriptClass*>& PreviousRegistrations);
+
 	void ShutdownScriptClasses();
 
-	/** 引擎就绪后编译排队的脚本类。 */
-	void ProcessPendingScriptClasses();
+	// Explicit ownership: transfer records out of their source array before invoking Release.
+	// Array relocation/removal and host destruction do not call into Rust.
+	struct FPendingScriptClass
+	{
+		const Rureal::Interop::FRsScriptClassDescriptor* Descriptor = nullptr;
+		void* Owner = nullptr;
+		void (*Release)(void*) = nullptr;
+
+		bool operator==(const Rureal::Interop::FRsScriptClassDescriptor* Other) const { return Descriptor == Other; }
+		void ReleaseDescriptor();
+	};
+	bool RegisterScriptClassInternal(FPendingScriptClass Registration);
+	TArray<FPendingScriptClass> DetachPendingScriptClasses(int32 FirstIndex);
+	static void ReleasePendingScriptClasses(TArray<FPendingScriptClass> Pending);
+	void DiscardPendingScriptClassesForShutdown();
+
+	/** 编译已排队的脚本类，无法完成时返回 false。 */
+	bool ProcessPendingScriptClasses();
 
 	/** 标记引擎就绪并编译排队的脚本类。 */
 	void HandlePostEngineInit();
 
+	/** 引擎循环完成后的后备入口；覆盖 PostEngineInit 早于模块加载的情况。 */
+	void HandleEngineLoopInitComplete();
+
+	/** 追加启动生命周期诊断；Shipping 默认不写日志时仍可定位阶段。 */
+	void AppendRuntimeStatus(const FString& Text) const;
+
 	/** 将一个脚本类描述符编译为 URsClass。 */
 	bool CompileScriptClass(const Rureal::Interop::FRsScriptClassDescriptor* Descriptor);
+	void PublishScriptClass(URsClass* Class);
 
 	Rureal::Interop::FRsHostTable HostTable;
 
@@ -296,12 +402,35 @@ private:
 	TMap<uint64, TWeakObjectPtr<UObject>> ScriptObjects;
 	TUniquePtr<FRsScriptInstanceTracker> ScriptInstanceTracker;
 	/** 依赖项尚未注册的脚本类。 */
-	TArray<const Rureal::Interop::FRsScriptClassDescriptor*> PendingScriptClasses;
+	TArray<FPendingScriptClass> PendingScriptClasses;
 	TArray<TWeakObjectPtr<UClass>> PreviousScriptClasses;
+	bool bLifecycleTransition = false;
 	bool bEngineReady = false;
 	FDelegateHandle EngineInitHandle;
+	FDelegateHandle EngineLoopInitCompleteHandle;
 
 	TArray<FRsManifestEntry> Manifests;
 	TArray<FRsLoadedModule> LoadedModules;
-	TArray<Rureal::Interop::FRsScriptExtension> ScriptExtensions;
+	// Entry ran, but the host cannot prove that every callback was withdrawn.
+	TArray<FRsLoadedModule> FailedModules;
+	struct FRegisteredScriptExtension
+	{
+		struct FModuleInfo
+		{
+			FString Name;
+			TOptional<FString> Version;
+
+			const TCHAR* GetVersionForDiagnostics() const
+			{
+				return Version.IsSet() ? *Version.GetValue() : TEXT("<unknown>");
+			}
+		};
+
+		uint32 Scope = 0;
+		uint32 Kind = 0;
+		int32 DataSize = 0;
+		FString OwnerPath;
+		TOptional<FModuleInfo> ModuleInfo;
+	};
+	TArray<FRegisteredScriptExtension> ScriptExtensions;
 };

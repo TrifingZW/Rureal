@@ -12,10 +12,18 @@ namespace Rureal::Interop
 			return 0;
 		}
 
-		int32 Serial = 0;
-		if (const FUObjectItem* Item = GUObjectArray.IndexToObject(Index))
+		const FUObjectItem* Item = GUObjectArray.IndexToObject(Index);
+		if (Item == nullptr)
 		{
-			Serial = Item->GetSerialNumber();
+			return 0;
+		}
+
+		int32 Serial = Item->GetSerialNumber();
+		// UE 5.8 仅在弱引用需要时惰性分配序列号；不先固定序列号会让
+		// 构造期与调用期生成不同的对象 id。
+		if (Serial == 0)
+		{
+			Serial = GUObjectArray.AllocateSerialNumber(Index);
 		}
 
 		return (static_cast<uint64>(static_cast<uint32>(Serial)) << 32)

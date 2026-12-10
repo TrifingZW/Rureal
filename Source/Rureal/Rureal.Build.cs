@@ -8,6 +8,8 @@ public class Rureal : ModuleRules
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 
+		PublicDependencyModuleNames.Add("FieldNotification");
+
 		PrivateDependencyModuleNames.AddRange(
 			[
 				"Core",
@@ -31,20 +33,7 @@ public class Rureal : ModuleRules
 
 	private void StageRustRuntime()
 	{
-		string RustPlatform = string.Empty;
-		if (Target.Platform == UnrealTargetPlatform.Win64)
-		{
-			RustPlatform = "Win64";
-		}
-		else if (Target.Platform == UnrealTargetPlatform.Mac)
-		{
-			RustPlatform = "Mac";
-		}
-		else if (Target.Platform == UnrealTargetPlatform.Linux)
-		{
-			RustPlatform = "Linux";
-		}
-		if (string.IsNullOrEmpty(RustPlatform))
+		if (!TryGetRustPlatform(Target.Platform, out string RustPlatform))
 		{
 			return;
 		}
@@ -63,5 +52,32 @@ public class Rureal : ModuleRules
 			RustPlatform,
 			"*");
 		RuntimeDependencies.Add(RuntimePattern, StagedFileType.NonUFS);
+	}
+
+	/// <summary>
+	/// Maps the UE target platform to the Rust staging directory name. The mapping
+	/// follows the target identity, never the build host. Win64/x86_64 is the only
+	/// platform certified by M5-05; the Mac and Linux names remain scaffolding for
+	/// a future port and must not be read as certification.
+	/// </summary>
+	private static bool TryGetRustPlatform(UnrealTargetPlatform Platform, out string RustPlatform)
+	{
+		if (Platform == UnrealTargetPlatform.Win64)
+		{
+			RustPlatform = "Win64";
+			return true;
+		}
+		if (Platform == UnrealTargetPlatform.Mac)
+		{
+			RustPlatform = "Mac";
+			return true;
+		}
+		if (Platform == UnrealTargetPlatform.Linux)
+		{
+			RustPlatform = "Linux";
+			return true;
+		}
+		RustPlatform = string.Empty;
+		return false;
 	}
 }

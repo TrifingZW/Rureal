@@ -13,6 +13,7 @@
 struct FRsAsyncTaskTracker::FTask
 {
 	uint64 Id = 0;
+	uint64 Token = 0;
 	FTaskFunction Callback = nullptr;
 	FTaskFunction Destroy = nullptr;
 	void* Payload = nullptr;
@@ -24,6 +25,8 @@ struct FRsAsyncTaskTracker::FTask
 FRsAsyncTaskTracker::FRsAsyncTaskTracker()
 	: WakeEvent(FPlatformProcess::GetSynchEventFromPool(false))
 {
+	// Process-lifetime singleton: the pooled event is intentionally retained,
+	// because returning it during static teardown can race platform shutdown.
 }
 
 FRsAsyncTaskTracker& FRsAsyncTaskTracker::Get()
@@ -32,19 +35,102 @@ FRsAsyncTaskTracker& FRsAsyncTaskTracker::Get()
 	return Tracker;
 }
 
+FRsAsyncTaskTracker::FEntryScope::FEntryScope(FRsAsyncTaskTracker& InTracker)
+	: Tracker(InTracker)
+{
+	check(IsInGameThread() && Tracker.ActiveEntryScope == nullptr);
+	Tracker.ActiveEntryScope = this;
+}
+
+FRsAsyncTaskTracker::FEntryScope::~FEntryScope()
+{
+	check(IsInGameThread());
+	if (!StagedTasks.IsEmpty())
+	{
+		Cancel();
+	}
+	if (Tracker.ActiveEntryScope == this)
+	{
+		Tracker.ActiveEntryScope = nullptr;
+	}
+}
+
+void FRsAsyncTaskTracker::FEntryScope::EndCapture()
+{
+	check(IsInGameThread() && Tracker.ActiveEntryScope == this && !bCanceling);
+	Tracker.ActiveEntryScope = nullptr;
+}
+
+void FRsAsyncTaskTracker::FEntryScope::Commit()
+{
+	check(IsInGameThread() && Tracker.ActiveEntryScope != this && !bCanceling);
+	for (const TSharedPtr<FTask, ESPMode::ThreadSafe>& Task : StagedTasks)
+	{
+		{
+			FScopeLock Lock(&Tracker.Mutex);
+			if (Task->bCanceled)
+			{
+				continue;
+			}
+		}
+		Tracker.Dispatch(Task);
+	}
+	StagedTasks.Reset();
+}
+
+void FRsAsyncTaskTracker::FEntryScope::Cancel()
+{
+	check(IsInGameThread());
+	bCanceling = true;
+	TArray<FCanceledPayload> PayloadsToDestroy;
+	{
+		FScopeLock Lock(&Tracker.Mutex);
+		for (const TSharedPtr<FTask, ESPMode::ThreadSafe>& Task : StagedTasks)
+		{
+			if (!Task->bCanceled)
+			{
+				Tracker.CancelTaskLocked(*Task, PayloadsToDestroy);
+				Tracker.Tasks.Remove(Task->Id);
+			}
+		}
+		Tracker.SignalNoBackgroundWorkLocked();
+	}
+	StagedTasks.Reset();
+	DestroyCanceledPayloads(PayloadsToDestroy);
+}
+
 bool FRsAsyncTaskTracker::ScheduleGameThread(FTaskFunction Callback, FTaskFunction Destroy, void* Payload)
 {
-	return Schedule(Callback, Destroy, Payload, false);
+	return Schedule(Callback, Destroy, Payload, false, 0);
 }
 
 bool FRsAsyncTaskTracker::ScheduleBackground(FTaskFunction Callback, FTaskFunction Destroy, void* Payload)
 {
-	return Schedule(Callback, Destroy, Payload, true);
+	return Schedule(Callback, Destroy, Payload, true, 0);
 }
 
-bool FRsAsyncTaskTracker::Schedule(FTaskFunction Callback, FTaskFunction Destroy, void* Payload, bool bBackground)
+bool FRsAsyncTaskTracker::ScheduleGameThreadForToken(
+	FTaskFunction Callback, FTaskFunction Destroy, void* Payload, uint64 Token)
+{
+	return Schedule(Callback, Destroy, Payload, false, Token);
+}
+
+bool FRsAsyncTaskTracker::ScheduleBackgroundForToken(
+	FTaskFunction Callback, FTaskFunction Destroy, void* Payload, uint64 Token)
+{
+	return Schedule(Callback, Destroy, Payload, true, Token);
+}
+
+bool FRsAsyncTaskTracker::Schedule(
+	FTaskFunction Callback, FTaskFunction Destroy, void* Payload, bool bBackground, uint64 Token)
 {
 	if (Callback == nullptr || Destroy == nullptr)
+	{
+		return false;
+	}
+
+	FEntryScope* const EntryScope = IsInGameThread() ? ActiveEntryScope : nullptr;
+	if (EntryScope != nullptr && EntryScope->bCanceling)
 	{
 		return false;
 	}
@@ -58,6 +144,7 @@ bool FRsAsyncTaskTracker::Schedule(FTaskFunction Callback, FTaskFunction Destroy
 		}
 
 		Task->Id = NextTaskId++;
+		Task->Token = Token;
 		Task->Callback = Callback;
 		Task->Destroy = Destroy;
 		Task->Payload = Payload;
@@ -69,8 +156,78 @@ bool FRsAsyncTaskTracker::Schedule(FTaskFunction Callback, FTaskFunction Destroy
 		}
 	}
 
-	// Tracker 是进程级静态对象，生命周期长于所有 TaskGraph 任务。
-	if (bBackground)
+	if (EntryScope != nullptr)
+	{
+		EntryScope->StagedTasks.Add(Task);
+	}
+	else
+	{
+		Dispatch(Task);
+	}
+	return true;
+}
+
+int32 FRsAsyncTaskTracker::CancelQueuedTasksForToken(uint64 Token)
+{
+	if (Token == 0)
+	{
+		return 0;
+	}
+
+	TArray<FCanceledPayload> PayloadsToDestroy;
+	int32 Canceled = 0;
+	{
+		FScopeLock Lock(&Mutex);
+		TArray<uint64> ToRemove;
+		for (const TPair<uint64, TSharedPtr<FTask, ESPMode::ThreadSafe>>& Pair : Tasks)
+		{
+			const TSharedPtr<FTask, ESPMode::ThreadSafe>& Task = Pair.Value;
+			if (!Task.IsValid() || Task->Token != Token || Task->bStarted)
+			{
+				continue;
+			}
+			CancelTaskLocked(*Task, PayloadsToDestroy);
+			ToRemove.Add(Pair.Key);
+			++Canceled;
+		}
+		for (uint64 Id : ToRemove)
+		{
+			Tasks.Remove(Id);
+		}
+		if (Canceled > 0)
+		{
+			SignalNoBackgroundWorkLocked();
+		}
+	}
+
+	// Destroy runs script code; never call it under the tracker lock.
+	DestroyCanceledPayloads(PayloadsToDestroy);
+	return Canceled;
+}
+
+int32 FRsAsyncTaskTracker::CountStartedTasksForToken(uint64 Token) const
+{
+	if (Token == 0)
+	{
+		return 0;
+	}
+
+	FScopeLock Lock(&Mutex);
+	int32 Count = 0;
+	for (const TPair<uint64, TSharedPtr<FTask, ESPMode::ThreadSafe>>& Pair : Tasks)
+	{
+		if (Pair.Value.IsValid() && Pair.Value->Token == Token && Pair.Value->bStarted)
+		{
+			++Count;
+		}
+	}
+	return Count;
+}
+
+void FRsAsyncTaskTracker::Dispatch(const TSharedPtr<FTask, ESPMode::ThreadSafe>& Task)
+{
+	// The process-wide tracker outlives its TaskGraph work.
+	if (Task->bBackground)
 	{
 		AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [this, Task]()
 		{
@@ -84,8 +241,38 @@ bool FRsAsyncTaskTracker::Schedule(FTaskFunction Callback, FTaskFunction Destroy
 			Execute(Task);
 		});
 	}
+}
 
-	return true;
+void FRsAsyncTaskTracker::CancelTaskLocked(FTask& Task, TArray<FCanceledPayload>& PayloadsToDestroy)
+{
+	check(!Task.bCanceled && !Task.bStarted);
+	Task.bCanceled = true;
+	if (Task.bBackground)
+	{
+		check(BackgroundPending > 0);
+		--BackgroundPending;
+	}
+	PayloadsToDestroy.Emplace(Task.Destroy, Task.Payload);
+	Task.Callback = nullptr;
+	Task.Destroy = nullptr;
+	Task.Payload = nullptr;
+}
+
+void FRsAsyncTaskTracker::SignalNoBackgroundWorkLocked()
+{
+	if (BackgroundPending == 0 && WakeEvent != nullptr)
+	{
+		WakeEvent->Trigger();
+	}
+}
+
+void FRsAsyncTaskTracker::DestroyCanceledPayloads(const TArray<FCanceledPayload>& PayloadsToDestroy)
+{
+	// Destroy can reenter the host. Never call it under the tracker lock.
+	for (const FCanceledPayload& Payload : PayloadsToDestroy)
+	{
+		Payload.Key(Payload.Value);
+	}
 }
 
 void FRsAsyncTaskTracker::Execute(const TSharedPtr<FTask, ESPMode::ThreadSafe>& Task)
@@ -100,7 +287,7 @@ void FRsAsyncTaskTracker::Execute(const TSharedPtr<FTask, ESPMode::ThreadSafe>& 
 		FScopeLock Lock(&Mutex);
 		if (Task->bCanceled || Task->bStarted)
 		{
-			// 已取消的载荷在卸载前由 PrepareForModuleUnload 销毁；这里不再触碰。
+			// Cancellation already claimed the payload; the queued closure is inert.
 			return;
 		}
 
@@ -108,26 +295,33 @@ void FRsAsyncTaskTracker::Execute(const TSharedPtr<FTask, ESPMode::ThreadSafe>& 
 		bGameThreadTask = !Task->bBackground;
 		if (bGameThreadTask)
 		{
-			bGameThreadTaskRunning = true;
+			++ActiveGameThreadTasks;
 		}
 	}
 
-	Task->Callback(Task->Payload);
+	if (bGameThreadTask)
+	{
+		// A queued task pumped reentrantly is not part of the entry that pumped it.
+		TGuardValue<FEntryScope*> EntryScope(ActiveEntryScope, nullptr);
+		Task->Callback(Task->Payload);
+	}
+	else
+	{
+		Task->Callback(Task->Payload);
+	}
 
 	{
 		FScopeLock Lock(&Mutex);
 		if (bGameThreadTask)
 		{
-			bGameThreadTaskRunning = false;
+			check(ActiveGameThreadTasks > 0);
+			--ActiveGameThreadTasks;
 		}
 		if (Task->bBackground)
 		{
 			check(BackgroundPending > 0);
 			--BackgroundPending;
-			if (BackgroundPending == 0 && WakeEvent != nullptr)
-			{
-				WakeEvent->Trigger();
-			}
+			SignalNoBackgroundWorkLocked();
 		}
 		Tasks.Remove(Task->Id);
 	}
@@ -161,10 +355,10 @@ bool FRsAsyncTaskTracker::PrepareForModuleUnload(double TimeoutSeconds)
 		return false;
 	}
 
-	TArray<TPair<FTaskFunction, void*>> PayloadsToDestroy;
+	TArray<FCanceledPayload> PayloadsToDestroy;
 	{
 		FScopeLock Lock(&Mutex);
-		if (bGameThreadTaskRunning)
+		if (ActiveGameThreadTasks != 0)
 		{
 			UE_LOG(LogRureal, Error, TEXT("Task tracker: cannot unload from inside a game-thread task."));
 			return false;
@@ -181,37 +375,17 @@ bool FRsAsyncTaskTracker::PrepareForModuleUnload(double TimeoutSeconds)
 				continue;
 			}
 
-			Task->bCanceled = true;
-			if (Task->bBackground)
-			{
-				check(BackgroundPending > 0);
-				--BackgroundPending;
-			}
-			if (Task->Destroy != nullptr)
-			{
-				PayloadsToDestroy.Emplace(Task->Destroy, Task->Payload);
-			}
-			Task->Payload = nullptr;
+			CancelTaskLocked(*Task, PayloadsToDestroy);
 			ToRemove.Add(Pair.Key);
 		}
 		for (uint64 Id : ToRemove)
 		{
 			Tasks.Remove(Id);
 		}
-		if (BackgroundPending == 0 && WakeEvent != nullptr)
-		{
-			WakeEvent->Trigger();
-		}
+		SignalNoBackgroundWorkLocked();
 	}
 
-	// Destroy 回调属于脚本库，必须在库仍加载时调用；放在锁外避免用户析构重入锁。
-	for (const TPair<FTaskFunction, void*>& Payload : PayloadsToDestroy)
-	{
-		if (Payload.Key != nullptr)
-		{
-			Payload.Key(Payload.Value);
-		}
-	}
+	DestroyCanceledPayloads(PayloadsToDestroy);
 
 	const double Deadline = FPlatformTime::Seconds() + FMath::Max(0.0, TimeoutSeconds);
 	for (;;)
@@ -238,7 +412,7 @@ bool FRsAsyncTaskTracker::PrepareForModuleUnload(double TimeoutSeconds)
 
 void FRsAsyncTaskTracker::Reset()
 {
-	TArray<TPair<FTaskFunction, void*>> PayloadsToDestroy;
+	TArray<FCanceledPayload> PayloadsToDestroy;
 	{
 		FScopeLock Lock(&Mutex);
 		bAccepting = true;
@@ -252,36 +426,17 @@ void FRsAsyncTaskTracker::Reset()
 				continue;
 			}
 
-			Task->bCanceled = true;
-			if (Task->bBackground)
-			{
-				check(BackgroundPending > 0);
-				--BackgroundPending;
-			}
-			if (Task->Destroy != nullptr)
-			{
-				PayloadsToDestroy.Emplace(Task->Destroy, Task->Payload);
-			}
-			Task->Payload = nullptr;
+			CancelTaskLocked(*Task, PayloadsToDestroy);
 			ToRemove.Add(Pair.Key);
 		}
 		for (uint64 Id : ToRemove)
 		{
 			Tasks.Remove(Id);
 		}
-		if (BackgroundPending == 0 && WakeEvent != nullptr)
-		{
-			WakeEvent->Trigger();
-		}
+		SignalNoBackgroundWorkLocked();
 	}
 
-	for (const TPair<FTaskFunction, void*>& Payload : PayloadsToDestroy)
-	{
-		if (Payload.Key != nullptr)
-		{
-			Payload.Key(Payload.Value);
-		}
-	}
+	DestroyCanceledPayloads(PayloadsToDestroy);
 }
 
 namespace

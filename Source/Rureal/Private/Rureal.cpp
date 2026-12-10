@@ -29,7 +29,11 @@ void FRurealModule::StartupModule()
 {
 	RuntimeHost = new FRurealRuntimeHost();
 	GRuntimeHost = RuntimeHost;
-	RuntimeHost->Initialize();
+	if (!RuntimeHost->Initialize())
+	{
+		UE_LOG(LogRureal, Error,
+			TEXT("Rureal startup completed with rejected module declarations; see the preceding diagnostics. Shutdown may retain the host."));
+	}
 
 #if !UE_BUILD_SHIPPING
 	RegisterConsoleCommands();
@@ -42,7 +46,12 @@ void FRurealModule::ShutdownModule()
 
 	if (RuntimeHost != nullptr)
 	{
-		RuntimeHost->Shutdown();
+		if (!RuntimeHost->Shutdown())
+		{
+			// Retained scripts and the UObject listener can still refer to the host table.
+			UE_LOG(LogRureal, Warning, TEXT("Rureal retained the runtime host and its resident script modules until process exit."));
+			return;
+		}
 		delete RuntimeHost;
 		RuntimeHost = nullptr;
 	}
@@ -171,17 +180,9 @@ void FRurealModule::ConsoleDumpCapabilities()
 	};
 
 	static constexpr FCapabilityEntry Entries[] = {
-		{Rureal::Interop::Capabilities::TaskSchedulerV2, TEXT("task scheduler v2")},
-		{Rureal::Interop::Capabilities::ModuleDependencies, TEXT("module dependencies")},
-		{Rureal::Interop::Capabilities::LoadOrderFile, TEXT("load order file")},
-		{Rureal::Interop::Capabilities::UnloadableModules, TEXT("unloadable modules")},
-		{Rureal::Interop::Capabilities::TaskDiagnostics, TEXT("task diagnostics")},
-		{Rureal::Interop::Capabilities::ReentrancyGuard, TEXT("reentrancy guard")},
-		{Rureal::Interop::Capabilities::HostDiagnostics, TEXT("host diagnostics")},
-		{Rureal::Interop::Capabilities::StructuredErrors, TEXT("structured errors")},
-		{Rureal::Interop::Capabilities::ClassModuleInfo, TEXT("class module info")},
-		{Rureal::Interop::Capabilities::DescriptorExtensions, TEXT("descriptor extensions")},
-		{Rureal::Interop::Capabilities::DirectBindings, TEXT("direct bindings")},
+#define RUREAL_CAPABILITY(Name, Bit, Label) {Rureal::Interop::Capabilities::Name, TEXT(Label)},
+#include "../../../Rust/crates/rureal-sys/capabilities.inl"
+#undef RUREAL_CAPABILITY
 	};
 
 	for (const FCapabilityEntry& Entry : Entries)

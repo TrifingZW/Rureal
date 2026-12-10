@@ -25,10 +25,11 @@ public:
 	void Shutdown();
 
 	/** 注册在关联对象被销毁时触发的回调；重复注册被忽略。 */
-	void RegisterDeletionCallback(FOnObjectDeletedFn Callback);
+	void RegisterDeletionCallback(FOnObjectDeletedFn Callback, uint64 EntryId = 0);
 
-	/** 注销删除回调；模块卸载前必须调用。 */
-	void UnregisterDeletionCallback(FOnObjectDeletedFn Callback);
+	/** Remove a callback only if it belongs to this entry (zero for native callers). */
+	void UnregisterDeletionCallback(FOnObjectDeletedFn Callback, uint64 EntryId = 0);
+	void RemoveEntryDeletionCallbacks(uint64 EntryId);
 
 	/** 将库存储关联到指定对象 id。 */
 	bool Attach(uint64 ObjectId, void* Storage);
@@ -47,7 +48,13 @@ public:
 	virtual void OnUObjectArrayShutdown() override;
 
 private:
+	struct FDeletionCallback
+	{
+		FOnObjectDeletedFn Function;
+		uint64 EntryId;
+	};
+
 	TMap<uint64, void*> StorageById;
-	TArray<FOnObjectDeletedFn> DeletionCallbacks;
+	TArray<FDeletionCallback> DeletionCallbacks;
 	bool bInitialized = false;
 };

@@ -29,10 +29,25 @@ public:
 	virtual void Activate() override;
 	virtual void Cancel() override;
 
+#if WITH_DEV_AUTOMATION_TESTS
+	void RegisterWithGameInstanceForTest(UGameInstance* GameInstance)
+	{
+		RegisterWithGameInstance(GameInstance);
+	}
+#endif
+
 protected:
 	UFUNCTION(BlueprintImplementableEvent, meta = (ScriptName = "ReceiveActivate"))
 	void ReceiveActivate();
 
 	UFUNCTION(BlueprintImplementableEvent, meta = (ScriptName = "ReceiveCancel"))
 	void ReceiveCancel();
+
+private:
+	bool bHasCancelled = false;
+
+#if WITH_DEV_AUTOMATION_TESTS
+	friend class FRsRustDerivedAsyncActionTest;
+	friend class FRsRustDerivedAsyncWorldStreamTest;
+#endif
 };

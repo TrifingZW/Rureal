@@ -10,12 +10,18 @@
 #include "Types/RsScriptStruct.h"
 
 #include "Components/ActorComponent.h"
+#include "Containers/StringConv.h"
 #include "Containers/Utf8String.h"
 #include "Components/SceneComponent.h"
 #include "Engine/Blueprint.h"
 #include "Engine/SCS_Node.h"
 #include "Engine/SimpleConstructionScript.h"
 #include "GameFramework/Actor.h"
+#include "HAL/FileManager.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Guid.h"
+#include "Misc/Paths.h"
+#include "Misc/SecureHash.h"
 #include "Subsystems/Subsystem.h"
 #include "Subsystems/SubsystemCollection.h"
 #include "UObject/Class.h"
@@ -24,9 +30,12 @@
 #include "UObject/Package.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UObjectHash.h"
+#include "UObject/TextProperty.h"
+#include "UObject/Utf8StrProperty.h"
 #include "UObject/UnrealType.h"
 
 #include <cstddef>
+#include <cstring>
 
 using Rureal::Internal::ApplyScriptMetadata;
 using Rureal::Internal::ApplyScriptPropertyFlags;
@@ -36,13 +45,478 @@ using Rureal::Internal::CreateScriptProperty;
 using Rureal::Internal::CreateScriptPropertyFromType;
 using Rureal::Internal::GetScriptPackage;
 using Rureal::Internal::NotifyScriptTypeRegistered;
+using Rureal::Internal::ValidateBorrowedTable;
+using Rureal::Internal::ValidateScriptMetadataTable;
 
 namespace
 {
+	bool ValidateScriptClassDescriptorHeader(
+		const Rureal::Interop::FRsScriptClassDescriptor* Descriptor, bool bLogMismatch = true)
+	{
+		using namespace Rureal::Interop;
+		FRsScriptDescriptorHeader Header{-1, -1};
+		if (TryReadScriptDescriptorHeader(Descriptor, Header))
+		{
+			return true;
+		}
+		if (bLogMismatch)
+		{
+			UE_LOG(LogRureal, Error,
+				TEXT("Script class rejected: descriptor ABI/size mismatch (ABI %d, size %d; expected ABI %d, size %d). Rebuild and restage the script module."),
+				Header.AbiVersion, Header.Size,
+				TScriptDescriptorAbi<FRsScriptClassDescriptor>::Value,
+				static_cast<int32>(sizeof(FRsScriptClassDescriptor)));
+		}
+		return false;
+	}
+
+	constexpr uint32 ScriptEnumKind = static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Enum);
+
+	bool IsValidScriptEnumDefault(
+		const Rureal::Interop::FRsScriptPropertyDescriptor& Property, bool bAllowUnresolvedEnum)
+	{
+		if (Property.DefaultString != nullptr)
+		{
+			return false;
+		}
+		// The descriptor has no presence bit. An omitted default and an explicit numeric
+		// zero must both retain the legacy zero, even if zero isn't a declared variant.
+		const double Value = Property.DefaultValue;
+		if (Value == 0.0)
+		{
+			return true;
+		}
+
+		const ANSICHAR* EnumPath = Property.TypeTree != nullptr ? Property.TypeTree->TypePath : Property.TypePath;
+		if (bAllowUnresolvedEnum && Rureal::Internal::ResolveEnumPath(EnumPath) == nullptr)
+		{
+			// Before engine init the enum may not be registered yet. Check the payload now;
+			// compilation will validate membership against the resolved type.
+			return Value >= MIN_int32 && Value <= MAX_int32 && FMath::TruncToDouble(Value) == Value;
+		}
+
+		// Use the same field factory and codec as the CDO, without creating or purging a class.
+		TUniquePtr<FProperty> EnumProperty(CreateScriptProperty(GetTransientPackage(), NAME_None, ScriptEnumKind, EnumPath));
+		int32 Scratch = 0; // Descriptor enum properties use FIntProperty storage.
+		return Rureal::Script::SetValueNumber(EnumProperty.Get(), reinterpret_cast<uint8*>(&Scratch), ScriptEnumKind, Value);
+	}
+
+	bool ValidateScriptClassPropertyDefaults(
+		const Rureal::Interop::FRsScriptClassDescriptor& Descriptor, bool bAllowUnresolvedEnum)
+	{
+		const ANSICHAR* ClassName = Descriptor.ClassName != nullptr ? Descriptor.ClassName : "<null>";
+		if (Descriptor.PropertyCount < 0 || (Descriptor.PropertyCount > 0 && Descriptor.Properties == nullptr))
+		{
+			UE_LOG(LogRureal, Error, TEXT("Script class '%s': invalid property table."), UTF8_TO_TCHAR(ClassName));
+			return false;
+		}
+		for (int32 Index = 0; Index < Descriptor.PropertyCount; ++Index)
+		{
+			const auto& Property = Descriptor.Properties[Index];
+			if (Property.Kind == ScriptEnumKind && !IsValidScriptEnumDefault(Property, bAllowUnresolvedEnum))
+			{
+				UE_LOG(LogRureal, Error,
+					TEXT("Script class '%s': property '%s' has an invalid enum default."),
+					UTF8_TO_TCHAR(ClassName), Property.Name != nullptr ? UTF8_TO_TCHAR(Property.Name) : TEXT("<null>"));
+				return false;
+			}
+			if (Rureal::Internal::HasUnsupportedWideIntegerDefault(Property.Kind, Property.DefaultValue, Property.DefaultString))
+			{
+				UE_LOG(LogRureal, Error,
+					TEXT("Script class '%s': property '%s' has an unsupported i64/u64 default; omit it for implicit zero."),
+					UTF8_TO_TCHAR(ClassName), Property.Name != nullptr ? UTF8_TO_TCHAR(Property.Name) : TEXT("<null>"));
+				return false;
+			}
+		}
+		return true;
+	}
+
+	constexpr uint32 ScriptDelegateKind = static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Delegate);
+	constexpr uint32 ScriptDelegateSingleKind = static_cast<uint32>(Rureal::Interop::EScriptTypeKind::DelegateSingle);
+
+	/**
+	 * 组件类引用与 `#[uclass(components = ...)]` 宏解析器共用同一拼写规则：
+	 * 裸短类名，或 /Package/Path.Package.Object 形式的对象路径。
+	 * 这里只预检拼写，不解析 UE 类注册表。
+	 */
+	bool IsValidComponentRegistryReference(const ANSICHAR* Reference)
+	{
+		if (Reference == nullptr)
+		{
+			return false;
+		}
+
+		const FString Value(UTF8_TO_TCHAR(Reference));
+		if (Value.IsEmpty() || Value.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+		{
+			return false;
+		}
+		for (int32 Index = 0; Index < Value.Len(); ++Index)
+		{
+			if (FChar::IsControl(Value[Index]) || FChar::IsWhitespace(Value[Index]))
+			{
+				return false;
+			}
+		}
+
+		if (!Value.StartsWith(TEXT("/")))
+		{
+			// 短类名不允许包含 '/' 或 '.'；带分隔符但没有前导 '/' 的引用两者都不是。
+			return !Value.Contains(TEXT("/")) && !Value.Contains(TEXT("."));
+		}
+
+		const FString Path = Value.Mid(1);
+		if (Path.IsEmpty())
+		{
+			return false;
+		}
+
+		TArray<FString> Segments;
+		Path.ParseIntoArray(Segments, TEXT("/"), /*InCullEmpty=*/false);
+		for (const FString& Segment : Segments)
+		{
+			if (Segment.IsEmpty())
+			{
+				return false;
+			}
+		}
+
+		int32 LastSeparator = INDEX_NONE;
+		Path.FindLastChar(TEXT('/'), LastSeparator);
+		const FString Directory = LastSeparator != INDEX_NONE ? Path.Left(LastSeparator) : FString();
+		const FString Last = LastSeparator != INDEX_NONE ? Path.Mid(LastSeparator + 1) : Path;
+		TArray<FString> DirectorySegments;
+		Directory.ParseIntoArray(DirectorySegments, TEXT("/"), /*InCullEmpty=*/false);
+		for (const FString& Segment : DirectorySegments)
+		{
+			// 类名只能出现在最后一个 '/' 之后，目录段不得包含 '.'。
+			if (Segment.Contains(TEXT(".")))
+			{
+				return false;
+			}
+		}
+
+		int32 Dot = INDEX_NONE;
+		if (!Last.FindChar(TEXT('.'), Dot))
+		{
+			return false;
+		}
+		const FString Package = Last.Left(Dot);
+		const FString Object = Last.Mid(Dot + 1);
+		return !Package.IsEmpty() && !Object.IsEmpty() && !Object.Contains(TEXT("."));
+	}
+
+	/**
+	 * 委托签名引用与 `#[uclass(delegates = ...)]` 宏解析器共用同一拼写规则：
+	 * 裸反射名且以 'F' 开头；宿主以 FName 直接查委托注册表。
+	 */
+	bool IsValidDelegateRegistryReference(const ANSICHAR* Reference)
+	{
+		if (Reference == nullptr)
+		{
+			return false;
+		}
+
+		const FString Value(UTF8_TO_TCHAR(Reference));
+		if (Value.IsEmpty() || Value.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+		{
+			return false;
+		}
+		for (int32 Index = 0; Index < Value.Len(); ++Index)
+		{
+			if (FChar::IsControl(Value[Index]) || FChar::IsWhitespace(Value[Index]))
+			{
+				return false;
+			}
+		}
+		if (Value.Contains(TEXT("/")) || Value.Contains(TEXT(".")))
+		{
+			return false;
+		}
+		return Value.Len() > 1 && Value[0] == TEXT('F');
+	}
+
+	bool ValidateScriptDelegateTypeReference(uint32 Kind, const ANSICHAR* TypePath, const FString& Context)
+	{
+		if (Kind != ScriptDelegateKind && Kind != ScriptDelegateSingleKind)
+		{
+			return true;
+		}
+		if (!IsValidDelegateRegistryReference(TypePath))
+		{
+			UE_LOG(LogRureal, Error,
+				TEXT("%s: invalid delegate registry reference '%s'; expected a bare reflected name starting with 'F'."),
+				*Context, TypePath != nullptr ? UTF8_TO_TCHAR(TypePath) : TEXT("<null>"));
+			return false;
+		}
+		return true;
+	}
+
+	bool ValidateScriptDelegateTypeTree(
+		const Rureal::Interop::FRsScriptTypeDescriptor* Type, const FString& Context, int32 Depth)
+	{
+		if (Type == nullptr)
+		{
+			return true;
+		}
+		if (!ValidateScriptDelegateTypeReference(Type->Kind, Type->TypePath, Context))
+		{
+			return false;
+		}
+
+		// 类型树是借用的指针载荷；限制递归深度，避免错误描述符让预检无限递归。
+		constexpr int32 MaxTypeTreeDepth = 16;
+		const auto Recurse = [&](const Rureal::Interop::FRsScriptTypeDescriptor* Child)
+		{
+			if (Depth >= MaxTypeTreeDepth)
+			{
+				UE_LOG(LogRureal, Error, TEXT("%s: delegate type tree is nested too deeply."), *Context);
+				return false;
+			}
+			return ValidateScriptDelegateTypeTree(Child, Context, Depth + 1);
+		};
+
+		switch (static_cast<Rureal::Interop::EScriptTypeKind>(Type->Kind))
+		{
+		case Rureal::Interop::EScriptTypeKind::Optional:
+		case Rureal::Interop::EScriptTypeKind::Array:
+		case Rureal::Interop::EScriptTypeKind::Set:
+			return Recurse(Type->Inner);
+		case Rureal::Interop::EScriptTypeKind::Map:
+			return Recurse(Type->Key) && Recurse(Type->Inner);
+		default:
+			return true;
+		}
+	}
+
+	/**
+	 * 在任何对象创建或嵌套载荷读取之前校验类描述符的借用表、元数据配对和回调配对。
+	 * 计数只说明声明长度，不能证明数组实际足够长或指针可读。
+	 */
+	bool ValidateScriptClassPayloadTables(const Rureal::Interop::FRsScriptClassDescriptor& Descriptor)
+	{
+		const FString Context = FString::Printf(TEXT("Script class '%s'"),
+			Descriptor.ClassName != nullptr ? UTF8_TO_TCHAR(Descriptor.ClassName) : TEXT("<null>"));
+		if (!ValidateBorrowedTable(Descriptor.FunctionCount, Descriptor.Functions, Context, TEXT("function table"))
+			|| !ValidateBorrowedTable(Descriptor.PropertyCount, Descriptor.Properties, Context, TEXT("property table"))
+			|| !ValidateBorrowedTable(Descriptor.ComponentCount, Descriptor.Components, Context, TEXT("component table"))
+			|| !ValidateBorrowedTable(Descriptor.InterfaceCount, Descriptor.Interfaces, Context, TEXT("interface table"))
+			|| !ValidateScriptMetadataTable(Descriptor.Metadata, Descriptor.MetadataCount, Context))
+		{
+			return false;
+		}
+		if ((Descriptor.CreateInstance == nullptr) != (Descriptor.DestroyInstance == nullptr))
+		{
+			UE_LOG(LogRureal, Error,
+				TEXT("%s: create and destroy instance callbacks must be provided together."), *Context);
+			return false;
+		}
+
+		constexpr uint32 WithValidationFlag =
+			static_cast<uint32>(Rureal::Interop::EScriptFunctionFlags::WithValidation);
+		constexpr uint32 ServerFlag = static_cast<uint32>(Rureal::Interop::EScriptFunctionFlags::Server);
+		constexpr uint32 ClientFlag = static_cast<uint32>(Rureal::Interop::EScriptFunctionFlags::Client);
+		constexpr uint32 MulticastFlag =
+			static_cast<uint32>(Rureal::Interop::EScriptFunctionFlags::NetMulticast);
+		constexpr uint32 RpcFlagMask = ServerFlag | ClientFlag | MulticastFlag;
+		constexpr uint32 ReturnFlag =
+			static_cast<uint32>(Rureal::Interop::EScriptParamFlags::Return);
+		constexpr uint32 OutFlag = static_cast<uint32>(Rureal::Interop::EScriptParamFlags::Out);
+		constexpr uint32 ReferenceFlag =
+			static_cast<uint32>(Rureal::Interop::EScriptParamFlags::Reference);
+		// Reject incomplete or duplicate function descriptors before the class is created,
+		// so a failure never leaves a half-built class or a partially registered binding.
+		TSet<FName> FunctionNames;
+		for (int32 Index = 0; Index < Descriptor.FunctionCount; ++Index)
+		{
+			const auto& Function = Descriptor.Functions[Index];
+			const FString FunctionName = Function.Name != nullptr ? FString(UTF8_TO_TCHAR(Function.Name)) : FString();
+			const FName FunctionKey(*FunctionName);
+			const FString FunctionContext = FString::Printf(TEXT("%s function '%s'"), *Context,
+				Function.Name != nullptr ? UTF8_TO_TCHAR(Function.Name) : TEXT("<null>"));
+			if (FunctionName.IsEmpty() || FunctionKey.IsNone() || FunctionNames.Contains(FunctionKey)
+				|| Function.Invoke == nullptr)
+			{
+				UE_LOG(LogRureal, Error,
+					TEXT("%s: invalid or duplicate function descriptor; a unique name and invoke callback are required."),
+					*FunctionContext);
+				return false;
+			}
+			FunctionNames.Add(FunctionKey);
+
+			if (!ValidateBorrowedTable(Function.ParamCount, Function.Params, FunctionContext, TEXT("parameter table"))
+				|| !ValidateScriptMetadataTable(Function.Metadata, Function.MetadataCount, FunctionContext))
+			{
+				return false;
+			}
+			if (Function.ParamCount < 0 || Function.ParamCount > MAX_uint8)
+			{
+				UE_LOG(LogRureal, Error, TEXT("%s: invalid parameter table."), *FunctionContext);
+				return false;
+			}
+			if (((Function.Flags & WithValidationFlag) != 0) != (Function.Validate != nullptr))
+			{
+				UE_LOG(LogRureal, Error,
+					TEXT("%s: the validation callback must be present exactly when WithValidation is declared."),
+					*FunctionContext);
+				return false;
+			}
+
+			TSet<FName> ParamNames;
+			bool bHasReturn = false;
+			for (int32 ParamIndex = 0; ParamIndex < Function.ParamCount; ++ParamIndex)
+			{
+				const auto& Param = Function.Params[ParamIndex];
+				const FString ParamName = Param.Name != nullptr ? FString(UTF8_TO_TCHAR(Param.Name)) : FString();
+				const FName ParamKey(*ParamName);
+				const bool bReturn = (Param.Flags & ReturnFlag) != 0;
+				if (ParamName.IsEmpty() || ParamKey.IsNone() || ParamNames.Contains(ParamKey)
+					|| (bReturn && bHasReturn))
+				{
+					UE_LOG(LogRureal, Error,
+						TEXT("%s: invalid or duplicate parameter at index %d."), *FunctionContext, ParamIndex);
+					return false;
+				}
+				ParamNames.Add(ParamKey);
+				bHasReturn |= bReturn;
+				if ((Function.Flags & RpcFlagMask) != 0 && !bReturn
+					&& (Param.Flags & (OutFlag | ReferenceFlag)) != 0)
+				{
+					UE_LOG(LogRureal, Error,
+						TEXT("%s: network RPCs cannot publish mutable or out parameters; use a typed adapter."),
+						*FunctionContext);
+					return false;
+				}
+				if ((Rureal::Interop::ScriptTypeRules::TraitsFor(Param.Kind) & Rureal::Interop::ScriptTypeRules::ScriptCall) == 0
+					|| (Param.TypeTree != nullptr && Param.TypeTree->Kind != Param.Kind))
+				{
+					UE_LOG(LogRureal, Error,
+						TEXT("%s: unsupported type %u or a mismatched type tree at parameter index %d."),
+						*FunctionContext, Param.Kind, ParamIndex);
+					return false;
+				}
+
+				const FString ParamContext = FString::Printf(TEXT("%s parameter %d"), *FunctionContext, ParamIndex);
+				if (!ValidateScriptMetadataTable(Param.Metadata, Param.MetadataCount, ParamContext))
+				{
+					return false;
+				}
+			}
+			if ((Function.Flags & RpcFlagMask) != 0 && bHasReturn)
+			{
+				UE_LOG(LogRureal, Error,
+					TEXT("%s: network RPCs cannot publish return values; use a typed adapter."),
+					*FunctionContext);
+				return false;
+			}
+		}
+
+		for (int32 Index = 0; Index < Descriptor.PropertyCount; ++Index)
+		{
+			const auto& Property = Descriptor.Properties[Index];
+			const FString PropertyContext = FString::Printf(TEXT("%s property '%s'"), *Context,
+				Property.Name != nullptr ? UTF8_TO_TCHAR(Property.Name) : TEXT("<null>"));
+			if (!ValidateScriptMetadataTable(Property.Metadata, Property.MetadataCount, PropertyContext))
+			{
+				return false;
+			}
+
+			// 委托属性以裸签名名直接查委托注册表；与宏解析器保持相同的拼写预检。
+			const bool bDelegateReferenceValid = Property.TypeTree != nullptr
+				? ValidateScriptDelegateTypeTree(Property.TypeTree, PropertyContext, 0)
+				: ValidateScriptDelegateTypeReference(Property.Kind, Property.TypePath, PropertyContext)
+					&& ValidateScriptDelegateTypeReference(Property.InnerKind, Property.InnerTypePath, PropertyContext)
+					&& ValidateScriptDelegateTypeReference(Property.KeyKind, Property.KeyTypePath, PropertyContext)
+					&& ValidateScriptDelegateTypeReference(Property.ValueKind, Property.ValueTypePath, PropertyContext);
+			if (!bDelegateReferenceValid)
+			{
+				return false;
+			}
+		}
+
+		for (int32 Index = 0; Index < Descriptor.ComponentCount; ++Index)
+		{
+			const auto& Component = Descriptor.Components[Index];
+			const FString ComponentContext = FString::Printf(TEXT("%s component '%s'"), *Context,
+				Component.Name != nullptr ? UTF8_TO_TCHAR(Component.Name) : TEXT("<null>"));
+			if (!ValidateScriptMetadataTable(Component.Metadata, Component.MetadataCount, ComponentContext))
+			{
+				return false;
+			}
+
+			// 组件类路径与宏解析器保持相同的注册表引用拼写预检；类解析仍留到编译期。
+			if (!IsValidComponentRegistryReference(Component.ClassPath))
+			{
+				UE_LOG(LogRureal, Error,
+					TEXT("%s: invalid component registry reference '%s'; expected a class short name or a /Package/Path.Object class path."),
+					*ComponentContext,
+					Component.ClassPath != nullptr ? UTF8_TO_TCHAR(Component.ClassPath) : TEXT("<null>"));
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * 返回基类链条上第一个脚本类；没有时返回空。
+	 *
+	 * 一个脚本实例只持有创建它的那个类的 Rust 状态。父脚本类的函数跳板按自己的
+	 * 声明类型查找该状态，宿主也从不把派生实例强制转换为父类型。因此只要基类链
+	 * 上（直接父类或中间的蓝图类）出现脚本类，分派就必然失败，必须在注册期拒绝。
+	 */
+	UClass* FindScriptClassInBaseChain(UClass* BaseClass)
+	{
+		for (UClass* It = BaseClass; It != nullptr; It = It->GetSuperClass())
+		{
+			if (Cast<URsClass>(It) != nullptr)
+			{
+				return It;
+			}
+		}
+		return nullptr;
+	}
+
 	/** 脚本类名称遵循 UE 的对象家族前缀约定。 */
 	bool HasValidScriptClassPrefix(const FString& Name)
 	{
 		return Name.Len() > 1 && (Name[0] == TEXT('A') || Name[0] == TEXT('U'));
+	}
+
+	bool SameTypePath(const ANSICHAR* Left, const ANSICHAR* Right)
+	{
+		if (Left == nullptr || Right == nullptr)
+		{
+			return Left == Right;
+		}
+		return FCStringAnsi::Strcmp(Left, Right) == 0;
+	}
+
+	bool SameDeclaredTypeTree(
+		const Rureal::Interop::FRsScriptTypeDescriptor* Left,
+		const Rureal::Interop::FRsScriptTypeDescriptor* Right,
+		int32 Depth = 0)
+	{
+		if (Left == nullptr || Right == nullptr)
+		{
+			return Left == Right;
+		}
+		return Depth < 4
+			&& Left->Kind == Right->Kind
+			&& SameTypePath(Left->TypePath, Right->TypePath)
+			&& SameDeclaredTypeTree(Left->Inner, Right->Inner, Depth + 1)
+			&& SameDeclaredTypeTree(Left->Key, Right->Key, Depth + 1);
+	}
+
+	/** Accessor signatures must match the property they expose. */
+	bool SameAccessorType(
+		const Rureal::Interop::FRsScriptParamDescriptor& Param,
+		const Rureal::Interop::FRsScriptPropertyDescriptor& Property)
+	{
+		if (Param.TypeTree != nullptr && Property.TypeTree != nullptr)
+		{
+			return SameDeclaredTypeTree(Param.TypeTree, Property.TypeTree);
+		}
+		return Param.Kind == Property.Kind && SameTypePath(Param.TypePath, Property.TypePath);
 	}
 
 	/** 释放构建到一半的脚本类，避免注册失败时留下孤儿对象。 */
@@ -214,6 +688,29 @@ namespace
 		TickFunction->bStartWithTickEnabled = bHasScriptTick;
 	}
 
+	/**
+	 * SCS node GUIDs are persisted by Blueprint children as inherited-override keys.
+	 * FGuid::NewGuid() would give every editor/cook/runtime regeneration a different
+	 * key, so a cooked override silently stops matching. Derive the value from the
+	 * stable script class and component names instead so the same node has the same
+	 * identity in the editor, the cooked asset, and the packaged runtime.
+	 */
+	FGuid MakeStableScsNodeGuid(const FString& ClassName, FName ComponentName)
+	{
+		FString Identity = FString::Printf(
+			TEXT("RurealSCSNodeV1|%s|%s"), *ClassName, *ComponentName.ToString());
+		Identity.ToLowerInline();
+
+		// Hash UTF-8, not TCHAR, so the identity is identical when a Windows
+		// editor authors the key and a different host runs the cooked game.
+		FTCHARToUTF8 Utf8(*Identity);
+		uint32 Hash[5];
+		FSHA1::HashBuffer(Utf8.Get(), static_cast<uint64>(Utf8.Length()), reinterpret_cast<uint8*>(Hash));
+		const FGuid Guid(Hash[1], Hash[2], Hash[3], Hash[4]);
+		// FComponentKey treats an all-zero GUID as unset; keep the value usable.
+		return Guid.IsValid() ? Guid : FGuid(0x52555245u, 0x414C5343u, 0x53434E4Fu, 0x00000001u);
+	}
+
 	/** 为从原生父类继承而来的组件名称添加蓝图组件重写项。 */
 	void PopulateComponentOverrides(
 		UClass* BaseClass,
@@ -276,20 +773,61 @@ namespace
 	}
 }
 
+void FRurealRuntimeHost::FPendingScriptClass::ReleaseDescriptor()
+{
+	const FPendingScriptClass Completed = *this;
+	*this = {};
+	if (Completed.Release != nullptr)
+	{
+		Completed.Release(Completed.Owner);
+	}
+}
+
 bool FRurealRuntimeHost::RegisterScriptClass(const Rureal::Interop::FRsScriptClassDescriptor* Descriptor)
 {
-	if (Descriptor == nullptr)
+	return RegisterScriptClassInternal({Descriptor});
+}
+
+bool FRurealRuntimeHost::RegisterScriptClassV2(
+	const Rureal::Interop::FRsScriptClassDescriptor* Descriptor, void* Owner, void (*Release)(void*))
+{
+	if (Release == nullptr)
 	{
-		UE_LOG(LogRureal, Error, TEXT("Script class rejected: null descriptor."));
+		UE_LOG(LogRureal, Error, TEXT("Script class rejected: missing descriptor release callback."));
+		return false;
+	}
+	return RegisterScriptClassInternal({Descriptor, Owner, Release});
+}
+
+bool FRurealRuntimeHost::RegisterScriptClassInternal(FPendingScriptClass Registration)
+{
+	const auto* Descriptor = Registration.Descriptor;
+	if (!IsInGameThread() || bRollingBackEntry || Descriptor == nullptr)
+	{
+		UE_LOG(LogRureal, Error, TEXT("Script class rejected: invalid thread, rollback in progress, or null descriptor."));
 		return false;
 	}
 
 	if (bEngineReady)
 	{
-		return CompileScriptClass(Descriptor);
+		// Compilation can publish the class, and Release can also call foreign code.
+		// Neither can tear down the runtime while this registration is on the stack.
+		TGuardValue<bool> Transition(bLifecycleTransition, true);
+		if (!CompileScriptClass(Descriptor))
+		{
+			return false;
+		}
+		Registration.ReleaseDescriptor();
+		return true;
+	}
+	if (!ValidateScriptClassDescriptorHeader(Descriptor)
+		|| !ValidateScriptClassPayloadTables(*Descriptor)
+		|| !ValidateScriptClassPropertyDefaults(*Descriptor, /*bAllowUnresolvedEnum=*/true))
+	{
+		return false;
 	}
 
-	PendingScriptClasses.Add(Descriptor);
+	PendingScriptClasses.Add(Registration);
 	UE_LOG(LogRureal, Log, TEXT("Script class queued until engine init: %s"),
 		Descriptor->ClassName != nullptr ? UTF8_TO_TCHAR(Descriptor->ClassName) : TEXT("<null>"));
 	return true;
@@ -297,62 +835,139 @@ bool FRurealRuntimeHost::RegisterScriptClass(const Rureal::Interop::FRsScriptCla
 
 void FRurealRuntimeHost::HandlePostEngineInit()
 {
+	AppendRuntimeStatus(TEXT("post-engine-init"));
 	bEngineReady = true;
+	if (bLifecycleTransition)
+	{
+		// Initialize will process the queue after loading the current group of modules.
+		return;
+	}
+	TGuardValue<bool> Transition(bLifecycleTransition, true);
 	ProcessPendingScriptClasses();
 }
 
-void FRurealRuntimeHost::ProcessPendingScriptClasses()
+void FRurealRuntimeHost::HandleEngineLoopInitComplete()
 {
-	TArray<const Rureal::Interop::FRsScriptClassDescriptor*> Pending = MoveTemp(PendingScriptClasses);
-	PendingScriptClasses.Reset();
+	AppendRuntimeStatus(TEXT("engine-loop-init-complete"));
+	bEngineReady = true;
+	if (bLifecycleTransition)
+	{
+		return;
+	}
+	TGuardValue<bool> Transition(bLifecycleTransition, true);
+	ProcessPendingScriptClasses();
+}
+
+TArray<FRurealRuntimeHost::FPendingScriptClass> FRurealRuntimeHost::DetachPendingScriptClasses(int32 FirstIndex)
+{
+	check(FirstIndex >= 0 && FirstIndex <= PendingScriptClasses.Num());
+	if (FirstIndex == 0)
+	{
+		return MoveTemp(PendingScriptClasses);
+	}
+
+	TArray<FPendingScriptClass> Detached;
+	const int32 Count = PendingScriptClasses.Num() - FirstIndex;
+	if (Count > 0)
+	{
+		Detached.Append(PendingScriptClasses.GetData() + FirstIndex, Count);
+		PendingScriptClasses.SetNum(FirstIndex, EAllowShrinking::No);
+	}
+	return Detached;
+}
+
+void FRurealRuntimeHost::ReleasePendingScriptClasses(TArray<FPendingScriptClass> Pending)
+{
+	for (FPendingScriptClass& Registration : Pending)
+	{
+		Registration.ReleaseDescriptor();
+	}
+}
+
+void FRurealRuntimeHost::DiscardPendingScriptClassesForShutdown()
+{
+	check(bLifecycleTransition && bRollingBackEntry);
+	ReleasePendingScriptClasses(DetachPendingScriptClasses(0));
+}
+
+bool FRurealRuntimeHost::ProcessPendingScriptClasses()
+{
+	check(IsInGameThread() && bEngineReady && EntryReflection == nullptr);
+	TGuardValue<bool> Transition(bLifecycleTransition, true);
+	TArray<FPendingScriptClass> Pending = DetachPendingScriptClasses(0);
+	const int32 InitialCount = Pending.Num();
+
+	FString ModuleList;
+	for (const FRsLoadedModule& Module : LoadedModules)
+	{
+		if (!ModuleList.IsEmpty())
+		{
+			ModuleList += TEXT(", ");
+		}
+		ModuleList += Module.Name;
+	}
+	auto WriteStartupStatus = [this](const FString& Text) { AppendRuntimeStatus(Text); };
 
 	while (!Pending.IsEmpty())
 	{
-		TArray<const Rureal::Interop::FRsScriptClassDescriptor*> Remaining;
+		TArray<FPendingScriptClass> Remaining;
 		bool bProgress = false;
 
-		for (const Rureal::Interop::FRsScriptClassDescriptor* Descriptor : Pending)
+		for (FPendingScriptClass& Registration : Pending)
 		{
-			if (CompileScriptClass(Descriptor))
+			if (CompileScriptClass(Registration.Descriptor))
 			{
 				bProgress = true;
+				Registration.ReleaseDescriptor();
 			}
 			else
 			{
-				Remaining.Add(Descriptor);
+				Remaining.Add(Registration);
+				Registration = {};
 			}
 		}
 
 		if (!bProgress)
 		{
 			UE_LOG(LogRureal, Error, TEXT("Failed to register %d script class(es) after dependency resolution."), Remaining.Num());
-			break;
+			FString Failures;
+			for (const FPendingScriptClass& Registration : Remaining)
+			{
+				const auto* Descriptor = Registration.Descriptor;
+				if (!ValidateScriptClassDescriptorHeader(Descriptor, /*bLogMismatch=*/false) || Descriptor->ClassName == nullptr)
+				{
+					continue;
+				}
+				if (!Failures.IsEmpty())
+				{
+					Failures += TEXT(", ");
+				}
+				Failures += UTF8_TO_TCHAR(Descriptor->ClassName);
+			}
+			WriteStartupStatus(FString::Printf(
+				TEXT("script classes: pending=%d failed=%d modules=%d [%s] failures=[%s]"),
+				InitialCount, Remaining.Num(), LoadedModules.Num(), *ModuleList, *Failures));
+			ReleasePendingScriptClasses(MoveTemp(Remaining));
+			return false;
 		}
 
 		Pending = MoveTemp(Remaining);
 	}
+
+	WriteStartupStatus(FString::Printf(
+		TEXT("script classes: pending=%d failed=0 modules=%d [%s]"),
+		InitialCount, LoadedModules.Num(), *ModuleList));
+	return true;
 }
 
 bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClassDescriptor* Descriptor)
 {
-	constexpr int32 BaseDescriptorSize = static_cast<int32>(offsetof(Rureal::Interop::FRsScriptClassDescriptor, ModuleName));
-	if (Descriptor == nullptr
-		|| Descriptor->AbiVersion < Rureal::Interop::MinScriptAbiVersion
-		|| Descriptor->AbiVersion > Rureal::Interop::ScriptAbiVersion
-		|| Descriptor->Size < BaseDescriptorSize)
+	if (!ValidateScriptClassDescriptorHeader(Descriptor)
+		|| !ValidateScriptClassPayloadTables(*Descriptor)
+		|| !ValidateScriptClassPropertyDefaults(*Descriptor, /*bAllowUnresolvedEnum=*/false))
 	{
-		UE_LOG(LogRureal, Error,
-			TEXT("Script class rejected: descriptor ABI/size mismatch (abi %d, size %d; supported %d-%d, base %d)."),
-			Descriptor != nullptr ? Descriptor->AbiVersion : -1,
-			Descriptor != nullptr ? Descriptor->Size : -1,
-			Rureal::Interop::MinScriptAbiVersion,
-			Rureal::Interop::ScriptAbiVersion,
-			BaseDescriptorSize);
 		return false;
 	}
-
-	const bool bHasModuleInfo = Descriptor->AbiVersion >= Rureal::Interop::ModuleInfoAbiVersion
-		&& Descriptor->Size >= static_cast<int32>(sizeof(Rureal::Interop::FRsScriptClassDescriptor));
 
 	const FString ClassName = Descriptor->ClassName != nullptr ? FString(UTF8_TO_TCHAR(Descriptor->ClassName)) : FString();
 	const FString BasePath = Descriptor->BaseClassPath != nullptr ? FString(UTF8_TO_TCHAR(Descriptor->BaseClassPath)) : FString();
@@ -380,6 +995,21 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 	if (BaseClass == nullptr)
 	{
 		UE_LOG(LogRureal, Error, TEXT("Script class '%s': base class not found: %s"), *ClassName, *BasePath);
+		return false;
+	}
+
+	// A script class holds only its own Rust value. Parent script methods expect the
+	// parent's Rust state on a parent-typed instance, so publishing this chain would fail
+	// at dispatch. The base chain is checked in full: an intermediate Blueprint class does
+	// not restore the parent's Rust part, so it is rejected the same way.
+	if (const UClass* ScriptAncestor = FindScriptClassInBaseChain(BaseClass))
+	{
+		const FString Route = ScriptAncestor == BaseClass
+			? FString(TEXT("the base is a script class"))
+			: FString::Printf(TEXT("found through base '%s'"), *BaseClass->GetName());
+		UE_LOG(LogRureal, Error,
+			TEXT("Script class '%s': deriving from script class '%s' is not supported yet (%s); use an engine base class."),
+			*ClassName, *ScriptAncestor->GetName(), *Route);
 		return false;
 	}
 
@@ -416,7 +1046,7 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 #if WITH_EDITORONLY_DATA
 	OwningBlueprint = NewObject<URsBlueprint>(ScriptPackage, ClassFName, RF_Public | RF_LoadCompleted);
 	OwningBlueprint->GeneratedClass = NewClass;
-	OwningBlueprint->SkeletonGeneratedClass = GIsEditor ? nullptr : NewClass;
+	OwningBlueprint->SkeletonGeneratedClass = NewClass;
 	OwningBlueprint->ParentClass = BaseClass;
 	OwningBlueprint->BlueprintType = BPTYPE_Normal;
 	OwningBlueprint->Status = BS_UpToDate;
@@ -447,13 +1077,11 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 
 	FRsCompiledScriptClass* Compiled = new FRsCompiledScriptClass();
 	Compiled->Class = NewClass;
-	Compiled->Descriptor = Descriptor;
-	if (bHasModuleInfo)
-	{
-		Compiled->ModuleName = Descriptor->ModuleName != nullptr ? FString(UTF8_TO_TCHAR(Descriptor->ModuleName)) : FString();
-		Compiled->ModuleVersion = Descriptor->ModuleVersion != nullptr ? FString(UTF8_TO_TCHAR(Descriptor->ModuleVersion)) : FString();
-		Compiled->FeatureFlags = Descriptor->FeatureFlags;
-	}
+	Compiled->CreateInstance = Descriptor->CreateInstance;
+	Compiled->DestroyInstance = Descriptor->DestroyInstance;
+	Compiled->ModuleName = Descriptor->ModuleName != nullptr ? FString(UTF8_TO_TCHAR(Descriptor->ModuleName)) : FString();
+	Compiled->ModuleVersion = Descriptor->ModuleVersion != nullptr ? FString(UTF8_TO_TCHAR(Descriptor->ModuleVersion)) : FString();
+	Compiled->FeatureFlags = Descriptor->FeatureFlags;
 
 	// 此后的任何失败都必须释放构建了一半的类及其持有的绑定；
 	// 这样重试时能从干净的包状态开始。
@@ -464,10 +1092,10 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		return false;
 	};
 
-	const int32 FunctionCount = Descriptor->FunctionCount > 0 ? Descriptor->FunctionCount : 0;
-	if (FunctionCount > 0 && Descriptor->Functions == nullptr)
+	const int32 FunctionCount = Descriptor->FunctionCount;
+	if (FunctionCount < 0 || (FunctionCount > 0 && Descriptor->Functions == nullptr))
 	{
-		return Fail(TEXT("function table is null."));
+		return Fail(TEXT("invalid function table."));
 	}
 
 	const uint32 TickFlag = static_cast<uint32>(Rureal::Interop::EScriptFunctionFlags::Tick);
@@ -489,25 +1117,49 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 	const uint32 WithValidationFlag = static_cast<uint32>(Rureal::Interop::EScriptFunctionFlags::WithValidation);
 	const uint32 StaticFlag = static_cast<uint32>(Rureal::Interop::EScriptFunctionFlags::Static);
 
+	TSet<FName> FunctionNames;
+	TMap<FName, const Rureal::Interop::FRsScriptFunctionDescriptor*> RegisteredFunctions;
 	for (int32 Index = 0; Index < FunctionCount; ++Index)
 	{
 		const Rureal::Interop::FRsScriptFunctionDescriptor& FunctionDescriptor = Descriptor->Functions[Index];
 		const FString FunctionName = FunctionDescriptor.Name != nullptr ? FString(UTF8_TO_TCHAR(FunctionDescriptor.Name)) : FString();
-		const int32 DescriptorParamCount = FunctionDescriptor.ParamCount > 0 ? FunctionDescriptor.ParamCount : 0;
-		if (FunctionName.IsEmpty() || FunctionDescriptor.Invoke == nullptr)
+		const int32 DescriptorParamCount = FunctionDescriptor.ParamCount;
+		const FName FunctionKey(*FunctionName);
+		if (FunctionKey.IsNone() || FunctionNames.Contains(FunctionKey) || FunctionDescriptor.Invoke == nullptr)
 		{
-			continue;
+			return Fail(*FString::Printf(TEXT("invalid or duplicate function '%s'."), *FunctionName));
 		}
+		FunctionNames.Add(FunctionKey);
 		if ((FunctionDescriptor.Flags & WithValidationFlag) != 0
 			&& (FunctionDescriptor.Validate == nullptr || (FunctionDescriptor.Flags & (ServerFlag | ClientFlag | MulticastFlag)) == 0))
 		{
-			UE_LOG(LogRureal, Error, TEXT("Script class '%s': function '%s' declared WithValidation without a validation hook or RPC mode."), *ClassName, *FunctionName);
-			continue;
+			return Fail(*FString::Printf(TEXT("function '%s' declared WithValidation without a validation hook or RPC mode."), *FunctionName));
 		}
-		if (DescriptorParamCount > 0 && FunctionDescriptor.Params == nullptr)
+		if (DescriptorParamCount < 0 || DescriptorParamCount > MAX_uint8
+			|| (DescriptorParamCount > 0 && FunctionDescriptor.Params == nullptr))
 		{
-			UE_LOG(LogRureal, Error, TEXT("Script class '%s': function '%s' has a null parameter table."), *ClassName, *FunctionName);
-			continue;
+			return Fail(*FString::Printf(TEXT("function '%s' has an invalid parameter table."), *FunctionName));
+		}
+
+		TSet<FName> ParamNames;
+		bool bHasReturn = false;
+		for (int32 ParamIndex = 0; ParamIndex < DescriptorParamCount; ++ParamIndex)
+		{
+			const auto& Param = FunctionDescriptor.Params[ParamIndex];
+			const FName Name = Param.Name != nullptr ? FName(UTF8_TO_TCHAR(Param.Name)) : NAME_None;
+			const bool bReturn = (Param.Flags & ReturnFlag) != 0;
+			if (Name.IsNone() || ParamNames.Contains(Name) || (bReturn && bHasReturn))
+			{
+				return Fail(*FString::Printf(TEXT("function '%s' has an invalid or duplicate parameter at index %d."), *FunctionName, ParamIndex));
+			}
+			ParamNames.Add(Name);
+			bHasReturn |= bReturn;
+			if ((Rureal::Interop::ScriptTypeRules::TraitsFor(Param.Kind) & Rureal::Interop::ScriptTypeRules::ScriptCall) == 0
+				|| (Param.TypeTree != nullptr && Param.TypeTree->Kind != Param.Kind))
+			{
+				return Fail(*FString::Printf(TEXT("function '%s' has unsupported type %u or a mismatched type tree at index %d."),
+					*FunctionName, Param.Kind, ParamIndex));
+			}
 		}
 
 		URsFunction* NewFunction = NewObject<URsFunction>(NewClass, URsFunction::StaticClass(), FName(*FunctionName), RF_Public | RF_Transient);
@@ -529,27 +1181,102 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		const bool bIsPure = (FunctionDescriptor.Flags & PureFlag) != 0;
 
 		UFunction* ParentFunction = bIsEvent ? BaseClass->FindFunctionByName(FName(*FunctionName)) : nullptr;
+		TArray<FProperty*> Parameters;
+		FProperty* ExpectedReturnProperty = nullptr;
+		auto ReleaseParameters = [&Parameters]()
+		{
+			for (FProperty* Property : Parameters)
+			{
+				delete Property;
+			}
+		};
 		if (ParentFunction != nullptr)
 		{
+			if (ParentFunction->HasAnyFunctionFlags(FUNC_Static | FUNC_Final)
+				|| !ParentFunction->HasAnyFunctionFlags(FUNC_BlueprintEvent)
+				|| (FunctionDescriptor.Flags & StaticFlag) != 0)
+			{
+				return Fail(*FString::Printf(TEXT("function '%s' cannot override '%s'."), *FunctionName, *ParentFunction->GetPathName()));
+			}
 			constexpr EFunctionFlags InheritFlags = FUNC_FuncInherit | FUNC_Public | FUNC_Protected | FUNC_Private | FUNC_BlueprintPure | FUNC_BlueprintEvent | FUNC_Event | FUNC_HasOutParms;
 			NewFunction->FunctionFlags = ParentFunction->FunctionFlags & InheritFlags;
 			NewFunction->SetSuperStruct(ParentFunction);
 
-			TArray<FProperty*> Parameters;
-			for (TFieldIterator<FProperty> It(ParentFunction); It && It->PropertyFlags & CPF_Parm; ++It)
+			// Overrides are matched against the parent's reflected parameter slots by
+			// position. Rust-side names are deliberately ignored: the clones below keep
+			// the parent's reflected names, offsets, directions and return slot.
+			const bool bParentHasReturn = ParentFunction->GetReturnProperty() != nullptr;
+			int32 ParamIndex = 0;
+			for (TFieldIterator<FProperty> It(ParentFunction, EFieldIteratorFlags::ExcludeSuper); It; ++It)
 			{
+				if (!It->HasAnyPropertyFlags(CPF_Parm))
+				{
+					continue;
+				}
+				if (ParamIndex >= DescriptorParamCount)
+				{
+					ReleaseParameters();
+					return Fail(*FString::Printf(TEXT("override '%s' is missing parent parameter '%s'."), *FunctionName, *It->GetName()));
+				}
+
+				const auto& Param = FunctionDescriptor.Params[ParamIndex];
+				// Resolve the declared type with the parent slot's reflected name so the
+				// check cannot depend on the Rust-side parameter name.
+				TUniquePtr<FProperty> Declared(Param.TypeTree != nullptr
+					? CreateScriptPropertyFromType(NewFunction, It->GetFName(), Param.TypeTree)
+					: CreateScriptProperty(NewFunction, It->GetFName(), Param.Kind, Param.TypePath));
+				const bool bReturn = It->HasAnyPropertyFlags(CPF_ReturnParm);
+				const bool bConst = It->HasAnyPropertyFlags(CPF_ConstParm);
+				const bool bOut = !bReturn && !bConst && It->HasAnyPropertyFlags(CPF_OutParm);
+				const bool bRef = bOut && It->HasAnyPropertyFlags(CPF_ReferenceParm);
+				const FBoolProperty* Bool = CastField<FBoolProperty>(*It);
+				const bool bDeclaredReturn = (Param.Flags & ReturnFlag) != 0;
+				if (!Declared || !It->SameType(Declared.Get()) || It->ArrayDim != 1
+					|| (Bool != nullptr && !Bool->IsNativeBool())
+					|| bReturn != bDeclaredReturn
+					|| bConst != ((Param.Flags & ConstFlag) != 0)
+					|| bOut != ((Param.Flags & OutFlag) != 0)
+					|| bRef != ((Param.Flags & ReferenceFlag) != 0))
+				{
+					ReleaseParameters();
+					return Fail(*FString::Printf(
+						TEXT("override '%s' parameter slot %d does not match parent slot '%s' (%s); type and direction (return=%d out=%d ref=%d const=%d) must match by position."),
+						*FunctionName, ParamIndex, *It->GetName(), *It->GetCPPType(),
+						bReturn ? 1 : 0, bOut ? 1 : 0, bRef ? 1 : 0, bConst ? 1 : 0));
+				}
+
 				FProperty* Clone = CastField<FProperty>(FField::Duplicate(*It, NewFunction, It->GetFName()));
 				if (Clone == nullptr)
 				{
-					continue;
+					ReleaseParameters();
+					return Fail(*FString::Printf(TEXT("cannot clone parent slot '%s' of override '%s'."), *It->GetName(), *FunctionName));
 				}
 
 				Clone->PropertyFlags |= CPF_BlueprintVisible | CPF_BlueprintReadOnly;
 				Clone->Next = nullptr;
+				if (bReturn)
+				{
+					ExpectedReturnProperty = Clone;
+				}
 				Parameters.Add(Clone);
+				++ParamIndex;
+			}
+			if (ParamIndex != DescriptorParamCount)
+			{
+				ReleaseParameters();
+				return Fail(*FString::Printf(TEXT("override '%s' declares more parameters than its parent."), *FunctionName));
+			}
+			if (bHasReturn != bParentHasReturn)
+			{
+				ReleaseParameters();
+				return Fail(*FString::Printf(
+					TEXT("override '%s' return slot does not match its parent (descriptor=%s, parent=%s)."),
+					*FunctionName,
+					bHasReturn ? TEXT("return") : TEXT("no return"),
+					bParentHasReturn ? TEXT("return") : TEXT("no return")));
 			}
 
-			// AddCppProperty 会在链表头部插入；因此反向添加以保持声明顺序。
+			// AddCppProperty prepends; preserve the reflected declaration order.
 			for (int32 ParameterIndex = Parameters.Num() - 1; ParameterIndex >= 0; --ParameterIndex)
 			{
 				NewFunction->AddCppProperty(Parameters[ParameterIndex]);
@@ -557,9 +1284,7 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		}
 		else
 		{
-			NewFunction->FunctionFlags = FUNC_Public | FUNC_BlueprintCallable | FUNC_FuncInherit;
-
-			TArray<FProperty*> Parameters;
+			NewFunction->FunctionFlags = FUNC_Public | FUNC_BlueprintCallable;
 			bool bHasOutParams = false;
 			for (int32 ParamIndex = 0; ParamIndex < DescriptorParamCount; ++ParamIndex)
 			{
@@ -575,8 +1300,8 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 					: CreateScriptProperty(NewFunction, FName(*ParamName), ParamDescriptor.Kind, ParamDescriptor.TypePath);
 				if (ParamProperty == nullptr)
 				{
-					UE_LOG(LogRureal, Error, TEXT("Script class '%s': function '%s' parameter '%s' has unsupported type %u."), *ClassName, *FunctionName, *ParamName, ParamDescriptor.Kind);
-					continue;
+					ReleaseParameters();
+					return Fail(*FString::Printf(TEXT("function '%s' parameter '%s' has unsupported type %u."), *FunctionName, *ParamName, ParamDescriptor.Kind));
 				}
 
 				ParamProperty->PropertyFlags |= CPF_Parm;
@@ -681,17 +1406,34 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		NewFunction->Next = NewClass->Children;
 		NewClass->Children = NewFunction;
 		NewFunction->StaticLink(true);
-
-		for (int32 ParamIndex = 0; ParamIndex < DescriptorParamCount; ++ParamIndex)
+		if (NewFunction->NumParms != DescriptorParamCount
+			|| bHasReturn != (NewFunction->GetReturnProperty() != nullptr)
+			|| (ExpectedReturnProperty != nullptr && NewFunction->GetReturnProperty() != ExpectedReturnProperty))
 		{
-			const Rureal::Interop::FRsScriptParamDescriptor& ParamDescriptor = FunctionDescriptor.Params[ParamIndex];
-			if ((ParamDescriptor.Flags & ReturnFlag) != 0 || ParamDescriptor.Name == nullptr)
-			{
-				continue;
-			}
+			return Fail(*FString::Printf(TEXT("function '%s' has an inconsistent reflected parameter count or return slot."), *FunctionName));
+		}
 
-			FProperty* ParamProperty = FindFProperty<FProperty>(NewFunction, FName(UTF8_TO_TCHAR(ParamDescriptor.Name)));
-			NewFunction->RustBinding->ParamOffsets.Add(ParamProperty != nullptr ? ParamProperty->GetOffset_ForInternal() : -1);
+		#if UE_BLUEPRINT_EVENTGRAPH_FASTCALLS
+		// 脚本函数没有事件图；蓝图编译器可能把同名桩接到事件图快路，
+		// 使 ProcessEvent 把返回槽指向栈上临时量。清除后始终走本函数的跳板。
+		NewFunction->EventGraphFunction = nullptr;
+		NewFunction->EventGraphCallOffset = INDEX_NONE;
+		#endif
+
+		for (const FProperty* Parameter : Parameters)
+		{
+			const int32 Offset = Parameter->GetOffset_ForInternal();
+			const int32 Size = Parameter->GetSize();
+			const bool bReturn = Parameter->HasAnyPropertyFlags(CPF_ReturnParm);
+			if (Offset < 0 || Size <= 0 || Offset > NewFunction->ParmsSize || Size > NewFunction->ParmsSize - Offset
+				|| (bReturn && Parameter != NewFunction->GetReturnProperty()))
+			{
+				return Fail(*FString::Printf(TEXT("function '%s' has an invalid reflected slot '%s'."), *FunctionName, *Parameter->GetName()));
+			}
+			if (!bReturn)
+			{
+				NewFunction->RustBinding->ParamOffsets.Add(Offset);
+			}
 		}
 
 		if (!bImplementableEvent)
@@ -700,23 +1442,97 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		}
 		NewFunction->Bind();
 		NewClass->AddFunctionToFunctionMap(NewFunction, NewFunction->GetFName());
+		RegisteredFunctions.Add(FunctionKey, &FunctionDescriptor);
 	}
 
-	const int32 PropertyCount = Descriptor->PropertyCount > 0 ? Descriptor->PropertyCount : 0;
-	if (PropertyCount > 0 && Descriptor->Properties == nullptr)
-	{
-		return Fail(TEXT("property table is null."));
-	}
-
-	TArray<FProperty*> Properties;
-	TArray<FProperty*> CustomReplicationProperties;
+	const int32 PropertyCount = Descriptor->PropertyCount;
+	TSet<FName> PropertyNames;
+	TArray<TUniquePtr<FProperty>> Properties;
 	for (int32 Index = 0; Index < PropertyCount; ++Index)
 	{
 		const Rureal::Interop::FRsScriptPropertyDescriptor& PropertyDescriptor = Descriptor->Properties[Index];
 		const FString PropertyName = PropertyDescriptor.Name != nullptr ? FString(UTF8_TO_TCHAR(PropertyDescriptor.Name)) : FString();
-		if (PropertyName.IsEmpty())
+		const FName PropertyKey(*PropertyName);
+		if (PropertyKey.IsNone() || PropertyNames.Contains(PropertyKey))
 		{
-			continue;
+			return Fail(*FString::Printf(TEXT("invalid or duplicate property at index %d ('%s')."), Index, *PropertyName));
+		}
+		PropertyNames.Add(PropertyKey);
+
+		if (Rureal::Interop::ScriptTypeRules::TraitsFor(PropertyDescriptor.Kind) == 0
+			|| (PropertyDescriptor.TypeTree != nullptr && PropertyDescriptor.TypeTree->Kind != PropertyDescriptor.Kind))
+		{
+			return Fail(*FString::Printf(TEXT("property '%s' has unsupported declared type %u or a mismatched type tree."),
+				*PropertyName, PropertyDescriptor.Kind));
+		}
+
+		auto ValidateAccessor = [&](const ANSICHAR* Accessor, bool bSetter) -> bool
+		{
+			if (Accessor == nullptr)
+			{
+				return true;
+			}
+
+			const FString AccessorName(UTF8_TO_TCHAR(Accessor));
+			const FName AccessorKey(*AccessorName);
+			const Rureal::Interop::FRsScriptFunctionDescriptor* const* Found =
+				RegisteredFunctions.Find(AccessorKey);
+			if (AccessorName.IsEmpty() || Found == nullptr || *Found == nullptr)
+			{
+				return Fail(*FString::Printf(TEXT("property '%s': %s '%s' is not a registered function."),
+					*PropertyName, bSetter ? TEXT("setter") : TEXT("getter"), *AccessorName));
+			}
+
+			const Rureal::Interop::FRsScriptFunctionDescriptor& Function = **Found;
+			if ((Function.Flags & StaticFlag) != 0)
+			{
+				return Fail(*FString::Printf(TEXT("property '%s': %s '%s' must be an instance function."),
+					*PropertyName, bSetter ? TEXT("setter") : TEXT("getter"), *AccessorName));
+			}
+
+			const int32 ParamCount = Function.ParamCount;
+			if (ParamCount < 0 || (ParamCount > 0 && Function.Params == nullptr))
+			{
+				return Fail(*FString::Printf(TEXT("property '%s': %s '%s' has an invalid parameter table."),
+					*PropertyName, bSetter ? TEXT("setter") : TEXT("getter"), *AccessorName));
+			}
+
+			int32 ValueParams = 0;
+			const Rureal::Interop::FRsScriptParamDescriptor* ReturnParam = nullptr;
+			const Rureal::Interop::FRsScriptParamDescriptor* ValueParam = nullptr;
+			for (int32 ParamIndex = 0; ParamIndex < ParamCount; ++ParamIndex)
+			{
+				const Rureal::Interop::FRsScriptParamDescriptor& Param = Function.Params[ParamIndex];
+				if ((Param.Flags & ReturnFlag) != 0)
+				{
+					ReturnParam = &Param;
+					continue;
+				}
+				++ValueParams;
+				ValueParam = &Param;
+			}
+
+			if (!bSetter)
+			{
+				if (ValueParams != 0 || ReturnParam == nullptr
+					|| !SameAccessorType(*ReturnParam, PropertyDescriptor))
+				{
+					return Fail(*FString::Printf(TEXT("property '%s': getter '%s' must take no parameters and return the property type."),
+						*PropertyName, *AccessorName));
+				}
+			}
+			else if (ReturnParam != nullptr || ValueParams != 1
+				|| !SameAccessorType(*ValueParam, PropertyDescriptor))
+			{
+				return Fail(*FString::Printf(TEXT("property '%s': setter '%s' must take exactly one property-typed parameter."),
+					*PropertyName, *AccessorName));
+			}
+			return true;
+		};
+		if (!ValidateAccessor(PropertyDescriptor.Getter, false)
+			|| !ValidateAccessor(PropertyDescriptor.Setter, true))
+		{
+			return false;
 		}
 
 		FProperty* NewProperty = PropertyDescriptor.TypeTree != nullptr
@@ -734,8 +1550,7 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 				PropertyDescriptor.ValueTypePath);
 		if (NewProperty == nullptr)
 		{
-			UE_LOG(LogRureal, Error, TEXT("Script class '%s': property '%s' has unsupported type %u."), *ClassName, *PropertyName, PropertyDescriptor.Kind);
-			continue;
+			return Fail(*FString::Printf(TEXT("property '%s' has an unsupported declared type %u."), *PropertyName, PropertyDescriptor.Kind));
 		}
 
 		ApplyScriptPropertyFlags(NewProperty, PropertyDescriptor.Flags);
@@ -745,13 +1560,22 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 			NewProperty->PropertyFlags |= CPF_RepNotify;
 			NewProperty->RepNotifyFunc = FName(UTF8_TO_TCHAR(PropertyDescriptor.RepNotify));
 		}
-		if (const TOptional<ELifetimeCondition> Condition = ParseLifetimeCondition(PropertyDescriptor.LifetimeCondition))
+		if (PropertyDescriptor.LifetimeCondition != nullptr)
 		{
-			NewProperty->SetBlueprintReplicationCondition(*Condition);
+			const TOptional<ELifetimeCondition> Condition = ParseLifetimeCondition(PropertyDescriptor.LifetimeCondition);
+			if (!Condition.IsSet())
+			{
+				return Fail(*FString::Printf(
+					TEXT("property '%s' declares unknown lifetime condition '%s'."),
+					*PropertyName, UTF8_TO_TCHAR(PropertyDescriptor.LifetimeCondition)));
+			}
 			if (*Condition == COND_Custom)
 			{
-				CustomReplicationProperties.Add(NewProperty);
+				return Fail(*FString::Printf(
+					TEXT("property '%s' requests a custom lifetime condition, which requires an instance condition hook and is not supported."),
+					*PropertyName));
 			}
+			NewProperty->SetBlueprintReplicationCondition(*Condition);
 		}
 
 		ApplyScriptPropertyMetadata(
@@ -762,11 +1586,15 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 			NewProperty,
 			PropertyDescriptor.Metadata,
 			PropertyDescriptor.MetadataCount);
-#if WITH_EDITORONLY_DATA
 		if ((PropertyDescriptor.Flags & static_cast<uint32>(Rureal::Interop::EScriptPropertyFlags::FieldNotify)) != 0)
 		{
-			NewProperty->SetMetaData(TEXT("FieldNotify"), TEXT(""));
+			// Dynamic UClasses cannot implement the native INotifyFieldValueChanged
+			// interface; registering the property would publish a field that never notifies.
+			return Fail(*FString::Printf(
+				TEXT("property '%s' requests FieldNotify, which dynamic script classes cannot implement; expose it through a native INotifyFieldValueChanged adapter."),
+				*PropertyName));
 		}
+#if WITH_EDITORONLY_DATA
 		if ((PropertyDescriptor.Flags & static_cast<uint32>(Rureal::Interop::EScriptPropertyFlags::BlueprintInternalUseOnly)) != 0)
 		{
 			NewProperty->SetMetaData(TEXT("BlueprintInternalUseOnly"), TEXT("true"));
@@ -782,147 +1610,324 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 #endif
 
 		NewProperty->Next = nullptr;
-		Properties.Add(NewProperty);
+		Properties.Emplace(NewProperty);
 	}
 
-	// AddCppProperty 会在链表头部插入；因此反向添加以保持声明顺序。
+	// AddCppProperty prepends and takes ownership.
 	for (int32 PropertyIndex = Properties.Num() - 1; PropertyIndex >= 0; --PropertyIndex)
 	{
-		NewClass->AddCppProperty(Properties[PropertyIndex]);
+		NewClass->AddCppProperty(Properties[PropertyIndex].Release());
 	}
 
-	const int32 ComponentCount = Descriptor->ComponentCount > 0 ? Descriptor->ComponentCount : 0;
-	if (ComponentCount > 0 && Descriptor->Components == nullptr)
+	const int32 ComponentCount = Descriptor->ComponentCount;
+	if (ComponentCount < 0 || (ComponentCount > 0 && Descriptor->Components == nullptr))
 	{
-		return Fail(TEXT("component table is null."));
+		return Fail(TEXT("invalid component table."));
+	}
+	if (ComponentCount > 0 && !BaseClass->IsChildOf(AActor::StaticClass()))
+	{
+		return Fail(TEXT("default components require an Actor base class."));
 	}
 
-	if (ComponentCount > 0 && BaseClass->IsChildOf(AActor::StaticClass()))
+	struct FComponentPlan
+	{
+		FName Name;
+		FName ParentName;
+		FName SocketName;
+		FName ExternalParentName;
+		FName ExternalParentOwner;
+		UClass* Class = nullptr;
+		UActorComponent* OverrideTarget = nullptr;
+		int32 LocalParent = INDEX_NONE;
+		bool bNativeParent = false;
+	};
+
+	AActor* BaseActor = ComponentCount > 0 ? BaseClass->GetDefaultObject<AActor>() : nullptr;
+	auto FindNativeComponentProperty = [&](FName Name) -> UActorComponent*
+	{
+		const FObjectProperty* Property = FindFProperty<FObjectProperty>(BaseClass, Name);
+		return BaseActor != nullptr && Property != nullptr && Property->ArrayDim == 1
+			&& Property->PropertyClass->IsChildOf(UActorComponent::StaticClass())
+			? Cast<UActorComponent>(Property->GetObjectPropertyValue_InContainer(BaseActor)) : nullptr;
+	};
+	auto IsNativeDefaultComponent = [&](const UActorComponent* Component)
+	{
+		return Component != nullptr && Component->GetOuter() == BaseActor && Component->IsDefaultSubobject()
+			&& Component->CreationMethod == EComponentCreationMethod::Native;
+	};
+
+	TArray<FComponentPlan> ComponentPlans;
+	TMap<FName, int32> ComponentIndices;
+	TMap<const UActorComponent*, UClass*> NativeOverrides;
+	bool bHasLocalComponents = false;
+	for (int32 Index = 0; Index < ComponentCount; ++Index)
+	{
+		const auto& Component = Descriptor->Components[Index];
+		FComponentPlan& Plan = ComponentPlans.AddDefaulted_GetRef();
+		Plan.Name = Component.Name != nullptr ? FName(UTF8_TO_TCHAR(Component.Name)) : NAME_None;
+		FText InvalidNameReason;
+		if (Plan.Name.IsNone() || !Plan.Name.IsValidObjectName(InvalidNameReason) || ComponentIndices.Contains(Plan.Name)
+			|| (Component.Flags & ~Rureal::Interop::EScriptComponentFlags::Override) != 0)
+		{
+			return Fail(*FString::Printf(TEXT("invalid or duplicate component declaration at index %d ('%s')."), Index, *Plan.Name.ToString()));
+		}
+		ComponentIndices.Add(Plan.Name, Index);
+		Plan.Class = Component.ClassPath != nullptr && Component.ClassPath[0] != '\0'
+			? Rureal::Internal::ResolveClassPath(Component.ClassPath) : nullptr;
+		if (Plan.Class == nullptr || !Plan.Class->IsChildOf(UActorComponent::StaticClass())
+			|| Plan.Class->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists))
+		{
+			return Fail(*FString::Printf(TEXT("component '%s' requires a concrete ActorComponent class."), *Plan.Name.ToString()));
+		}
+
+		if ((Component.Flags & Rureal::Interop::EScriptComponentFlags::Override) != 0)
+		{
+			// Match the property-based native override lookup used by PopulateComponentOverrides.
+			Plan.OverrideTarget = FindNativeComponentProperty(Plan.Name);
+			if (!IsNativeDefaultComponent(Plan.OverrideTarget) || !Plan.Class->IsChildOf(Plan.OverrideTarget->GetClass())
+				|| NativeOverrides.Contains(Plan.OverrideTarget) || Component.AttachmentComponent != nullptr || Component.AttachmentSocket != nullptr)
+			{
+				return Fail(*FString::Printf(TEXT("invalid native component override '%s': expected a unique compatible default subobject without attachment settings."), *Plan.Name.ToString()));
+			}
+			NativeOverrides.Add(Plan.OverrideTarget, Plan.Class);
+			continue;
+		}
+
+		bHasLocalComponents = true;
+		if (Plan.Name == FName(TEXT("DefaultSceneRoot")))
+		{
+			return Fail(TEXT("component name 'DefaultSceneRoot' is reserved for the SCS fallback root."));
+		}
+		if (!NewClass->GetClass()->IsChildOf(Plan.Class->ClassWithin) || FindFProperty<FProperty>(BaseClass, Plan.Name) != nullptr)
+		{
+			return Fail(*FString::Printf(TEXT("component '%s' has an incompatible template outer or shadows an inherited property."), *Plan.Name.ToString()));
+		}
+		Plan.ParentName = Component.AttachmentComponent != nullptr ? FName(UTF8_TO_TCHAR(Component.AttachmentComponent)) : NAME_None;
+		Plan.SocketName = Component.AttachmentSocket != nullptr ? FName(UTF8_TO_TCHAR(Component.AttachmentSocket)) : NAME_None;
+		if ((Component.AttachmentComponent != nullptr && Plan.ParentName.IsNone())
+			|| (Component.AttachmentSocket != nullptr && (Plan.SocketName.IsNone() || Plan.ParentName.IsNone())))
+		{
+			return Fail(*FString::Printf(TEXT("component '%s' has an invalid attachment parent or socket; sockets require a named parent."), *Plan.Name.ToString()));
+		}
+	}
+
+	int32 RootIndex = INDEX_NONE;
+	const uint32 ComponentPropertyFlag = static_cast<uint32>(Rureal::Interop::EScriptPropertyFlags::Component);
+	const uint32 RootPropertyFlag = static_cast<uint32>(Rureal::Interop::EScriptPropertyFlags::RootComponent);
+	for (int32 Index = 0; Index < PropertyCount; ++Index)
+	{
+		const auto& Property = Descriptor->Properties[Index];
+		const FName Name(UTF8_TO_TCHAR(Property.Name)); // Property names were already validated.
+		const int32* ComponentIndex = ComponentIndices.Find(Name);
+		const bool bRoot = (Property.Flags & RootPropertyFlag) != 0;
+		const bool bComponent = (Property.Flags & ComponentPropertyFlag) != 0;
+		if (ComponentIndex == nullptr || ComponentPlans[*ComponentIndex].OverrideTarget != nullptr)
+		{
+			if (bRoot || bComponent)
+			{
+				return Fail(*FString::Printf(TEXT("component property '%s' has no local component declaration."), *Name.ToString()));
+			}
+			continue;
+		}
+
+		const FComponentPlan& Plan = ComponentPlans[*ComponentIndex];
+		const FObjectProperty* ObjectProperty = FindFProperty<FObjectProperty>(NewClass, Name);
+		if (ObjectProperty == nullptr || ObjectProperty->ArrayDim != 1 || !Plan.Class->IsChildOf(ObjectProperty->PropertyClass))
+		{
+			return Fail(*FString::Printf(TEXT("component '%s' is incompatible with its reflected property."), *Name.ToString()));
+		}
+		if (bRoot)
+		{
+			if (RootIndex != INDEX_NONE || !Plan.Class->IsChildOf(USceneComponent::StaticClass()) || !Plan.ParentName.IsNone())
+			{
+				return Fail(*FString::Printf(TEXT("invalid root component '%s': expected a single unattached SceneComponent."), *Name.ToString()));
+			}
+			RootIndex = *ComponentIndex;
+		}
+	}
+
+	bool bHasInheritedSceneRoot = BaseActor != nullptr && BaseActor->GetRootComponent() != nullptr;
+	struct FInheritedNode
+	{
+		USCS_Node* Node;
+		FName OwnerName;
+	};
+	TMap<FName, FInheritedNode> InheritedNodes;
+	if (bHasLocalComponents)
+	{
+		for (UClass* Owner = BaseClass; Owner != nullptr; Owner = Owner->GetSuperClass())
+		{
+			UBlueprintGeneratedClass* GeneratedOwner = Cast<UBlueprintGeneratedClass>(Owner);
+			if (GeneratedOwner == nullptr || GeneratedOwner->SimpleConstructionScript == nullptr)
+			{
+				continue;
+			}
+			USimpleConstructionScript* ParentScript = GeneratedOwner->SimpleConstructionScript;
+			for (USCS_Node* Node : ParentScript->GetAllNodes())
+			{
+				if (Node != nullptr && !InheritedNodes.Contains(Node->GetVariableName()))
+				{
+					InheritedNodes.Add(Node->GetVariableName(), FInheritedNode{Node, Owner->GetFName()});
+				}
+			}
+			for (const USCS_Node* Node : ParentScript->GetRootNodes())
+			{
+				// An active engine fallback root can be replaced by a real local root.
+				bHasInheritedSceneRoot |= Node != nullptr && Node != ParentScript->GetDefaultSceneRootNode()
+					&& Node->ComponentClass != nullptr && Node->ComponentClass->IsChildOf(USceneComponent::StaticClass());
+			}
+		}
+	}
+
+	if (RootIndex != INDEX_NONE && bHasInheritedSceneRoot)
+	{
+		return Fail(*FString::Printf(TEXT("root component '%s' cannot replace an inherited scene root."), *ComponentPlans[RootIndex].Name.ToString()));
+	}
+
+	for (int32 Index = 0; Index < ComponentCount; ++Index)
+	{
+		FComponentPlan& Plan = ComponentPlans[Index];
+		if (Plan.OverrideTarget != nullptr)
+		{
+			continue;
+		}
+		if (InheritedNodes.Contains(Plan.Name))
+		{
+			return Fail(*FString::Printf(TEXT("component '%s' shadows an inherited SCS component."), *Plan.Name.ToString()));
+		}
+		if (Plan.ParentName.IsNone())
+		{
+			continue;
+		}
+		if (!Plan.Class->IsChildOf(USceneComponent::StaticClass()) || Plan.ParentName == Plan.Name)
+		{
+			return Fail(*FString::Printf(TEXT("invalid attachment on component '%s': only scene components may attach, and cannot attach to themselves."), *Plan.Name.ToString()));
+		}
+
+		const USceneComponent* ParentTemplate = nullptr;
+		const int32* ParentIndex = ComponentIndices.Find(Plan.ParentName);
+		if (ParentIndex != nullptr && ComponentPlans[*ParentIndex].OverrideTarget == nullptr)
+		{
+			Plan.LocalParent = *ParentIndex;
+			ParentTemplate = Cast<USceneComponent>(ComponentPlans[*ParentIndex].Class->GetDefaultObject());
+		}
+		else if (const FInheritedNode* Inherited = InheritedNodes.Find(Plan.ParentName); ParentIndex == nullptr && Inherited != nullptr)
+		{
+			ParentTemplate = Cast<USceneComponent>(Inherited->Node->GetActualComponentTemplate(Cast<UBlueprintGeneratedClass>(BaseClass)));
+			Plan.ExternalParentName = Inherited->Node->GetVariableName();
+			Plan.ExternalParentOwner = Inherited->OwnerName;
+		}
+		else if (BaseActor != nullptr)
+		{
+			UActorComponent* Native = ParentIndex != nullptr ? ComponentPlans[*ParentIndex].OverrideTarget
+				: Cast<UActorComponent>(BaseActor->GetDefaultSubobjectByName(Plan.ParentName));
+			if (Native == nullptr)
+			{
+				Native = FindNativeComponentProperty(Plan.ParentName);
+			}
+			if (IsNativeDefaultComponent(Native))
+			{
+				UClass* const* OverrideClass = NativeOverrides.Find(Native);
+				ParentTemplate = Cast<USceneComponent>(OverrideClass != nullptr ? (*OverrideClass)->GetDefaultObject() : Native);
+				Plan.ExternalParentName = Native->GetFName();
+				Plan.bNativeParent = true;
+			}
+		}
+		if (ParentTemplate == nullptr)
+		{
+			return Fail(*FString::Printf(TEXT("component '%s' attachment parent '%s' is missing or not a scene component."), *Plan.Name.ToString(), *Plan.ParentName.ToString()));
+		}
+		if (!Plan.SocketName.IsNone() && !ParentTemplate->DoesSocketExist(Plan.SocketName))
+		{
+			return Fail(*FString::Printf(TEXT("component '%s' attachment socket '%s' does not exist on parent '%s'."),
+				*Plan.Name.ToString(), *Plan.SocketName.ToString(), *Plan.ParentName.ToString()));
+		}
+	}
+
+	if (RootIndex == INDEX_NONE && !bHasInheritedSceneRoot)
+	{
+		RootIndex = ComponentPlans.IndexOfByPredicate([](const FComponentPlan& Plan)
+		{
+			return Plan.OverrideTarget == nullptr && Plan.ParentName.IsNone() && Plan.Class->IsChildOf(USceneComponent::StaticClass());
+		});
+	}
+	if (RootIndex != INDEX_NONE)
+	{
+		for (int32 Index = 0; Index < ComponentCount; ++Index)
+		{
+			FComponentPlan& Plan = ComponentPlans[Index];
+			if (Index != RootIndex && Plan.OverrideTarget == nullptr && Plan.ParentName.IsNone()
+				&& Plan.Class->IsChildOf(USceneComponent::StaticClass()))
+			{
+				Plan.LocalParent = RootIndex;
+			}
+		}
+	}
+
+	// Validate the complete local graph before allocating templates or passing edges to the SCS.
+	TArray<int32> Walks;
+	Walks.Init(INDEX_NONE, ComponentCount);
+	for (int32 Index = 0; Index < ComponentCount; ++Index)
+	{
+		int32 NodeIndex = Index;
+		while (NodeIndex != INDEX_NONE && Walks[NodeIndex] == INDEX_NONE)
+		{
+			Walks[NodeIndex] = Index;
+			NodeIndex = ComponentPlans[NodeIndex].LocalParent;
+		}
+		if (NodeIndex != INDEX_NONE && Walks[NodeIndex] == Index)
+		{
+			return Fail(*FString::Printf(TEXT("component '%s' is in a local attachment cycle."), *ComponentPlans[NodeIndex].Name.ToString()));
+		}
+	}
+
+	if (bHasLocalComponents)
 	{
 		USimpleConstructionScript* ConstructionScript = NewObject<USimpleConstructionScript>(NewClass);
 		TArray<USCS_Node*> Nodes;
-		USCS_Node* ExplicitRoot = nullptr;
-
+		Nodes.SetNumZeroed(ComponentCount);
 		for (int32 Index = 0; Index < ComponentCount; ++Index)
 		{
-			const Rureal::Interop::FRsScriptComponentDescriptor& ComponentDescriptor = Descriptor->Components[Index];
-			const FString ComponentName = ComponentDescriptor.Name != nullptr ? FString(UTF8_TO_TCHAR(ComponentDescriptor.Name)) : FString();
-			const FString ComponentPath = ComponentDescriptor.ClassPath != nullptr ? FString(UTF8_TO_TCHAR(ComponentDescriptor.ClassPath)) : FString();
-			if (ComponentName.IsEmpty() || ComponentPath.IsEmpty())
+			const FComponentPlan& Plan = ComponentPlans[Index];
+			if (Plan.OverrideTarget != nullptr)
 			{
 				continue;
 			}
-			if ((ComponentDescriptor.Flags & static_cast<uint32>(Rureal::Interop::EScriptComponentFlags::Override)) != 0)
-			{
-				// 重写项只修改基类组件类，不创建新的构造脚本节点。
-				continue;
-			}
-
-			UClass* ComponentClass = Rureal::Internal::ResolveClassPath(ComponentDescriptor.ClassPath);
-			if (ComponentClass == nullptr || !ComponentClass->IsChildOf(UActorComponent::StaticClass()))
-			{
-				UE_LOG(LogRureal, Error, TEXT("Script class '%s': invalid component class '%s'."), *ClassName, *ComponentPath);
-				continue;
-			}
-
 			USCS_Node* Node = NewObject<USCS_Node>(ConstructionScript, NAME_None, RF_Transient);
-			Node->SetVariableName(FName(*ComponentName), false);
-			Node->VariableGuid = FGuid::NewGuid();
-			Node->ComponentClass = ComponentClass;
-
-			if (ComponentDescriptor.AttachmentComponent != nullptr)
+			Node->SetVariableName(Plan.Name, false);
+			Node->VariableGuid = MakeStableScsNodeGuid(ClassName, Plan.Name);
+			Node->ComponentClass = Plan.Class;
+			Node->ParentComponentOrVariableName = Plan.ExternalParentName;
+			Node->ParentComponentOwnerClassName = Plan.ExternalParentOwner;
+			Node->bIsParentComponentNative = Plan.bNativeParent;
+			Node->AttachToName = Plan.SocketName;
+			const FName TemplateName(*FString::Printf(TEXT("%s_GEN_VARIABLE"), *Plan.Name.ToString()));
+			Node->ComponentTemplate = NewObject<UActorComponent>(NewClass, Plan.Class, TemplateName, RF_Transient);
+			Nodes[Index] = Node;
+		}
+		// The explicit/selected local root must precede externally attached top-level nodes.
+		if (RootIndex != INDEX_NONE)
+		{
+			ConstructionScript->AddNode(Nodes[RootIndex]);
+		}
+		for (int32 Index = 0; Index < ComponentCount; ++Index)
+		{
+			if (Nodes[Index] == nullptr || Index == RootIndex)
 			{
-				const FName ParentName(UTF8_TO_TCHAR(ComponentDescriptor.AttachmentComponent));
-				Node->ParentComponentOrVariableName = ParentName;
-
-				const bool bScriptParent = [&Descriptor, &ParentName]()
-				{
-					for (int32 CandidateIndex = 0; CandidateIndex < Descriptor->ComponentCount; ++CandidateIndex)
-					{
-						const Rureal::Interop::FRsScriptComponentDescriptor& Candidate = Descriptor->Components[CandidateIndex];
-						if (Candidate.Name != nullptr && FName(UTF8_TO_TCHAR(Candidate.Name)) == ParentName)
-						{
-							return true;
-						}
-					}
-					return false;
-				}();
-				Node->bIsParentComponentNative = !bScriptParent;
-				bool bResolvedParent = bScriptParent;
-				if (!bScriptParent)
-				{
-					for (UClass* OwnerClass = BaseClass; OwnerClass != nullptr; OwnerClass = OwnerClass->GetSuperClass())
-					{
-						if (FindFProperty<FProperty>(OwnerClass, ParentName) != nullptr)
-						{
-							Node->ParentComponentOwnerClassName = OwnerClass->GetFName();
-							bResolvedParent = true;
-							break;
-						}
-					}
-				}
-
-				if (!bResolvedParent)
-				{
-					UE_LOG(LogRureal, Warning,
-						TEXT("Script class '%s': component '%s' attaches to unknown component '%s'."),
-						*ClassName, *ComponentName, *ParentName.ToString());
-				}
+				continue;
 			}
-
-			if (ComponentDescriptor.AttachmentSocket != nullptr)
+			if (ComponentPlans[Index].LocalParent == INDEX_NONE)
 			{
-				Node->AttachToName = FName(UTF8_TO_TCHAR(ComponentDescriptor.AttachmentSocket));
-			}
-
-			const FName TemplateName(*FString::Printf(TEXT("%s_GEN_VARIABLE"), *ComponentName));
-			Node->ComponentTemplate = NewObject<UActorComponent>(NewClass, ComponentClass, TemplateName, RF_Transient);
-			Nodes.Add(Node);
-
-			for (int32 PropertyIndex = 0; PropertyIndex < PropertyCount; ++PropertyIndex)
-			{
-				const Rureal::Interop::FRsScriptPropertyDescriptor& PropertyDescriptor = Descriptor->Properties[PropertyIndex];
-				const FString PropertyName = PropertyDescriptor.Name != nullptr ? FString(UTF8_TO_TCHAR(PropertyDescriptor.Name)) : FString();
-				if (PropertyName == ComponentName
-					&& (PropertyDescriptor.Flags & static_cast<uint32>(Rureal::Interop::EScriptPropertyFlags::RootComponent)) != 0)
-				{
-					ExplicitRoot = Node;
-					break;
-				}
+				ConstructionScript->AddNode(Nodes[Index]);
 			}
 		}
-
-		USCS_Node* RootNode = ExplicitRoot;
-		if (RootNode == nullptr)
+		for (int32 Index = 0; Index < ComponentCount; ++Index)
 		{
-			for (USCS_Node* Node : Nodes)
+			const int32 ParentIndex = ComponentPlans[Index].LocalParent;
+			if (ParentIndex != INDEX_NONE)
 			{
-				if (Node->ComponentClass != nullptr && Node->ComponentClass->IsChildOf(USceneComponent::StaticClass()))
-				{
-					RootNode = Node;
-					break;
-				}
+				Nodes[ParentIndex]->AddChildNode(Nodes[Index]);
 			}
-		}
-
-		for (USCS_Node* Node : Nodes)
-		{
-			if (Node == RootNode)
-			{
-				Node->ParentComponentOrVariableName = NAME_None;
-				Node->ParentComponentOwnerClassName = NAME_None;
-				Node->bIsParentComponentNative = false;
-				Node->AttachToName = NAME_None;
-			}
-			else if (Node->ParentComponentOrVariableName.IsNone()
-				&& RootNode != nullptr
-				&& Node->ComponentClass != nullptr
-				&& Node->ComponentClass->IsChildOf(USceneComponent::StaticClass()))
-			{
-				Node->ParentComponentOrVariableName = RootNode->GetVariableName();
-				Node->bIsParentComponentNative = false;
-			}
-			ConstructionScript->AddNode(Node);
 		}
 
 		ConstructionScript->FixupRootNodeParentReferences();
@@ -1006,13 +2011,17 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		{
 			IntProperty->SetPropertyValue_InContainer(ClassDefaultObject, static_cast<int32>(PropertyDescriptor.DefaultValue));
 		}
+		else if (FUInt32Property* UInt32Property = CastField<FUInt32Property>(Property))
+		{
+			UInt32Property->SetPropertyValue_InContainer(ClassDefaultObject, static_cast<uint32>(PropertyDescriptor.DefaultValue));
+		}
 		else if (FInt64Property* Int64Property = CastField<FInt64Property>(Property))
 		{
-			Int64Property->SetPropertyValue_InContainer(ClassDefaultObject, static_cast<int64>(PropertyDescriptor.DefaultValue));
+			Int64Property->SetPropertyValue_InContainer(ClassDefaultObject, 0);
 		}
 		else if (FUInt64Property* UInt64Property = CastField<FUInt64Property>(Property))
 		{
-			UInt64Property->SetPropertyValue_InContainer(ClassDefaultObject, static_cast<uint64>(PropertyDescriptor.DefaultValue));
+			UInt64Property->SetPropertyValue_InContainer(ClassDefaultObject, 0);
 		}
 		else if (FInt16Property* Int16Property = CastField<FInt16Property>(Property))
 		{
@@ -1044,9 +2053,15 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		}
 		else if (FEnumProperty* EnumProperty = CastField<FEnumProperty>(Property))
 		{
-			if (FNumericProperty* Underlying = EnumProperty->GetUnderlyingProperty())
+			uint8* Data = EnumProperty->ContainerPtrToValuePtr<uint8>(ClassDefaultObject);
+			if (PropertyDescriptor.DefaultValue == 0.0)
 			{
-				Underlying->SetIntPropertyValue(EnumProperty->ContainerPtrToValuePtr<uint8>(ClassDefaultObject), static_cast<int64>(PropertyDescriptor.DefaultValue));
+				// Preserve the descriptor's ambiguous zero; all other values use the codec.
+				EnumProperty->GetUnderlyingProperty()->SetIntPropertyValue(Data, int64(0));
+			}
+			else if (!Rureal::Script::SetValueNumber(EnumProperty, Data, ScriptEnumKind, PropertyDescriptor.DefaultValue))
+			{
+				return Fail(*FString::Printf(TEXT("property '%s' has an invalid enum default."), *PropertyName));
 			}
 		}
 		else if (FStrProperty* StringProperty = CastField<FStrProperty>(Property))
@@ -1125,25 +2140,16 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 	NewClass->SetUpRuntimeReplicationData();
 	NewClass->UpdateCustomPropertyListForPostConstruction();
 
-	NewClass->CustomReplication = Descriptor->GetCustomReplicationState;
-	NewClass->CustomReplicationIndices.Reset();
-	for (FProperty* Property : CustomReplicationProperties)
-	{
-		NewClass->CustomReplicationIndices.Add(Property->RepIndex);
-	}
-
-	NotifyScriptTypeRegistered(NewClass, ENotifyRegistrationType::NRT_Class);
-
 	NewClass->AddToRoot();
 	ScriptClasses.Add(FName(*ClassName), NewClass);
 	CompiledClasses.Add(NewClass, Compiled);
-
-	if (NewClass->IsChildOf(USubsystem::StaticClass()))
+	if (EntryReflection != nullptr)
 	{
-		// 脚本类在引擎启动后才创建，因此需要向所有已初始化的
-		// 子系统集合注册。
-		FSubsystemCollectionBase::ActivateExternalSubsystem(NewClass);
-		UE_LOG(LogRureal, Log, TEXT("Script subsystem activated: %s."), *ClassName);
+		EntryReflection->ScriptClassPublications.Add(NewClass);
+	}
+	else
+	{
+		PublishScriptClass(NewClass);
 	}
 
 	FString ModuleSuffix;
@@ -1157,6 +2163,17 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		Compiled->FunctionBindings.Num(),
 		*ModuleSuffix);
 	return true;
+}
+
+void FRurealRuntimeHost::PublishScriptClass(URsClass* Class)
+{
+	NotifyScriptTypeRegistered(Class, ENotifyRegistrationType::NRT_Class);
+	OnScriptClassRegistered.Broadcast(Class);
+	if (Class->IsChildOf(USubsystem::StaticClass()))
+	{
+		FSubsystemCollectionBase::ActivateExternalSubsystem(Class);
+		UE_LOG(LogRureal, Log, TEXT("Script subsystem activated: %s."), *Class->GetName());
+	}
 }
 
 void FRurealRuntimeHost::OnScriptInstanceCreated(UObject* Object)
@@ -1183,9 +2200,9 @@ void FRurealRuntimeHost::OnScriptInstanceCreated(UObject* Object)
 	}
 	const uint64 ObjectId = Rureal::Interop::MakeObjectId(Object);
 
-	if (Compiled->Descriptor->CreateInstance != nullptr)
+	if (Compiled->CreateInstance != nullptr)
 	{
-		Compiled->Descriptor->CreateInstance(ObjectId);
+		Compiled->CreateInstance(ObjectId);
 	}
 
 	ScriptInstances.Add(ObjectId, Compiled);
@@ -1308,34 +2325,14 @@ void FRurealRuntimeHost::OnScriptInstanceDeleted(uint64 ObjectId)
 		return;
 	}
 
-	if (Compiled->Descriptor->DestroyInstance != nullptr)
+	if (Compiled->DestroyInstance != nullptr)
 	{
-		Compiled->Descriptor->DestroyInstance(ObjectId);
+		Compiled->DestroyInstance(ObjectId);
 	}
 
 	UE_LOG(LogRureal, Log, TEXT("Script instance destroyed (%llu)."), ObjectId);
 }
 
-void FRurealRuntimeHost::PrepareForHotReload()
-{
-	PreviousScriptClasses.Reset();
-	for (const TPair<UClass*, FRsCompiledScriptClass*>& Pair : CompiledClasses)
-	{
-		if (Pair.Key == nullptr)
-		{
-			continue;
-		}
-
-		PreviousScriptClasses.Add(Pair.Key);
-
-		// 热重载期间 NewObject 可能会复用函数对象。
-		// 在 ShutdownScriptClasses 释放记录之前先清除它们的绑定。
-		for (TFieldIterator<URsFunction> It(Pair.Key, EFieldIteratorFlags::ExcludeSuper); It; ++It)
-		{
-			It->RustBinding = nullptr;
-		}
-	}
-}
 
 void FRurealRuntimeHost::FinalizeHotReload()
 {
@@ -1392,6 +2389,60 @@ void FRurealRuntimeHost::FinalizeHotReload()
 	}
 
 	PreviousScriptClasses.Reset();
+}
+
+void FRurealRuntimeHost::RollbackModuleScriptClasses(const TSet<FRsCompiledScriptClass*>& PreviousRegistrations)
+{
+	TSet<FRsCompiledScriptClass*> RegistrationsToRemove;
+	TArray<UClass*> ClassesToRemove;
+	for (const auto& Pair : CompiledClasses)
+	{
+		if (Pair.Value != nullptr && !PreviousRegistrations.Contains(Pair.Value))
+		{
+			RegistrationsToRemove.Add(Pair.Value);
+			ClassesToRemove.Add(Pair.Key);
+		}
+	}
+
+	Rureal::Script::ResetScriptPropertyCache();
+	for (UClass* Class : ClassesToRemove)
+	{
+		CompiledClasses.Remove(Class);
+		if (Class != nullptr)
+		{
+			for (TFieldIterator<URsFunction> It(Class, EFieldIteratorFlags::ExcludeSuper); It; ++It)
+			{
+				It->RustBinding = nullptr;
+			}
+		}
+	}
+
+	TArray<uint64> InstanceIds;
+	for (const auto& Pair : ScriptInstances)
+	{
+		if (RegistrationsToRemove.Contains(Pair.Value))
+		{
+			InstanceIds.Add(Pair.Key);
+		}
+	}
+	for (uint64 ObjectId : InstanceIds)
+	{
+		OnScriptInstanceDeleted(ObjectId);
+	}
+
+	for (FRsCompiledScriptClass* Compiled : RegistrationsToRemove)
+	{
+		if (URsClass* Class = Compiled->Class)
+		{
+			ScriptClasses.Remove(Class->GetScriptClassName());
+			// Keep any UE object already referenced by a CDO or Blueprint alive but inert.
+		}
+		for (FRsRustFunctionBinding* Binding : Compiled->FunctionBindings)
+		{
+			delete Binding;
+		}
+		delete Compiled;
+	}
 }
 
 void FRurealRuntimeHost::ShutdownScriptClasses()

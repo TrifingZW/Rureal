@@ -20,6 +20,7 @@ public:
 
 	virtual void StartupModule() override;
 	virtual void ShutdownModule() override;
+	virtual bool SupportsDynamicReloading() override { return false; }
 
 	/** 按需加载模块并返回其实例。 */
 	static FRurealModule& Get();

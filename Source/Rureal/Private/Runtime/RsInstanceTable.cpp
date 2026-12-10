@@ -33,14 +33,13 @@ void FRsInstanceTable::Shutdown()
 	bInitialized = false;
 
 	// 模块注销回调之前，先让每个仍存活的存储条目完成析构。
+	// Copy: callbacks may unregister themselves through the host.
+	const TArray<FDeletionCallback> Snapshot = DeletionCallbacks;
 	for (const TPair<uint64, void*>& Pair : StorageById)
 	{
-		for (FOnObjectDeletedFn Callback : DeletionCallbacks)
+		for (const FDeletionCallback& Callback : Snapshot)
 		{
-			if (Callback != nullptr)
-			{
-				Callback(Pair.Key, Pair.Value);
-			}
+			Callback.Function(Pair.Key, Pair.Value);
 		}
 	}
 
@@ -48,17 +47,29 @@ void FRsInstanceTable::Shutdown()
 	DeletionCallbacks.Reset();
 }
 
-void FRsInstanceTable::RegisterDeletionCallback(FOnObjectDeletedFn Callback)
+void FRsInstanceTable::RegisterDeletionCallback(FOnObjectDeletedFn Callback, uint64 EntryId)
 {
-	if (Callback != nullptr && !DeletionCallbacks.Contains(Callback))
+	// A duplicate (function, entry) pair must not transfer ownership of a live registration.
+	if (Callback != nullptr && !DeletionCallbacks.ContainsByPredicate([Callback, EntryId](const FDeletionCallback& Registered)
+		{ return Registered.Function == Callback && Registered.EntryId == EntryId; }))
 	{
-		DeletionCallbacks.Add(Callback);
+		DeletionCallbacks.Add(FDeletionCallback{Callback, EntryId});
 	}
 }
 
-void FRsInstanceTable::UnregisterDeletionCallback(FOnObjectDeletedFn Callback)
+void FRsInstanceTable::UnregisterDeletionCallback(FOnObjectDeletedFn Callback, uint64 EntryId)
 {
-	DeletionCallbacks.Remove(Callback);
+	DeletionCallbacks.RemoveAll([Callback, EntryId](const FDeletionCallback& Registered)
+		{ return Registered.Function == Callback && Registered.EntryId == EntryId; });
+}
+
+void FRsInstanceTable::RemoveEntryDeletionCallbacks(uint64 EntryId)
+{
+	if (EntryId != 0)
+	{
+		DeletionCallbacks.RemoveAll([EntryId](const FDeletionCallback& Registered)
+			{ return Registered.EntryId == EntryId; });
+	}
 }
 
 bool FRsInstanceTable::Attach(uint64 ObjectId, void* Storage)
@@ -100,12 +111,10 @@ void FRsInstanceTable::NotifyUObjectDeleted(const UObjectBase* Object, int32 Ind
 		return;
 	}
 
-	for (FOnObjectDeletedFn Callback : DeletionCallbacks)
+	const TArray<FDeletionCallback> Snapshot = DeletionCallbacks;
+	for (const FDeletionCallback& Callback : Snapshot)
 	{
-		if (Callback != nullptr)
-		{
-			Callback(ObjectId, Storage);
-		}
+		Callback.Function(ObjectId, Storage);
 	}
 }
 

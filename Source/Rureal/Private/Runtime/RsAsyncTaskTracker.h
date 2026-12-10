@@ -15,6 +15,8 @@ class FEvent;
  */
 class FRsAsyncTaskTracker
 {
+	struct FTask;
+
 public:
 	using FTaskFunction = void (*)(void*);
 
@@ -22,11 +24,44 @@ public:
 
 	static FRsAsyncTaskTracker& Get();
 
+	// Owns only tracker submissions on the game-thread entry stack. The entry
+	// must not wait for these tasks: neither queue receives them until commit.
+	class FEntryScope
+	{
+	public:
+		explicit FEntryScope(FRsAsyncTaskTracker& InTracker);
+		~FEntryScope();
+
+		FEntryScope(const FEntryScope&) = delete;
+		FEntryScope& operator=(const FEntryScope&) = delete;
+
+		void EndCapture(); // Success: detach before publishing reflection.
+		void Commit(); // Dispatch after publication.
+		void Cancel(); // Keep rejecting synchronous submissions through rollback.
+
+	private:
+		friend class FRsAsyncTaskTracker;
+
+		FRsAsyncTaskTracker& Tracker;
+		TArray<TSharedPtr<FTask, ESPMode::ThreadSafe>> StagedTasks;
+		bool bCanceling = false;
+	};
+
 	/** 投递到游戏线程；成功时宿主取得 Payload 与 Destroy 的所有权。 */
 	bool ScheduleGameThread(FTaskFunction Callback, FTaskFunction Destroy, void* Payload);
 
 	/** 投递到后台线程；成功时宿主取得 Payload 与 Destroy 的所有权。 */
 	bool ScheduleBackground(FTaskFunction Callback, FTaskFunction Destroy, void* Payload);
+
+	/** 带模块令牌的投递；用于失败入口按模块撤销未开始的任务。 */
+	bool ScheduleGameThreadForToken(FTaskFunction Callback, FTaskFunction Destroy, void* Payload, uint64 Token);
+	bool ScheduleBackgroundForToken(FTaskFunction Callback, FTaskFunction Destroy, void* Payload, uint64 Token);
+
+	/** 取消该模块尚未开始的任务；返回取消数量。不得在任务回调内调用。 */
+	int32 CancelQueuedTasksForToken(uint64 Token);
+
+	/** 该模块已开始但尚未结束的任务数；用于报告无法撤销的工作。 */
+	int32 CountStartedTasksForToken(uint64 Token) const;
 
 	/** 当前仍被跟踪的任务数（含已开始与未开始）。 */
 	int32 GetPendingCount() const;
@@ -45,10 +80,14 @@ public:
 	void Reset();
 
 private:
-	struct FTask;
+	using FCanceledPayload = TPair<FTaskFunction, void*>;
 
+	void Dispatch(const TSharedPtr<FTask, ESPMode::ThreadSafe>& Task);
+	void CancelTaskLocked(FTask& Task, TArray<FCanceledPayload>& PayloadsToDestroy);
+	void SignalNoBackgroundWorkLocked();
+	static void DestroyCanceledPayloads(const TArray<FCanceledPayload>& PayloadsToDestroy);
 	void Execute(const TSharedPtr<FTask, ESPMode::ThreadSafe>& Task);
-	bool Schedule(FTaskFunction Callback, FTaskFunction Destroy, void* Payload, bool bBackground);
+	bool Schedule(FTaskFunction Callback, FTaskFunction Destroy, void* Payload, bool bBackground, uint64 Token);
 
 	mutable FCriticalSection Mutex;
 	TMap<uint64, TSharedPtr<FTask, ESPMode::ThreadSafe>> Tasks;
@@ -56,5 +95,6 @@ private:
 	uint64 NextTaskId = 1;
 	int32 BackgroundPending = 0;
 	bool bAccepting = true;
-	bool bGameThreadTaskRunning = false;
+	int32 ActiveGameThreadTasks = 0;
+	FEntryScope* ActiveEntryScope = nullptr; // Game-thread access only.
 };

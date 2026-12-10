@@ -15,6 +15,8 @@
 #include "UObject/PropertyOptional.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UObjectHash.h"
+#include "UObject/TextProperty.h"
+#include "UObject/Utf8StrProperty.h"
 #include "UObject/UnrealType.h"
 
 #include "Misc/Paths.h"
@@ -354,6 +356,40 @@ namespace Rureal::Internal
 #endif
 	}
 
+	bool ValidateBorrowedTable(
+		int32 Count, const void* Table, const FString& Context, const TCHAR* TableName)
+	{
+		if (Count < 0 || (Count > 0 && Table == nullptr))
+		{
+			UE_LOG(LogRureal, Error,
+				TEXT("%s: invalid %s (count %d, table %s)."),
+				*Context, TableName, Count, Table != nullptr ? TEXT("present") : TEXT("null"));
+			return false;
+		}
+		return true;
+	}
+
+	bool ValidateScriptMetadataTable(
+		const Rureal::Interop::FRsScriptMetadataEntry* Entries,
+		int32 Count,
+		const FString& Context)
+	{
+		return ValidateBorrowedTable(Count, Entries, Context, TEXT("metadata table"));
+	}
+
+	bool ReportScriptPointerContractViolation(
+		const TCHAR* Field,
+		Rureal::Interop::EScriptPointerNullability Nullability,
+		const FString& Context)
+	{
+		UE_LOG(LogRureal, Warning,
+			TEXT("%s: pointer contract violation for field '%s' (%s)."),
+			*Context,
+			Field != nullptr ? Field : TEXT("<null>"),
+			Rureal::Interop::GetScriptPointerNullabilityName(Nullability));
+		return false;
+	}
+
 	void ClearPendingScriptException()
 	{
 		GPendingScriptException.Reset();
@@ -500,6 +536,8 @@ namespace Rureal::Internal
 		{
 		case Rureal::Interop::EScriptTypeKind::Int32:
 			return new FIntProperty(Outer, PropertyName);
+		case Rureal::Interop::EScriptTypeKind::UInt32:
+			return new FUInt32Property(Outer, PropertyName);
 		case Rureal::Interop::EScriptTypeKind::Float:
 			return new FFloatProperty(Outer, PropertyName);
 		case Rureal::Interop::EScriptTypeKind::Double:
@@ -817,6 +855,10 @@ namespace Rureal::Internal
 		if (FIntProperty* IntProperty = CastField<FIntProperty>(Property))
 		{
 			IntProperty->SetPropertyValue(Data, static_cast<int32>(DefaultValue));
+		}
+		else if (FUInt32Property* UInt32Property = CastField<FUInt32Property>(Property))
+		{
+			UInt32Property->SetPropertyValue(Data, static_cast<uint32>(DefaultValue));
 		}
 		else if (FFloatProperty* FloatProperty = CastField<FFloatProperty>(Property))
 		{

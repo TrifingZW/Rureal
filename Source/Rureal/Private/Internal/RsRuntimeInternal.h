@@ -64,6 +64,37 @@ namespace Rureal::Internal
 		const Rureal::Interop::FRsScriptMetadataEntry* Entries,
 		int32 Count);
 
+	/**
+	 * 校验借用表与计数是否成对：负计数，或正计数配空表时立即拒绝。
+	 * 计数为零时不读取表，因此允许非空的空表指针。
+	 */
+	bool ValidateBorrowedTable(
+		int32 Count, const void* Table, const FString& Context, const TCHAR* TableName);
+
+	/** 校验元数据表与计数；规则与 ValidateBorrowedTable 相同。 */
+	bool ValidateScriptMetadataTable(
+		const Rureal::Interop::FRsScriptMetadataEntry* Entries,
+		int32 Count,
+		const FString& Context);
+
+	/** 记录一次共享指针契约失败；始终返回 false。 */
+	bool ReportScriptPointerContractViolation(
+		const TCHAR* Field,
+		Rureal::Interop::EScriptPointerNullability Nullability,
+		const FString& Context);
+
+	/** 校验描述符或载荷的共享指针契约；失败时写日志并返回 false。 */
+	template <typename TDescriptor>
+	bool ValidateScriptPointerContracts(const TDescriptor& Descriptor, const FString& Context)
+	{
+		Rureal::Interop::FRsScriptPointerViolation Violation;
+		if (Rureal::Interop::ValidateScriptPointerContracts(Descriptor, Violation))
+		{
+			return true;
+		}
+		return ReportScriptPointerContractViolation(Violation.Field, Violation.Nullability, Context);
+	}
+
 	/** 清除为下一次脚本调用捕获的 panic 信息。 */
 	void ClearPendingScriptException();
 
@@ -100,6 +131,16 @@ namespace Rureal::Internal
 
 	/** 类型树中任意层级是否包含数组、集合或映射。 */
 	bool TypeTreeContainsContainer(const Rureal::Interop::FRsScriptTypeDescriptor* Type);
+
+	inline bool HasUnsupportedWideIntegerDefault(
+		uint32 Kind, double DefaultValue, const ANSICHAR* DefaultString)
+	{
+		using Interop::EScriptTypeKind;
+		const bool bIsWideInteger = Kind == static_cast<uint32>(EScriptTypeKind::Int64)
+			|| Kind == static_cast<uint32>(EScriptTypeKind::UInt64);
+		// The descriptor has no presence bit: omitted and explicit numeric zero look the same.
+		return bIsWideInteger && (DefaultValue != 0.0 || DefaultString != nullptr);
+	}
 
 	/** 向已初始化的属性存储槽应用标量或字符串默认值。 */
 	void ApplyScriptDefault(

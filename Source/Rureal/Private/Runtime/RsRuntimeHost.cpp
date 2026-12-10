@@ -1,18 +1,22 @@
 #include "Runtime/RsRuntimeHost.h"
 
+#include "Binds/RsScriptAccess.h"
 #include "Internal/RsRuntimeAccess.h"
 #include "Internal/RsRuntimeInternal.h"
 #include "Rureal.h"
+#include "Runtime/RsAsyncTaskTracker.h"
 #include "Runtime/RsObjectId.h"
+
+#include "HAL/FileManager.h"
+#include "Misc/FileHelper.h"
 #include "RsBindsRegistry.h"
 #include "RsPaths.h"
 #include "RsToolchain.h"
+#include "Types/RsFunction.h"
 
 #include "Dom/JsonObject.h"
 #include "Engine/DataTable.h"
-#include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
-#include "HAL/PlatformTime.h"
 #include "Misc/CoreDelegates.h"
 #include "Misc/EngineVersion.h"
 #include "Misc/FileHelper.h"
@@ -21,19 +25,31 @@
 #include "Serialization/JsonSerializer.h"
 #include "UObject/Object.h"
 #include "UObject/ObjectMacros.h"
+#include "UObject/Package.h"
 #include "UObject/UObjectArray.h"
 #include "UObject/UObjectGlobals.h"
+
+#if PLATFORM_WINDOWS
+#include "Windows/WindowsHWrapper.h"
+#endif
 
 using Rureal::Internal::HostErrorCallback;
 using Rureal::Internal::HostLogCallback;
 using Rureal::Internal::ResultToString;
 
-void FRurealRuntimeHost::Initialize()
+bool FRurealRuntimeHost::Initialize()
 {
+	if (!IsInGameThread() || bLifecycleTransition || ScriptInstanceTracker.IsValid())
+	{
+		UE_LOG(LogRureal, Error, TEXT("Rureal initialization refused: invalid thread or runtime already initialized."));
+		return false;
+	}
+	TGuardValue<bool> Transition(bLifecycleTransition, true);
 	Rureal::Interop::ResetTaskTracker();
 
 	RuntimeRootDir = RsPaths::GetRuntimeRootDir();
 	BuildHostTable();
+	Rureal::Script::StartOwnedCallFrames();
 
 	ReferencePool.Initialize();
 	InstanceTable.Initialize();
@@ -43,6 +59,7 @@ void FRurealRuntimeHost::Initialize()
 
 	bEngineReady = GIsRunning;
 	EngineInitHandle = FCoreDelegates::GetOnPostEngineInit().AddRaw(this, &FRurealRuntimeHost::HandlePostEngineInit);
+	EngineLoopInitCompleteHandle = FCoreDelegates::OnFEngineLoopInitComplete.AddRaw(this, &FRurealRuntimeHost::HandleEngineLoopInitComplete);
 
 	const FRsToolchainStatus& Toolchain = RsToolchain::Detect();
 	if (!Toolchain.bCargoFound)
@@ -54,48 +71,140 @@ void FRurealRuntimeHost::Initialize()
 	if (!FPaths::DirectoryExists(RuntimeRootDir))
 	{
 		UE_LOG(LogRureal, Log, TEXT("Rust runtime directory not found: %s. No Rust modules will be loaded."), *RuntimeRootDir);
-		return;
+		return true;
 	}
 
-	ScanManifests(RuntimeRootDir);
+	const bool bManifestsValid = ScanManifests(RuntimeRootDir);
 
 	const TArray<FRsManifestEntry> LoadOrder = BuildLoadOrder();
+	bool bAllLoaded = bManifestsValid && LoadOrder.Num() == Manifests.Num();
 	TSet<FString> SeenNames;
+	TSet<FString> LoadedNames;
 	for (const FRsManifestEntry& Manifest : LoadOrder)
 	{
 		if (SeenNames.Contains(Manifest.Name))
 		{
 			UE_LOG(LogRureal, Warning, TEXT("Duplicate Rureal module '%s' (%s); skipping."), *Manifest.Name, *Manifest.ManifestPath);
+			bAllLoaded = false;
+			continue;
+		}
+
+		FString MissingDependency;
+		if (!AreDependenciesLoaded(Manifest, LoadedNames, MissingDependency))
+		{
+			UE_LOG(LogRureal, Error,
+				TEXT("Rureal module '%s' skipped: dependency '%s' was not loaded."),
+				*Manifest.Name, *MissingDependency);
+			SeenNames.Add(Manifest.Name);
+			bAllLoaded = false;
 			continue;
 		}
 
 		SeenNames.Add(Manifest.Name);
-		LoadModule(Manifest);
+		if (!LoadModule(Manifest))
+		{
+			bAllLoaded = false;
+		}
+		else
+		{
+			LoadedNames.Add(Manifest.Name);
+		}
 	}
 
 	UE_LOG(LogRureal, Log, TEXT("Rureal runtime initialized: %d module(s) loaded from %s."), LoadedModules.Num(), *RuntimeRootDir);
+	AppendRuntimeStatus(FString::Printf(
+		TEXT("initialize: GIsRunning=%d engineReady=%d pending=%d modules=%d"),
+		GIsRunning ? 1 : 0,
+		bEngineReady ? 1 : 0,
+		PendingScriptClasses.Num(),
+		LoadedModules.Num()));
 
-	if (bEngineReady)
-	{
-		ProcessPendingScriptClasses();
-	}
+	return bEngineReady ? ProcessPendingScriptClasses() && bAllLoaded : bAllLoaded;
 }
 
-void FRurealRuntimeHost::Shutdown()
+bool FRurealRuntimeHost::Shutdown(bool bForHotReload)
 {
-	// 先停止脚本任务与计时器，再销毁脚本实例；否则后台任务可能在实例销毁后
-	// 继续访问已经失效的存储，或在库卸载后调用脚本代码。
-	if (!Rureal::Interop::PrepareForModuleUnload(5.0))
+	if (!IsInGameThread() || bLifecycleTransition)
 	{
-		UE_LOG(LogRureal, Error, TEXT("Rureal shutdown: script background tasks did not drain; unloading anyway."));
+		UE_LOG(LogRureal, Error, TEXT("Rureal shutdown refused: invalid thread or lifecycle transition already in progress."));
+		return false;
+	}
+	TGuardValue<bool> Transition(bLifecycleTransition, true);
+	// Closing the registration gate also covers user code called during drain.
+	TGuardValue<bool> BlockRegistration(bRollingBackEntry, true);
+
+	const int32 LiveInstances = bForHotReload ? GetNumLiveScriptInstances() : 0;
+	if (LiveInstances > 0)
+	{
+		UE_LOG(LogRureal, Warning, TEXT("Rureal reload refused: %d live script instance(s) are still alive."), LiveInstances);
+		return false;
 	}
 
-	// 在所属库仍处于已加载状态时销毁脚本部分。
+	const TArray<FString> LockedModules = GetNonUnloadableModules();
+	if (LockedModules.Num() > 0)
+	{
+		UE_LOG(LogRureal, Error,
+			TEXT("Rureal shutdown refused: non-unloadable module(s): %s."),
+			*FString::Join(LockedModules, TEXT(", ")));
+		return false;
+	}
+
+	// Do not wait on the game thread for a script call that may be below us on the stack.
+	if (GetTotalActiveCalls() != 0 || Bind_UReflection::IsOwnedCallFrameBusy())
+	{
+		UE_LOG(LogRureal, Error, TEXT("Rureal shutdown refused: script calls or owned frame operations are still in flight."));
+		return false;
+	}
+
+	if (!Rureal::Interop::PrepareForModuleUnload(5.0))
+	{
+		UE_LOG(LogRureal, Error, TEXT("Rureal shutdown refused: script work did not drain; keeping %d module(s) loaded."),
+			LoadedModules.Num());
+		if (bForHotReload)
+		{
+			Rureal::Interop::ResetTaskTracker();
+		}
+		return false;
+	}
+
+	// Payload destruction runs user code while draining. Recheck before committing.
+	if (GetTotalActiveCalls() != 0 || Bind_UReflection::IsOwnedCallFrameBusy()
+		|| (bForHotReload && GetNumLiveScriptInstances() > 0))
+	{
+		UE_LOG(LogRureal, Error, TEXT("Rureal shutdown refused: script calls or instances appeared while draining work."));
+		if (bForHotReload)
+		{
+			Rureal::Interop::ResetTaskTracker();
+		}
+		return false;
+	}
+
+	// Return owned descriptors and drop borrowed ones before any module teardown.
+	DiscardPendingScriptClassesForShutdown();
+	Rureal::Script::StopOwnedCallFrames();
+	for (const auto& Pair : CompiledClasses)
+	{
+		if (Pair.Key == nullptr)
+		{
+			continue;
+		}
+		if (bForHotReload)
+		{
+			PreviousScriptClasses.AddUnique(Pair.Key);
+		}
+
+		for (TFieldIterator<URsFunction> It(Pair.Key, EFieldIteratorFlags::ExcludeSuper); It; ++It)
+		{
+			It->RustBinding = nullptr;
+		}
+	}
+
+	// Destroy script state while every owner is still loaded.
 	for (TPair<uint64, FRsCompiledScriptClass*>& Pair : ScriptInstances)
 	{
-		if (Pair.Value != nullptr && Pair.Value->Descriptor != nullptr && Pair.Value->Descriptor->DestroyInstance != nullptr)
+		if (Pair.Value != nullptr && Pair.Value->DestroyInstance != nullptr)
 		{
-			Pair.Value->Descriptor->DestroyInstance(Pair.Key);
+			Pair.Value->DestroyInstance(Pair.Key);
 		}
 	}
 	ScriptInstances.Reset();
@@ -104,6 +213,7 @@ void FRurealRuntimeHost::Shutdown()
 	ShutdownScriptClasses();
 	ScriptExtensions.Reset();
 
+	// 3) Unload in reverse dependency order, then release host-owned registries.
 	for (int32 Index = LoadedModules.Num() - 1; Index >= 0; --Index)
 	{
 		UE_LOG(LogRureal, Log, TEXT("Unloading Rureal module: %s"), *LoadedModules[Index].Name);
@@ -120,44 +230,25 @@ void FRurealRuntimeHost::Shutdown()
 	}
 
 	FCoreDelegates::GetOnPostEngineInit().Remove(EngineInitHandle);
-	PendingScriptClasses.Reset();
+	FCoreDelegates::OnFEngineLoopInitComplete.Remove(EngineLoopInitCompleteHandle);
 
 	InstanceTable.Shutdown();
 	ReferencePool.Shutdown();
 
 	UE_LOG(LogRureal, Log, TEXT("Rureal runtime shut down."));
+	return true;
 }
 
 bool FRurealRuntimeHost::ReloadModules()
 {
-	const int32 LiveInstances = GetNumLiveScriptInstances();
-	if (LiveInstances > 0)
+	const int32 PreviousModuleCount = GetNumLoadedModules();
+	if (!Shutdown(/*bForHotReload=*/true))
 	{
-		UE_LOG(LogRureal, Warning, TEXT("Rureal reload refused: %d live script instance(s) are still alive."), LiveInstances);
 		return false;
 	}
-
-	TArray<FString> LockedModules = GetNonUnloadableModules();
-	if (LockedModules.Num() > 0)
-	{
-		UE_LOG(LogRureal, Warning, TEXT("Rureal reload refused: non-unloadable module(s): %s"), *FString::Join(LockedModules, TEXT(", ")));
-		return false;
-	}
-
-	if (!Rureal::Interop::PrepareForModuleUnload(5.0))
-	{
-		UE_LOG(LogRureal, Error, TEXT("Rureal reload refused: script tasks did not drain or unload was requested from inside a game-thread task."));
-		Rureal::Interop::ResetTaskTracker();
-		return false;
-	}
-
-	// 保持现有类对象存活，使蓝图的父类引用继续有效。
-	// CompileScriptClass 会在重建前先清除它们生成的字段。
-	PrepareForHotReload();
-	Shutdown();
-	Initialize();
+	const bool bAllLoaded = Initialize();
 	FinalizeHotReload();
-	return true;
+	return bAllLoaded && GetNumLoadedModules() >= PreviousModuleCount;
 }
 
 int32 FRurealRuntimeHost::RunPanicSelfTest()
@@ -236,36 +327,34 @@ void FRurealRuntimeHost::DumpModules() const
 			*Module.LibraryPath);
 	}
 
-	for (const Rureal::Interop::FRsScriptExtension& Extension : ScriptExtensions)
+	for (const FRegisteredScriptExtension& Extension : ScriptExtensions)
 	{
 		UE_LOG(LogRureal, Log, TEXT("  extension scope=%u kind=%u owner=%s data=%d byte(s)"),
 			Extension.Scope,
 			Extension.Kind,
-			Extension.OwnerPath != nullptr ? UTF8_TO_TCHAR(Extension.OwnerPath) : TEXT("<null>"),
+			*Extension.OwnerPath,
 			Extension.DataSize);
 
-		if (Extension.Scope == static_cast<uint32>(Rureal::Interop::EScriptExtensionScope::Module)
-			&& Extension.Kind == Rureal::Interop::ScriptExtensionKinds::ModuleInfo
-			&& Extension.DataSize >= static_cast<int32>(sizeof(Rureal::Interop::FRsModuleInfoExtension)))
+		if (Extension.ModuleInfo.IsSet())
 		{
-			const Rureal::Interop::FRsModuleInfoExtension* Info = static_cast<const Rureal::Interop::FRsModuleInfoExtension*>(Extension.Data);
-			if (Info != nullptr && Info->ModuleName != nullptr)
-			{
-				UE_LOG(LogRureal, Log, TEXT("    module info: %s version %s"),
-					UTF8_TO_TCHAR(Info->ModuleName),
-					Info->ModuleVersion != nullptr ? UTF8_TO_TCHAR(Info->ModuleVersion) : TEXT("<unknown>"));
-			}
+			const FRegisteredScriptExtension::FModuleInfo& Info = Extension.ModuleInfo.GetValue();
+			UE_LOG(LogRureal, Log, TEXT("    module info: %s version %s"), *Info.Name, Info.GetVersionForDiagnostics());
 		}
 	}
 }
 
-void FRurealRuntimeHost::ScanManifests(const FString& Directory)
+bool FRurealRuntimeHost::ScanManifests(const FString& Directory)
 {
 	TArray<FString> ManifestFiles;
 	const FString Wildcard = FPaths::Combine(Directory, FString::Printf(TEXT("*%s"), RsPaths::GetManifestExtension()));
 	IFileManager::Get().FindFiles(ManifestFiles, *Wildcard, true, false);
 	ManifestFiles.Sort();
 
+	Manifests.Reset();
+	const FString RuntimeConfiguration = RsPaths::GetRuntimeConfigurationName();
+	const FString RuntimeTargetType = RsPaths::GetRuntimeTargetTypeName();
+	TArray<FRsManifestEntry> LegacyEntries;
+	int32 SkippedManifests = 0;
 	for (const FString& FileName : ManifestFiles)
 	{
 		const FString ManifestPath = FPaths::Combine(Directory, FileName);
@@ -286,14 +375,47 @@ void FRurealRuntimeHost::ScanManifests(const FString& Directory)
 		}
 
 		double SchemaVersion = 0.0;
-		const bool bHasSchemaVersion = Root->TryGetNumberField(TEXT("schemaVersion"), SchemaVersion);
-		if (!bHasSchemaVersion || static_cast<int32>(SchemaVersion) != 1)
+		if (!Root->TryGetNumberField(TEXT("schemaVersion"), SchemaVersion)
+			|| (SchemaVersion != 1.0 && SchemaVersion != 2.0))
 		{
-			UE_LOG(LogRureal, Error, TEXT("Unsupported Rureal manifest schema in %s (expected 1, got %d)."), *ManifestPath, static_cast<int32>(SchemaVersion));
+			UE_LOG(LogRureal, Error, TEXT("Unsupported Rureal manifest schema in %s (expected 1 or 2)."), *ManifestPath);
 			continue;
 		}
 
 		FRsManifestEntry Entry;
+
+		bool bHasIdentity = false;
+		if (Root->HasField(TEXT("identity")))
+		{
+			const TSharedPtr<FJsonObject>* Identity = nullptr;
+			if (!Root->TryGetObjectField(TEXT("identity"), Identity) || Identity == nullptr || !Identity->IsValid())
+			{
+				UE_LOG(LogRureal, Error, TEXT("Invalid Rureal manifest 'identity': %s"), *ManifestPath);
+				++SkippedManifests;
+				continue;
+			}
+
+			FString Configuration;
+			FString TargetType;
+			if (!(*Identity)->TryGetStringField(TEXT("configuration"), Configuration)
+				|| !(*Identity)->TryGetStringField(TEXT("targetType"), TargetType))
+			{
+				UE_LOG(LogRureal, Error, TEXT("Rureal manifest identity is missing configuration or targetType: %s"), *ManifestPath);
+				++SkippedManifests;
+				continue;
+			}
+
+			if (!Configuration.Equals(RuntimeConfiguration, ESearchCase::IgnoreCase)
+				|| !TargetType.Equals(RuntimeTargetType, ESearchCase::IgnoreCase))
+			{
+				UE_LOG(LogRureal, Verbose,
+					TEXT("Skipping Rureal manifest for %s/%s (runtime is %s/%s): %s"),
+					*Configuration, *TargetType, *RuntimeConfiguration, *RuntimeTargetType, *ManifestPath);
+				++SkippedManifests;
+				continue;
+			}
+			bHasIdentity = true;
+		}
 
 		if (!Root->TryGetStringField(TEXT("name"), Entry.Name) || Entry.Name.IsEmpty())
 		{
@@ -308,30 +430,114 @@ void FRurealRuntimeHost::ScanManifests(const FString& Directory)
 		}
 
 		double Priority = 0.0;
-		Root->TryGetNumberField(TEXT("priority"), Priority);
+		if (Root->HasField(TEXT("priority"))
+			&& (!Root->TryGetNumberField(TEXT("priority"), Priority)
+				|| !FMath::IsFinite(Priority) || Priority < MIN_int32 || Priority > MAX_int32
+				|| Priority != static_cast<int32>(Priority)))
+		{
+			UE_LOG(LogRureal, Error, TEXT("Invalid Rureal manifest 'priority': %s"), *ManifestPath);
+			continue;
+		}
 
 		bool bUnloadable = true;
-		Root->TryGetBoolField(TEXT("unloadable"), bUnloadable);
+		if (Root->HasField(TEXT("unloadable")) && !Root->TryGetBoolField(TEXT("unloadable"), bUnloadable))
+		{
+			UE_LOG(LogRureal, Error, TEXT("Invalid Rureal manifest 'unloadable': %s"), *ManifestPath);
+			continue;
+		}
 
 		Entry.Priority = static_cast<int32>(Priority);
 		Entry.bUnloadable = bUnloadable;
+		Entry.bHasIdentity = bHasIdentity;
 		Entry.ManifestPath = ManifestPath;
 
 		const TArray<TSharedPtr<FJsonValue>>* Dependencies = nullptr;
-		if (Root->TryGetArrayField(TEXT("dependencies"), Dependencies) && Dependencies != nullptr)
+		if (Root->HasField(TEXT("dependencies")))
 		{
+			if (!Root->TryGetArrayField(TEXT("dependencies"), Dependencies) || Dependencies == nullptr)
+			{
+				UE_LOG(LogRureal, Error, TEXT("Invalid Rureal manifest 'dependencies': %s"), *ManifestPath);
+				continue;
+			}
+			bool bValidDependencies = true;
 			for (const TSharedPtr<FJsonValue>& Value : *Dependencies)
 			{
 				FString Dependency;
-				if (Value.IsValid() && Value->TryGetString(Dependency) && !Dependency.IsEmpty())
+				if (!Value.IsValid() || Value->Type != EJson::String || !Value->TryGetString(Dependency) || Dependency.IsEmpty())
 				{
-					Entry.Dependencies.AddUnique(Dependency);
+					bValidDependencies = false;
+					break;
 				}
+				Entry.Dependencies.AddUnique(Dependency);
+			}
+			if (!bValidDependencies)
+			{
+				UE_LOG(LogRureal, Error, TEXT("Invalid Rureal manifest dependency name: %s"), *ManifestPath);
+				continue;
 			}
 		}
 
-		Manifests.Add(Entry);
+		if (bHasIdentity)
+		{
+			Manifests.Add(Entry);
+		}
+		else
+		{
+			LegacyEntries.Add(MoveTemp(Entry));
+		}
 	}
+
+	TSet<FString> IdentifiedNames;
+	for (const FRsManifestEntry& Entry : Manifests)
+	{
+		if (Entry.bHasIdentity)
+		{
+			IdentifiedNames.Add(Entry.Name);
+		}
+	}
+	for (FRsManifestEntry& Legacy : LegacyEntries)
+	{
+		if (IdentifiedNames.Contains(Legacy.Name))
+		{
+			UE_LOG(LogRureal, Verbose,
+				TEXT("Skipping legacy Rureal manifest superseded by an identity-specific manifest: %s"),
+				*Legacy.ManifestPath);
+			++SkippedManifests;
+			continue;
+		}
+		Manifests.Add(MoveTemp(Legacy));
+	}
+	return Manifests.Num() + SkippedManifests == ManifestFiles.Num();
+}
+
+bool FRurealRuntimeHost::AreDependenciesLoaded(
+	const FRsManifestEntry& Manifest,
+	const TSet<FString>& LoadedNames,
+	FString& OutMissing)
+{
+	OutMissing.Reset();
+	for (const FString& Dependency : Manifest.Dependencies)
+	{
+		if (!LoadedNames.Contains(Dependency))
+		{
+			OutMissing = Dependency;
+			return false;
+		}
+	}
+	return true;
+}
+
+void FRurealRuntimeHost::AppendRuntimeStatus(const FString& Text) const
+{
+	const FString Directory = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Rureal"));
+	IFileManager::Get().MakeDirectory(*Directory, true);
+	const FString Path = FPaths::Combine(Directory, TEXT("Startup.txt"));
+	FFileHelper::SaveStringToFile(
+		Text + LINE_TERMINATOR,
+		*Path,
+		FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,
+		&IFileManager::Get(),
+		FILEWRITE_Append);
 }
 
 TArray<FRsManifestEntry> FRurealRuntimeHost::BuildLoadOrder() const
@@ -568,8 +774,45 @@ TArray<FRsManifestEntry> FRurealRuntimeHost::SortManifestsByDependencies() const
 
 bool FRurealRuntimeHost::LoadModule(const FRsManifestEntry& Manifest)
 {
+	if (!Rureal::Interop::IsHostTableReadyForEntry(HostTable))
+	{
+		UE_LOG(LogRureal, Error, TEXT("Rureal module '%s' skipped: host table is not ready for entry."), *Manifest.Name);
+		return false;
+	}
+
+	for (const FString& Dependency : Manifest.Dependencies)
+	{
+		if (!LoadedModules.ContainsByPredicate([&Dependency](const FRsLoadedModule& Module)
+			{ return Module.Name == Dependency; }))
+		{
+			UE_LOG(LogRureal, Error, TEXT("Rureal module '%s' skipped: dependency '%s' did not load."),
+				*Manifest.Name, *Dependency);
+			return false;
+		}
+	}
+
 	const FString Directory = FPaths::GetPath(Manifest.ManifestPath);
 	const FString LibraryPath = FPaths::ConvertRelativePathToFull(FPaths::Combine(Directory, Manifest.Library));
+
+	const auto FindOwner = [this](auto Matches) -> const FRsLoadedModule*
+	{
+		if (const FRsLoadedModule* Owner = LoadedModules.FindByPredicate(Matches))
+		{
+			return Owner;
+		}
+		return FailedModules.FindByPredicate(Matches);
+	};
+	const auto LogDuplicate = [&Manifest, &LibraryPath](const FRsLoadedModule& Owner)
+	{
+		UE_LOG(LogRureal, Error, TEXT("Rureal module '%s' skipped: %s is already held by module '%s' (%s)."),
+			*Manifest.Name, *LibraryPath, *Owner.Name, *Owner.LibraryPath);
+	};
+	if (const FRsLoadedModule* Owner = FindOwner([&LibraryPath](const FRsLoadedModule& Module)
+		{ return Module.Handle != nullptr && FPaths::IsSamePath(Module.LibraryPath, LibraryPath); }))
+	{
+		LogDuplicate(*Owner);
+		return false;
+	}
 
 	if (!FPaths::FileExists(LibraryPath))
 	{
@@ -577,69 +820,211 @@ bool FRurealRuntimeHost::LoadModule(const FRsManifestEntry& Manifest)
 		return false;
 	}
 
+#if PLATFORM_WINDOWS
+	// A successful load owns one reference even if Windows reuses an existing image.
+	// Search the DLL's directory and the Windows default directories, not CWD or PATH.
+	// DLL_LOAD_DIR requires a native Windows path for dependency resolution.
+	FString NativeLibraryPath = LibraryPath;
+	NativeLibraryPath.ReplaceInline(TEXT("/"), TEXT("\\"));
+	void* Handle = ::LoadLibraryExW(*NativeLibraryPath, nullptr,
+		LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+#else
 	void* Handle = FPlatformProcess::GetDllHandle(*LibraryPath);
+#endif
 	if (Handle == nullptr)
 	{
+#if PLATFORM_WINDOWS
+		const uint32 LoadError = ::GetLastError();
+		UE_LOG(LogRureal, Error, TEXT("Rureal module '%s': failed to load library %s (Windows error %u)"),
+			*Manifest.Name, *LibraryPath, LoadError);
+#else
 		UE_LOG(LogRureal, Error, TEXT("Rureal module '%s': failed to load library %s"), *Manifest.Name, *LibraryPath);
+#endif
 		return false;
 	}
 
-	auto AbiVersionFn = reinterpret_cast<Rureal::Interop::FAbiVersionFn>(FPlatformProcess::GetDllExport(Handle, Rureal::Interop::Exports::AbiVersion));
-	if (AbiVersionFn == nullptr)
+	// Paths need not compare equal for the platform loader to reuse an image.
+	if (const FRsLoadedModule* Owner = FindOwner([Handle](const FRsLoadedModule& Module)
+		{ return Module.Handle == Handle; }))
 	{
-		UE_LOG(LogRureal, Error, TEXT("Rureal module '%s': missing export 'rureal_abi_version' in %s"), *Manifest.Name, *LibraryPath);
+		LogDuplicate(*Owner);
 		FPlatformProcess::FreeDllHandle(Handle);
 		return false;
 	}
 
-	const int32 LibraryAbi = AbiVersionFn();
+	using Rureal::Interop::EModuleExportPhase;
+	Rureal::Interop::FRsModuleExports Exports;
+	const auto LookupExport = [Handle](const TCHAR* Symbol)
+	{
+		return FPlatformProcess::GetDllExport(Handle, Symbol);
+	};
+	const auto RejectMissingExport = [&](const TCHAR* Symbol)
+	{
+		UE_LOG(LogRureal, Error, TEXT("Rureal module '%s': missing export '%s' in %s; rebuild and restage against this Rureal host."),
+			*Manifest.Name, Symbol, *LibraryPath);
+		FPlatformProcess::FreeDllHandle(Handle);
+		return false;
+	};
+	if (const TCHAR* Missing = Exports.Resolve<EModuleExportPhase::Probe>(LookupExport))
+	{
+		return RejectMissingExport(Missing);
+	}
+
+	const int32 LibraryAbi = Exports.AbiVersion();
 	if (LibraryAbi != Rureal::Interop::AbiVersion)
 	{
-		UE_LOG(LogRureal, Error, TEXT("Rureal module '%s': ABI mismatch (host %d, library %d); refusing to load %s."),
+		UE_LOG(LogRureal, Error, TEXT("Rureal module '%s': ABI mismatch (host %d, library %d); refusing to load %s. Rebuild and restage against this Rureal host."),
 			*Manifest.Name, Rureal::Interop::AbiVersion, LibraryAbi, *LibraryPath);
 		FPlatformProcess::FreeDllHandle(Handle);
 		return false;
 	}
 
-	auto EntryFn = reinterpret_cast<Rureal::Interop::FEntryFn>(FPlatformProcess::GetDllExport(Handle, Rureal::Interop::Exports::Entry));
-	if (EntryFn == nullptr)
+	if (const TCHAR* Missing = Exports.Resolve<EModuleExportPhase::BeforeEntry>(LookupExport))
 	{
-		UE_LOG(LogRureal, Error, TEXT("Rureal module '%s': missing export 'rureal_entry' in %s"), *Manifest.Name, *LibraryPath);
-		FPlatformProcess::FreeDllHandle(Handle);
-		return false;
+		return RejectMissingExport(Missing);
 	}
 
-	const int32 EntryResult = EntryFn(&HostTable);
+	const uint64 TaskToken = Exports.ModuleToken != nullptr ? Exports.ModuleToken() : 0;
+	uint64 EntryId = 0;
+	const int32 EntryResult = RunModuleEntry([&] { return Exports.Entry(&HostTable); }, Exports.Shutdown, &EntryId, TaskToken);
 	if (EntryResult != static_cast<int32>(Rureal::Interop::EResult::Ok))
 	{
-		UE_LOG(LogRureal, Error, TEXT("Rureal module '%s': entry failed (%d: %s); unloading %s."),
+		UE_LOG(LogRureal, Error, TEXT("Rureal module '%s': entry failed (%d: %s); keeping %s resident until process exit."),
 			*Manifest.Name, EntryResult, ResultToString(EntryResult), *LibraryPath);
-		FPlatformProcess::FreeDllHandle(Handle);
+		FRsLoadedModule& Failed = FailedModules.AddDefaulted_GetRef();
+		Failed.Name = Manifest.Name;
+		Failed.LibraryPath = LibraryPath;
+		Failed.Handle = Handle;
+		Failed.TaskToken = TaskToken;
+		Failed.bUnloadable = false;
 		return false;
 	}
 
+	// After-entry exports are optional, so resolution cannot fail; the call assigns
+	// their fields and returns null by contract.
+	(void)Exports.Resolve<EModuleExportPhase::AfterEntry>(LookupExport);
 	FRsLoadedModule Module;
 	Module.Name = Manifest.Name;
 	Module.LibraryPath = LibraryPath;
 	Module.Handle = Handle;
+	Module.EntryId = EntryId;
+	Module.TaskToken = TaskToken;
 	Module.bUnloadable = Manifest.bUnloadable;
-	Module.Shutdown = reinterpret_cast<Rureal::Interop::FShutdownFn>(FPlatformProcess::GetDllExport(Handle, Rureal::Interop::Exports::Shutdown));
-	Module.SelfTestPanic = reinterpret_cast<Rureal::Interop::FSelfTestPanicFn>(FPlatformProcess::GetDllExport(Handle, Rureal::Interop::Exports::SelfTestPanic));
-	Module.SelfTest = reinterpret_cast<Rureal::Interop::FSelfTestFn>(FPlatformProcess::GetDllExport(Handle, Rureal::Interop::Exports::SelfTest));
-	Module.ActiveCalls = reinterpret_cast<Rureal::Interop::FActiveCallsFn>(FPlatformProcess::GetDllExport(Handle, Rureal::Interop::Exports::ActiveCalls));
+	Module.Shutdown = Exports.Shutdown;
+	Module.SelfTestPanic = Exports.SelfTestPanic;
+	Module.SelfTest = Exports.SelfTest;
+	Module.ActiveCalls = Exports.ActiveCalls;
 
 	LoadedModules.Add(MoveTemp(Module));
 	UE_LOG(LogRureal, Log, TEXT("Rureal module loaded: %s (%s)."), *Manifest.Name, *LibraryPath);
 	return true;
 }
 
+void FRurealRuntimeHost::RegisterInstanceDeletionCallback(FRsInstanceTable::FOnObjectDeletedFn Callback)
+{
+	if (IsInGameThread() && EntryReflection != nullptr && ActiveListenerEntryId != 0)
+	{
+		InstanceTable.RegisterDeletionCallback(Callback, ActiveListenerEntryId);
+		return;
+	}
+
+	UE_LOG(LogRureal, Warning,
+		TEXT("Instance deletion callback registration ignored outside an active module entry (entry %llu, game thread %d)."),
+		ActiveListenerEntryId, IsInGameThread() ? 1 : 0);
+}
+
+void FRurealRuntimeHost::UnregisterInstanceDeletionCallback(FRsInstanceTable::FOnObjectDeletedFn Callback)
+{
+	if (IsInGameThread() && ActiveListenerEntryId != 0)
+	{
+		InstanceTable.UnregisterDeletionCallback(Callback, ActiveListenerEntryId);
+	}
+}
+
+int32 FRurealRuntimeHost::RunModuleEntry(
+	TFunctionRef<int32()> Entry, Rureal::Interop::FShutdownFn Shutdown, uint64* OutEntryId, uint64 TaskToken)
+{
+	check(IsInGameThread() && EntryReflection == nullptr && !bRollingBackEntry && ActiveListenerEntryId == 0);
+	TGuardValue<bool> Transition(bLifecycleTransition, true);
+	const uint64 EntryId = ++LastEntryId;
+	TSet<FRsCompiledScriptClass*> PreviousRegistrations;
+	for (const auto& Pair : CompiledClasses)
+	{
+		PreviousRegistrations.Add(Pair.Value);
+	}
+	const int32 PendingClassStart = PendingScriptClasses.Num();
+	const int32 ExtensionStart = ScriptExtensions.Num();
+	FEntryReflection Reflection;
+	Reflection.PreviousInterfaceProperties = InterfaceProperties;
+
+	FRsAsyncTaskTracker::FEntryScope TaskScope(FRsAsyncTaskTracker::Get());
+	int32 Result;
+	{
+		TGuardValue<uint64> ListenerScope(ActiveListenerEntryId, EntryId);
+		TGuardValue<FEntryReflection*> Scope(EntryReflection, &Reflection);
+		Result = Entry();
+	}
+	if (Result == static_cast<int32>(Rureal::Interop::EResult::Ok))
+	{
+		if (OutEntryId != nullptr)
+		{
+			*OutEntryId = EntryId;
+		}
+		TaskScope.EndCapture();
+		PublishEntryReflection(Reflection);
+		TaskScope.Commit();
+		return Result;
+	}
+
+	TGuardValue<bool> Rollback(bRollingBackEntry, true);
+	InstanceTable.RemoveEntryDeletionCallbacks(EntryId);
+	TaskScope.Cancel();
+	if (TaskToken != 0)
+	{
+		// Worker-thread submissions cannot be staged on the entry stack; they carry
+		// the module token so a failed entry only cancels this module's queued work.
+		const int32 Canceled = FRsAsyncTaskTracker::Get().CancelQueuedTasksForToken(TaskToken);
+		const int32 Running = FRsAsyncTaskTracker::Get().CountStartedTasksForToken(TaskToken);
+		if (Canceled > 0 || Running > 0)
+		{
+			UE_LOG(LogRureal, Warning,
+				TEXT("Failed entry canceled %d queued task(s); %d already-running task(s) from this module cannot be revoked."),
+				Canceled, Running);
+		}
+	}
+	TArray<FPendingScriptClass> DiscardedClasses = DetachPendingScriptClasses(PendingClassStart);
+	ScriptExtensions.SetNum(ExtensionStart);
+	RollbackModuleScriptClasses(PreviousRegistrations);
+	RollbackEntryReflection(Reflection);
+	// Return descriptor ownership only after queue and reflection rollback, and
+	// while the failed DLL is still resident and its shutdown hook has not run.
+	ReleasePendingScriptClasses(MoveTemp(DiscardedClasses));
+	// Staged tasks and this module's queued token-tagged work are gone. This is
+	// not a drain: other callbacks can still reach the failed DLL, which stays
+	// resident.
+	if (Shutdown != nullptr)
+	{
+		TGuardValue<uint64> ListenerScope(ActiveListenerEntryId, EntryId);
+		Shutdown();
+	}
+	if (TaskToken != 0)
+	{
+		// Destruction callbacks may schedule more work for this module.
+		FRsAsyncTaskTracker::Get().CancelQueuedTasksForToken(TaskToken);
+	}
+	check(PendingScriptClasses.Num() == PendingClassStart);
+	return Result;
+}
+
 void FRurealRuntimeHost::UnloadModule(FRsLoadedModule& Module)
 {
 	if (Module.Shutdown != nullptr)
 	{
+		TGuardValue<uint64> ListenerScope(ActiveListenerEntryId, Module.EntryId);
 		Module.Shutdown();
 		Module.Shutdown = nullptr;
 	}
+	InstanceTable.RemoveEntryDeletionCallbacks(Module.EntryId);
 
 	if (Module.Handle != nullptr)
 	{
@@ -656,7 +1041,7 @@ void FRurealRuntimeHost::BuildHostTable()
 	ProjectDirUtf8 = MakeUnique<FTCHARToUTF8>(*ProjectDirSource);
 
 	HostTable.AbiVersion = Rureal::Interop::AbiVersion;
-	HostTable.Size = static_cast<int32>(sizeof(Rureal::Interop::FRsHostTable));
+	HostTable.Size = Rureal::Interop::HostTableSize;
 	HostTable.EngineVersion = EngineVersionUtf8->Get();
 	HostTable.ProjectDir = ProjectDirUtf8->Get();
 	HostTable.Log = &HostLogCallback;
@@ -692,7 +1077,7 @@ int32 FRurealRuntimeHost::RunSelfTestOnAllModules(uint32 Op, uint64 Arg)
 void FRurealRuntimeHost::RunGcSelfTest()
 {
 	// UE5 中纯 UObject 是抽象类；UDataTable 是一个廉价且具体的临时持有者。
-	UObject* TestObject = NewObject<UDataTable>(GetTransientPackage(), NAME_None, RF_Transient);
+	UObject* TestObject = ::NewObject<UDataTable>(GetTransientPackage(), NAME_None, RF_Transient);
 	const uint64 ObjectId = ReferencePool.RegisterObject(TestObject);
 	UE_LOG(LogRureal, Log, TEXT("GC self-test: created '%s' (id %llu)."), *TestObject->GetName(), ObjectId);
 
@@ -733,7 +1118,7 @@ void FRurealRuntimeHost::RunReentrancySelfTest()
 	for (FRsLoadedModule& Module : LoadedModules)
 	{
 		// 每个模块独立创建对象：自检会在调用中途销毁它，不能跨模块复用同一个 id。
-		UObject* TestObject = NewObject<UDataTable>(GetTransientPackage(), NAME_None, RF_Transient);
+		UObject* TestObject = ::NewObject<UDataTable>(GetTransientPackage(), NAME_None, RF_Transient);
 		const uint64 ObjectId = ReferencePool.RegisterObject(TestObject);
 		UE_LOG(LogRureal, Log, TEXT("Reentrancy self-test: module '%s' created '%s' (id %llu)."),
 			*Module.Name, *TestObject->GetName(), ObjectId);
@@ -830,32 +1215,13 @@ TArray<FString> FRurealRuntimeHost::GetNonUnloadableModules() const
 			Modules.Add(Module.Name);
 		}
 	}
+	for (const FRsLoadedModule& Module : FailedModules)
+	{
+		Modules.Add(Module.Name);
+	}
 	return Modules;
 }
 
-	bool FRurealRuntimeHost::WaitForScriptSafePoint(double TimeoutSeconds)
-	{
-		const double Deadline = FPlatformTime::Seconds() + FMath::Max(0.0, TimeoutSeconds);
-		while (FPlatformTime::Seconds() < Deadline)
-		{
-			if (GetTotalActiveCalls() == 0)
-			{
-				return true;
-			}
-			FPlatformProcess::Sleep(0.01f);
-		}
-
-		const int32 ActiveCalls = GetTotalActiveCalls();
-		if (ActiveCalls != 0)
-		{
-			UE_LOG(LogRureal, Warning,
-				TEXT("Rureal safe point timeout: %d script call(s) in flight, %d script instance(s) alive."),
-				ActiveCalls, ScriptInstances.Num());
-			return false;
-		}
-
-		return true;
-	}
 
 	int32 FRurealRuntimeHost::GetFunctionInvokeCount(const FName& ClassName, const FName& FunctionName) const
 	{

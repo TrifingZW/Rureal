@@ -29,9 +29,83 @@
 #include "UObject/ScriptInterface.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UnrealType.h"
+#include "UObject/Utf8StrProperty.h"
+
+namespace
+{
+	void RunDisabledCustomReplicationSmoke()
+	{
+		// Keep this independent of the project Rust fixture, which may not declare a custom condition.
+		UClass* BaseClass = UObject::StaticClass();
+		URsClass* FixtureClass = NewObject<URsClass>(GetTransientPackage(), URsClass::StaticClass(), NAME_None, RF_Transient);
+		FixtureClass->SetSuperStruct(BaseClass);
+		FixtureClass->ClassFlags = CLASS_Transient;
+		FixtureClass->ClassWithin = BaseClass->ClassWithin;
+
+		FIntProperty* CustomCounter = new FIntProperty(FixtureClass, FName(TEXT("CustomCounter")));
+		CustomCounter->SetPropertyFlags(CPF_Net | CPF_RepNotify);
+		CustomCounter->SetBlueprintReplicationCondition(COND_Custom);
+		CustomCounter->RepNotifyFunc = FName(TEXT("OnRep_CustomCounter"));
+		FixtureClass->AddCppProperty(CustomCounter);
+
+		FIntProperty* Counter = new FIntProperty(FixtureClass, FName(TEXT("Counter")));
+		Counter->SetPropertyFlags(CPF_Net);
+		FixtureClass->AddCppProperty(Counter);
+
+		FixtureClass->Bind();
+		FixtureClass->StaticLink(true);
+		FixtureClass->SetUpRuntimeReplicationData();
+
+		if (CustomCounter->HasAnyPropertyFlags(CPF_Net | CPF_RepNotify)
+			|| CustomCounter->RepNotifyFunc != NAME_None
+			|| FixtureClass->ClassReps.Num() != 1
+			|| FixtureClass->ClassReps[0].Property != Counter)
+		{
+			UE_LOG(LogRureal, Error, TEXT("Script smoke: custom replication fixture expected only Counter in ClassReps, with CustomCounter and its notify disabled."));
+			return;
+		}
+
+		TSharedPtr<FRepLayout> Layout = FRepLayout::CreateFromClass(FixtureClass);
+		if (!Layout.IsValid())
+		{
+			UE_LOG(LogRureal, Error, TEXT("Script smoke: custom replication fixture could not build a rep layout."));
+			return;
+		}
+
+		UObject* First = NewObject<UObject>(GetTransientPackage(), FixtureClass);
+		UObject* Second = NewObject<UObject>(GetTransientPackage(), FixtureClass);
+		CustomCounter->SetPropertyValue_InContainer(First, 101);
+		CustomCounter->SetPropertyValue_InContainer(Second, 202);
+
+		const auto RoundTrip = [&](UObject* Source, UObject* Target, int32 Value)
+		{
+			Counter->SetPropertyValue_InContainer(Source, Value);
+			FNetBitWriter Writer(nullptr, 4096);
+			Layout->SerializeObjectReplicatedProperties(Source, Writer);
+			FNetBitReader Reader(nullptr, Writer.GetData(), Writer.GetNumBits());
+			Layout->SerializeObjectReplicatedProperties(Target, Reader);
+			return !Writer.IsError() && !Reader.IsError()
+				&& Counter->GetPropertyValue_InContainer(Target) == Value
+				&& CustomCounter->GetPropertyValue_InContainer(First) == 101
+				&& CustomCounter->GetPropertyValue_InContainer(Second) == 202;
+		};
+
+		// This verifies layout exclusion on two instances, not lifetime conditions over the network.
+		if (RoundTrip(First, Second, 123) && RoundTrip(Second, First, 456))
+		{
+			UE_LOG(LogRureal, Log, TEXT("Script smoke: custom replication disabled; layout roundtrips preserved distinct CustomCounter values."));
+		}
+		else
+		{
+			UE_LOG(LogRureal, Error, TEXT("Script smoke: custom replication fixture failed a layout roundtrip or transferred CustomCounter."));
+		}
+	}
+}
 
 void FRurealRuntimeHost::RunScriptActorSmokeTest()
 {
+	RunDisabledCustomReplicationSmoke();
+
 	if (GEngine == nullptr)
 	{
 		UE_LOG(LogRureal, Error, TEXT("Script smoke: GEngine unavailable."));
@@ -177,36 +251,6 @@ void FRurealRuntimeHost::RunScriptActorSmokeTest()
 	TSharedPtr<FRepLayout> RepLayout = FRepLayout::CreateFromClass(ScriptClass);
 	UE_LOG(LogRureal, Log, TEXT("Script smoke: replication layout=%s."),
 		RepLayout.IsValid() ? TEXT("built") : TEXT("failed"));
-
-	if (URsClass* RsClass = Cast<URsClass>(ScriptClass))
-	{
-		FProperty* CustomProperty = FindFProperty<FProperty>(ScriptClass, TEXT("CustomCounter"));
-		const bool bCustomCondition = CustomProperty != nullptr
-			&& CustomProperty->GetBlueprintReplicationCondition() == COND_Custom;
-		const bool bCustomCallback = RsClass->CustomReplication != nullptr
-			&& RsClass->CustomReplicationIndices.Num() == 1;
-		UE_LOG(LogRureal, Log, TEXT("Script smoke: custom replication condition=%s callback=%s indices=%d."),
-			bCustomCondition ? TEXT("true") : TEXT("false"),
-			RsClass->CustomReplication != nullptr ? TEXT("true") : TEXT("false"),
-			RsClass->CustomReplicationIndices.Num());
-
-		if (bCustomCondition && bCustomCallback)
-		{
-			const uint64 ObjectId = Rureal::Interop::MakeObjectId(Actor);
-			const uint32 Inactive = RsClass->CustomReplication(ObjectId);
-			if (FIntProperty* ValueProperty = CastField<FIntProperty>(CustomProperty))
-			{
-				ValueProperty->SetPropertyValue_InContainer(Actor, 1);
-			}
-			const uint32 Active = RsClass->CustomReplication(ObjectId);
-
-			FCustomPropertyConditionState State(1024);
-			Actor->GetReplicatedCustomConditionState(State);
-			const bool bStateActive = State.GetActiveState(RsClass->CustomReplicationIndices[0]);
-			UE_LOG(LogRureal, Log, TEXT("Script smoke: custom replication inactive=%u active=%u state=%s."),
-				Inactive, Active, bStateActive ? TEXT("true") : TEXT("false"));
-		}
-	}
 
 	if (FProperty* SpeedProperty = FindFProperty<FProperty>(ScriptClass, TEXT("Speed")))
 	{
