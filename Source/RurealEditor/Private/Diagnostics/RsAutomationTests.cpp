@@ -13,7 +13,7 @@
 #include "ToolMenus.h"
 #include "Interop/RsInterop.h"
 #include "Rureal.h"
-#include "RsBindsRegistry.h"
+#include "RsKeyedBinding.h"
 #include "Runtime/RsRuntimeHost.h"
 #include "StructUtils/UserDefinedStruct.h"
 #include "Types/RsClass.h"
@@ -123,7 +123,7 @@ bool FRsDescriptorValidationAutomationTest::RunTest(const FString& Parameters)
 	InvalidTable.BaseClassPath = "/Script/Engine.Actor";
 	InvalidTable.FunctionCount = 1;
 	InvalidTable.Functions = nullptr;
-	AddExpectedError(TEXT("function table is null"), EAutomationExpectedErrorFlags::Contains, 1);
+	AddExpectedError(TEXT("invalid function table"), EAutomationExpectedErrorFlags::Contains, 1);
 	TestFalse(TEXT("A null function table rejects the class"), Host.RegisterScriptClass(&InvalidTable));
 	TestNull(TEXT("Rejected class is not registered"), Host.FindScriptClass(FName(TEXT("AInvalidScriptClass"))));
 
@@ -165,42 +165,61 @@ bool FRsEngineExtensionsAutomationTest::RunTest(const FString& Parameters)
 
 	FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
 
-	TestNotNull(
-		TEXT("AssetManager binder is registered"),
-		FRsBindsRegistry::GetBoundFunction("Bind_URurealAssetManager", "GetAssetManager", 0));
-	TestNotNull(
-		TEXT("DataTable binder is registered"),
-		FRsBindsRegistry::GetBoundFunction("Bind_URurealDataTable", "GetRowNames", 20));
-	TestNotNull(
-		TEXT("Subsystem binder is registered"),
-		FRsBindsRegistry::GetBoundFunction("Bind_URurealSubsystem", "GetWorldSubsystem", 16));
-	TestNotNull(
-		TEXT("Input binder is registered"),
-		FRsBindsRegistry::GetBoundFunction("Bind_URurealInput", "BindEnhancedAction", 44));
-	TestNotNull(
-		TEXT("GameplayTag binder is registered"),
-		FRsBindsRegistry::GetBoundFunction("Bind_URurealGameplayTags", "AddTag", 28));
-	TestNotNull(
-		TEXT("StringTable binder is registered"),
-		FRsBindsRegistry::GetBoundFunction("Bind_URurealStringTable", "GetKeys", 20));
-	TestNotNull(
-		TEXT("InstancedStruct binder is registered"),
-		FRsBindsRegistry::GetBoundFunction("Bind_URurealInstancedStruct", "GetSize", 16));
-	TestNotNull(
-		TEXT("CoreUObject binder is registered"),
-		FRsBindsRegistry::GetBoundFunction("Bind_URurealCoreUObject", "MatrixFromRotator", 32));
-	TestNotNull(
-		TEXT("World lifecycle binder is registered"),
-		FRsBindsRegistry::GetBoundFunction("Bind_URurealWorldLifecycle", "RegisterWorldCleanup", 8));
-	TestNotNull(
-		TEXT("Gameplay binder is registered"),
-		FRsBindsRegistry::GetBoundFunction("Bind_URurealGameplay", "CreateWidget", 24));
-	TestNotNull(
-		TEXT("Gameplay replication binder is registered"),
+#pragma push_macro("RUREAL_KEYED_BINDING")
+#undef RUREAL_KEYED_BINDING
+#define RUREAL_KEYED_BINDING(Binder, FunctionName, Key, Result, ...) \
+	{ \
+		using namespace ::Rureal::KeyedAbi; \
+		using FBinding = ::Rureal::KeyedAbi::Result (RUREAL_KEYED_CC *)(__VA_ARGS__); \
+		TestNotNull(TEXT(#Binder) TEXT(".") TEXT(#FunctionName), \
+			FRsBindsRegistry::GetBoundFunction(#Binder, Key, GetRurealFunctionSize(static_cast<FBinding>(nullptr)))); \
+	}
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealassetmanager.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealasync.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealcoreuobject.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealdatatable.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealeditor.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealfastpath.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealgameplay.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealgameplaytags.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealinput.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealinstancedstruct.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealstringtable.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealsubsystem.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealworldlifecycle.inl"
+#pragma pop_macro("RUREAL_KEYED_BINDING")
+
+	AddExpectedError(TEXT("Unknown function Bind_URurealGameplay.SetActorReplicates requested"),
+		EAutomationExpectedErrorFlags::Contains, 1);
+	AddExpectedError(TEXT("Unknown function Bind_URurealGameplay.Bind_URurealGameplay_SetActorReplicates_v1_void_u64_bool_c64 requested"),
+		EAutomationExpectedErrorFlags::Contains, 1);
+	TestNull(TEXT("Bare registry name is not registered"),
 		FRsBindsRegistry::GetBoundFunction("Bind_URurealGameplay", "SetActorReplicates", 9));
-	TestNotNull(
-		TEXT("Gameplay mount point binder is registered"),
-		FRsBindsRegistry::GetBoundFunction("Bind_URurealGameplay", "MountPointExists", 8));
+	TestNull(TEXT("Same-width signature with the wrong return type is rejected"),
+		FRsBindsRegistry::GetBoundFunction("Bind_URurealGameplay", "Bind_URurealGameplay_SetActorReplicates_v1_void_u64_bool_c64", 9));
+
+	constexpr ANSICHAR EnumKey[] = "Bind_RsScript_RegisterScriptEnum_v1_bool_enumdescriptor_c64";
+	constexpr int32 EnumBytes = sizeof(Rureal::KeyedAbi::EnumDescriptor);
+	TestNotNull(TEXT("Canonical required enum registration resolves"),
+		FRsBindsRegistry::GetBoundFunction("Bind_RsScript", EnumKey, EnumBytes));
+	AddExpectedError(TEXT("Noncanonical typed lookup"), EAutomationExpectedErrorFlags::Contains, 2);
+	TestNull(TEXT("Typed registration rejects a case alias for the binder"),
+		FRsBindsRegistry::GetBoundFunction("bind_rsscript", EnumKey, EnumBytes));
+	TestNull(TEXT("Typed registration rejects a case alias for the key"),
+		FRsBindsRegistry::GetBoundFunction("Bind_RsScript", "Bind_RsScript_RegisterScriptEnum_v1_bool_EnumDescriptor_c64", EnumBytes));
+
+	// Put an incompatible, same-width function under the exact requested key,
+	// using an isolated binder so the real registration remains untouched.
+	constexpr ANSICHAR TestBinder[] = "Bind_RurealUncheckedRegistrationTest";
+	constexpr ANSICHAR TestEnumKey[] = "Bind_RurealUncheckedRegistrationTest_RegisterScriptEnum_v1_bool_enumdescriptor_c64";
+	static_assert(sizeof(Rureal::KeyedAbi::StructDescriptor) == EnumBytes);
+	static const auto RegisterStruct = +[](Rureal::KeyedAbi::StructDescriptor) { return true; };
+	static const FRsBoundFunction Unchecked = FRsBindsRegistry::RegisterBoundFunction(
+		FName(TestBinder), FName(TestEnumKey), reinterpret_cast<void*>(RegisterStruct), EnumBytes);
+	TestNotNull(TEXT("Unchecked pointer is present in the registry"), Unchecked.FunctionPointer);
+	AddExpectedError(TEXT("Unchecked registration for typed key"), EAutomationExpectedErrorFlags::Contains, 1);
+	TestNull(TEXT("Typed lookup rejects a same-width unchecked pointer under the exact key"),
+		FRsBindsRegistry::GetBoundFunction(TestBinder, TestEnumKey, EnumBytes));
 
 	TestNotNull(
 		TEXT("Engine subsystem base class exists"),
