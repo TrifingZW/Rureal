@@ -6,7 +6,7 @@ use std::ptr;
 
 use rureal_sys as sys;
 
-use super::ScriptValue;
+use super::value::OwnedScriptValue;
 use crate::binds;
 
 /// 具名集合属性中的元素数量。
@@ -120,8 +120,14 @@ pub fn clear(object_id: u64, name: &str) -> bool {
     unsafe { (reflection.clear_set)(object_id, name.as_ptr()) }
 }
 
-/// 添加一个元素。
-pub fn add(object_id: u64, name: &str, value: &ScriptValue) -> bool {
+/// 添加一个元素。宿主在返回前复制该元素。
+///
+/// ```compile_fail,E0308
+/// use rureal_core::script::{ScriptValue, set};
+/// let raw = ScriptValue::default();
+/// set::add(0, "Entries", &raw);
+/// ```
+pub fn add(object_id: u64, name: &str, value: &OwnedScriptValue) -> bool {
     let Some(reflection) = binds::reflection() else {
         return false;
     };
@@ -129,6 +135,6 @@ pub fn add(object_id: u64, name: &str, value: &ScriptValue) -> bool {
         return false;
     };
 
-    // SAFETY: 该值在宿主调用期间保持有效。
-    unsafe { (reflection.add_set_value)(object_id, name.as_ptr(), value) }
+    // SAFETY: 名称及拥有式值均借用至宿主完成同步复制。
+    unsafe { (reflection.add_set_value)(object_id, name.as_ptr(), &value.as_value()) }
 }

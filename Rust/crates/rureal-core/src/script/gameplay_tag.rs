@@ -8,7 +8,7 @@ use rureal_sys as sys;
 use crate::script::class::StructSync;
 use crate::script::name::FName;
 use crate::script::structure;
-use crate::script::value::{Path, RurealValue};
+use crate::script::value::{Path, PropertyValueEncoder, RurealValue};
 
 /// 反射的 Unreal `FGameplayTag`。
 #[derive(Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -158,6 +158,12 @@ impl RurealValue for GameplayTag {
 
     fn write_property(&self, object_id: u64, path: &Path) {
         self.tag_name.write_property(object_id, &path.with_field("TagName"));
+    }
+
+    fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
+        encoder.node(Self::KIND, |encoder| {
+            encoder.field("TagName", |encoder| encoder.value(&self.tag_name))
+        })
     }
 }
 

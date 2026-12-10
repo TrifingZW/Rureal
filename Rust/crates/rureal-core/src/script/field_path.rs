@@ -1,7 +1,7 @@
 //! 反射 `FFieldPath` 属性包装。
 //!
 //! 引擎的 `FFieldPath` 保存从字段到包的名称链；本类型以导出文本往返，避免依赖
-//! 引擎内部内存布局。
+//! 引擎内部内存布局。导出文本不足以校验目标字段类型，`ReplacePathValue` 不支持此属性。
 
 use std::ffi::CString;
 use std::fmt;

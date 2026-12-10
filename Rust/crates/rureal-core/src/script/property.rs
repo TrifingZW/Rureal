@@ -3,18 +3,29 @@ use std::ffi::CString;
 
 use crate::binds;
 use crate::script::convert::{
-    read_number, read_object, read_string, write_number, write_object, write_string,
+    read_bits, read_number, read_object, read_string, write_bits, write_number, write_object,
+    write_string,
 };
 use rureal_sys as sys;
 
 /// 读取 `i32` 属性。
 pub fn get_i32(object_id: u64, name: &str) -> i32 {
-    read_number(object_id, name, sys::SCRIPT_TYPE_INT32) as i32
+    read_bits(object_id, name, sys::SCRIPT_TYPE_INT32) as i32
 }
 
 /// 写入 `i32` 属性。
 pub fn set_i32(object_id: u64, name: &str, value: i32) -> bool {
-    write_number(object_id, name, sys::SCRIPT_TYPE_INT32, f64::from(value))
+    write_bits(object_id, name, sys::SCRIPT_TYPE_INT32, value as i64 as u64)
+}
+
+/// 读取 `u32` 属性。
+pub fn get_u32(object_id: u64, name: &str) -> u32 {
+    read_bits(object_id, name, sys::SCRIPT_TYPE_UINT32) as u32
+}
+
+/// 写入 `u32` 属性。
+pub fn set_u32(object_id: u64, name: &str, value: u32) -> bool {
+    write_bits(object_id, name, sys::SCRIPT_TYPE_UINT32, u64::from(value))
 }
 
 /// 读取 `f32` 属性。
@@ -39,81 +50,72 @@ pub fn set_f64(object_id: u64, name: &str, value: f64) -> bool {
 
 /// 读取 `bool` 属性。
 pub fn get_bool(object_id: u64, name: &str) -> bool {
-    read_number(object_id, name, sys::SCRIPT_TYPE_BOOL) != 0.0
+    read_bits(object_id, name, sys::SCRIPT_TYPE_BOOL) != 0
 }
 
 /// 写入 `bool` 属性。
 pub fn set_bool(object_id: u64, name: &str, value: bool) -> bool {
-    write_number(
-        object_id,
-        name,
-        sys::SCRIPT_TYPE_BOOL,
-        if value {
-            1.0
-        } else {
-            0.0
-        },
-    )
+    write_bits(object_id, name, sys::SCRIPT_TYPE_BOOL, u64::from(value))
 }
 
 /// 读取 `u8` 属性。
 pub fn get_u8(object_id: u64, name: &str) -> u8 {
-    read_number(object_id, name, sys::SCRIPT_TYPE_UINT8) as u8
+    read_bits(object_id, name, sys::SCRIPT_TYPE_UINT8) as u8
 }
 
 /// 写入 `u8` 属性。
 pub fn set_u8(object_id: u64, name: &str, value: u8) -> bool {
-    write_number(object_id, name, sys::SCRIPT_TYPE_UINT8, f64::from(value))
+    write_bits(object_id, name, sys::SCRIPT_TYPE_UINT8, u64::from(value))
 }
 
 /// 读取 `i16` 属性。
 pub fn get_i16(object_id: u64, name: &str) -> i16 {
-    read_number(object_id, name, sys::SCRIPT_TYPE_INT16) as i16
+    read_bits(object_id, name, sys::SCRIPT_TYPE_INT16) as i16
 }
 
 /// 写入 `i16` 属性。
 pub fn set_i16(object_id: u64, name: &str, value: i16) -> bool {
-    write_number(object_id, name, sys::SCRIPT_TYPE_INT16, f64::from(value))
+    write_bits(object_id, name, sys::SCRIPT_TYPE_INT16, value as i64 as u64)
 }
 
 /// 读取 `u16` 属性。
 pub fn get_u16(object_id: u64, name: &str) -> u16 {
-    read_number(object_id, name, sys::SCRIPT_TYPE_UINT16) as u16
+    read_bits(object_id, name, sys::SCRIPT_TYPE_UINT16) as u16
 }
 
 /// 写入 `u16` 属性。
 pub fn set_u16(object_id: u64, name: &str, value: u16) -> bool {
-    write_number(object_id, name, sys::SCRIPT_TYPE_UINT16, f64::from(value))
+    write_bits(object_id, name, sys::SCRIPT_TYPE_UINT16, u64::from(value))
 }
 
 /// 读取 `i64` 属性。
 pub fn get_i64(object_id: u64, name: &str) -> i64 {
-    read_number(object_id, name, sys::SCRIPT_TYPE_INT64) as i64
+    read_bits(object_id, name, sys::SCRIPT_TYPE_INT64) as i64
 }
 
 /// 写入 `i64` 属性。
 pub fn set_i64(object_id: u64, name: &str, value: i64) -> bool {
-    write_number(object_id, name, sys::SCRIPT_TYPE_INT64, value as f64)
+    write_bits(object_id, name, sys::SCRIPT_TYPE_INT64, value as u64)
 }
 
 /// 读取 `u64` 属性。
 pub fn get_u64(object_id: u64, name: &str) -> u64 {
-    read_number(object_id, name, sys::SCRIPT_TYPE_UINT64) as u64
+    read_bits(object_id, name, sys::SCRIPT_TYPE_UINT64)
 }
 
 /// 写入 `u64` 属性。
 pub fn set_u64(object_id: u64, name: &str, value: u64) -> bool {
-    write_number(object_id, name, sys::SCRIPT_TYPE_UINT64, value as f64)
+    write_bits(object_id, name, sys::SCRIPT_TYPE_UINT64, value)
 }
 
 /// 读取 `i8` 属性。
 pub fn get_i8(object_id: u64, name: &str) -> i8 {
-    read_number(object_id, name, sys::SCRIPT_TYPE_INT8) as i8
+    read_bits(object_id, name, sys::SCRIPT_TYPE_INT8) as i8
 }
 
 /// 写入 `i8` 属性。
 pub fn set_i8(object_id: u64, name: &str, value: i8) -> bool {
-    write_number(object_id, name, sys::SCRIPT_TYPE_INT8, f64::from(value))
+    write_bits(object_id, name, sys::SCRIPT_TYPE_INT8, value as i64 as u64)
 }
 
 /// 读取 `String` 属性。

@@ -7,7 +7,7 @@ use std::ptr;
 use rureal_sys as sys;
 
 use crate::binds;
-use crate::script::ScriptValue;
+use crate::script::value::OwnedScriptValue;
 
 /// 具名映射属性中的条目数量。
 pub fn length(object_id: u64, name: &str) -> i32 {
@@ -187,8 +187,14 @@ pub fn clear(object_id: u64, name: &str) -> bool {
     unsafe { (reflection.clear_map)(object_id, name.as_ptr()) }
 }
 
-/// 添加或替换一个键值对。
-pub fn add(object_id: u64, name: &str, key: &ScriptValue, value: &ScriptValue) -> bool {
+/// 添加或替换一个键值对。宿主在返回前复制键和值。
+///
+/// ```compile_fail,E0308
+/// use rureal_core::script::{ScriptValue, map};
+/// let raw = ScriptValue::default();
+/// map::add(0, "Entries", &raw, &raw);
+/// ```
+pub fn add(object_id: u64, name: &str, key: &OwnedScriptValue, value: &OwnedScriptValue) -> bool {
     let Some(reflection) = binds::reflection() else {
         return false;
     };
@@ -196,6 +202,8 @@ pub fn add(object_id: u64, name: &str, key: &ScriptValue, value: &ScriptValue) -
         return false;
     };
 
-    // SAFETY: 两个值在宿主调用期间均保持有效。
-    unsafe { (reflection.add_map_value)(object_id, name.as_ptr(), key, value) }
+    // SAFETY: 名称及拥有式键和值均借用至宿主完成同步复制。
+    unsafe {
+        (reflection.add_map_value)(object_id, name.as_ptr(), &key.as_value(), &value.as_value())
+    }
 }

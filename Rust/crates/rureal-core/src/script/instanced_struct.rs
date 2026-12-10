@@ -1,8 +1,8 @@
 //! `FInstancedStruct` 的反射包装。
 //!
 //! 引擎的实例化结构体保存结构体类型与按类型分配的内存；本类型以结构体路径
-//! 与原始字节表达该值，并通过宿主绑定读写。只有逐字节兼容的结构体可以安全
-//! 往返，含引用字段的结构体会被宿主拒绝。
+//! 与原始字节表达该值，并通过宿主绑定读写。宿主的字节绑定仅接受标记为
+//! `STRUCT_IsPlainOldData` 的结构体；该标记不能验证任意字节的有效性。
 
 use core::ffi::c_char;
 
@@ -14,10 +14,14 @@ use crate::script::structure::{ScriptStructBlittable, ScriptStructInfo};
 use crate::script::value::{Path, RurealValue};
 
 /// 反射的 Unreal `FInstancedStruct`。
+///
+/// 从宿主读取的快照不能直接写回；请用 [`Self::get`] 解码后通过
+/// [`Self::from_value`] 创建可写入的值。
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct FInstancedStruct {
     struct_path: String,
     bytes: Vec<u8>,
+    can_write: bool,
 }
 
 impl FInstancedStruct {
@@ -26,24 +30,42 @@ impl FInstancedStruct {
         Self::default()
     }
 
-    /// 由结构体路径与原始字节创建值。
-    pub fn from_bytes(struct_path: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+    /// 由结构体路径与原始字节创建可写回宿主的值。
+    ///
+    /// # Safety
+    ///
+    /// 非空值的路径必须标识实际的引擎结构体，且字节必须是可由引擎逐字节
+    /// 复制、独立存储与销毁的完整值。路径、大小和 POD 标记不能验证字段值、
+    /// 指针来源或引用的生命周期。不可信字节应先解析为受支持的 Rust 类型，
+    /// 再通过 [`Self::from_value`] 构造。
+    pub unsafe fn from_bytes(struct_path: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
         Self {
             struct_path: struct_path.into(),
             bytes: bytes.into(),
+            can_write: true,
+        }
+    }
+
+    /// A host snapshot may contain padding or state that cannot outlive the source.
+    pub(crate) fn from_host_snapshot(struct_path: String, bytes: Vec<u8>) -> Self {
+        Self {
+            struct_path,
+            bytes,
+            can_write: false,
         }
     }
 
     /// 由逐字节兼容的 Rust 值创建实例化结构体。
-    pub fn from_value<T: ScriptStructInfo + ScriptStructBlittable>(value: &T) -> Self {
-        // SAFETY: `T` 声明为逐字节兼容，其内存可直接解释为字节序列。
+    pub fn from_value<T: ScriptStructBlittable>(value: &T) -> Self {
+        // SAFETY: the trait guarantees all bytes of a shared `T` are initialized.
         let bytes = unsafe {
             core::slice::from_raw_parts(
                 core::ptr::from_ref(value).cast::<u8>(),
                 core::mem::size_of::<T>(),
             )
         };
-        Self::from_bytes(T::ENGINE_PATH, bytes.to_vec())
+        // SAFETY: the trait also guarantees these bytes are copyable by the engine at this path.
+        unsafe { Self::from_bytes(T::ENGINE_PATH, bytes.to_vec()) }
     }
 
     /// 结构体路径；空值返回空字符串。
@@ -66,20 +88,35 @@ impl FInstancedStruct {
         !self.struct_path.is_empty() && !self.bytes.is_empty()
     }
 
-    /// 复制为逐字节兼容的 Rust 值；大小不匹配时返回 `None`。
-    pub fn get<T: ScriptStructInfo + ScriptStructBlittable>(&self) -> Option<T> {
+    /// 复制为逐字节兼容的 Rust 值；路径或大小不匹配时返回 `None`。
+    pub fn get<T: ScriptStructBlittable>(&self) -> Option<T> {
         if self.struct_path != T::ENGINE_PATH || self.bytes.len() != core::mem::size_of::<T>() {
             return None;
         }
 
-        // SAFETY: 路径与大小均已校验，`T` 声明为逐字节兼容且实现了 `Copy`。
+        // SAFETY: an initialized, size-matched byte sequence is valid for `T` by contract.
         Some(unsafe { core::ptr::read_unaligned(self.bytes.as_ptr().cast::<T>()) })
     }
 
     /// 清空结构体。
     pub fn reset(&mut self) {
-        self.struct_path.clear();
-        self.bytes.clear();
+        *self = Self::default();
+    }
+
+    fn try_write_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        if !self.can_write || !self.is_valid() {
+            return false;
+        }
+
+        // SAFETY: only `from_value` and the unsafe `from_bytes` authorize host writes.
+        unsafe {
+            extensions::write_instanced_struct(
+                object_id,
+                property_name,
+                &self.struct_path,
+                &self.bytes,
+            )
+        }
     }
 }
 
@@ -99,12 +136,11 @@ impl StructSync for FInstancedStruct {
     }
 
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
-        let _ = extensions::write_instanced_struct(
-            object_id,
-            property_name,
-            &self.struct_path,
-            &self.bytes,
-        );
+        let _ = self.try_sync_to_host(object_id, property_name);
+    }
+
+    fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        self.try_write_to_host(object_id, property_name)
     }
 }
 
@@ -116,12 +152,11 @@ impl RurealValue for FInstancedStruct {
     }
 
     fn write_property(&self, object_id: u64, path: &Path) {
-        let _ = extensions::write_instanced_struct(
-            object_id,
-            path.name(),
-            &self.struct_path,
-            &self.bytes,
-        );
+        let _ = self.try_write_property(object_id, path);
+    }
+
+    fn try_write_property(&self, object_id: u64, path: &Path) -> bool {
+        self.try_write_to_host(object_id, path.name())
     }
 }
 
@@ -145,15 +180,58 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_layout_is_rejected() {
-        let instanced = FInstancedStruct::from_bytes("/Script/CoreUObject.IntVector", vec![0; 12]);
+    fn rejects_same_size_with_wrong_path() {
+        // Synthetic payload: only exercise the Rust decoder, never pass it to the host.
+        let instanced = FInstancedStruct {
+            struct_path: "/Script/Example.Other".into(),
+            bytes: vec![0; 8],
+            can_write: false,
+        };
         assert_eq!(instanced.get::<crate::script::int_vector::FIntPoint>(), None);
+    }
+
+    #[test]
+    fn rejects_matching_path_with_wrong_size() {
+        let instanced = FInstancedStruct {
+            struct_path: "/Script/CoreUObject.IntPoint".into(),
+            bytes: vec![0; 7],
+            can_write: false,
+        };
+        assert_eq!(instanced.get::<crate::script::int_vector::FIntPoint>(), None);
+    }
+
+    #[test]
+    fn accepts_all_initialized_bit_patterns_for_int_point() {
+        // SAFETY: IntPoint consists of two native-endian signed words with no invalid bits.
+        let instanced =
+            unsafe { FInstancedStruct::from_bytes("/Script/CoreUObject.IntPoint", vec![0xff; 8]) };
+        assert_eq!(
+            instanced.get::<crate::script::int_vector::FIntPoint>(),
+            Some(crate::script::int_vector::FIntPoint::new(-1, -1)),
+        );
+    }
+
+    #[test]
+    fn host_snapshot_can_be_decoded_but_not_written_back_directly() {
+        use crate::script::int_vector::FIntPoint;
+
+        let value = FIntPoint::new(3, 4);
+        let encoded = FInstancedStruct::from_value(&value);
+        let snapshot = FInstancedStruct::from_host_snapshot(
+            encoded.struct_path().into(),
+            encoded.bytes().to_vec(),
+        );
+        assert!(!snapshot.try_sync_to_host(0, "Value"));
+        assert!(!snapshot.try_write_property(0, &Path::new("Value")));
+        let decoded = snapshot.get::<FIntPoint>().unwrap();
+        assert_eq!(decoded, value);
+        assert!(FInstancedStruct::from_value(&decoded).can_write);
     }
 
     #[test]
     fn reset_clears_value() {
         let mut instanced =
-            FInstancedStruct::from_bytes("/Script/CoreUObject.IntPoint", vec![0; 8]);
+            FInstancedStruct::from_value(&crate::script::int_vector::FIntPoint::new(0, 0));
         assert!(instanced.is_valid());
         instanced.reset();
         assert!(!instanced.is_valid());

@@ -6,7 +6,9 @@ use rureal_sys as sys;
 
 use crate::binding::object::UObj;
 use crate::script::access;
-use crate::script::value::{OwnedScriptValue, Path, RurealValue, SIDE_VALUE, ToOwnedScriptValue};
+use crate::script::value::{
+    OwnedScriptValue, Path, PropertyValueEncoder, RurealValue, SIDE_VALUE, ToOwnedScriptValue,
+};
 
 /// 受限于 `T` 类层级的反射类引用。
 ///
@@ -113,6 +115,10 @@ impl<T: ?Sized> RurealValue for SubclassOf<T> {
 
     fn write_property(&self, object_id: u64, path: &Path) {
         let _ = access::set_element_object(object_id, path, 0, SIDE_VALUE, self.id);
+    }
+
+    fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
+        encoder.leaf(self.to_owned_script_value())
     }
 }
 

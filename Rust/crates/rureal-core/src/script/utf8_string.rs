@@ -6,7 +6,9 @@ use std::fmt;
 use rureal_sys as sys;
 
 use crate::script::access;
-use crate::script::value::{OwnedScriptValue, Path, RurealValue, SIDE_VALUE, ToOwnedScriptValue};
+use crate::script::value::{
+    OwnedScriptValue, Path, PropertyValueEncoder, RurealValue, SIDE_VALUE, ToOwnedScriptValue,
+};
 
 /// 反射的 Unreal `FUtf8String`。
 #[derive(Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -87,6 +89,10 @@ impl RurealValue for FUtf8String {
 
     fn write_property(&self, object_id: u64, path: &Path) {
         let _ = access::set_element_string(object_id, path, 0, Self::KIND, SIDE_VALUE, &self.0);
+    }
+
+    fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
+        encoder.leaf(self.to_owned_script_value())
     }
 }
 

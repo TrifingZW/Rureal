@@ -96,12 +96,11 @@ impl<T: ?Sized> UClass<T> {
         UObj::from_id(ObjectPtr::from_raw(default_object).id())
     }
 
-    /// 创建该类的实例；返回持有强引用的句柄。
+    /// 创建该类的实例；仅在成功取得强引用时返回句柄。
     pub fn new_object(&self, outer: Option<ObjectPtr>, name: Option<&str>) -> Option<UObj<T>> {
         let path = self.path_name()?;
         let object = ObjectPtr::new_object(&path, outer, name)?;
-        let id = object.id();
-        UObj::acquire(id).or_else(|| Some(UObj::from_id(id)))
+        UObj::acquire(object.id())
     }
 
     /// 在世界中生成该类的 Actor。

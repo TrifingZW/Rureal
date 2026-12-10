@@ -32,6 +32,32 @@ pub(crate) fn write_number(object_id: u64, name: &str, kind: u32, value: f64) ->
     unsafe { (reflection.set_property_number)(object_id, name.as_ptr(), kind, value) }
 }
 
+/// 从宿主读取整数属性的精确载荷。
+pub(crate) fn read_bits(object_id: u64, name: &str, kind: u32) -> u64 {
+    let Some(reflection) = binds::reflection() else {
+        return 0;
+    };
+    let Ok(name) = CString::new(name) else {
+        return 0;
+    };
+
+    // SAFETY: 宿主按名称和种类解析该属性。
+    unsafe { (reflection.get_property_bits)(object_id, name.as_ptr(), kind) }
+}
+
+/// 向宿主写入整数属性的精确载荷。
+pub(crate) fn write_bits(object_id: u64, name: &str, kind: u32, value: u64) -> bool {
+    let Some(reflection) = binds::reflection() else {
+        return false;
+    };
+    let Ok(name) = CString::new(name) else {
+        return false;
+    };
+
+    // SAFETY: 与 `read_bits` 相同。
+    unsafe { (reflection.set_property_bits)(object_id, name.as_ptr(), kind, value) }
+}
+
 /// 从宿主读取对象属性 id；0 表示空。
 pub(crate) fn read_object(object_id: u64, name: &str) -> u64 {
     let Some(reflection) = binds::reflection() else {

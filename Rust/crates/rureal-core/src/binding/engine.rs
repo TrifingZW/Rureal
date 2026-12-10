@@ -3,11 +3,21 @@
 //! 这些包装器是针对反射接口手写的；代码生成阶段会从 UHT 反射 JSON
 //! 生成相同的调用。
 
+use core::any::TypeId;
 use core::ffi::{c_char, c_void};
+use std::alloc::Layout;
+use std::collections::BTreeMap;
 use std::ffi::CString;
+use std::marker::PhantomData;
+use std::num::NonZeroU64;
 use std::ptr;
+use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
 
-use crate::binds::{self, ReflectionBinds};
+use crate::binds::{
+    self, OwnedCallFrameLive, OwnedCallFrameSlotWidth, OwnedSlotKind, ReflectionBinds,
+};
+use rureal_sys as sys;
 
 /// [`FunctionLayout`] 记录的最大命名参数数量。
 const MAX_PARAMS: usize = 64;
@@ -286,22 +296,200 @@ pub(crate) fn find_class(reflection: &ReflectionBinds, class_path: &str) -> Opti
 /// 已解析的引擎函数及其参数偏移。
 #[derive(Clone, Copy)]
 pub struct FunctionLayout {
-    pub class: *mut c_void,
-    pub function: *mut c_void,
-    pub parms_size: i32,
-    pub return_offset: i32,
+    class: *mut c_void,
+    function: *mut c_void,
+    generation: u64,
+    shape: FrameShape,
     offsets: [i32; MAX_PARAMS],
+    class_name: &'static str,
+    function_name: &'static str,
 }
 
 // 布局缓存在静态量中，且仅在游戏线程上使用；其中的指针是进程生命周期内
-// 由引擎持有的不透明句柄。
+// 由引擎持有的不透明句柄。每个条目绑定宿主反射世代。
 unsafe impl Send for FunctionLayout {}
 unsafe impl Sync for FunctionLayout {}
 
+type LayoutKey = (String, String, Vec<String>, Vec<u8>);
+type LayoutCache = Mutex<BTreeMap<LayoutKey, FunctionLayout>>;
+
+fn layout_cache() -> &'static LayoutCache {
+    static CACHE: OnceLock<LayoutCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn layout_key(class: &str, function: &str, names: &[&str], directions: &[u8]) -> LayoutKey {
+    (
+        class.into(),
+        function.into(),
+        names.iter().map(|name| (*name).into()).collect(),
+        directions.to_vec(),
+    )
+}
+
+fn host_reflection_generation(reflection: &ReflectionBinds) -> Option<u64> {
+    // The host generation counter is scoped to the game thread.
+    unsafe { (reflection.is_game_thread)() }
+        .then(|| unsafe { (reflection.get_reflection_generation)() })
+}
+
+/// 读取当前宿主反射世代；仅在游戏线程且反射绑定可用时返回。
+///
+/// 生成的函数跳板在入口处记录该值，并在函数体返回后、发布任何参数或
+/// 返回值之前再次读取。两次不一致说明调用期间发生了 reinstance、蓝图
+/// 重编译、GC 或模块生命周期变化，此时不得把 Rust 结果写入已失效的帧。
+///
+/// `None` 表示当前线程不是游戏线程或宿主缺少绑定；此时跳板保持原有
+/// 失败路径，由各写入辅助函数自行拒绝。
+#[must_use]
+pub fn reflection_generation() -> Option<u64> {
+    binds::reflection().and_then(host_reflection_generation)
+}
+
+const PARAM_FLAG_FOUND: u32 = 16;
+
+/// 将宿主 `CPF_OutParm`/`CPF_ReferenceParm`/`CPF_ConstParm` 标志归一化为生成器方向码。
+fn direction_from_flags(flags: u32) -> Option<u8> {
+    if flags & PARAM_FLAG_FOUND == 0 || flags & 8 != 0 {
+        return None;
+    }
+    Some(sys::ue_param_direction(flags & 1 != 0, flags & 2 != 0, flags & 4 != 0))
+}
+
+/// 核对具名参数的实际反射方向；没有方向约束的布局不需要查询绑定。
+fn validate_param_directions(
+    get_flags: Option<binds::keyed::Bind_UReflection::GetParamFlagsFn>,
+    function: *mut c_void,
+    names: &[&str],
+    expected: &[u8],
+) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
+    let Some(get_flags) = get_flags else {
+        crate::log_error(
+            "engine: Bind_UReflection.GetParamFlags unavailable for direction-checked layout",
+        );
+        return false;
+    };
+    for (name, expected) in names.iter().zip(expected) {
+        let Ok(name) = CString::new(*name) else {
+            return false;
+        };
+        // SAFETY: 函数与名称由当前布局解析持有；宿主在游戏线程读取反射标志。
+        let flags = unsafe { get_flags(function, name.as_ptr()) };
+        if direction_from_flags(flags) != Some(*expected) {
+            crate::log_error(&format!(
+                "engine: parameter '{name:?}' direction mismatch (flags {flags:#x}, expected {expected})"
+            ));
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_indexed_param_directions(
+    get_flags: Option<binds::keyed::Bind_UReflection::GetParamFlagsFn>,
+    get_indexed_offset: binds::keyed::Bind_RsScript::GetParamOffsetByIndexFn,
+    function: *mut c_void,
+    names: &[&str],
+    expected: &[u8],
+    offsets: &[i32],
+) -> bool {
+    if names.len() != expected.len()
+        || names.len() != offsets.len()
+        || !validate_param_directions(get_flags, function, names, expected)
+    {
+        return false;
+    }
+    for (index, &offset) in offsets.iter().enumerate() {
+        // SAFETY: `function` was described on the game thread; the frame bounds the index.
+        if unsafe { get_indexed_offset(function, index as i32) } != offset {
+            crate::log_error(&format!(
+                "engine: parameter '{}' does not match delegate slot {index}",
+                names[index]
+            ));
+            return false;
+        }
+    }
+    true
+}
+
 impl FunctionLayout {
     /// 解析 `class_path` 与 `function_name`，以及具名参数（按声明顺序）的偏移。
-    pub fn resolve(class_path: &str, function_name: &str, param_names: &[&str]) -> Option<Self> {
+    ///
+    /// 缓存按宿主反射世代失效；蓝图重编译、reinstance、热重载或模块
+    /// 生命周期变化后，旧计划不会被继续使用。
+    pub fn resolve(
+        class_path: &'static str,
+        function_name: &'static str,
+        param_names: &[&str],
+    ) -> Option<Self> {
+        Self::resolve_impl(class_path, function_name, param_names, &[])
+    }
+
+    /// 解析布局并核对宿主参数方向。
+    ///
+    /// `directions` 使用生成器编码：0 输入、1 纯输出、2 引用、3 只读引用。
+    /// 非空的 `directions` 要求宿主提供 `GetParamFlags`，否则拒绝布局。
+    pub fn resolve_with_directions(
+        class_path: &'static str,
+        function_name: &'static str,
+        param_names: &[&str],
+        directions: &[u8],
+    ) -> Option<Self> {
+        if directions.len() != param_names.len() {
+            return None;
+        }
+        Self::resolve_impl(class_path, function_name, param_names, directions)
+    }
+
+    fn resolve_impl(
+        class_path: &'static str,
+        function_name: &'static str,
+        param_names: &[&str],
+        directions: &[u8],
+    ) -> Option<Self> {
         let reflection = binds::reflection()?;
+        let generation = host_reflection_generation(reflection)?;
+        let key = layout_key(class_path, function_name, param_names, directions);
+
+        if let Some(cache) = layout_cache().lock().ok()
+            && let Some(layout) = cache.get(&key)
+            && layout.generation == generation
+        {
+            return Some(*layout);
+        }
+
+        let Some(layout) =
+            Self::resolve_uncached(reflection, class_path, function_name, param_names, directions)
+        else {
+            crate::log_error(&format!(
+                "engine: rejected {class_path}.{function_name} with parameters {param_names:?} and directions {directions:?}"
+            ));
+            crate::report_error_structured(
+                sys::ERROR_CODE_LAYOUT_REJECTED,
+                sys::ERROR_CATEGORY_CALL,
+                "engine call layout rejected",
+                &format!(
+                    "target={class_path}; member={function_name}; params={param_names:?}; directions={directions:?}"
+                ),
+            );
+            return None;
+        };
+        if let Ok(mut cache) = layout_cache().lock() {
+            cache.insert(key, layout);
+        }
+        Some(layout)
+    }
+
+    fn resolve_uncached(
+        reflection: &ReflectionBinds,
+        class_path: &'static str,
+        function_name: &'static str,
+        param_names: &[&str],
+        directions: &[u8],
+    ) -> Option<Self> {
         let class = find_class(reflection, class_path)?;
         let function_c = CString::new(function_name).ok()?;
 
@@ -313,7 +501,14 @@ impl FunctionLayout {
 
         // SAFETY: `class` and `function` were resolved by the host and are alive for
         // the lifetime of the module.
-        unsafe { Self::for_function(class, function, param_names) }
+        let layout = unsafe {
+            Self::for_function_named(class, function, param_names, class_path, function_name)
+        }?;
+        if !validate_param_directions(reflection.get_param_flags, function, param_names, directions)
+        {
+            return None;
+        }
+        Some(layout)
     }
 
     /// 解析已取得的 UFunction 及其具名参数偏移。
@@ -326,51 +521,41 @@ impl FunctionLayout {
         function: *mut c_void,
         param_names: &[&str],
     ) -> Option<Self> {
+        // SAFETY: Forwarded from the caller.
+        unsafe {
+            Self::for_function_named(class, function, param_names, "<reflection>", "<function>")
+        }
+    }
+
+    unsafe fn for_function_named(
+        class: *mut c_void,
+        function: *mut c_void,
+        param_names: &[&str],
+        class_name: &'static str,
+        function_name: &'static str,
+    ) -> Option<Self> {
         let reflection = binds::reflection()?;
+        let generation = host_reflection_generation(reflection)?;
         if class.is_null() || function.is_null() {
             return None;
         }
 
-        if param_names.len() > MAX_PARAMS {
-            crate::log_error(&format!(
-                "engine: too many parameters for {function:?} (max {MAX_PARAMS})"
-            ));
-            return None;
-        }
-
-        // SAFETY: 函数指针由宿主解析。
-        let parms_size = unsafe { (reflection.get_parms_size)(function) };
-        if parms_size < 0 {
-            crate::log_error(&format!("engine: invalid parameter size for {function:?}"));
-            return None;
-        }
-
-        let mut offsets = [0i32; MAX_PARAMS];
-        for (index, param_name) in param_names.iter().enumerate() {
-            let name = CString::new(*param_name).ok()?;
-
-            // SAFETY: 与 `find_function` 相同。
-            let offset = unsafe { (reflection.get_property_offset)(function, name.as_ptr()) };
-            if offset < 0 {
-                return None;
-            }
-
-            offsets[index] = offset;
-        }
-
-        let return_name = CString::new("ReturnValue").ok()?;
-
-        // SAFETY: 与 `find_function` 相同。
-        let return_offset =
-            unsafe { (reflection.get_property_offset)(function, return_name.as_ptr()) };
-
+        // SAFETY: The caller supplies a live UFunction, and we are on the game thread.
+        let (shape, offsets) = unsafe { describe_frame(function, Some(param_names)) }?;
         Some(Self {
             class,
             function,
-            parms_size,
-            return_offset,
+            generation,
+            shape,
             offsets,
+            class_name,
+            function_name,
         })
+    }
+
+    /// 返回值的偏移；没有返回槽时为 -1。
+    pub const fn return_offset(&self) -> i32 {
+        self.shape.return_offset
     }
 
     /// 第 `index` 个参数的偏移；未解析时为 -1。
@@ -379,51 +564,193 @@ impl FunctionLayout {
     }
 }
 
-/// 与 UE 参数帧对齐要求一致的缓冲区字块。
-///
-/// 引擎参数可能包含 `alignas(16)` 的值类型（如 `FVector4`、`FMatrix`、`FQuat`），
-/// 因此缓冲区不能只按 `u64` 对齐。
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-struct AlignedWords<const N: usize>([u64; N]);
-
-/// 小型调用参数使用栈内缓冲区，避免零/少参数调用每次分配堆内存。
-enum CallWords {
-    Inline(AlignedWords<4>),
-    Heap(Vec<u128>),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameShape {
+    size: i32,
+    alignment: i32,
+    return_offset: i32,
 }
 
-// `Vec<u128>` 为堆缓冲区提供 16 字节对齐；Rureal 仅支持 64 位 UE 目标。
-const _: () = assert!(core::mem::align_of::<u128>() >= 16);
+const FRAME_HEADER_WORDS: usize = 3;
 
-impl CallWords {
-    fn as_mut_ptr(&mut self) -> *mut u8 {
-        match self {
-            Self::Inline(words) => words.0.as_mut_ptr() as *mut u8,
-            Self::Heap(words) => words.as_mut_ptr() as *mut u8,
+fn decode_frame(
+    out: &[i32; FRAME_HEADER_WORDS + MAX_PARAMS],
+    count: usize,
+) -> Option<(FrameShape, [i32; MAX_PARAMS])> {
+    let shape = FrameShape {
+        size: out[0],
+        alignment: out[1],
+        return_offset: out[2],
+    };
+    shape.allocation()?;
+    if shape.return_offset != -1 && !(0..shape.size).contains(&shape.return_offset) {
+        return None;
+    }
+    let mut offsets = [-1; MAX_PARAMS];
+    let mut previous = -1;
+    let named = out.get(FRAME_HEADER_WORDS..FRAME_HEADER_WORDS.checked_add(count)?)?;
+    for (slot, &offset) in offsets.iter_mut().zip(named) {
+        if !(0..shape.size).contains(&offset) || offset <= previous || offset == shape.return_offset
+        {
+            return None;
+        }
+        previous = offset;
+        *slot = offset;
+    }
+    Some((shape, offsets))
+}
+
+// The caller supplies a live UFunction on the game thread.
+unsafe fn describe_frame(
+    function: *mut c_void,
+    names: Option<&[&str]>,
+) -> Option<(FrameShape, [i32; MAX_PARAMS])> {
+    let describe = binds::call_frame()?;
+    let count = names.map_or(0, |names| names.len());
+    if count > MAX_PARAMS {
+        return None;
+    }
+    let strings = names
+        .unwrap_or_default()
+        .iter()
+        .map(|name| CString::new(*name))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let mut pointers = [ptr::null(); MAX_PARAMS];
+    for (pointer, name) in pointers.iter_mut().zip(&strings) {
+        *pointer = name.as_ptr();
+    }
+    let mut out = [-1; FRAME_HEADER_WORDS + MAX_PARAMS];
+    // SAFETY: Names and output are live through this call; count bounds the host writes.
+    let status = unsafe {
+        describe(
+            function.cast_const(),
+            pointers.as_ptr(),
+            names.map_or(-1, |_| count as i32),
+            out.as_mut_ptr(),
+        )
+    };
+    if status != 0 {
+        crate::log_error(&format!(
+            "engine: checked frame query rejected {function:?} (status {status})"
+        ));
+        return None;
+    }
+    decode_frame(&out, count)
+}
+
+impl FrameShape {
+    /// `decode_frame` also rejects malformed return offsets before allocation.
+    fn matches_return_presence(self, has_return: bool) -> bool {
+        if has_return {
+            (0..self.size).contains(&self.return_offset)
+        } else {
+            self.return_offset == -1
         }
     }
 
-    fn as_ptr(&self) -> *const u8 {
-        match self {
-            Self::Inline(words) => words.0.as_ptr() as *const u8,
-            Self::Heap(words) => words.as_ptr() as *const u8,
-        }
+    fn allocation(self) -> Option<Layout> {
+        // UE receives a valid aligned address even when ParmsSize is zero.
+        Layout::from_size_align(
+            usize::try_from(self.size).ok()?.max(1),
+            usize::try_from(self.alignment).ok()?,
+        )
+        .ok()
     }
 }
 
-/// 单次调用的参数缓冲区；drop 时销毁参数。
+// Only these exact Rust types may be copied out of initialized host storage.
+// They have no padding and every bit pattern is valid. Copy alone proves neither.
+fn raw_scalar_kind<T: 'static>() -> Option<OwnedSlotKind> {
+    let ty = TypeId::of::<T>();
+    macro_rules! kinds {
+        ($($rust:ty => $kind:ident),+ $(,)?) => {
+            $(if ty == TypeId::of::<$rust>() {
+                return Some(OwnedSlotKind::$kind);
+            })+
+        };
+    }
+    kinds! {
+        i8 => I8, u8 => U8, i16 => I16, u16 => U16, i32 => I32, u32 => U32,
+        i64 => I64, u64 => U64, f32 => F32, f64 => F64,
+    }
+    None
+}
+
+/// 单次调用的宿主所有参数帧。失效后不可访问；仅在游戏线程上使用和释放。
 pub struct CallBuffer {
     function: *mut c_void,
-    parms_size: i32,
-    words: CallWords,
+    generation: u64,
+    shape: FrameShape,
+    params: ptr::NonNull<u8>,
+    id: NonZeroU64,
+    class_name: &'static str,
+    function_name: &'static str,
+    release: binds::ReleaseOwnedCallFrame,
+    live: OwnedCallFrameLive,
+    slot_width: OwnedCallFrameSlotWidth,
+    _game_thread_only: PhantomData<Rc<()>>,
 }
 
 impl CallBuffer {
     /// 为 `layout` 分配并初始化参数缓冲区。
     pub fn new(layout: &FunctionLayout) -> Option<Self> {
-        // SAFETY: 该布局是由宿主为这个 UFunction 解析的。
-        unsafe { Self::for_function(layout.function, layout.parms_size) }
+        let reflection = binds::reflection()?;
+        if host_reflection_generation(reflection)? != layout.generation {
+            crate::log_error(&format!(
+                "engine: {}.{} frame rejected: reflection generation changed",
+                layout.class_name, layout.function_name
+            ));
+            return None;
+        }
+        // SAFETY: The layout was validated in the current generation.
+        let frame = unsafe {
+            Self::allocate_named(
+                layout.function,
+                layout.generation,
+                layout.shape,
+                layout.class_name,
+                layout.function_name,
+            )
+        };
+        if frame.is_none() {
+            crate::log_error(&format!(
+                "engine: {}.{} frame rejected by host (size {}, alignment {}); rebuild the Rureal host if the owned-frame ABI is missing",
+                layout.class_name, layout.function_name, layout.shape.size, layout.shape.alignment
+            ));
+        }
+        frame
+    }
+
+    /// Allocate a generated forward call frame and check all expected container slots
+    /// before exposing it to argument writers. Indices exclude the return slot, which
+    /// uses `-1`. A missing live matcher is a failed check, not an empty container.
+    #[doc(hidden)]
+    pub fn new_with_containers(
+        layout: &FunctionLayout,
+        slots: &[(i32, (u32, u32, u32))],
+    ) -> Option<Self> {
+        let frame = Self::new(layout)?;
+        frame.check_container_slots(slots)?;
+        Some(frame)
+    }
+
+    fn check_container_slots(&self, slots: &[(i32, (u32, u32, u32))]) -> Option<()> {
+        for &(index, kinds) in slots {
+            if !self.container_matches(index, kinds) {
+                let slot = if index == -1 {
+                    "return slot".to_owned()
+                } else {
+                    format!("parameter at index {index}")
+                };
+                crate::log_error(&format!(
+                    "engine: {}.{} {slot}: container slot mismatch or live matcher unavailable (expected {kinds:?})",
+                    self.class_name, self.function_name
+                ));
+                return None;
+            }
+        }
+        Some(())
     }
 
     /// 为原始 UFunction 分配并初始化参数缓冲区。
@@ -434,57 +761,311 @@ impl CallBuffer {
     /// `function` 必须是宿主拥有的存活 UFunction，且其参数大小与
     /// `parms_size` 一致。
     pub unsafe fn for_function(function: *mut c_void, parms_size: i32) -> Option<Self> {
-        let reflection = binds::reflection()?;
-        if function.is_null() || parms_size < 0 {
-            return None;
-        }
-
-        // 无参函数仍需要一个有效的缓冲区地址供反射调用使用。
-        let word_count = (parms_size as usize).div_ceil(8) + 1;
-        let mut words = if word_count <= 4 {
-            CallWords::Inline(AlignedWords([0; 4]))
-        } else {
-            CallWords::Heap(vec![0u128; word_count.div_ceil(2)])
-        };
-
-        // SAFETY: 缓冲区足够容纳该函数的参数。
-        unsafe { (reflection.initialize_params)(function, words.as_mut_ptr()) };
-
-        Some(Self {
-            function,
-            parms_size,
-            words,
-        })
+        unsafe { Self::for_function_impl(function, parms_size, None) }.map(|(call, _)| call)
     }
 
-    /// 提供给自行管理调用的宿主的原始参数缓冲区。
-    pub fn raw_params(&mut self) -> *mut u8 {
-        self.words.as_mut_ptr()
+    /// The same live-function requirement as `for_function` applies. The offsets
+    /// come from the named description after checking them against the indexed layout.
+    pub(crate) unsafe fn for_indexed_signature(
+        function: *mut c_void,
+        parms_size: i32,
+        names: &[&str],
+        directions: &[u8],
+        has_return: bool,
+    ) -> Option<(Self, [i32; MAX_PARAMS])> {
+        unsafe {
+            Self::for_function_impl(function, parms_size, Some((names, directions, has_return)))
+        }
+    }
+
+    unsafe fn for_function_impl(
+        function: *mut c_void,
+        parms_size: i32,
+        signature: Option<(&[&str], &[u8], bool)>,
+    ) -> Option<(Self, [i32; MAX_PARAMS])> {
+        let reflection = binds::reflection()?;
+        let generation = host_reflection_generation(reflection)?;
+        if function.is_null() {
+            return None;
+        }
+        // Named description checks the complete non-return parameter list, even when empty.
+        // SAFETY: The caller supplies a live UFunction on the game thread.
+        let (shape, offsets) =
+            unsafe { describe_frame(function, signature.map(|(names, _, _)| names)) }?;
+        if shape.size != parms_size {
+            return None;
+        }
+        if let Some((names, directions, has_return)) = signature
+            && (!shape.matches_return_presence(has_return)
+                || !validate_indexed_param_directions(
+                    reflection.get_param_flags,
+                    reflection.get_param_offset_by_index,
+                    function,
+                    names,
+                    directions,
+                    &offsets[..names.len()],
+                ))
+        {
+            return None;
+        }
+        let call = unsafe {
+            Self::allocate_named(function, generation, shape, "<reflection>", "<function>")
+        }?;
+        Some((call, offsets))
+    }
+
+    unsafe fn allocate_named(
+        function: *mut c_void,
+        generation: u64,
+        shape: FrameShape,
+        class_name: &'static str,
+        function_name: &'static str,
+    ) -> Option<Self> {
+        let owned = binds::owned_call_frames()?;
+        let mut id = 0;
+        // SAFETY: This function is live in the checked generation on the game thread.
+        let params = unsafe { (owned.create)(function, shape.size, shape.alignment, &mut id) };
+        let id = NonZeroU64::new(id)?;
+        let Some(params) = ptr::NonNull::new(params.cast::<u8>()) else {
+            // SAFETY: A nonzero token belongs to the creating host, even on malformed output.
+            unsafe { (owned.release)(id.get()) };
+            return None;
+        };
+        let frame = Self {
+            function,
+            generation,
+            shape,
+            params,
+            id,
+            class_name,
+            function_name,
+            release: owned.release,
+            live: owned.live,
+            slot_width: owned.slot_width,
+            _game_thread_only: PhantomData,
+        };
+        frame.is_current().then_some(frame)
+    }
+
+    /// Borrow the base address for immediate use by a synchronous legacy binding.
+    /// The liveness check is a snapshot; it does not pin the frame across callbacks.
+    pub(crate) fn raw_params(&mut self) -> Option<*mut u8> {
+        self.is_current().then(|| self.base())
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        binds::reflection().is_some_and(|reflection| self.is_live(reflection))
+    }
+
+    // Token-bearing slot operations do their own host-side liveness check.
+    fn generation_matches(&self) -> bool {
+        binds::reflection().and_then(host_reflection_generation) == Some(self.generation)
+    }
+
+    fn is_live(&self, reflection: &ReflectionBinds) -> bool {
+        if self.function.is_null()
+            || host_reflection_generation(reflection) != Some(self.generation)
+        {
+            return false;
+        }
+        // SAFETY: The host only compares the address and function against the token.
+        unsafe {
+            (self.live)(self.id.get(), self.base_const().cast(), self.function.cast_const()) == 1
+        }
     }
 
     fn base(&mut self) -> *mut u8 {
-        self.words.as_mut_ptr()
+        self.params.as_ptr()
     }
 
     fn base_const(&self) -> *const u8 {
-        self.words.as_ptr()
+        self.params.as_ptr().cast_const()
+    }
+
+    /// Match the live frame's container slot without reading its value. Neither
+    /// an empty write nor a zero length from a legacy reader proves the slot type.
+    pub(crate) fn container_matches(&self, index: i32, kinds: (u32, u32, u32)) -> bool {
+        let Some(check) = binds::owned_frame_container_match() else {
+            return false;
+        };
+        if !self.generation_matches() {
+            return false;
+        }
+        let (kind, first, second) = kinds;
+        // SAFETY: The host checks the token and address before using its own frame metadata.
+        unsafe {
+            check(
+                self.id.get(),
+                self.base_const().cast(),
+                index,
+                kind as i32,
+                first as i32,
+                second as i32,
+            ) == 1
+        }
+    }
+
+    pub(crate) fn described_return_offset(&self) -> i32 {
+        self.shape.return_offset
+    }
+
+    pub(crate) fn bool_slot_accessible(&self, offset: i32, read: bool, write: bool) -> bool {
+        match self.bool_slot_kind(offset) {
+            Some(OwnedSlotKind::Bool) => true,
+            Some(OwnedSlotKind::BoolBitfield) => binds::reflection().is_some_and(|reflection| {
+                (!read || reflection.read_frame_bool.is_some())
+                    && (!write || reflection.write_frame_bool.is_some())
+            }),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn reference_slot_matches(
+        &self,
+        offset: i32,
+        kind: OwnedSlotKind,
+        expected_path: &str,
+        read: bool,
+        write: bool,
+    ) -> bool {
+        let Some(reflection) = binds::reflection() else {
+            return false;
+        };
+        let Some(matches) = reflection.match_frame_reference else {
+            return false;
+        };
+        if read && reflection.read_frame_reference.is_none() {
+            return false;
+        }
+        let script_kind = match kind {
+            OwnedSlotKind::Object | OwnedSlotKind::Class => {
+                if (write && reflection.validate_frame_object.is_none())
+                    || self.object_slot_kind(offset) != Some(kind)
+                {
+                    return false;
+                }
+                if kind == OwnedSlotKind::Class {
+                    sys::SCRIPT_TYPE_CLASS
+                } else {
+                    sys::SCRIPT_TYPE_OBJECT
+                }
+            }
+            OwnedSlotKind::Interface => {
+                if (write && reflection.write_frame_interface.is_none())
+                    || !self.checked_slot(offset, kind, Some(16))
+                {
+                    return false;
+                }
+                sys::SCRIPT_TYPE_INTERFACE
+            }
+            _ => return false,
+        };
+        let Ok(path) = CString::new(expected_path) else {
+            return false;
+        };
+        // SAFETY: The host checks the live frame and property metadata; it does not access slot contents.
+        unsafe { matches(self.id.get(), self.base_const(), offset, script_kind, path.as_ptr()) }
+    }
+
+    pub(crate) fn read_frame_reference(
+        &self,
+        offset: i32,
+        kind: u32,
+        path: &str,
+    ) -> Option<ObjectPtr> {
+        let read = binds::reflection()?.read_frame_reference?;
+        let path = CString::new(path).ok()?;
+        if !self.generation_matches() {
+            return None;
+        }
+        let mut id = 0;
+        // SAFETY: The host validates the token, address, slot and value. The path
+        // and ID destination are valid throughout the call.
+        unsafe { read(self.id.get(), self.base_const(), offset, kind, path.as_ptr(), &mut id) }
+            .then(|| ObjectPtr::from_id(id))
+    }
+
+    pub(crate) fn checked_slot(
+        &self,
+        offset: i32,
+        kind: OwnedSlotKind,
+        width: Option<usize>,
+    ) -> bool {
+        if !self.generation_matches() {
+            self.log_slot_failure(offset, 0, "reflection generation changed");
+            return false;
+        }
+        self.host_slot_matches(offset, kind, width)
+    }
+
+    fn host_slot_matches(&self, offset: i32, kind: OwnedSlotKind, width: Option<usize>) -> bool {
+        // The query compares the ID and address against the live frame registry.
+        // It does not dereference the Rust-supplied pointer or call back into Rust.
+        let actual = unsafe {
+            (self.slot_width)(self.id.get(), self.base_const().cast(), offset, kind as i32)
+        };
+        if actual > 0
+            && width.is_none_or(|width| width == actual as usize)
+            && self.span_ok(offset, actual as usize)
+        {
+            return true;
+        }
+        self.log_slot_failure(offset, actual, "width or span mismatch");
+        false
+    }
+
+    fn log_slot_failure(&self, offset: i32, code: i32, fallback: &str) {
+        let reason = if code == 0 {
+            fallback
+        } else {
+            binds::frame_failure_reason(code).unwrap_or(fallback)
+        };
+        crate::log_error(&format!(
+            "engine: {}.{} frame id {} (size {}, alignment {}) rejected slot {}: {} (code {})",
+            self.class_name,
+            self.function_name,
+            self.id.get(),
+            self.shape.size,
+            self.shape.alignment,
+            offset,
+            reason,
+            code
+        ));
+        crate::report_error_structured(
+            sys::ERROR_CODE_FRAME_SLOT_REJECTED,
+            sys::ERROR_CATEGORY_CALL,
+            "engine call frame slot rejected",
+            &format!(
+                "target={}; member={}; frame={}; offset={offset}; size={}; alignment={}; reason={reason}; code={code}",
+                self.class_name,
+                self.function_name,
+                self.id.get(),
+                self.shape.size,
+                self.shape.alignment,
+            ),
+        );
     }
 
     fn span_ok(&self, offset: i32, size: usize) -> bool {
-        offset >= 0 && offset as usize + size <= self.parms_size as usize
+        usize::try_from(offset)
+            .ok()
+            .and_then(|offset| offset.checked_add(size))
+            .is_some_and(|end| end <= self.shape.size as usize)
     }
 
-    /// 在 `offset` 处写入普通值。
-    pub fn write_struct<T: Copy>(&mut self, offset: i32, value: &T) -> bool {
+    /// Write a primitive numeric value to a slot of the exact same kind and width.
+    /// Arbitrary `Copy` structs and other types are not supported.
+    pub fn write_struct<T: Copy + 'static>(&mut self, offset: i32, value: &T) -> bool {
+        let Some(kind) = raw_scalar_kind::<T>() else {
+            return false;
+        };
         let size = core::mem::size_of::<T>();
-        if !self.span_ok(offset, size) {
-            crate::log_error(&format!(
-                "engine: write out of bounds (offset {offset}, size {size})"
-            ));
+        if !self.checked_slot(offset, kind, Some(size)) {
             return false;
         }
 
-        // SAFETY: 已在上面完成边界检查。
+        // SAFETY: The allowlist and host check establish a live, exact-width numeric
+        // slot. The Rust primitive has no padding, and the storage does not overlap it.
         unsafe {
             ptr::copy_nonoverlapping(
                 value as *const T as *const u8,
@@ -495,25 +1076,95 @@ impl CallBuffer {
         true
     }
 
-    /// 从 `offset` 处读取普通值。
-    pub fn read_struct<T: Copy>(&self, offset: i32) -> Option<T> {
+    /// Read a primitive numeric value from a slot of the exact same kind and width.
+    /// Arbitrary `Copy` structs and other types are not supported.
+    pub fn read_struct<T: Copy + 'static>(&self, offset: i32) -> Option<T> {
+        let kind = raw_scalar_kind::<T>()?;
         let size = core::mem::size_of::<T>();
-        if !self.span_ok(offset, size) {
-            crate::log_error(&format!("engine: read out of bounds (offset {offset}, size {size})"));
+        if !self.checked_slot(offset, kind, Some(size)) {
             return None;
         }
 
-        let mut value = core::mem::MaybeUninit::<T>::uninit();
+        // SAFETY: The host reports initialized storage of the exact numeric kind and
+        // width. Every bit pattern is valid for T; read_unaligned needs no Rust alignment.
+        Some(unsafe { self.base_const().add(offset as usize).cast::<T>().read_unaligned() })
+    }
 
-        // SAFETY: 已在上面完成边界检查；T 为 Copy。
+    /// Check the reflected slot's path and width, not the mirror's field layout.
+    fn struct_slot_matches(&self, offset: i32, struct_path: &str, size: usize) -> bool {
+        let Some(width) = binds::owned_frame_struct_width() else {
+            return false;
+        };
+        if size == 0 || !self.generation_matches() || !self.span_ok(offset, size) {
+            self.log_slot_failure(offset, 0, "frame is stale or struct span is out of range");
+            return false;
+        }
+        let Ok(path) = CString::new(struct_path) else {
+            return false;
+        };
+        // SAFETY: The host checks a live idle frame by ID; Params is only compared.
+        let actual = unsafe {
+            width(self.id.get(), self.base_const().cast(), offset, path.as_ptr(), size as i32)
+        };
+        if actual != size as i32 {
+            self.log_slot_failure(offset, actual, "struct slot rejected");
+            return false;
+        }
+        self.generation_matches()
+    }
+
+    /// Copy a struct mirror into a slot checked for the exact reflected path and width.
+    ///
+    /// # Safety
+    /// If the slot checks succeed, `T` must have the same byte layout as the live
+    /// reflected struct, including field offsets and representations. The slot must
+    /// support bytewise replacement without violating host invariants or ownership.
+    /// `value` must not overlap the slot, and its bytes must be valid and initialized
+    /// wherever the host may read them. `Copy` and the slot checks do not prove this.
+    pub unsafe fn write_struct_verified<T: Copy>(
+        &mut self,
+        offset: i32,
+        struct_path: &str,
+        value: &T,
+    ) -> bool {
+        let size = core::mem::size_of::<T>();
+        if !self.struct_slot_matches(offset, struct_path, size) {
+            return false;
+        }
+
+        // SAFETY: The checks establish a live, in-bounds slot. The caller guarantees
+        // non-overlap and that the mirror can safely replace the slot's bytes.
         unsafe {
             ptr::copy_nonoverlapping(
-                self.base_const().add(offset as usize),
-                value.as_mut_ptr() as *mut u8,
+                value as *const T as *const u8,
+                self.base().add(offset as usize),
                 size,
-            );
-            Some(value.assume_init())
+            )
+        };
+        true
+    }
+
+    /// Copy a struct mirror out of a slot checked for the exact reflected path and width.
+    ///
+    /// # Safety
+    /// If the slot checks succeed, `T` must have the same byte layout as the live
+    /// reflected struct, including field offsets and representations. The slot must
+    /// contain initialized bytes wherever `T` requires them, forming a valid `T`
+    /// that can be copied out without borrowing or taking ownership of host state.
+    /// `Copy` and the slot checks do not prove this.
+    pub unsafe fn read_struct_verified<T: Copy>(
+        &self,
+        offset: i32,
+        struct_path: &str,
+    ) -> Option<T> {
+        let size = core::mem::size_of::<T>();
+        if !self.struct_slot_matches(offset, struct_path, size) {
+            return None;
         }
+
+        // SAFETY: The checks establish a live, in-bounds slot and the caller guarantees
+        // it contains a valid T. read_unaligned does not require Rust alignment.
+        Some(unsafe { self.base_const().add(offset as usize).cast::<T>().read_unaligned() })
     }
 
     /// 写入 f64 参数。
@@ -528,6 +1179,11 @@ impl CallBuffer {
 
     /// 写入 i32 参数。
     pub fn write_i32(&mut self, offset: i32, value: i32) -> bool {
+        self.write_struct(offset, &value)
+    }
+
+    /// 写入 u32 参数。
+    pub fn write_u32(&mut self, offset: i32, value: u32) -> bool {
         self.write_struct(offset, &value)
     }
 
@@ -563,18 +1219,128 @@ impl CallBuffer {
 
     /// 写入布尔参数。
     pub fn write_bool(&mut self, offset: i32, value: bool) -> bool {
-        if !self.span_ok(offset, 1) {
+        let kind = self.bool_slot_kind(offset);
+        let Some(kind) = kind else {
+            return false;
+        };
+        if let Some(write) = binds::reflection().and_then(|reflection| reflection.write_frame_bool)
+        {
+            // SAFETY: 宿主校验帧、槽位与偏移后写入取值。
+            return unsafe { write(self.id.get(), self.base(), offset, u32::from(value)) };
+        }
+        if kind != OwnedSlotKind::Bool {
+            self.log_slot_failure(offset, 0, "bitfield bool requires the host bool writer");
             return false;
         }
 
-        // SAFETY: 已对单个字节完成边界检查。
+        // SAFETY: The host confirmed a live, one-byte native bool, not a bitfield.
         unsafe { *self.base().add(offset as usize) = u8::from(value) };
         true
     }
 
-    /// 写入对象指针参数。
+    /// Owned frames admit only plain object and class slots.
     pub fn write_object(&mut self, offset: i32, object: ObjectPtr) -> bool {
-        self.write_struct(offset, &(object.raw() as usize))
+        if !matches!(
+            self.object_slot_kind(offset),
+            Some(OwnedSlotKind::Object | OwnedSlotKind::Class)
+        ) || !self.generation_matches()
+        {
+            return false;
+        }
+        let raw = object.raw() as usize;
+        // SAFETY: The host confirmed an eight-byte plain object/class slot here and
+        // the frame is alive, so the aligned pointer write stays in bounds.
+        unsafe { ptr::write_unaligned(self.base().add(offset as usize).cast::<usize>(), raw) };
+        true
+    }
+
+    /// 写入对象/类参数槽，并由宿主核验反射类路径、对象类型与 null 约束。
+    ///
+    /// 缺少校验绑定时拒绝写入。
+    pub fn write_object_checked(
+        &mut self,
+        offset: i32,
+        object: ObjectPtr,
+        expected_path: &str,
+        is_class: bool,
+    ) -> bool {
+        let Some(validate) =
+            binds::reflection().and_then(|reflection| reflection.validate_frame_object)
+        else {
+            return false;
+        };
+        let Ok(path) = CString::new(expected_path) else {
+            return false;
+        };
+        let kind = if is_class {
+            sys::SCRIPT_TYPE_CLASS
+        } else {
+            sys::SCRIPT_TYPE_OBJECT
+        };
+        if !self.generation_matches() {
+            return false;
+        }
+        // SAFETY: 帧 id、参数地址与偏移由本帧持有；宿主校验槽位、类路径与对象。
+        if !unsafe {
+            validate(self.id.get(), self.base(), offset, kind, path.as_ptr(), object.id())
+        } {
+            return false;
+        }
+        self.write_object(offset, object)
+    }
+
+    /// 读取接口槽的对象句柄；未初始化或旧宿主缺少绑定时返回 `None`。
+    pub fn read_interface(&self, offset: i32) -> Option<ObjectPtr> {
+        let read = binds::reflection().and_then(|reflection| reflection.read_frame_interface)?;
+        if !self.checked_slot(offset, OwnedSlotKind::Interface, Some(16)) {
+            return None;
+        }
+        let mut id = 0u64;
+        // SAFETY: 宿主校验帧、接口槽与偏移后写入对象 id。
+        if !unsafe { read(self.id.get(), self.base_const().cast_mut(), offset, &mut id) } {
+            return None;
+        }
+        Some(ObjectPtr::from_id(id))
+    }
+
+    /// 写入接口槽，并由宿主校验接口路径、对象实现与 null 约束。
+    pub fn write_interface_checked(
+        &mut self,
+        offset: i32,
+        object: ObjectPtr,
+        expected_path: &str,
+    ) -> bool {
+        let Some(write) =
+            binds::reflection().and_then(|reflection| reflection.write_frame_interface)
+        else {
+            return false;
+        };
+        let Ok(path) = CString::new(expected_path) else {
+            return false;
+        };
+        if !self.checked_slot(offset, OwnedSlotKind::Interface, Some(16)) {
+            return false;
+        }
+        // SAFETY: 帧与接口槽已校验；宿主负责写入对象与接口指针。
+        unsafe { write(self.id.get(), self.base(), offset, object.id(), path.as_ptr()) }
+    }
+
+    fn object_slot_kind(&self, offset: i32) -> Option<OwnedSlotKind> {
+        let query = binds::owned_frame_object_kind()?;
+        if !self.generation_matches() || !self.span_ok(offset, core::mem::size_of::<usize>()) {
+            self.log_slot_failure(offset, 0, "frame is stale or offset is out of range");
+            return None;
+        }
+        // SAFETY: The host classifies an idle frame slot by ID without dereferencing.
+        let kind = unsafe { query(self.id.get(), self.base_const().cast(), offset, 0) };
+        match kind {
+            k if k == OwnedSlotKind::Object as i32 => Some(OwnedSlotKind::Object),
+            k if k == OwnedSlotKind::Class as i32 => Some(OwnedSlotKind::Class),
+            _ => {
+                self.log_slot_failure(offset, kind, "object slot kind mismatch");
+                None
+            }
+        }
     }
 
     /// 赋值 FString 参数槽。
@@ -582,16 +1348,7 @@ impl CallBuffer {
         let Some(reflection) = binds::reflection() else {
             return false;
         };
-        if !self.span_ok(offset, core::mem::size_of::<usize>() * 2) {
-            return false;
-        }
-        let Ok(value) = CString::new(value) else {
-            return false;
-        };
-
-        // SAFETY: 该槽已由 `InitializeParams` 初始化。
-        unsafe { (reflection.set_string_param)(self.base().add(offset as usize), value.as_ptr()) };
-        true
+        self.set_utf8_slot(offset, OwnedSlotKind::String, reflection.set_string_param, value)
     }
 
     /// 赋值 FName 参数槽。
@@ -599,16 +1356,7 @@ impl CallBuffer {
         let Some(reflection) = binds::reflection() else {
             return false;
         };
-        if !self.span_ok(offset, core::mem::size_of::<usize>()) {
-            return false;
-        }
-        let Ok(value) = CString::new(value) else {
-            return false;
-        };
-
-        // SAFETY: 该槽已由 `InitializeParams` 初始化。
-        unsafe { (reflection.set_name_param)(self.base().add(offset as usize), value.as_ptr()) };
-        true
+        self.set_utf8_slot(offset, OwnedSlotKind::Name, reflection.set_name_param, value)
     }
 
     /// 赋值 FUtf8String 参数槽。
@@ -616,96 +1364,52 @@ impl CallBuffer {
         let Some(reflection) = binds::reflection() else {
             return false;
         };
-        if !self.span_ok(offset, core::mem::size_of::<usize>() * 2) {
-            return false;
-        }
+        self.set_utf8_slot(
+            offset,
+            OwnedSlotKind::Utf8String,
+            reflection.set_utf8_string_param,
+            value,
+        )
+    }
+
+    fn set_utf8_slot(
+        &mut self,
+        offset: i32,
+        kind: OwnedSlotKind,
+        setter: unsafe extern "C" fn(*mut u8, *const c_char),
+        value: &str,
+    ) -> bool {
         let Ok(value) = CString::new(value) else {
             return false;
         };
-
-        // SAFETY: 该槽已由 `InitializeParams` 初始化。
-        unsafe {
-            (reflection.set_utf8_string_param)(self.base().add(offset as usize), value.as_ptr())
-        };
+        if !self.checked_slot(offset, kind, None) || !self.is_current() {
+            return false;
+        }
+        // SAFETY: The host confirmed an initialized slot of the setter's exact kind.
+        unsafe { setter(self.base().add(offset as usize), value.as_ptr()) };
         true
     }
 
     /// 读取 FUtf8String 参数槽。
     pub fn read_utf8_string(&self, offset: i32) -> Option<String> {
         let reflection = binds::reflection()?;
-        self.read_utf8_slot(
-            offset,
-            reflection.copy_utf8_string_param,
-            core::mem::size_of::<usize>() * 2,
-        )
+        self.read_utf8_slot(offset, OwnedSlotKind::Utf8String, reflection.copy_utf8_string_param)
     }
 
-    /// 赋值 FText 参数槽。
-    pub fn set_text(&mut self, offset: i32, value: &str) -> bool {
-        let Some(reflection) = binds::reflection() else {
-            return false;
-        };
-        if !self.span_ok(offset, core::mem::size_of::<usize>() * 2) {
-            return false;
-        }
-        let Ok(value) = CString::new(value) else {
-            return false;
-        };
-
-        // SAFETY: 该槽已由 `InitializeParams` 初始化。
-        unsafe { (reflection.set_text_param)(self.base().add(offset as usize), value.as_ptr()) };
-        true
+    /// 持有式帧不接纳 `FText`。
+    pub fn set_text(&mut self, _offset: i32, _value: &str) -> bool {
+        false
     }
 
-    /// 赋值软引用参数槽。
-    pub fn set_soft_path(&mut self, offset: i32, value: &str) -> bool {
-        let Some(reflection) = binds::reflection() else {
-            return false;
-        };
-        if !self.span_ok(offset, core::mem::size_of::<usize>() * 2) {
-            return false;
-        }
-        let Ok(value) = CString::new(value) else {
-            return false;
-        };
-
-        // SAFETY: 该槽已由 `InitializeParams` 初始化。
-        unsafe {
-            (reflection.set_soft_path_param)(self.base().add(offset as usize), value.as_ptr())
-        };
-        true
+    /// Owned frames currently reject soft-reference properties.
+    pub fn set_soft_path(&mut self, _offset: i32, _value: &str) -> bool {
+        false
     }
 
     /// 读取 FName 参数槽为字符串。
     pub fn read_name(&self, offset: i32) -> Option<String> {
         let reflection = binds::reflection()?;
-        if !self.span_ok(offset, core::mem::size_of::<usize>()) {
-            return None;
-        }
-
-        let slot = unsafe { self.base_const().add(offset as usize) };
-
-        // SAFETY: 该槽保存着已初始化的 FName。
-        let needed = unsafe { (reflection.copy_name_param)(slot, ptr::null_mut(), 0) };
-        if needed < 0 {
-            return None;
-        }
-
-        let mut buffer = vec![0u8; needed as usize + 1];
-        // SAFETY: 缓冲区的生命周期长于该调用，且留有终止符空间。
-        let written = unsafe {
-            (reflection.copy_name_param)(
-                slot,
-                buffer.as_mut_ptr() as *mut c_char,
-                buffer.len() as i32,
-            )
-        };
-        if written < 0 {
-            return None;
-        }
-
-        buffer.truncate(written as usize);
-        String::from_utf8(buffer).ok()
+        self.read_utf8_slot(offset, OwnedSlotKind::Name, reflection.copy_name_param)
     }
 
     /// 读取 f64 参数。
@@ -748,6 +1452,11 @@ impl CallBuffer {
         self.read_struct(offset)
     }
 
+    /// 读取 u32 参数。
+    pub fn read_u32(&self, offset: i32) -> Option<u32> {
+        self.read_struct(offset)
+    }
+
     /// 读取 u8 参数。
     pub fn read_u8(&self, offset: i32) -> Option<u8> {
         self.read_struct(offset)
@@ -755,64 +1464,113 @@ impl CallBuffer {
 
     /// 读取布尔参数。
     pub fn read_bool(&self, offset: i32) -> Option<bool> {
-        if !self.span_ok(offset, 1) {
+        let kind = self.bool_slot_kind(offset)?;
+        if let Some(read) = binds::reflection().and_then(|reflection| reflection.read_frame_bool) {
+            let mut value = 0u32;
+            // SAFETY: 宿主校验帧、槽位与偏移后写入取值。
+            if unsafe { read(self.id.get(), self.base_const().cast_mut(), offset, &mut value) } {
+                return Some(value != 0);
+            }
+            return None;
+        }
+        if kind != OwnedSlotKind::Bool {
+            self.log_slot_failure(offset, 0, "bitfield bool requires the host bool reader");
             return None;
         }
 
-        // SAFETY: 已对单个字节完成边界检查。
+        // SAFETY: The host confirmed a live, one-byte native bool, not a bitfield.
         Some(unsafe { *self.base_const().add(offset as usize) != 0 })
     }
 
-    /// 读取对象指针参数。
+    fn bool_slot_kind(&self, offset: i32) -> Option<OwnedSlotKind> {
+        if !self.generation_matches() || !self.span_ok(offset, 1) {
+            self.log_slot_failure(offset, 0, "frame is stale or offset is out of range");
+            return None;
+        }
+        // SAFETY: The host classifies idle frame slots by ID without dereferencing.
+        let native = unsafe {
+            (self.slot_width)(
+                self.id.get(),
+                self.base_const().cast(),
+                offset,
+                OwnedSlotKind::Bool as i32,
+            )
+        };
+        if native == 1 {
+            return Some(OwnedSlotKind::Bool);
+        }
+        // SAFETY: Same idle-frame classification for the bitfield kind.
+        let bitfield = unsafe {
+            (self.slot_width)(
+                self.id.get(),
+                self.base_const().cast(),
+                offset,
+                OwnedSlotKind::BoolBitfield as i32,
+            )
+        };
+        if bitfield == 1 {
+            return Some(OwnedSlotKind::BoolBitfield);
+        }
+        self.log_slot_failure(offset, bitfield, "bool slot kind mismatch");
+        None
+    }
+
+    /// Owned frames admit only plain object and class slots.
     pub fn read_object(&self, offset: i32) -> Option<ObjectPtr> {
-        Some(ObjectPtr::from_raw(self.read_struct::<usize>(offset)? as *mut c_void))
+        if !matches!(
+            self.object_slot_kind(offset),
+            Some(OwnedSlotKind::Object | OwnedSlotKind::Class)
+        ) || !self.generation_matches()
+        {
+            return None;
+        }
+        // SAFETY: The host confirmed an eight-byte plain object/class slot here and
+        // the frame is alive.
+        let raw =
+            unsafe { self.base_const().add(offset as usize).cast::<usize>().read_unaligned() };
+        Some(ObjectPtr::from_raw(raw as *mut c_void))
     }
 
     /// 读取 FString 参数槽为 UTF-8 字符串。
     pub fn read_string(&self, offset: i32) -> Option<String> {
         let reflection = binds::reflection()?;
-        self.read_utf8_slot(offset, reflection.copy_string_param, core::mem::size_of::<usize>() * 2)
+        self.read_utf8_slot(offset, OwnedSlotKind::String, reflection.copy_string_param)
     }
 
-    /// 读取 FText 参数槽为 UTF-8 字符串。
-    pub fn read_text(&self, offset: i32) -> Option<String> {
-        let reflection = binds::reflection()?;
-        self.read_utf8_slot(offset, reflection.copy_text_param, core::mem::size_of::<usize>() * 2)
+    /// 持有式帧不接纳 `FText`。
+    pub fn read_text(&self, _offset: i32) -> Option<String> {
+        None
     }
 
-    /// 读取软引用参数槽为路径字符串。
-    pub fn read_soft_path(&self, offset: i32) -> Option<String> {
-        let reflection = binds::reflection()?;
-        self.read_utf8_slot(
-            offset,
-            reflection.copy_soft_path_param,
-            core::mem::size_of::<usize>() * 2,
-        )
+    /// Owned frames currently reject soft-reference properties.
+    pub fn read_soft_path(&self, _offset: i32) -> Option<String> {
+        None
     }
 
     fn read_utf8_slot(
         &self,
         offset: i32,
+        kind: OwnedSlotKind,
         reader: unsafe extern "C" fn(*const u8, *mut c_char, i32) -> i32,
-        minimum_size: usize,
     ) -> Option<String> {
-        if !self.span_ok(offset, minimum_size) {
+        if !self.checked_slot(offset, kind, None) || !self.is_current() {
             return None;
         }
 
+        // SAFETY: The host confirmed an initialized slot of the reader's exact kind.
         let slot = unsafe { self.base_const().add(offset as usize) };
-
-        // SAFETY: 该槽保存着已初始化的字符串类值。
         let needed = unsafe { reader(slot, ptr::null_mut(), 0) };
         if needed < 0 {
             return None;
         }
-
-        let mut buffer = vec![0u8; needed as usize + 1];
-        // SAFETY: 缓冲区的生命周期长于该调用，且留有终止符空间。
-        let written =
-            unsafe { reader(slot, buffer.as_mut_ptr() as *mut c_char, buffer.len() as i32) };
-        if written < 0 {
+        let capacity = needed.checked_add(1)?;
+        let mut buffer = vec![0u8; capacity as usize];
+        if !self.is_current() {
+            return None;
+        }
+        // SAFETY: The same frame is still live and the buffer includes the terminator.
+        let written = unsafe { reader(slot, buffer.as_mut_ptr().cast::<c_char>(), capacity) };
+        if !(0..capacity).contains(&written) || !self.is_current() {
             return None;
         }
 
@@ -823,7 +1581,7 @@ impl CallBuffer {
     /// 为容器参数访问解析宿主绑定、参数缓冲区与函数。
     fn param_call(&self) -> Option<(&'static ReflectionBinds, *mut u8, *mut c_void)> {
         let reflection = binds::reflection()?;
-        if self.function.is_null() {
+        if !self.is_live(reflection) {
             return None;
         }
 
@@ -882,10 +1640,36 @@ impl CallBuffer {
 
     /// 读取数组元素数值。
     pub fn param_array_number(&self, index: usize, entry: i32, kind: u32) -> f64 {
-        let Some((reflection, _, _)) = self.param_call() else {
+        let Some(reflection) = binds::reflection() else {
             return 0.0;
         };
         self.param_container_number(index, entry, kind, reflection.get_param_array_number)
+    }
+
+    /// 读取数组元素整数的精确载荷。
+    pub fn param_array_bits(&self, index: usize, entry: i32, kind: u32) -> u64 {
+        let Some((reflection, params, function)) = self.param_call() else {
+            return 0;
+        };
+        // SAFETY: 宿主按描述符解析该数组参数。
+        unsafe { (reflection.get_param_array_bits)(params, function, index as i32, entry, kind) }
+    }
+
+    /// 写入数组元素整数的精确载荷。
+    pub fn set_param_array_bits(
+        &mut self,
+        index: usize,
+        entry: i32,
+        kind: u32,
+        value: u64,
+    ) -> bool {
+        let Some((reflection, params, function)) = self.param_call() else {
+            return false;
+        };
+        // SAFETY: 与 `param_array_bits` 相同。
+        unsafe {
+            (reflection.set_param_array_bits)(params, function, index as i32, entry, kind, value)
+        }
     }
 
     /// 读取容器参数元素字符串。
@@ -900,8 +1684,11 @@ impl CallBuffer {
         if needed < 0 {
             return None;
         }
-
-        let mut buffer = vec![0u8; needed as usize + 1];
+        let capacity = needed.checked_add(1)?;
+        let mut buffer = vec![0u8; capacity as usize];
+        if !self.is_current() {
+            return None;
+        }
         let written = unsafe {
             reader(
                 params,
@@ -912,7 +1699,7 @@ impl CallBuffer {
                 buffer.len() as i32,
             )
         };
-        if written < 0 {
+        if written < 0 || !self.is_current() {
             return None;
         }
 
@@ -922,16 +1709,16 @@ impl CallBuffer {
 
     /// 读取数组元素字符串。
     pub fn param_array_string(&self, index: usize, entry: i32) -> Option<String> {
-        let (reflection, _, _) = self.param_call()?;
+        let reflection = binds::reflection()?;
         self.param_container_string(index, entry, reflection.get_param_array_string)
     }
 
     /// 写入数组元素字符串。
     pub fn set_param_array_string(&mut self, index: usize, entry: i32, value: &str) -> bool {
-        let Some((reflection, params, function)) = self.param_call() else {
+        let Ok(value) = CString::new(value) else {
             return false;
         };
-        let Ok(value) = CString::new(value) else {
+        let Some((reflection, params, function)) = self.param_call() else {
             return false;
         };
         // SAFETY: 宿主把 UTF-8 值拷贝到元素中。
@@ -975,15 +1762,35 @@ impl CallBuffer {
 
     /// 读取映射键数值。
     pub fn param_map_key_number(&self, index: usize, entry: i32, kind: u32) -> f64 {
-        let Some((reflection, _, _)) = self.param_call() else {
+        let Some(reflection) = binds::reflection() else {
             return 0.0;
         };
         self.param_container_number(index, entry, kind, reflection.get_param_map_key_number)
     }
 
+    /// 读取映射键整数的精确载荷。
+    pub fn param_map_key_bits(&self, index: usize, entry: i32, kind: u32) -> u64 {
+        let Some((reflection, params, function)) = self.param_call() else {
+            return 0;
+        };
+        // SAFETY: 宿主按描述符解析该映射参数。
+        unsafe { (reflection.get_param_map_key_bits)(params, function, index as i32, entry, kind) }
+    }
+
+    /// 读取映射值整数的精确载荷。
+    pub fn param_map_value_bits(&self, index: usize, entry: i32, kind: u32) -> u64 {
+        let Some((reflection, params, function)) = self.param_call() else {
+            return 0;
+        };
+        // SAFETY: 与 `param_map_key_bits` 相同。
+        unsafe {
+            (reflection.get_param_map_value_bits)(params, function, index as i32, entry, kind)
+        }
+    }
+
     /// 读取映射值数值。
     pub fn param_map_value_number(&self, index: usize, entry: i32, kind: u32) -> f64 {
-        let Some((reflection, _, _)) = self.param_call() else {
+        let Some(reflection) = binds::reflection() else {
             return 0.0;
         };
         self.param_container_number(index, entry, kind, reflection.get_param_map_value_number)
@@ -991,13 +1798,13 @@ impl CallBuffer {
 
     /// 读取映射键字符串。
     pub fn param_map_key_string(&self, index: usize, entry: i32) -> Option<String> {
-        let (reflection, _, _) = self.param_call()?;
+        let reflection = binds::reflection()?;
         self.param_container_string(index, entry, reflection.get_param_map_key_string)
     }
 
     /// 读取映射值字符串。
     pub fn param_map_value_string(&self, index: usize, entry: i32) -> Option<String> {
-        let (reflection, _, _) = self.param_call()?;
+        let reflection = binds::reflection()?;
         self.param_container_string(index, entry, reflection.get_param_map_value_string)
     }
 
@@ -1028,8 +1835,14 @@ impl CallBuffer {
         unsafe { (reflection.clear_param_map)(params, function, index as i32) }
     }
 
-    /// 添加映射条目。
-    pub fn add_param_map_value(
+    /// Add a map entry from raw script values.
+    ///
+    /// # Safety
+    /// Any non-null string payload in `key` or `value` must point to readable,
+    /// NUL-terminated UTF-8 that remains valid and unchanged until this call returns.
+    /// The host copies the string during the call; borrowing a `ScriptValue` does
+    /// not keep its string payload alive.
+    pub unsafe fn add_param_map_value(
         &mut self,
         index: usize,
         key: &crate::script::ScriptValue,
@@ -1038,7 +1851,8 @@ impl CallBuffer {
         let Some((reflection, params, function)) = self.param_call() else {
             return false;
         };
-        // SAFETY: 键与值在本次调用期间保持有效。
+        // SAFETY: param_call checks frame liveness; the caller keeps any string
+        // payloads valid for the synchronous host call.
         unsafe { (reflection.add_param_map_value)(params, function, index as i32, key, value) }
     }
 
@@ -1053,15 +1867,26 @@ impl CallBuffer {
 
     /// 读取集合元素数值。
     pub fn param_set_element_number(&self, index: usize, entry: i32, kind: u32) -> f64 {
-        let Some((reflection, _, _)) = self.param_call() else {
+        let Some(reflection) = binds::reflection() else {
             return 0.0;
         };
         self.param_container_number(index, entry, kind, reflection.get_param_set_element_number)
     }
 
+    /// 读取集合元素整数的精确载荷。
+    pub fn param_set_element_bits(&self, index: usize, entry: i32, kind: u32) -> u64 {
+        let Some((reflection, params, function)) = self.param_call() else {
+            return 0;
+        };
+        // SAFETY: 宿主按描述符解析该集合参数。
+        unsafe {
+            (reflection.get_param_set_element_bits)(params, function, index as i32, entry, kind)
+        }
+    }
+
     /// 读取集合元素字符串。
     pub fn param_set_element_string(&self, index: usize, entry: i32) -> Option<String> {
-        let (reflection, _, _) = self.param_call()?;
+        let reflection = binds::reflection()?;
         self.param_container_string(index, entry, reflection.get_param_set_element_string)
     }
 
@@ -1083,8 +1908,14 @@ impl CallBuffer {
         unsafe { (reflection.clear_param_set)(params, function, index as i32) }
     }
 
-    /// 添加集合元素。
-    pub fn add_param_set_value(
+    /// Add a set element from a raw script value.
+    ///
+    /// # Safety
+    /// Any non-null string payload in `value` must point to readable, NUL-terminated
+    /// UTF-8 that remains valid and unchanged until this call returns. The host
+    /// copies the string during the call; borrowing a `ScriptValue` does not keep
+    /// its string payload alive.
+    pub unsafe fn add_param_set_value(
         &mut self,
         index: usize,
         value: &crate::script::ScriptValue,
@@ -1092,19 +1923,39 @@ impl CallBuffer {
         let Some((reflection, params, function)) = self.param_call() else {
             return false;
         };
-        // SAFETY: 值在本次调用期间保持有效。
+        // SAFETY: param_call checks frame liveness; the caller keeps any string
+        // payload valid for the synchronous host call.
         unsafe { (reflection.add_param_set_value)(params, function, index as i32, value) }
+    }
+
+    /// 验证布局属于本帧，并返回槽位偏移（-1 表示无返回值）。
+    fn checked_return_offset(&self, layout: &FunctionLayout) -> Option<i32> {
+        if self.function.is_null()
+            || self.function != layout.function
+            || self.shape != layout.shape
+            || self.generation != layout.generation
+        {
+            return None;
+        }
+
+        let offset = layout.return_offset();
+        (offset == -1 || self.span_ok(offset, 1)).then_some(offset)
+    }
+
+    /// Check whether the frame can publish outputs for this layout.
+    /// A void function can still have out parameters, so no return slot is required.
+    pub fn return_readable(&self, layout: &FunctionLayout) -> bool {
+        self.checked_return_offset(layout).is_some() && self.is_current()
     }
 
     /// 为容器返回值访问解析返回槽与函数。
     fn return_call(&self, layout: &FunctionLayout) -> Option<(*mut u8, *mut c_void)> {
-        if layout.return_offset < 0 || self.function.is_null() {
+        let offset = usize::try_from(self.checked_return_offset(layout)?).ok()?;
+        if !self.is_current() {
             return None;
         }
-        Some((
-            unsafe { self.base_const().add(layout.return_offset as usize) as *mut u8 },
-            self.function,
-        ))
+        let address = self.base_const().wrapping_add(offset).cast_mut();
+        Some((address, self.function))
     }
 
     /// 数组返回值长度。
@@ -1131,6 +1982,18 @@ impl CallBuffer {
         unsafe { (reflection.get_return_array_number)(address, function, entry, kind) }
     }
 
+    /// 读取数组返回值元素的精确整数载荷。
+    pub fn return_array_bits(&self, layout: &FunctionLayout, entry: i32, kind: u32) -> u64 {
+        let Some((address, function)) = self.return_call(layout) else {
+            return 0;
+        };
+        let Some(reflection) = binds::reflection() else {
+            return 0;
+        };
+        // SAFETY: 与 `return_array_length` 相同。
+        unsafe { (reflection.get_return_array_bits)(address, function, entry, kind) }
+    }
+
     /// 读取数组返回值元素字符串。
     pub fn return_array_string(&self, layout: &FunctionLayout, entry: i32) -> Option<String> {
         let (address, function) = self.return_call(layout)?;
@@ -1141,8 +2004,11 @@ impl CallBuffer {
         if needed < 0 {
             return None;
         }
-
-        let mut buffer = vec![0u8; needed as usize + 1];
+        let capacity = needed.checked_add(1)?;
+        let mut buffer = vec![0u8; capacity as usize];
+        if !self.is_current() {
+            return None;
+        }
         let written = unsafe {
             (reflection.get_return_array_string)(
                 address,
@@ -1152,7 +2018,7 @@ impl CallBuffer {
                 buffer.len() as i32,
             )
         };
-        if written < 0 {
+        if written < 0 || !self.is_current() {
             return None;
         }
 
@@ -1202,6 +2068,24 @@ impl CallBuffer {
         unsafe { (reflection.get_return_map_number)(address, function, entry, kind, key) }
     }
 
+    /// 读取映射返回值键/值的精确整数载荷。
+    pub fn return_map_bits(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+        kind: u32,
+        key: bool,
+    ) -> u64 {
+        let Some((address, function)) = self.return_call(layout) else {
+            return 0;
+        };
+        let Some(reflection) = binds::reflection() else {
+            return 0;
+        };
+        // SAFETY: 与 `return_array_length` 相同。
+        unsafe { (reflection.get_return_map_bits)(address, function, entry, kind, key) }
+    }
+
     /// 读取映射返回值键/值字符串。
     pub fn return_map_string(
         &self,
@@ -1217,8 +2101,11 @@ impl CallBuffer {
         if needed < 0 {
             return None;
         }
-
-        let mut buffer = vec![0u8; needed as usize + 1];
+        let capacity = needed.checked_add(1)?;
+        let mut buffer = vec![0u8; capacity as usize];
+        if !self.is_current() {
+            return None;
+        }
         let written = unsafe {
             (reflection.get_return_map_string)(
                 address,
@@ -1229,7 +2116,7 @@ impl CallBuffer {
                 key,
             )
         };
-        if written < 0 {
+        if written < 0 || !self.is_current() {
             return None;
         }
 
@@ -1273,6 +2160,18 @@ impl CallBuffer {
         unsafe { (reflection.get_return_set_element_number)(address, function, entry, kind) }
     }
 
+    /// 读取集合返回值元素的精确整数载荷。
+    pub fn return_set_element_bits(&self, layout: &FunctionLayout, entry: i32, kind: u32) -> u64 {
+        let Some((address, function)) = self.return_call(layout) else {
+            return 0;
+        };
+        let Some(reflection) = binds::reflection() else {
+            return 0;
+        };
+        // SAFETY: 与 `return_array_length` 相同。
+        unsafe { (reflection.get_return_set_element_bits)(address, function, entry, kind) }
+    }
+
     /// 读取集合返回值元素字符串。
     pub fn return_set_element_string(&self, layout: &FunctionLayout, entry: i32) -> Option<String> {
         let (address, function) = self.return_call(layout)?;
@@ -1283,8 +2182,11 @@ impl CallBuffer {
         if needed < 0 {
             return None;
         }
-
-        let mut buffer = vec![0u8; needed as usize + 1];
+        let capacity = needed.checked_add(1)?;
+        let mut buffer = vec![0u8; capacity as usize];
+        if !self.is_current() {
+            return None;
+        }
         let written = unsafe {
             (reflection.get_return_set_element_string)(
                 address,
@@ -1294,7 +2196,7 @@ impl CallBuffer {
                 buffer.len() as i32,
             )
         };
-        if written < 0 {
+        if written < 0 || !self.is_current() {
             return None;
         }
 
@@ -1314,12 +2216,25 @@ impl CallBuffer {
         unsafe { (reflection.get_return_set_element_object)(address, function, entry) }
     }
 
-    fn return_address(&mut self, layout: &FunctionLayout) -> *mut u8 {
-        if layout.return_offset >= 0 {
-            unsafe { self.base().add(layout.return_offset as usize) }
-        } else {
-            ptr::null_mut()
+    /// 从同一次可变借用获取参数帧和对应的返回槽地址。
+    fn invoke_addresses(
+        &mut self,
+        reflection: &ReflectionBinds,
+        layout: &FunctionLayout,
+    ) -> Option<(*mut u8, *mut u8)> {
+        let offset = self.checked_return_offset(layout)?;
+        if !self.is_live(reflection) {
+            return None;
         }
+        let params = self.base();
+        // Reject unregistered frames before the pointer-only ABI can treat them
+        // as caller-owned legacy buffers.
+        let result = if offset == -1 {
+            ptr::null_mut()
+        } else {
+            params.wrapping_add(offset as usize)
+        };
+        Some((params, result))
     }
 
     /// 以类默认对象作为上下文调用该函数。
@@ -1328,17 +2243,50 @@ impl CallBuffer {
             return false;
         };
 
-        let return_address = self.return_address(layout);
+        let Some((params, result)) = self.invoke_addresses(reflection, layout) else {
+            return false;
+        };
+        // SAFETY: 布局已与本帧匹配；两个指针来自同一次独占借用。
+        let invoked = unsafe {
+            (reflection.invoke_static_function)(layout.class, layout.function, params, result)
+        };
+        invoked && self.is_current()
+    }
 
-        // SAFETY: 布局与缓冲区来自同一个已解析函数。
-        unsafe {
-            (reflection.invoke_static_function)(
-                layout.class,
-                layout.function,
-                self.base(),
-                return_address,
-            )
-        }
+    /// 在 `context` 上通过 `ProcessEvent` 调用 Blueprint/原生事件。
+    ///
+    /// 事件没有原生函数入口；宿主必须接受对应事件标志，并在调用期间保持帧存活。
+    pub fn invoke_event(&mut self, context: ObjectPtr, layout: &FunctionLayout) -> bool {
+        let Some(reflection) = binds::reflection() else {
+            return false;
+        };
+        let Some(invoke) = reflection.invoke_event else {
+            return false;
+        };
+
+        let Some((params, result)) = self.invoke_addresses(reflection, layout) else {
+            return false;
+        };
+        // SAFETY: 布局已与本帧匹配；事件入口由宿主校验事件标志与对象身份。
+        let invoked = unsafe { invoke(context.raw(), layout.function, params, result) };
+        invoked && self.is_current()
+    }
+
+    /// 在 `context` 上调用原生 RPC，由宿主按 callspace 选择远端发送或本地执行。
+    pub fn invoke_rpc(&mut self, context: ObjectPtr, layout: &FunctionLayout) -> bool {
+        let Some(reflection) = binds::reflection() else {
+            return false;
+        };
+        let Some(invoke) = reflection.invoke_rpc else {
+            return false;
+        };
+
+        let Some((params, result)) = self.invoke_addresses(reflection, layout) else {
+            return false;
+        };
+        // SAFETY: 布局已与本帧匹配；宿主校验网络标志、原生入口与 callspace。
+        let invoked = unsafe { invoke(context.raw(), layout.function, params, result) };
+        invoked && self.is_current()
     }
 
     /// 在 `context` 上调用该函数。
@@ -1347,27 +2295,65 @@ impl CallBuffer {
             return false;
         };
 
-        let return_address = self.return_address(layout);
-
-        // SAFETY: `context` 是调用方提供的引擎对象指针。
-        unsafe {
-            (reflection.invoke_function)(
-                context.raw(),
-                layout.function,
-                self.base(),
-                return_address,
-            )
-        }
+        let Some((params, result)) = self.invoke_addresses(reflection, layout) else {
+            return false;
+        };
+        // SAFETY: 布局已与本帧匹配，`context` 是调用方提供的引擎对象指针。
+        let invoked =
+            unsafe { (reflection.invoke_function)(context.raw(), layout.function, params, result) };
+        invoked && self.is_current()
     }
 }
 
 impl Drop for CallBuffer {
     fn drop(&mut self) {
-        if let Some(reflection) = binds::reflection() {
-            // SAFETY: 该缓冲区由 `CallBuffer::new` 初始化。
-            unsafe { (reflection.destroy_params)(self.function, self.words.as_mut_ptr()) };
-        }
+        // SAFETY: Release is token-based and idempotent after host invalidation. The
+        // game-thread-only frame cannot be dropped from a worker through safe Rust.
+        unsafe { (self.release)(self.id.get()) };
     }
+}
+
+/// 对照 Rust 镜像验证反射结构体的单个字段偏移。
+pub fn assert_struct_field_offset(struct_path: &str, field_name: &str, expected: usize) -> bool {
+    let Some(reflection) = binds::reflection() else {
+        crate::log_error("engine: reflection bindings unavailable");
+        return false;
+    };
+    let (Ok(path), Ok(field)) = (CString::new(struct_path), CString::new(field_name)) else {
+        return false;
+    };
+
+    // SAFETY: Both paths are NUL-terminated and live for this call.
+    let actual =
+        unsafe { (reflection.get_script_struct_field_offset)(path.as_ptr(), field.as_ptr()) };
+    if actual < 0 || actual as usize != expected {
+        crate::log_error(&format!(
+            "engine: struct field offset mismatch for {struct_path}.{field_name}: expected {expected}, actual {actual}"
+        ));
+        return false;
+    }
+    true
+}
+
+/// 对照 Rust 镜像验证反射结构体的对齐。
+pub fn assert_struct_alignment(struct_path: &str, expected: usize) -> bool {
+    let Some(reflection) = binds::reflection() else {
+        crate::log_error("engine: reflection bindings unavailable");
+        return false;
+    };
+    let Ok(path) = CString::new(struct_path) else {
+        return false;
+    };
+
+    // SAFETY: The path is NUL-terminated and lives for this call.
+    let actual = unsafe { (reflection.get_script_struct_alignment)(path.as_ptr()) };
+    if actual < 0 || actual as usize != expected {
+        crate::log_error(&format!(
+            "engine: struct alignment mismatch for {struct_path}: expected {expected}, actual {actual}"
+        ));
+        return false;
+    }
+    true
 }
 
 /// 对照 Rust 镜像验证反射结构体的布局。
@@ -1396,12 +2382,811 @@ pub fn assert_struct_size(struct_path: &str, expected: usize) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn call_buffers_are_sixteen_byte_aligned() {
-        let mut inline = CallWords::Inline(AlignedWords([0; 4]));
-        assert_eq!(inline.as_mut_ptr() as usize % 16, 0);
+    unsafe extern "C" fn no_live_frame(_: u64, _: *const c_void, _: *const c_void) -> i32 {
+        0
+    }
 
-        let mut heap = CallWords::Heap(vec![0u128; 2]);
-        assert_eq!(heap.as_mut_ptr() as usize % 16, 0);
+    thread_local! {
+        static LIVE_FRAME: core::cell::Cell<Option<(u64, *const c_void, *const c_void)>> =
+            const { core::cell::Cell::new(None) };
+    }
+
+    unsafe extern "C" fn mock_frame_live(
+        id: u64,
+        params: *const c_void,
+        function: *const c_void,
+    ) -> i32 {
+        if LIVE_FRAME.get() == Some((id, params, function)) {
+            1
+        } else {
+            -5
+        }
+    }
+
+    unsafe extern "C" fn no_slots(_: u64, _: *const c_void, _: i32, _: i32) -> i32 {
+        0
+    }
+
+    #[test]
+    fn public_generation_reads_the_binding_only_on_the_game_thread() {
+        use binds::delegate_test_support::with_reflection;
+        use std::sync::LazyLock;
+
+        unsafe extern "C" fn on_game_thread() -> bool {
+            true
+        }
+        unsafe extern "C" fn off_game_thread() -> bool {
+            false
+        }
+        unsafe extern "C" fn current_generation() -> u64 {
+            41
+        }
+
+        static ON_GAME_THREAD: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+            let mut reflection = ReflectionBinds::unused_for_test();
+            reflection.is_game_thread = on_game_thread;
+            reflection.get_reflection_generation = current_generation;
+            reflection
+        });
+        static OFF_GAME_THREAD: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+            let mut reflection = ReflectionBinds::unused_for_test();
+            reflection.is_game_thread = off_game_thread;
+            reflection.get_reflection_generation = current_generation;
+            reflection
+        });
+
+        assert_eq!(with_reflection(&ON_GAME_THREAD, reflection_generation), Some(41));
+        assert_eq!(with_reflection(&OFF_GAME_THREAD, reflection_generation), None);
+    }
+
+    #[test]
+    fn raw_typed_access_accepts_only_exact_numeric_primitives() {
+        #[derive(Clone, Copy)]
+        #[repr(transparent)]
+        struct SameWidth(i32);
+
+        assert_eq!(raw_scalar_kind::<i32>(), Some(OwnedSlotKind::I32));
+        assert_eq!(raw_scalar_kind::<u32>(), Some(OwnedSlotKind::U32));
+        assert_eq!(raw_scalar_kind::<f32>(), Some(OwnedSlotKind::F32));
+        assert_eq!(raw_scalar_kind::<SameWidth>(), None);
+        assert_eq!(raw_scalar_kind::<&'static i32>(), None);
+        assert_eq!(raw_scalar_kind::<core::num::NonZeroI32>(), None);
+        assert_eq!(raw_scalar_kind::<bool>(), None);
+        assert_eq!(raw_scalar_kind::<[u8; 4]>(), None);
+        assert_eq!(raw_scalar_kind::<()>(), None);
+    }
+
+    #[test]
+    fn host_slot_must_match_kind_width_and_frame_span() {
+        unsafe extern "C" fn slot_width(
+            id: u64,
+            params: *const c_void,
+            offset: i32,
+            kind: i32,
+        ) -> i32 {
+            // Also return a spurious successful result at 8 to exercise the Rust bounds check.
+            if id == 9
+                && !params.is_null()
+                && matches!(offset, 0 | 4 | 8)
+                && kind == OwnedSlotKind::I32 as i32
+            {
+                4
+            } else {
+                0
+            }
+        }
+        let layout = test_layout();
+        let mut storage = [0u64; 1];
+        let frame = core::mem::ManuallyDrop::new(CallBuffer {
+            function: layout.function,
+            generation: layout.generation,
+            shape: layout.shape,
+            params: ptr::NonNull::from(&mut storage).cast(),
+            id: NonZeroU64::new(9).unwrap(),
+            class_name: "<test>",
+            function_name: "<test>",
+            release: unexpected_release,
+            live: no_live_frame,
+            slot_width,
+            _game_thread_only: PhantomData,
+        });
+        assert!(frame.host_slot_matches(0, OwnedSlotKind::I32, Some(4)));
+        assert!(!frame.host_slot_matches(0, OwnedSlotKind::F32, Some(4)));
+        assert!(!frame.host_slot_matches(0, OwnedSlotKind::I32, Some(2)));
+        assert!(!frame.host_slot_matches(1, OwnedSlotKind::I32, Some(4)));
+        assert!(!frame.host_slot_matches(8, OwnedSlotKind::I32, Some(4)));
+
+        let return_offset = frame.described_return_offset();
+        assert_eq!(return_offset, 4);
+        assert!(frame.host_slot_matches(return_offset, OwnedSlotKind::I32, Some(4)));
+        assert!(!frame.host_slot_matches(return_offset, OwnedSlotKind::F32, Some(4)));
+    }
+
+    #[test]
+    fn generated_forward_container_preflight_rejects_before_writes_and_dispatch() {
+        use binds::delegate_test_support::{DelegateTestBinds, with_bindings, with_reflection};
+        use core::cell::RefCell;
+        use std::sync::LazyLock;
+
+        const TOKEN: u64 = 9;
+        const SLOTS: [(i32, (u32, u32, u32)); 3] = [
+            (1, (sys::SCRIPT_TYPE_ARRAY, sys::SCRIPT_TYPE_UINT64, 0)),
+            (2, (sys::SCRIPT_TYPE_MAP, sys::SCRIPT_TYPE_NAME, sys::SCRIPT_TYPE_STRING)),
+            (-1, (sys::SCRIPT_TYPE_SET, sys::SCRIPT_TYPE_INT32, 0)),
+        ];
+        struct MockHost {
+            storage: Option<Box<[i32; 4]>>,
+            slots: [(i32, (u32, u32, u32)); 3],
+            checks: Vec<i32>,
+            writes: usize,
+            dispatches: usize,
+            released_guard: Option<i32>,
+        }
+        thread_local! {
+            static HOST: RefCell<MockHost> = const { RefCell::new(MockHost {
+                storage: None, slots: SLOTS, checks: Vec::new(), writes: 0,
+                dispatches: 0, released_guard: None,
+            }) };
+        }
+        unsafe extern "C" fn game_thread() -> bool {
+            true
+        }
+        unsafe extern "C" fn generation() -> u64 {
+            1
+        }
+        unsafe extern "C" fn unused_description(
+            _: *const c_void,
+            _: *const *const c_char,
+            _: i32,
+            _: *mut i32,
+        ) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn create(
+            function: *const c_void,
+            size: i32,
+            alignment: i32,
+            out: *mut u64,
+        ) -> *mut c_void {
+            if size != 16 || alignment != 4 {
+                return ptr::null_mut();
+            }
+            let params = HOST.with_borrow_mut(|host| {
+                host.released_guard = None;
+                host.storage.insert(Box::new([0; 4])).as_mut_ptr().cast::<c_void>()
+            });
+            LIVE_FRAME.set(Some((TOKEN, params.cast_const(), function)));
+            // SAFETY: The frame creation binding supplies a valid token output pointer.
+            unsafe { out.write(TOKEN) };
+            params
+        }
+        unsafe extern "C" fn release(id: u64) {
+            if id == TOKEN {
+                LIVE_FRAME.set(None);
+                HOST.with_borrow_mut(|host| {
+                    host.released_guard = host.storage.take().map(|storage| storage[0]);
+                });
+            }
+        }
+        unsafe extern "C" fn container_match(
+            id: u64,
+            params: *const c_void,
+            index: i32,
+            kind: i32,
+            first: i32,
+            second: i32,
+        ) -> i32 {
+            HOST.with_borrow_mut(|host| {
+                host.checks.push(index);
+                i32::from(
+                    LIVE_FRAME
+                        .get()
+                        .is_some_and(|(token, address, _)| id == token && params == address)
+                        && host
+                            .slots
+                            .contains(&(index, (kind as u32, first as u32, second as u32))),
+                )
+            })
+        }
+        unsafe extern "C" fn slot_width(_: u64, _: *const c_void, offset: i32, kind: i32) -> i32 {
+            if offset == 0 && kind == OwnedSlotKind::I32 as i32 {
+                4
+            } else {
+                0
+            }
+        }
+        unsafe extern "C" fn resize(_: *mut u8, _: *mut c_void, index: i32, length: i32) -> bool {
+            HOST.with_borrow_mut(|host| host.writes += 1);
+            index == 1 && length == 0
+        }
+        unsafe extern "C" fn invoke(
+            _: *mut c_void,
+            _: *mut c_void,
+            _: *mut u8,
+            _: *mut u8,
+        ) -> bool {
+            HOST.with_borrow_mut(|host| host.dispatches += 1);
+            true
+        }
+        static BINDS: LazyLock<DelegateTestBinds> = LazyLock::new(|| {
+            let mut reflection = ReflectionBinds::unused_for_test();
+            reflection.is_game_thread = game_thread;
+            reflection.get_reflection_generation = generation;
+            reflection.resize_param_array = resize;
+            reflection.invoke_static_function = invoke;
+            DelegateTestBinds {
+                reflection,
+                describe: unused_description,
+                owned: binds::OwnedCallFrameBinds {
+                    create,
+                    release,
+                    live: mock_frame_live,
+                    slot_width,
+                },
+                container_match,
+            }
+        });
+
+        let mut layout = test_layout();
+        layout.offsets[..3].copy_from_slice(&[0, 4, 8]);
+        layout.shape = FrameShape {
+            size: 16,
+            alignment: 4,
+            return_offset: 12,
+        };
+        // Mirror the generated sequence: create/check, write the scalar and empty array,
+        // then dispatch. The pure-out map and set return have no input writer.
+        let forward = || {
+            let mut call = CallBuffer::new_with_containers(&layout, &SLOTS)?;
+            (call.write_i32(layout.offset(0), 42)
+                && call.resize_param_array(1, 0)
+                && call.invoke_static(&layout))
+            .then_some(())
+        };
+        with_bindings(&BINDS, || {
+            for (index, wrong_kinds) in [
+                (0, (sys::SCRIPT_TYPE_ARRAY, sys::SCRIPT_TYPE_INT64, 0)),
+                (1, (sys::SCRIPT_TYPE_MAP, sys::SCRIPT_TYPE_UTF8_STRING, sys::SCRIPT_TYPE_STRING)),
+                (1, (sys::SCRIPT_TYPE_MAP, sys::SCRIPT_TYPE_NAME, sys::SCRIPT_TYPE_NAME)),
+                (2, (sys::SCRIPT_TYPE_SET, sys::SCRIPT_TYPE_FLOAT, 0)),
+                (2, (sys::SCRIPT_TYPE_ARRAY, sys::SCRIPT_TYPE_INT32, 0)),
+            ] {
+                HOST.with_borrow_mut(|host| {
+                    host.slots = SLOTS;
+                    host.slots[index].1 = wrong_kinds;
+                    host.checks.clear();
+                });
+                assert_eq!(forward(), None, "unexpected success for {wrong_kinds:?}");
+                HOST.with_borrow(|host| {
+                    assert_eq!(host.checks, [1, 2, -1][..=index]);
+                    assert_eq!(host.released_guard, Some(0));
+                    assert_eq!((host.writes, host.dispatches), (0, 0));
+                });
+            }
+            HOST.with_borrow_mut(|host| {
+                host.slots = SLOTS;
+                host.checks.clear();
+            });
+            assert_eq!(forward(), Some(()));
+            HOST.with_borrow(|host| {
+                assert_eq!(host.checks, [1, 2, -1]);
+                assert_eq!(host.released_guard, Some(42));
+                assert_eq!((host.writes, host.dispatches), (1, 1));
+            });
+        });
+
+        // Keep the frame live with reflection present but without the matcher binding.
+        let frame = with_bindings(&BINDS, || CallBuffer::new(&layout)).unwrap();
+        with_reflection(&BINDS.reflection, || {
+            assert!(frame.is_current());
+            assert!(frame.check_container_slots(&SLOTS).is_none());
+            assert_eq!(frame.check_container_slots(&[]), Some(()));
+        });
+    }
+
+    #[test]
+    fn checked_delegate_return_presence_rejects_missing_unexpected_and_invalid_offsets() {
+        let mut shape = test_layout().shape;
+        for size in [0, 8] {
+            shape.size = size;
+            shape.return_offset = -1;
+            assert!(shape.matches_return_presence(false));
+            assert!(!shape.matches_return_presence(true));
+        }
+        for offset in [0, 4] {
+            shape.return_offset = offset;
+            assert!(shape.matches_return_presence(true));
+            assert!(!shape.matches_return_presence(false));
+        }
+        for offset in [-2, shape.size] {
+            shape.return_offset = offset;
+            assert!(!shape.matches_return_presence(true));
+            assert!(!shape.matches_return_presence(false));
+        }
+    }
+
+    unsafe extern "C" fn unexpected_release(_: u64) {
+        unreachable!("the test frame is not registered with the host");
+    }
+
+    /// 构造不经过宿主的布局，仅用于校验逻辑。
+    fn test_layout() -> FunctionLayout {
+        FunctionLayout {
+            class: ptr::null_mut(),
+            function: ptr::dangling_mut::<u8>().cast(),
+            generation: 1,
+            shape: FrameShape {
+                size: 8,
+                alignment: 4,
+                return_offset: 4,
+            },
+            offsets: [-1; MAX_PARAMS],
+            class_name: "Test.Class",
+            function_name: "TestFunction",
+        }
+    }
+
+    /// 未解析项不得退化为合法的首槽偏移。
+    #[test]
+    fn unresolved_parameter_offsets_are_negative() {
+        let mut layout = test_layout();
+        layout.offsets[0] = 0;
+        assert_eq!(layout.offset(0), 0);
+        assert_eq!(layout.offset(1), -1);
+        assert_eq!(layout.offset(MAX_PARAMS), -1);
+    }
+
+    /// 只有本帧内的有效返回槽可参与调用或读取。
+    #[test]
+    fn return_slots_must_match_the_frame() {
+        unsafe extern "C" fn on_game_thread() -> bool {
+            true
+        }
+        unsafe extern "C" fn off_game_thread() -> bool {
+            false
+        }
+        unsafe extern "C" fn current_generation() -> u64 {
+            1
+        }
+        unsafe extern "C" fn next_generation() -> u64 {
+            2
+        }
+
+        let mut reflection = ReflectionBinds::unused_for_test();
+        reflection.is_game_thread = on_game_thread;
+        reflection.get_reflection_generation = current_generation;
+        let layout = test_layout();
+        let mut storage = [0u64; 1];
+        let mut frame = core::mem::ManuallyDrop::new(CallBuffer {
+            function: layout.function,
+            generation: layout.generation,
+            shape: layout.shape,
+            params: ptr::NonNull::from(&mut storage).cast(),
+            id: NonZeroU64::MIN,
+            class_name: "<test>",
+            function_name: "<test>",
+            release: unexpected_release,
+            live: mock_frame_live,
+            slot_width: no_slots,
+            _game_thread_only: PhantomData,
+        });
+        LIVE_FRAME.set(Some((
+            frame.id.get(),
+            frame.base_const().cast(),
+            frame.function.cast_const(),
+        )));
+        let (params, result) = frame.invoke_addresses(&reflection, &layout).unwrap();
+        assert_eq!(result, params.wrapping_add(4));
+        assert_eq!(frame.checked_return_offset(&layout), Some(4));
+
+        let void = FunctionLayout {
+            shape: FrameShape {
+                size: 0,
+                return_offset: -1,
+                ..layout.shape
+            },
+            ..layout
+        };
+        frame.shape = void.shape;
+        let (params, result) = frame.invoke_addresses(&reflection, &void).unwrap();
+        assert!(!params.is_null());
+        assert!(result.is_null());
+        LIVE_FRAME.set(None);
+        assert!(frame.invoke_addresses(&reflection, &void).is_none());
+        LIVE_FRAME.set(Some((
+            frame.id.get(),
+            frame.base_const().cast(),
+            frame.function.cast_const(),
+        )));
+
+        reflection.is_game_thread = off_game_thread;
+        assert!(frame.invoke_addresses(&reflection, &void).is_none());
+        reflection.is_game_thread = on_game_thread;
+        reflection.get_reflection_generation = next_generation;
+        assert!(frame.invoke_addresses(&reflection, &void).is_none());
+        reflection.get_reflection_generation = current_generation;
+
+        frame.shape = layout.shape;
+        for invalid in [
+            void,
+            FunctionLayout {
+                function: ptr::dangling_mut::<u16>().cast(),
+                ..layout
+            },
+            FunctionLayout {
+                generation: layout.generation + 1,
+                ..layout
+            },
+            FunctionLayout {
+                shape: FrameShape {
+                    size: 4,
+                    ..layout.shape
+                },
+                ..layout
+            },
+            FunctionLayout {
+                shape: FrameShape {
+                    alignment: 8,
+                    ..layout.shape
+                },
+                ..layout
+            },
+        ] {
+            assert!(frame.invoke_addresses(&reflection, &invalid).is_none());
+            assert!(frame.return_call(&invalid).is_none());
+        }
+        LIVE_FRAME.set(None);
+        assert!(!frame.span_ok(1, usize::MAX));
+        assert!(frame.raw_params().is_none());
+        assert!(!frame.write_i32(0, 42));
+        assert_eq!(frame.read_i32(0), None);
+    }
+
+    #[test]
+    fn legacy_buffer_access_rejects_same_generation_retirement() {
+        unsafe extern "C" fn game_thread() -> bool {
+            true
+        }
+        unsafe extern "C" fn generation() -> u64 {
+            1
+        }
+        unsafe extern "C" fn param_length(_: *mut u8, _: *mut c_void, _: i32) -> i32 {
+            7
+        }
+        unsafe extern "C" fn return_length(_: *mut u8, _: *mut c_void) -> i32 {
+            9
+        }
+        unsafe extern "C" fn malformed_live(_: u64, _: *const c_void, _: *const c_void) -> i32 {
+            2
+        }
+
+        thread_local! {
+            static STRING_COPIES: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+        }
+
+        unsafe extern "C" fn retire_during_array_string_size(
+            _: *mut u8,
+            _: *mut c_void,
+            _: i32,
+            _: i32,
+            out: *mut c_char,
+            _: i32,
+        ) -> i32 {
+            if out.is_null() {
+                LIVE_FRAME.set(None);
+            } else {
+                STRING_COPIES.set(STRING_COPIES.get() + 1);
+            }
+            1
+        }
+
+        static REFLECTION: std::sync::LazyLock<ReflectionBinds> = std::sync::LazyLock::new(|| {
+            let mut reflection = ReflectionBinds::unused_for_test();
+            reflection.is_game_thread = game_thread;
+            reflection.get_reflection_generation = generation;
+            reflection.get_param_array_length = param_length;
+            reflection.get_param_array_string = retire_during_array_string_size;
+            reflection.get_return_array_length = return_length;
+            reflection
+        });
+        binds::delegate_test_support::with_reflection(&REFLECTION, || {
+            let layout = test_layout();
+            let mut storage = [0u64; 1];
+            let mut frame = core::mem::ManuallyDrop::new(CallBuffer {
+                function: layout.function,
+                generation: layout.generation,
+                shape: layout.shape,
+                params: ptr::NonNull::from(&mut storage).cast(),
+                id: NonZeroU64::MIN,
+                class_name: layout.class_name,
+                function_name: layout.function_name,
+                release: unexpected_release,
+                live: mock_frame_live,
+                slot_width: no_slots,
+                _game_thread_only: PhantomData,
+            });
+            let identity = (frame.id.get(), frame.base_const().cast(), frame.function.cast_const());
+            LIVE_FRAME.set(Some(identity));
+            assert!(frame.raw_params().is_some());
+            assert!(frame.return_readable(&layout));
+            assert_eq!(frame.param_array_length(0), 7);
+            assert_eq!(frame.return_array_length(&layout), 9);
+            STRING_COPIES.set(0);
+            assert_eq!(frame.param_array_string(0, 0), None);
+            assert_eq!(STRING_COPIES.get(), 0);
+            assert!(!frame.is_current());
+            LIVE_FRAME.set(Some(identity));
+
+            let void = FunctionLayout {
+                shape: FrameShape {
+                    return_offset: -1,
+                    ..layout.shape
+                },
+                ..layout
+            };
+            frame.shape = void.shape;
+            assert!(frame.return_readable(&void));
+            assert!(frame.return_call(&void).is_none());
+            LIVE_FRAME.set(None);
+            assert!(!frame.return_readable(&void));
+            frame.shape = layout.shape;
+            assert!(frame.generation_matches());
+            assert!(frame.raw_params().is_none());
+            assert!(!frame.return_readable(&layout));
+            assert_eq!(frame.param_array_length(0), 0);
+            assert_eq!(frame.return_array_length(&layout), 0);
+
+            frame.live = malformed_live;
+            assert!(frame.raw_params().is_none());
+        });
+    }
+
+    #[test]
+    fn frame_shapes_allow_zero_size_and_extended_alignment() {
+        for (size, alignment) in [(0, 1), (32, 16), (33, 16), (8, 64)] {
+            let shape = FrameShape {
+                size,
+                alignment,
+                return_offset: -1,
+            };
+            let allocation = shape.allocation().unwrap();
+            assert_eq!(allocation.size(), size.max(1) as usize);
+            assert_eq!(allocation.align(), alignment as usize);
+        }
+    }
+
+    #[test]
+    fn drop_releases_host_token_even_when_frame_is_not_current() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static RELEASED: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "C" fn release(id: u64) {
+            RELEASED.store(id, Ordering::Relaxed);
+        }
+        let layout = test_layout();
+        let frame = CallBuffer {
+            function: layout.function,
+            generation: layout.generation,
+            shape: layout.shape,
+            params: ptr::NonNull::dangling(),
+            id: NonZeroU64::new(42).unwrap(),
+            class_name: "<test>",
+            function_name: "<test>",
+            release,
+            live: no_live_frame,
+            slot_width: no_slots,
+            _game_thread_only: PhantomData,
+        };
+        assert!(!frame.is_current());
+        drop(frame);
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 42);
+    }
+
+    #[test]
+    fn return_readable_rejects_stale_frames_before_container_reads() {
+        let layout = test_layout();
+        let frame = core::mem::ManuallyDrop::new(CallBuffer {
+            function: layout.function,
+            generation: layout.generation,
+            shape: layout.shape,
+            params: ptr::NonNull::dangling(),
+            id: NonZeroU64::MIN,
+            class_name: "<test>",
+            function_name: "<test>",
+            release: unexpected_release,
+            live: no_live_frame,
+            slot_width: no_slots,
+            _game_thread_only: PhantomData,
+        });
+        // Without host reflection bindings the frame is never readable, even when
+        // its shape and generation match: empty output must not mask a stale frame.
+        assert!(!frame.return_readable(&layout));
+        assert!(!frame.return_readable(&FunctionLayout {
+            generation: layout.generation + 1,
+            ..layout
+        }));
+        assert!(!frame.return_readable(&FunctionLayout {
+            shape: FrameShape {
+                size: 4,
+                ..layout.shape
+            },
+            ..layout
+        }));
+    }
+
+    #[test]
+    fn struct_access_requires_a_host_verified_slot() {
+        let layout = test_layout();
+        let mut storage = [0u64; 1];
+        let mut frame = core::mem::ManuallyDrop::new(CallBuffer {
+            function: layout.function,
+            generation: layout.generation,
+            shape: layout.shape,
+            params: ptr::NonNull::from(&mut storage).cast(),
+            id: NonZeroU64::new(9).unwrap(),
+            class_name: "<test>",
+            function_name: "<test>",
+            release: unexpected_release,
+            live: no_live_frame,
+            slot_width: no_slots,
+            _game_thread_only: PhantomData,
+        });
+        // SAFETY: The optional struct-width binding is absent, so neither method
+        // reaches the raw copy or read and no mirror layout is assumed.
+        unsafe {
+            assert!(!frame.write_struct_verified(0, "/Script/Test.FVector", &0u64));
+            assert_eq!(frame.read_struct_verified::<u64>(0, "/Script/Test.FVector"), None);
+            assert!(!frame.write_struct_verified(0, "/Script/Test.FVector", &0u32));
+        }
+    }
+
+    #[test]
+    fn struct_field_offset_requires_a_host() {
+        assert!(!assert_struct_field_offset("/Script/Test.Point", "X", 0));
+        assert!(!assert_struct_alignment("/Script/Test.Point", 8));
+    }
+
+    #[test]
+    fn object_access_requires_a_host_validated_slot() {
+        let layout = test_layout();
+        let mut storage = [0u64; 1];
+        let mut frame = core::mem::ManuallyDrop::new(CallBuffer {
+            function: layout.function,
+            generation: layout.generation,
+            shape: layout.shape,
+            params: ptr::NonNull::from(&mut storage).cast(),
+            id: NonZeroU64::new(9).unwrap(),
+            class_name: "<test>",
+            function_name: "<test>",
+            release: unexpected_release,
+            live: no_live_frame,
+            slot_width: no_slots,
+            _game_thread_only: PhantomData,
+        });
+        // Without the optional object-kind binding object access fails closed.
+        assert_eq!(frame.object_slot_kind(0), None);
+        assert!(!frame.write_object(0, ObjectPtr::null()));
+        assert!(frame.read_object(0).is_none());
+    }
+
+    #[test]
+    fn frame_description_rejects_invalid_layouts() {
+        let mut out = [-1; FRAME_HEADER_WORDS + MAX_PARAMS];
+        out[..5].copy_from_slice(&[12, 4, 8, 0, 4]);
+        assert_eq!(&decode_frame(&out, 2).unwrap().1[..3], &[0, 4, -1]);
+        for (index, invalid) in [(0, -1), (1, 0), (1, 3), (2, 12), (2, -2), (4, 0), (4, 8), (4, 12)]
+        {
+            let mut invalid_out = out;
+            invalid_out[index] = invalid;
+            assert!(decode_frame(&invalid_out, 2).is_none());
+        }
+        assert!(decode_frame(&out, MAX_PARAMS + 1).is_none());
+    }
+
+    #[test]
+    fn ordered_parameter_lists_have_distinct_cache_keys() {
+        let key = layout_key("Class", "Function", &["A", "B"], &[0, 0]);
+        assert_ne!(key, layout_key("Class", "Function", &["B", "A"], &[0, 0]));
+        assert_ne!(key, layout_key("Class", "Function", &["A"], &[0]));
+        assert_ne!(key, layout_key("Class", "Function", &["A", "B"], &[0, 1]));
+        assert_ne!(key, layout_key("Class", "Function", &["A", "B"], &[]));
+    }
+
+    #[test]
+    fn missing_param_flags_binding_only_rejects_direction_checked_layouts() {
+        let function = core::ptr::null_mut();
+        assert!(
+            !validate_param_directions(None, function, &["Input"], &[sys::PARAM_DIRECTION_IN],)
+        );
+        assert!(validate_param_directions(None, function, &["Input"], &[]));
+        assert!(validate_param_directions(None, function, &[], &[]));
+    }
+
+    #[test]
+    fn direction_checked_layout_requires_matching_named_param_flags() {
+        unsafe extern "C" fn get_param_flags(
+            _: *mut c_void,
+            name: *const core::ffi::c_char,
+        ) -> u32 {
+            // SAFETY: the validator passes a live CString to the host binding.
+            match unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes() {
+                b"Input" => PARAM_FLAG_FOUND,
+                b"Output" => PARAM_FLAG_FOUND | 1,
+                b"ReturnValue" => PARAM_FLAG_FOUND | 8,
+                _ => 0,
+            }
+        }
+
+        let function = core::ptr::null_mut();
+        let directions = [sys::PARAM_DIRECTION_IN, sys::PARAM_DIRECTION_OUT];
+        for (name, matches) in
+            [("Output", true), ("Input", false), ("Missing", false), ("ReturnValue", false)]
+        {
+            assert_eq!(
+                validate_param_directions(
+                    Some(get_param_flags),
+                    function,
+                    &["Input", name],
+                    &directions
+                ),
+                matches,
+                "unexpected direction check result for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_delegate_signature_rejects_direction_drift_before_using_slots() {
+        unsafe extern "C" fn flags(_: *mut c_void, name: *const core::ffi::c_char) -> u32 {
+            match unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes() {
+                b"Input" => PARAM_FLAG_FOUND,
+                b"Output" => PARAM_FLAG_FOUND | 1,
+                b"InOut" => PARAM_FLAG_FOUND | 1 | 2,
+                b"ConstRef" => PARAM_FLAG_FOUND | 2 | 4,
+                b"ReturnValue" => PARAM_FLAG_FOUND | 8,
+                _ => 0,
+            }
+        }
+        unsafe extern "C" fn offset(_: *mut c_void, index: i32) -> i32 {
+            index * 4
+        }
+
+        let function = core::ptr::null_mut();
+        let names = ["Input", "Output", "InOut", "ConstRef"];
+        let directions = [
+            sys::PARAM_DIRECTION_IN,
+            sys::PARAM_DIRECTION_OUT,
+            sys::PARAM_DIRECTION_INOUT,
+            sys::PARAM_DIRECTION_CONST_REF,
+        ];
+        let offsets = [0, 4, 8, 12];
+        let validate = |binding, names: &[&str], directions: &[u8], offsets: &[i32]| {
+            validate_indexed_param_directions(binding, offset, function, names, directions, offsets)
+        };
+        assert!(validate(Some(flags), &names, &directions, &offsets));
+        assert!(validate(None, &[], &[], &[]));
+        assert!(!validate(None, &names, &directions, &offsets));
+        assert!(!validate(Some(flags), &names, &[], &offsets));
+        for (index, &direction) in directions.iter().enumerate() {
+            let mut drifted = directions;
+            drifted[index] = directions[(index + 1) % directions.len()];
+            assert_ne!(drifted[index], direction);
+            assert!(!validate(Some(flags), &names, &drifted, &offsets));
+        }
+        assert!(!validate(Some(flags), &["ReturnValue"], &directions[..1], &offsets[..1]));
+        assert!(!validate(Some(flags), &names, &directions, &[0, 4, 12, 8]));
+    }
+
+    #[test]
+    fn host_param_flags_map_to_generated_directions() {
+        assert_eq!(direction_from_flags(16), Some(sys::PARAM_DIRECTION_IN));
+        assert_eq!(direction_from_flags(16 | 1), Some(sys::PARAM_DIRECTION_OUT));
+        assert_eq!(direction_from_flags(16 | 1 | 2), Some(sys::PARAM_DIRECTION_INOUT));
+        assert_eq!(direction_from_flags(16 | 2), Some(sys::PARAM_DIRECTION_INOUT));
+        assert_eq!(direction_from_flags(16 | 1 | 4), Some(sys::PARAM_DIRECTION_CONST_REF));
+        assert_eq!(direction_from_flags(16 | 2 | 4), Some(sys::PARAM_DIRECTION_CONST_REF));
+        assert_eq!(direction_from_flags(16 | 4), Some(sys::PARAM_DIRECTION_IN));
+        assert_eq!(direction_from_flags(16 | 1 | 2 | 4), Some(sys::PARAM_DIRECTION_CONST_REF));
+        assert_eq!(direction_from_flags(0), None);
+        assert_eq!(direction_from_flags(16 | 8), None);
     }
 }

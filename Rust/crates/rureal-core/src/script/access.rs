@@ -7,7 +7,8 @@ use std::ptr;
 use rureal_sys as sys;
 
 use crate::binds;
-use crate::script::{Path, ScriptValue};
+use crate::script::Path;
+use crate::script::value::{OwnedScriptValue, PropertyValueEncoder, RurealValue};
 
 fn with_path<T>(
     object_id: u64,
@@ -19,16 +20,69 @@ fn with_path<T>(
     action(&raw)
 }
 
-/// `path` 所指向容器中的元素数量。
-pub fn container_length(object_id: u64, path: &Path) -> i32 {
-    let Some(reflection) = binds::reflection() else {
-        return 0;
+pub(super) fn try_replace_property_value<T: RurealValue>(
+    object_id: u64,
+    path: &Path,
+    value: &T,
+) -> bool {
+    let Some(replace) = binds::replace_path_value() else {
+        return false;
+    };
+    let mut encoder = PropertyValueEncoder::new();
+    if !encoder.value(value) {
+        return false;
+    }
+    let Some(nodes) = encoder.nodes(T::KIND) else {
+        return false;
     };
 
     with_path(object_id, path, |raw| {
-        // SAFETY: 路径的生命周期长于本次调用，且描述的是一个存活属性。
-        unsafe { (reflection.get_path_container_length)(object_id, raw) }
+        // SAFETY: The host consumes the path and wire nodes synchronously; the encoder
+        // owns all strings referenced by the nodes. The encoder bounds len by i32::MAX.
+        unsafe { replace(object_id, raw, nodes.as_ptr(), nodes.len() as i32) }
     })
+}
+
+pub(super) fn write_property_or_warn<T: RurealValue>(object_id: u64, path: &Path, value: &T) {
+    if !value.try_write_property(object_id, path) {
+        crate::log_warn(&format!(
+            "ReplacePathValue failed for object {object_id}, property {:?}, kind {} ({}); no incremental write attempted",
+            path.name(),
+            T::KIND,
+            core::any::type_name::<T>(),
+        ));
+    }
+}
+
+/// `path` 所指向容器中的元素数量。
+pub fn container_length(object_id: u64, path: &Path) -> i32 {
+    get_container_length(object_id, path).unwrap_or(0)
+}
+
+/// 保留宿主长度查询的失败状态；空容器返回 `Some(0)`。
+pub(super) fn try_container_length<T: RurealValue>(object_id: u64, path: &Path) -> Option<i32> {
+    if T::CONTAINS_SCRIPT_ENUM {
+        return checked_container_state::<T>(object_id, path);
+    }
+    get_container_length(object_id, path).filter(|&length| length >= 0)
+}
+
+/// For a matching schema, returns the container length or the Optional's 0/1 state.
+pub(super) fn checked_container_state<T: RurealValue>(object_id: u64, path: &Path) -> Option<i32> {
+    let probe = binds::reflection()?.get_path_container_state_checked?;
+    let state = with_path(object_id, path, |raw| {
+        // SAFETY: The host synchronously borrows the path and immutable type descriptors.
+        unsafe { probe(object_id, raw, T::PROPERTY_READ_SCHEMA.as_raw()) }
+    });
+    (state >= 0).then_some(state)
+}
+
+fn get_container_length(object_id: u64, path: &Path) -> Option<i32> {
+    let reflection = binds::reflection()?;
+    Some(with_path(object_id, path, |raw| {
+        // SAFETY: 路径及其缓冲区在调用期间有效，宿主负责校验对象与属性。
+        unsafe { (reflection.get_path_container_length)(object_id, raw) }
+    }))
 }
 
 /// 调整 `path` 所指向数组的大小。
@@ -88,6 +142,46 @@ pub fn get_element_number(object_id: u64, path: &Path, index: i32, kind: u32, si
     with_path(object_id, path, |raw| {
         // SAFETY: 与 `container_length` 相同。
         unsafe { (reflection.get_path_element_number)(object_id, raw, index, kind, side) }
+    })
+}
+
+/// 读取 `index` 处的整数元素或映射键/值的精确载荷。
+pub fn get_element_bits(object_id: u64, path: &Path, index: i32, kind: u32, side: u32) -> u64 {
+    try_get_element_bits(object_id, path, index, kind, side).unwrap_or(0)
+}
+
+/// 读取精确载荷；种类不匹配、Optional 未设置或宿主缺少检查绑定时返回 `None`。
+pub fn try_get_element_bits(
+    object_id: u64,
+    path: &Path,
+    index: i32,
+    kind: u32,
+    side: u32,
+) -> Option<u64> {
+    let read = binds::reflection()?.get_path_element_bits_checked?;
+    with_path(object_id, path, |raw| {
+        let mut value = 0u64;
+        // SAFETY: 路径在本次调用期间有效；宿主校验槽位与种类后写入输出。
+        unsafe { read(object_id, raw, index, kind, side, &mut value) }.then_some(value)
+    })
+}
+
+/// 写入 `index` 处的整数元素或映射键/值的精确载荷。
+pub fn set_element_bits(
+    object_id: u64,
+    path: &Path,
+    index: i32,
+    kind: u32,
+    side: u32,
+    value: u64,
+) -> bool {
+    let Some(reflection) = binds::reflection() else {
+        return false;
+    };
+
+    with_path(object_id, path, |raw| {
+        // SAFETY: 与 `container_length` 相同。
+        unsafe { (reflection.set_path_element_bits)(object_id, raw, index, kind, side, value) }
     })
 }
 
@@ -202,38 +296,50 @@ pub fn set_element_object(object_id: u64, path: &Path, index: i32, side: u32, va
     })
 }
 
-/// 添加一个标量映射条目。
-pub fn add_map_value(object_id: u64, path: &Path, key: &ScriptValue, value: &ScriptValue) -> bool {
+/// 添加一个标量映射条目。宿主在返回前复制键和值。
+pub fn add_map_value(
+    object_id: u64,
+    path: &Path,
+    key: &OwnedScriptValue,
+    value: &OwnedScriptValue,
+) -> bool {
     let Some(reflection) = binds::reflection() else {
         return false;
     };
 
     with_path(object_id, path, |raw| {
-        // SAFETY: 两个值在本次调用期间均有效。
-        unsafe { (reflection.add_path_map_value)(object_id, raw, key, value) }
+        // SAFETY: 路径和拥有式值均借用至宿主完成同步复制。
+        unsafe {
+            (reflection.add_path_map_value)(object_id, raw, &key.as_value(), &value.as_value())
+        }
     })
 }
 
-/// 添加一个值为空嵌套容器的映射条目。
-pub fn add_map_container(object_id: u64, path: &Path, key: &ScriptValue, value_kind: u32) -> bool {
+/// 添加一个值为空嵌套容器或默认结构体的映射条目。宿主在返回前复制键。
+pub fn add_map_container(
+    object_id: u64,
+    path: &Path,
+    key: &OwnedScriptValue,
+    value_kind: u32,
+) -> bool {
     let Some(reflection) = binds::reflection() else {
         return false;
     };
 
     with_path(object_id, path, |raw| {
-        // SAFETY: 键在本次调用期间有效。
-        unsafe { (reflection.add_path_map_container)(object_id, raw, key, value_kind) }
+        // SAFETY: 路径和拥有式键均借用至宿主完成同步复制。
+        unsafe { (reflection.add_path_map_container)(object_id, raw, &key.as_value(), value_kind) }
     })
 }
 
-/// 添加一个集合元素。
-pub fn add_set_value(object_id: u64, path: &Path, value: &ScriptValue) -> bool {
+/// 添加一个集合元素。宿主在返回前复制该元素。
+pub fn add_set_value(object_id: u64, path: &Path, value: &OwnedScriptValue) -> bool {
     let Some(reflection) = binds::reflection() else {
         return false;
     };
 
     with_path(object_id, path, |raw| {
-        // SAFETY: 值在本次调用期间有效。
-        unsafe { (reflection.add_path_set_value)(object_id, raw, value) }
+        // SAFETY: 路径和拥有式值均借用至宿主完成同步复制。
+        unsafe { (reflection.add_path_set_value)(object_id, raw, &value.as_value()) }
     })
 }

@@ -8,56 +8,6 @@ use rureal_sys as sys;
 
 use crate::binds;
 
-/// 在具名数组属性上借用一段 POD 切片。
-///
-/// 仅当元素步长与 `T` 大小一致、元素对齐满足要求且属性确实是数组时回调；
-/// 切片仅在回调期间有效，不得将其存储到回调之外。
-///
-/// # Safety
-/// `T` 必须与数组元素的引擎内存布局完全一致，且不能包含引用计数或需要
-/// 析构的资源。调用期间不得由回调修改数组大小。
-pub unsafe fn with_pod_slice<T: Copy>(
-    object_id: u64,
-    name: &str,
-    action: impl FnOnce(&[T]),
-) -> bool {
-    let Some(reflection) = binds::reflection() else {
-        return false;
-    };
-    let Ok(name) = CString::new(name) else {
-        return false;
-    };
-
-    let mut data: *mut core::ffi::c_void = ptr::null_mut();
-    let mut count = 0i32;
-    let mut stride = 0i32;
-
-    // SAFETY: 宿主填充指向数组元素存储的输出参数；调用期间数组保持存活。
-    let resolved = unsafe {
-        (reflection.get_array_raw_data)(
-            object_id,
-            name.as_ptr(),
-            &mut data,
-            &mut count,
-            &mut stride,
-        )
-    };
-    if !resolved
-        || count <= 0
-        || stride <= 0
-        || data.is_null()
-        || stride as usize != core::mem::size_of::<T>()
-        || !(data as usize).is_multiple_of(core::mem::align_of::<T>())
-    {
-        return false;
-    }
-
-    // SAFETY: 上述检查保证元素布局与对齐兼容；切片仅在本次调用期间使用。
-    let slice = unsafe { core::slice::from_raw_parts(data as *const T, count as usize) };
-    action(slice);
-    true
-}
-
 /// 具名数组中的元素数量。
 pub fn length(object_id: u64, name: &str) -> i32 {
     let Some(reflection) = binds::reflection() else {

@@ -7,7 +7,7 @@ use rureal_sys as sys;
 
 use crate::script::class::StructSync;
 use crate::script::name::FName;
-use crate::script::value::{Path, RurealValue};
+use crate::script::value::{Path, PropertyValueEncoder, RurealValue};
 
 /// 反射的 Unreal `FTopLevelAssetPath`。
 #[derive(Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -107,6 +107,13 @@ impl RurealValue for FTopLevelAssetPath {
     fn write_property(&self, object_id: u64, path: &Path) {
         self.package_name.write_property(object_id, &path.with_field("PackageName"));
         self.asset_name.write_property(object_id, &path.with_field("AssetName"));
+    }
+
+    fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
+        encoder.node(Self::KIND, |encoder| {
+            encoder.field("PackageName", |encoder| encoder.value(&self.package_name))
+                && encoder.field("AssetName", |encoder| encoder.value(&self.asset_name))
+        })
     }
 }
 

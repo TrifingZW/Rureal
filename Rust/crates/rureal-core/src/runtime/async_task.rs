@@ -43,17 +43,24 @@ fn schedule(task: impl FnOnce() + Send + 'static, game_thread: bool) -> bool {
 
     // SAFETY: payload 是指向已装箱任务的指针，且宿主保证 run_task 与
     // destroy_task 恰好调用其中一个：执行完成消费载荷，取消卸载时销毁载荷。
+    let token = crate::module_token();
+    let payload_pointer = payload as *mut c_void;
     let accepted = unsafe {
-        let schedule = if game_thread {
-            reflection.schedule_game_thread
+        if game_thread {
+            match reflection.schedule_game_thread_for_token {
+                Some(schedule) if token != 0 => {
+                    schedule(run_task, destroy_task, payload_pointer, token)
+                }
+                _ => (reflection.schedule_game_thread)(run_task, destroy_task, payload_pointer),
+            }
         } else {
-            reflection.schedule_background
-        };
-        schedule(
-            run_task as *const () as *const c_void,
-            destroy_task as *const () as *const c_void,
-            payload as *mut c_void,
-        )
+            match reflection.schedule_background_for_token {
+                Some(schedule) if token != 0 => {
+                    schedule(run_task, destroy_task, payload_pointer, token)
+                }
+                _ => (reflection.schedule_background)(run_task, destroy_task, payload_pointer),
+            }
+        }
     };
 
     if !accepted {
@@ -76,8 +83,67 @@ pub fn run_on_background(task: impl FnOnce() + Send + 'static) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     #[test]
     fn scheduling_without_host_is_rejected() {
         assert!(!super::run_on_game_thread(|| {}));
+        assert!(!super::run_on_background(|| {}));
+    }
+
+    #[test]
+    fn panicking_task_is_contained_and_consumes_its_payload() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let task: Task = Box::new({
+            let guard = DropCounter(dropped.clone());
+            move || {
+                let _keep_alive_until_panic = guard;
+                panic!("expected task panic");
+            }
+        });
+        let payload = Box::into_raw(Box::new(task)) as *mut c_void;
+
+        // SAFETY: This is the one owner of the boxed task; run_task consumes it.
+        unsafe { run_task(payload) };
+
+        // The panic was contained by the trampoline, and the payload was still
+        // destroyed exactly once as the closure unwound.
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cancelled_task_payload_is_dropped_without_running() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let task: Task = Box::new({
+            let guard = DropCounter(dropped.clone());
+            move || {
+                let _keep_alive = guard;
+            }
+        });
+        let payload = Box::into_raw(Box::new(task)) as *mut c_void;
+
+        // SAFETY: Cancellation owns the payload and must not enter the task body.
+        unsafe { destroy_task(payload) };
+
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn null_payloads_are_ignored() {
+        // SAFETY: Null is explicitly supported by both trampolines.
+        unsafe {
+            run_task(std::ptr::null_mut());
+            destroy_task(std::ptr::null_mut());
+        }
     }
 }

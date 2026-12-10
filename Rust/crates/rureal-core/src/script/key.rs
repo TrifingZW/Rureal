@@ -162,6 +162,8 @@ impl StructSync for FKey {
     }
 }
 
+// Replacing only KeyName in a staged copy of a live FKey could preserve a stale
+// native KeyDetails cache. Whole-property writes need a host-side FKey codec.
 impl RurealValue for FKey {
     const KIND: u32 = sys::SCRIPT_TYPE_STRUCT;
 

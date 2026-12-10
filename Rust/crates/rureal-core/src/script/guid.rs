@@ -12,7 +12,7 @@ use rureal_sys as sys;
 
 use crate::script::class::StructSync;
 use crate::script::structure::{ScriptStructBlittable, ScriptStructInfo};
-use crate::script::value::{Path, RurealValue};
+use crate::script::value::{Path, PropertyValueEncoder, RurealValue};
 
 /// 反射的 Unreal `FGuid`。
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -158,6 +158,15 @@ impl RurealValue for FGuid {
         self.c.write_property(object_id, &path.with_field("C"));
         self.d.write_property(object_id, &path.with_field("D"));
     }
+
+    fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
+        encoder.node(Self::KIND, |encoder| {
+            encoder.field("A", |encoder| encoder.value(&self.a))
+                && encoder.field("B", |encoder| encoder.value(&self.b))
+                && encoder.field("C", |encoder| encoder.value(&self.c))
+                && encoder.field("D", |encoder| encoder.value(&self.d))
+        })
+    }
 }
 
 impl ScriptStructInfo for FGuid {
@@ -166,7 +175,8 @@ impl ScriptStructInfo for FGuid {
     const ENGINE_PATH_PTR: *const c_char = c"/Script/CoreUObject.Guid".as_ptr();
 }
 
-impl ScriptStructBlittable for FGuid {}
+// SAFETY: repr(C) mirrors the four contiguous 32-bit GUID words; all bits are valid.
+unsafe impl ScriptStructBlittable for FGuid {}
 
 #[cfg(test)]
 mod tests {

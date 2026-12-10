@@ -5,6 +5,7 @@
 
 use core::ffi::c_char;
 use core::fmt;
+use std::ffi::CString;
 
 use rureal_sys as sys;
 
@@ -12,7 +13,7 @@ use crate::ObjectPtr;
 use crate::script::asset_path::FTopLevelAssetPath;
 use crate::script::class::StructSync;
 use crate::script::structure::ScriptStructInfo;
-use crate::script::value::{Path, RurealValue};
+use crate::script::value::{OwnedScriptValue, Path, PropertyValueEncoder, RurealValue};
 
 /// 反射的 Unreal `FSoftObjectPath`。
 #[derive(Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -146,6 +147,19 @@ impl RurealValue for FSoftObjectPath {
     fn write_property(&self, object_id: u64, path: &Path) {
         self.asset_path.write_property(object_id, &path.with_field("AssetPath"));
         self.sub_path.write_property(object_id, &path.with_field("SubPathString"));
+    }
+
+    fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
+        encoder.node(Self::KIND, |encoder| {
+            encoder.field("AssetPath", |encoder| encoder.value(&self.asset_path))
+                && encoder.field("SubPathString", |encoder| {
+                    // The reflected member is FUtf8String even though the Rust mirror uses String.
+                    encoder.leaf(OwnedScriptValue::text(
+                        sys::SCRIPT_TYPE_UTF8_STRING,
+                        CString::new(self.sub_path.as_str()).ok(),
+                    ))
+                })
+        })
     }
 }
 

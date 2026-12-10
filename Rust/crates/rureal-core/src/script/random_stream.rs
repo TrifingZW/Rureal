@@ -9,7 +9,7 @@ use rureal_sys as sys;
 
 use crate::script::class::StructSync;
 use crate::script::structure::{ScriptStructBlittable, ScriptStructInfo};
-use crate::script::value::{Path, RurealValue};
+use crate::script::value::{Path, PropertyValueEncoder, RurealValue};
 
 /// 反射的 Unreal `FRandomStream`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -97,6 +97,13 @@ impl RurealValue for FRandomStream {
         self.initial_seed.write_property(object_id, &path.with_field("InitialSeed"));
         self.seed.write_property(object_id, &path.with_field("Seed"));
     }
+
+    fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
+        encoder.node(Self::KIND, |encoder| {
+            encoder.field("InitialSeed", |encoder| encoder.value(&self.initial_seed))
+                && encoder.field("Seed", |encoder| encoder.value(&self.seed))
+        })
+    }
 }
 
 impl ScriptStructInfo for FRandomStream {
@@ -105,7 +112,8 @@ impl ScriptStructInfo for FRandomStream {
     const ENGINE_PATH_PTR: *const c_char = c"/Script/CoreUObject.RandomStream".as_ptr();
 }
 
-impl ScriptStructBlittable for FRandomStream {}
+// SAFETY: repr(C) mirrors the two contiguous 32-bit seed words; all bits are valid.
+unsafe impl ScriptStructBlittable for FRandomStream {}
 
 #[cfg(test)]
 mod tests {

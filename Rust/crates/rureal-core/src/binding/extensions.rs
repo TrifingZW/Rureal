@@ -17,224 +17,44 @@ use crate::script::structure::{ScriptStructBlittable, ScriptStructInfo};
 use crate::{ObjectPtr, UObj};
 
 macro_rules! lazy_bind {
-    ($name:ident, $ty:ty, $binder:literal, $function:literal, $size:expr) => {
-        fn $name() -> Option<$ty> {
-            static BIND: OnceLock<Option<$ty>> = OnceLock::new();
-            *BIND.get_or_init(|| binds::resolve_optional($binder, $function, $size))
+    ($name:ident, $binding:ident, $function:ident => $ty:ident) => {
+        fn $name() -> Option<binds::keyed::$binding::$ty> {
+            static BIND: OnceLock<Option<binds::keyed::$binding::$ty>> = OnceLock::new();
+            *BIND.get_or_init(|| binds::keyed::$binding::$function.resolve_optional())
         }
     };
 }
 
-lazy_bind!(
-    instanced_struct_get_size,
-    unsafe extern "C" fn(u64, *const c_char) -> i32,
-    "Bind_URurealInstancedStruct",
-    "GetSize",
-    16
-);
-lazy_bind!(
-    instanced_struct_get_path,
-    unsafe extern "C" fn(u64, *const c_char, *mut c_char, i32) -> i32,
-    "Bind_URurealInstancedStruct",
-    "GetStructPath",
-    28
-);
-lazy_bind!(
-    instanced_struct_read_bytes,
-    unsafe extern "C" fn(u64, *const c_char, *mut u8, i32) -> i32,
-    "Bind_URurealInstancedStruct",
-    "ReadBytes",
-    28
-);
-lazy_bind!(
-    instanced_struct_write_bytes,
-    unsafe extern "C" fn(u64, *const c_char, *const c_char, *const u8, i32) -> bool,
-    "Bind_URurealInstancedStruct",
-    "WriteBytes",
-    36
-);
-lazy_bind!(
-    asset_manager_get,
-    unsafe extern "C" fn() -> *mut c_void,
-    "Bind_URurealAssetManager",
-    "GetAssetManager",
-    0
-);
-lazy_bind!(
-    asset_manager_id_list,
-    unsafe extern "C" fn(*const c_char, *mut c_char, i32) -> i32,
-    "Bind_URurealAssetManager",
-    "GetPrimaryAssetIdList",
-    20
-);
-lazy_bind!(
-    asset_manager_path,
-    unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, i32) -> i32,
-    "Bind_URurealAssetManager",
-    "GetPrimaryAssetPath",
-    28
-);
-lazy_bind!(
-    asset_manager_has_asset,
-    unsafe extern "C" fn(*const c_char, *const c_char) -> bool,
-    "Bind_URurealAssetManager",
-    "DoesPrimaryAssetExist",
-    16
-);
-lazy_bind!(
-    data_table_row_names,
-    unsafe extern "C" fn(u64, *mut c_char, i32) -> i32,
-    "Bind_URurealDataTable",
-    "GetRowNames",
-    20
-);
-lazy_bind!(
-    data_table_copy_row,
-    unsafe extern "C" fn(u64, *const c_char, *mut c_void, i32) -> i32,
-    "Bind_URurealDataTable",
-    "CopyRow",
-    24
-);
-lazy_bind!(
-    data_table_has_row,
-    unsafe extern "C" fn(u64, *const c_char) -> bool,
-    "Bind_URurealDataTable",
-    "DoesRowExist",
-    16
-);
-lazy_bind!(
-    data_table_row_struct_path,
-    unsafe extern "C" fn(u64, *mut c_char, i32) -> i32,
-    "Bind_URurealDataTable",
-    "GetRowStructPath",
-    20
-);
-lazy_bind!(
-    subsystem_engine,
-    unsafe extern "C" fn(*const c_char) -> *mut c_void,
-    "Bind_URurealSubsystem",
-    "GetEngineSubsystem",
-    8
-);
-lazy_bind!(
-    subsystem_game_instance,
-    unsafe extern "C" fn(u64, *const c_char) -> *mut c_void,
-    "Bind_URurealSubsystem",
-    "GetGameInstanceSubsystem",
-    16
-);
-lazy_bind!(
-    subsystem_local_player,
-    unsafe extern "C" fn(u64, *const c_char) -> *mut c_void,
-    "Bind_URurealSubsystem",
-    "GetLocalPlayerSubsystem",
-    16
-);
-lazy_bind!(
-    subsystem_world,
-    unsafe extern "C" fn(u64, *const c_char) -> *mut c_void,
-    "Bind_URurealSubsystem",
-    "GetWorldSubsystem",
-    16
-);
-lazy_bind!(
-    input_bind_action,
-    unsafe extern "C" fn(u64, *const c_char, i32, u64, *const c_char, bool, bool) -> bool,
-    "Bind_URurealInput",
-    "BindAction",
-    38
-);
-lazy_bind!(
-    input_bind_axis,
-    unsafe extern "C" fn(u64, *const c_char, u64, *const c_char, bool, bool) -> bool,
-    "Bind_URurealInput",
-    "BindAxis",
-    34
-);
-lazy_bind!(
-    input_bind_enhanced_action,
-    unsafe extern "C" fn(u64, *const c_char, i32, u64, *const c_char, *mut u32) -> bool,
-    "Bind_URurealInput",
-    "BindEnhancedAction",
-    44
-);
-lazy_bind!(
-    input_remove_enhanced_binding,
-    unsafe extern "C" fn(u64, u32) -> bool,
-    "Bind_URurealInput",
-    "RemoveEnhancedBinding",
-    12
-);
-lazy_bind!(
-    gameplay_tag_add,
-    unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, i32) -> i32,
-    "Bind_URurealGameplayTags",
-    "AddTag",
-    28
-);
-lazy_bind!(
-    gameplay_tag_is_valid,
-    unsafe extern "C" fn(*const c_char) -> bool,
-    "Bind_URurealGameplayTags",
-    "IsTagValid",
-    8
-);
-lazy_bind!(
-    string_table_get_registered,
-    unsafe extern "C" fn(*mut c_char, i32) -> i32,
-    "Bind_URurealStringTable",
-    "GetRegisteredTables",
-    12
-);
-lazy_bind!(
-    string_table_get_keys,
-    unsafe extern "C" fn(*const c_char, *mut c_char, i32) -> i32,
-    "Bind_URurealStringTable",
-    "GetKeys",
-    20
-);
-lazy_bind!(
-    string_table_get_namespace,
-    unsafe extern "C" fn(*const c_char, *mut c_char, i32) -> i32,
-    "Bind_URurealStringTable",
-    "GetNamespace",
-    20
-);
-lazy_bind!(
-    string_table_get_entry,
-    unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, i32) -> i32,
-    "Bind_URurealStringTable",
-    "GetEntry",
-    28
-);
-lazy_bind!(
-    string_table_is_registered,
-    unsafe extern "C" fn(*const c_char) -> bool,
-    "Bind_URurealStringTable",
-    "IsRegisteredTable",
-    8
-);
-lazy_bind!(
-    string_table_is_registered_entry,
-    unsafe extern "C" fn(*const c_char, *const c_char) -> bool,
-    "Bind_URurealStringTable",
-    "IsRegisteredEntry",
-    16
-);
-lazy_bind!(
-    matrix_from_rotator_fn,
-    unsafe extern "C" fn(f64, f64, f64, *mut c_void),
-    "Bind_URurealCoreUObject",
-    "MatrixFromRotator",
-    32
-);
-lazy_bind!(
-    core_resolve_soft_object_path,
-    unsafe extern "C" fn(*const c_char, *mut u64) -> bool,
-    "Bind_URurealCoreUObject",
-    "ResolveSoftObjectPath",
-    16
-);
+lazy_bind!(instanced_struct_get_size, Bind_URurealInstancedStruct, GetSize => GetSizeFn);
+lazy_bind!(instanced_struct_get_path, Bind_URurealInstancedStruct, GetStructPath => GetStructPathFn);
+lazy_bind!(instanced_struct_read_bytes, Bind_URurealInstancedStruct, ReadBytes => ReadBytesFn);
+lazy_bind!(instanced_struct_write_bytes, Bind_URurealInstancedStruct, WriteBytes => WriteBytesFn);
+lazy_bind!(asset_manager_get, Bind_URurealAssetManager, GetAssetManager => GetAssetManagerFn);
+lazy_bind!(asset_manager_id_list, Bind_URurealAssetManager, GetPrimaryAssetIdList => GetPrimaryAssetIdListFn);
+lazy_bind!(asset_manager_path, Bind_URurealAssetManager, GetPrimaryAssetPath => GetPrimaryAssetPathFn);
+lazy_bind!(asset_manager_has_asset, Bind_URurealAssetManager, DoesPrimaryAssetExist => DoesPrimaryAssetExistFn);
+lazy_bind!(data_table_row_names, Bind_URurealDataTable, GetRowNames => GetRowNamesFn);
+lazy_bind!(data_table_copy_row, Bind_URurealDataTable, CopyRow => CopyRowFn);
+lazy_bind!(data_table_has_row, Bind_URurealDataTable, DoesRowExist => DoesRowExistFn);
+lazy_bind!(data_table_row_struct_path, Bind_URurealDataTable, GetRowStructPath => GetRowStructPathFn);
+lazy_bind!(subsystem_engine, Bind_URurealSubsystem, GetEngineSubsystem => GetEngineSubsystemFn);
+lazy_bind!(subsystem_game_instance, Bind_URurealSubsystem, GetGameInstanceSubsystem => GetGameInstanceSubsystemFn);
+lazy_bind!(subsystem_local_player, Bind_URurealSubsystem, GetLocalPlayerSubsystem => GetLocalPlayerSubsystemFn);
+lazy_bind!(subsystem_world, Bind_URurealSubsystem, GetWorldSubsystem => GetWorldSubsystemFn);
+lazy_bind!(input_bind_action, Bind_URurealInput, BindAction => BindActionFn);
+lazy_bind!(input_bind_axis, Bind_URurealInput, BindAxis => BindAxisFn);
+lazy_bind!(input_bind_enhanced_action, Bind_URurealInput, BindEnhancedAction => BindEnhancedActionFn);
+lazy_bind!(input_remove_enhanced_binding, Bind_URurealInput, RemoveEnhancedBinding => RemoveEnhancedBindingFn);
+lazy_bind!(gameplay_tag_add, Bind_URurealGameplayTags, AddTag => AddTagFn);
+lazy_bind!(gameplay_tag_is_valid, Bind_URurealGameplayTags, IsTagValid => IsTagValidFn);
+lazy_bind!(string_table_get_registered, Bind_URurealStringTable, GetRegisteredTables => GetRegisteredTablesFn);
+lazy_bind!(string_table_get_keys, Bind_URurealStringTable, GetKeys => GetKeysFn);
+lazy_bind!(string_table_get_namespace, Bind_URurealStringTable, GetNamespace => GetNamespaceFn);
+lazy_bind!(string_table_get_entry, Bind_URurealStringTable, GetEntry => GetEntryFn);
+lazy_bind!(string_table_is_registered, Bind_URurealStringTable, IsRegisteredTable => IsRegisteredTableFn);
+lazy_bind!(string_table_is_registered_entry, Bind_URurealStringTable, IsRegisteredEntry => IsRegisteredEntryFn);
+lazy_bind!(matrix_from_rotator_fn, Bind_URurealCoreUObject, MatrixFromRotator => MatrixFromRotatorFn);
+lazy_bind!(core_resolve_soft_object_path, Bind_URurealCoreUObject, ResolveSoftObjectPath => ResolveSoftObjectPathFn);
 
 fn read_text(mut read: impl FnMut(*mut c_char, i32) -> i32) -> Option<String> {
     let needed = read(core::ptr::null_mut(), 0);
@@ -288,11 +108,14 @@ pub(crate) fn read_instanced_struct(
         return None;
     }
 
-    Some(FInstancedStruct::from_bytes(path, bytes))
+    Some(FInstancedStruct::from_host_snapshot(path, bytes))
 }
 
 /// 写入实例化结构体属性；结构体路径不可解析或大小不匹配时返回 `false`。
-pub(crate) fn write_instanced_struct(
+///
+/// # Safety
+/// `bytes` must represent a complete, independently copyable engine value at `struct_path`.
+pub(crate) unsafe fn write_instanced_struct(
     object_id: u64,
     property_name: &str,
     struct_path: &str,
@@ -443,10 +266,13 @@ impl DataTable {
 
     /// 以逐字节兼容的 Rust 类型读取一行。
     ///
-    /// 行结构体必须声明为 `#[ustruct]` 并实现 `ScriptStructBlittable`；
-    /// 含引用字段的行会被拒绝。
-    pub fn row<T: ScriptStructInfo + ScriptStructBlittable>(&self, row_name: &str) -> Option<T> {
+    /// 行结构体必须显式实现 `ScriptStructBlittable`；
+    /// 宿主行类型必须与 `T::ENGINE_PATH` 完全一致。
+    pub fn row<T: ScriptStructBlittable>(&self, row_name: &str) -> Option<T> {
         let copy = data_table_copy_row()?;
+        if !self.row_struct_matches::<T>() {
+            return None;
+        }
         let row_name = CString::new(row_name).ok()?;
         let mut buffer = vec![0u8; core::mem::size_of::<T>()];
 
@@ -464,8 +290,25 @@ impl DataTable {
             return None;
         }
 
-        // SAFETY: 宿主仅复制了 `size` 字节，且已校验与 `T` 大小一致。
+        // SAFETY: the path and size match, and the trait permits every initialized bit pattern.
         Some(unsafe { core::ptr::read_unaligned(buffer.as_ptr().cast::<T>()) })
+    }
+
+    /// Confirm the table row struct is exactly the requested Rust layout.
+    fn row_struct_matches<T: ScriptStructInfo>(&self) -> bool {
+        let Some(row_struct_path) = data_table_row_struct_path() else {
+            return false;
+        };
+        let mut buffer = vec![0u8; T::ENGINE_PATH.len().saturating_add(1)];
+        // SAFETY: 缓冲区容量与 `T::ENGINE_PATH` 长度一致。
+        let written = unsafe {
+            row_struct_path(self.object.id(), buffer.as_mut_ptr().cast(), buffer.len() as i32)
+        };
+        let Ok(written) = usize::try_from(written) else {
+            return false;
+        };
+        written == T::ENGINE_PATH.len()
+            && buffer.get(..written).is_some_and(|path| path == T::ENGINE_PATH.as_bytes())
     }
 
     /// 行结构体路径。
@@ -828,296 +671,50 @@ pub fn resolve_soft_object(path: &str) -> Option<ObjectPtr> {
     resolved.then_some(object_id).filter(|id| *id != 0).map(ObjectPtr::from_id)
 }
 
-lazy_bind!(
-    async_register_with_game_instance,
-    unsafe extern "C" fn(u64, u64) -> bool,
-    "Bind_URurealAsync",
-    "RegisterWithGameInstance",
-    16
-);
-lazy_bind!(
-    async_set_ready_to_destroy,
-    unsafe extern "C" fn(u64) -> bool,
-    "Bind_URurealAsync",
-    "SetReadyToDestroy",
-    8
-);
-lazy_bind!(async_cancel, unsafe extern "C" fn(u64) -> bool, "Bind_URurealAsync", "Cancel", 8);
-lazy_bind!(async_is_active, unsafe extern "C" fn(u64) -> bool, "Bind_URurealAsync", "IsActive", 8);
+lazy_bind!(async_register_with_game_instance, Bind_URurealAsync, RegisterWithGameInstance => RegisterWithGameInstanceFn);
+lazy_bind!(async_set_ready_to_destroy, Bind_URurealAsync, SetReadyToDestroy => SetReadyToDestroyFn);
+lazy_bind!(async_cancel, Bind_URurealAsync, Cancel => CancelFn);
+lazy_bind!(async_is_active, Bind_URurealAsync, IsActive => IsActiveFn);
 
-lazy_bind!(
-    actor_add_replicated_subobject_binding,
-    unsafe extern "C" fn(u64, u64, i32) -> bool,
-    "Bind_URurealGameplay",
-    "AddActorReplicatedSubObject",
-    20
-);
-lazy_bind!(
-    actor_remove_replicated_subobject_binding,
-    unsafe extern "C" fn(u64, u64) -> bool,
-    "Bind_URurealGameplay",
-    "RemoveActorReplicatedSubObject",
-    16
-);
-lazy_bind!(
-    actor_is_replicated_subobject_binding,
-    unsafe extern "C" fn(u64, u64) -> bool,
-    "Bind_URurealGameplay",
-    "IsActorReplicatedSubObjectRegistered",
-    16
-);
-lazy_bind!(
-    component_add_replicated_subobject_binding,
-    unsafe extern "C" fn(u64, u64, i32) -> bool,
-    "Bind_URurealGameplay",
-    "AddComponentReplicatedSubObject",
-    20
-);
-lazy_bind!(
-    component_remove_replicated_subobject_binding,
-    unsafe extern "C" fn(u64, u64) -> bool,
-    "Bind_URurealGameplay",
-    "RemoveComponentReplicatedSubObject",
-    16
-);
-lazy_bind!(
-    component_is_replicated_subobject_binding,
-    unsafe extern "C" fn(u64, u64) -> bool,
-    "Bind_URurealGameplay",
-    "IsComponentReplicatedSubObjectRegistered",
-    16
-);
-lazy_bind!(
-    component_set_replicated_binding,
-    unsafe extern "C" fn(u64, bool),
-    "Bind_URurealGameplay",
-    "SetComponentIsReplicated",
-    9
-);
-lazy_bind!(
-    component_get_replicated_binding,
-    unsafe extern "C" fn(u64) -> bool,
-    "Bind_URurealGameplay",
-    "GetComponentIsReplicated",
-    8
-);
-lazy_bind!(
-    actor_set_replicates_binding,
-    unsafe extern "C" fn(u64, bool),
-    "Bind_URurealGameplay",
-    "SetActorReplicates",
-    9
-);
-lazy_bind!(
-    actor_get_replicates_binding,
-    unsafe extern "C" fn(u64) -> bool,
-    "Bind_URurealGameplay",
-    "GetActorReplicates",
-    8
-);
-lazy_bind!(
-    actor_mark_network_addressable_binding,
-    unsafe extern "C" fn(u64),
-    "Bind_URurealGameplay",
-    "MarkActorNetworkAddressable",
-    8
-);
-lazy_bind!(
-    actor_bounds_binding,
-    unsafe extern "C" fn(u64, bool, *mut f64, *mut f64) -> bool,
-    "Bind_URurealGameplay",
-    "GetActorBounds",
-    25
-);
-lazy_bind!(
-    actor_component_by_class_binding,
-    unsafe extern "C" fn(u64, *const c_char) -> u64,
-    "Bind_URurealGameplay",
-    "GetComponentByClass",
-    16
-);
-lazy_bind!(
-    actor_get_component_by_name_binding,
-    unsafe extern "C" fn(u64, *const c_char) -> u64,
-    "Bind_URurealGameplay",
-    "GetComponentByName",
-    16
-);
-lazy_bind!(
-    controller_get_local_player_binding,
-    unsafe extern "C" fn(u64) -> u64,
-    "Bind_URurealGameplay",
-    "GetLocalPlayer",
-    8
-);
-lazy_bind!(
-    widget_get_owning_controller_binding,
-    unsafe extern "C" fn(u64) -> u64,
-    "Bind_URurealGameplay",
-    "GetOwningPlayerController",
-    8
-);
-lazy_bind!(
-    widget_set_owning_controller_binding,
-    unsafe extern "C" fn(u64, u64) -> bool,
-    "Bind_URurealGameplay",
-    "SetOwningPlayerController",
-    16
-);
-lazy_bind!(
-    widget_get_owning_local_player_binding,
-    unsafe extern "C" fn(u64) -> u64,
-    "Bind_URurealGameplay",
-    "GetOwningLocalPlayer",
-    8
-);
-lazy_bind!(
-    create_user_widget_binding,
-    unsafe extern "C" fn(u64, *const c_char, u64) -> u64,
-    "Bind_URurealGameplay",
-    "CreateWidget",
-    24
-);
-lazy_bind!(
-    object_get_world_settings_binding,
-    unsafe extern "C" fn(u64) -> u64,
-    "Bind_URurealGameplay",
-    "GetWorldSettings",
-    8
-);
-lazy_bind!(
-    object_is_template_binding,
-    unsafe extern "C" fn(u64) -> bool,
-    "Bind_URurealGameplay",
-    "IsTemplate",
-    8
-);
-lazy_bind!(
-    object_is_in_blueprint_binding,
-    unsafe extern "C" fn(u64) -> bool,
-    "Bind_URurealGameplay",
-    "IsInBlueprint",
-    8
-);
-lazy_bind!(
-    object_mark_as_garbage_binding,
-    unsafe extern "C" fn(u64),
-    "Bind_URurealGameplay",
-    "MarkAsGarbage",
-    8
-);
-lazy_bind!(
-    object_get_outer_binding,
-    unsafe extern "C" fn(u64) -> u64,
-    "Bind_URurealGameplay",
-    "GetOuter",
-    8
-);
-lazy_bind!(
-    world_get_type_binding,
-    unsafe extern "C" fn(u64) -> i32,
-    "Bind_URurealGameplay",
-    "GetWorldType",
-    8
-);
-lazy_bind!(
-    world_server_travel_binding,
-    unsafe extern "C" fn(u64, *const c_char, bool, bool) -> bool,
-    "Bind_URurealGameplay",
-    "ServerTravel",
-    18
-);
-lazy_bind!(
-    world_seamless_travel_binding,
-    unsafe extern "C" fn(u64, *const c_char, bool) -> bool,
-    "Bind_URurealGameplay",
-    "SeamlessTravel",
-    17
-);
-lazy_bind!(
-    package_register_mount_point_binding,
-    unsafe extern "C" fn(*const c_char, *const c_char),
-    "Bind_URurealGameplay",
-    "RegisterMountPoint",
-    16
-);
-lazy_bind!(
-    package_unregister_mount_point_binding,
-    unsafe extern "C" fn(*const c_char, *const c_char),
-    "Bind_URurealGameplay",
-    "UnRegisterMountPoint",
-    16
-);
-lazy_bind!(
-    package_mount_point_exists_binding,
-    unsafe extern "C" fn(*const c_char) -> bool,
-    "Bind_URurealGameplay",
-    "MountPointExists",
-    8
-);
-lazy_bind!(
-    world_print_string_binding,
-    unsafe extern "C" fn(u64, *const c_char, bool, bool, f32),
-    "Bind_URurealGameplay",
-    "PrintString",
-    22
-);
-lazy_bind!(
-    world_time_seconds_binding,
-    unsafe extern "C" fn(u64) -> f64,
-    "Bind_URurealGameplay",
-    "GetWorldTimeSeconds",
-    8
-);
-lazy_bind!(
-    world_real_time_seconds_binding,
-    unsafe extern "C" fn(u64) -> f64,
-    "Bind_URurealGameplay",
-    "GetRealTimeSeconds",
-    8
-);
-lazy_bind!(
-    world_map_name_binding,
-    unsafe extern "C" fn(u64, *mut c_char, i32) -> i32,
-    "Bind_URurealGameplay",
-    "GetMapName",
-    20
-);
-lazy_bind!(
-    world_game_instance_binding,
-    unsafe extern "C" fn(u64) -> u64,
-    "Bind_URurealGameplay",
-    "GetGameInstance",
-    8
-);
-lazy_bind!(
-    editor_object_binding,
-    unsafe extern "C" fn() -> u64,
-    "Bind_URurealEditor",
-    "GetEditor",
-    0
-);
-lazy_bind!(
-    engine_object_binding,
-    unsafe extern "C" fn() -> u64,
-    "Bind_URurealEditor",
-    "GetEngine",
-    0
-);
-lazy_bind!(
-    editor_is_pie_active_binding,
-    unsafe extern "C" fn() -> bool,
-    "Bind_URurealEditor",
-    "IsPIEActive",
-    0
-);
-lazy_bind!(
-    editor_request_end_pie_binding,
-    unsafe extern "C" fn(),
-    "Bind_URurealEditor",
-    "RequestEndPIE",
-    0
-);
+lazy_bind!(actor_add_replicated_subobject_binding, Bind_URurealGameplay, AddActorReplicatedSubObject => AddActorReplicatedSubObjectFn);
+lazy_bind!(actor_remove_replicated_subobject_binding, Bind_URurealGameplay, RemoveActorReplicatedSubObject => RemoveActorReplicatedSubObjectFn);
+lazy_bind!(actor_is_replicated_subobject_binding, Bind_URurealGameplay, IsActorReplicatedSubObjectRegistered => IsActorReplicatedSubObjectRegisteredFn);
+lazy_bind!(component_add_replicated_subobject_binding, Bind_URurealGameplay, AddComponentReplicatedSubObject => AddComponentReplicatedSubObjectFn);
+lazy_bind!(component_remove_replicated_subobject_binding, Bind_URurealGameplay, RemoveComponentReplicatedSubObject => RemoveComponentReplicatedSubObjectFn);
+lazy_bind!(component_is_replicated_subobject_binding, Bind_URurealGameplay, IsComponentReplicatedSubObjectRegistered => IsComponentReplicatedSubObjectRegisteredFn);
+lazy_bind!(component_set_replicated_binding, Bind_URurealGameplay, SetComponentIsReplicated => SetComponentIsReplicatedFn);
+lazy_bind!(component_get_replicated_binding, Bind_URurealGameplay, GetComponentIsReplicated => GetComponentIsReplicatedFn);
+lazy_bind!(actor_set_replicates_binding, Bind_URurealGameplay, SetActorReplicates => SetActorReplicatesFn);
+lazy_bind!(actor_get_replicates_binding, Bind_URurealGameplay, GetActorReplicates => GetActorReplicatesFn);
+lazy_bind!(actor_mark_network_addressable_binding, Bind_URurealGameplay, MarkActorNetworkAddressable => MarkActorNetworkAddressableFn);
+lazy_bind!(actor_bounds_binding, Bind_URurealGameplay, GetActorBounds => GetActorBoundsFn);
+lazy_bind!(actor_component_by_class_binding, Bind_URurealGameplay, GetComponentByClass => GetComponentByClassFn);
+lazy_bind!(actor_get_component_by_name_binding, Bind_URurealGameplay, GetComponentByName => GetComponentByNameFn);
+lazy_bind!(controller_get_local_player_binding, Bind_URurealGameplay, GetLocalPlayer => GetLocalPlayerFn);
+lazy_bind!(widget_get_owning_controller_binding, Bind_URurealGameplay, GetOwningPlayerController => GetOwningPlayerControllerFn);
+lazy_bind!(widget_set_owning_controller_binding, Bind_URurealGameplay, SetOwningPlayerController => SetOwningPlayerControllerFn);
+lazy_bind!(widget_get_owning_local_player_binding, Bind_URurealGameplay, GetOwningLocalPlayer => GetOwningLocalPlayerFn);
+lazy_bind!(create_user_widget_binding, Bind_URurealGameplay, CreateWidget => CreateWidgetFn);
+lazy_bind!(object_get_world_settings_binding, Bind_URurealGameplay, GetWorldSettings => GetWorldSettingsFn);
+lazy_bind!(object_is_template_binding, Bind_URurealGameplay, IsTemplate => IsTemplateFn);
+lazy_bind!(object_is_in_blueprint_binding, Bind_URurealGameplay, IsInBlueprint => IsInBlueprintFn);
+lazy_bind!(object_mark_as_garbage_binding, Bind_URurealGameplay, MarkAsGarbage => MarkAsGarbageFn);
+lazy_bind!(object_get_outer_binding, Bind_URurealGameplay, GetOuter => GetOuterFn);
+lazy_bind!(world_get_type_binding, Bind_URurealGameplay, GetWorldType => GetWorldTypeFn);
+lazy_bind!(world_server_travel_binding, Bind_URurealGameplay, ServerTravel => ServerTravelFn);
+lazy_bind!(world_seamless_travel_binding, Bind_URurealGameplay, SeamlessTravel => SeamlessTravelFn);
+lazy_bind!(package_register_mount_point_binding, Bind_URurealGameplay, RegisterMountPoint => RegisterMountPointFn);
+lazy_bind!(package_unregister_mount_point_binding, Bind_URurealGameplay, UnRegisterMountPoint => UnRegisterMountPointFn);
+lazy_bind!(package_mount_point_exists_binding, Bind_URurealGameplay, MountPointExists => MountPointExistsFn);
+lazy_bind!(world_print_string_binding, Bind_URurealGameplay, PrintString => PrintStringFn);
+lazy_bind!(world_time_seconds_binding, Bind_URurealGameplay, GetWorldTimeSeconds => GetWorldTimeSecondsFn);
+lazy_bind!(world_real_time_seconds_binding, Bind_URurealGameplay, GetRealTimeSeconds => GetRealTimeSecondsFn);
+lazy_bind!(world_map_name_binding, Bind_URurealGameplay, GetMapName => GetMapNameFn);
+lazy_bind!(world_game_instance_binding, Bind_URurealGameplay, GetGameInstance => GetGameInstanceFn);
+lazy_bind!(editor_object_binding, Bind_URurealEditor, GetEditor => GetEditorFn);
+lazy_bind!(engine_object_binding, Bind_URurealEditor, GetEngine => GetEngineFn);
+lazy_bind!(editor_is_pie_active_binding, Bind_URurealEditor, IsPIEActive => IsPIEActiveFn);
+lazy_bind!(editor_request_end_pie_binding, Bind_URurealEditor, RequestEndPIE => RequestEndPIEFn);
 
 /// 将异步动作注册到世界上下文所属的 GameInstance。
 pub fn register_async_action(action: ObjectPtr, world_context: ObjectPtr) -> bool {

@@ -10,7 +10,7 @@ use rureal_sys as sys;
 
 use crate::script::class::StructSync;
 use crate::script::structure::{ScriptStructBlittable, ScriptStructInfo};
-use crate::script::value::{Path, RurealValue};
+use crate::script::value::{Path, PropertyValueEncoder, RurealValue};
 
 macro_rules! define_vector {
     ($name:ident, $scalar:ty, $engine_name:literal, $engine_path:literal, $(($field:ident, $ue:literal)),+ $(,)?) => {
@@ -136,6 +136,12 @@ macro_rules! define_vector {
             fn write_property(&self, object_id: u64, path: &Path) {
                 $(self.$field.write_property(object_id, &path.with_field($ue));)+
             }
+
+            fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
+                encoder.node(Self::KIND, |encoder| {
+                    $(encoder.field($ue, |encoder| encoder.value(&self.$field)))&&+
+                })
+            }
         }
 
         impl ScriptStructInfo for $name {
@@ -144,7 +150,9 @@ macro_rules! define_vector {
             const ENGINE_PATH_PTR: *const c_char = concat!($engine_path, "\0").as_ptr() as *const c_char;
         }
 
-        impl ScriptStructBlittable for $name {}
+        // SAFETY: the private invocations below mirror contiguous float coordinates in
+        // engine order, with the same alignment and no padding or invalid bit patterns.
+        unsafe impl ScriptStructBlittable for $name {}
     };
 }
 
@@ -209,7 +217,7 @@ define_vector!(
 
 /// 反射的 Unreal `FVector4f`。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
+#[repr(C, align(16))]
 pub struct FVector4f {
     pub x: f32,
     pub y: f32,
@@ -242,7 +250,7 @@ define_vector!(
 
 /// 反射的 Unreal `FVector4`（双精度）。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C)]
+#[repr(C, align(16))]
 pub struct FVector4 {
     pub x: f64,
     pub y: f64,
@@ -315,10 +323,12 @@ mod tests {
     }
 
     #[test]
-    fn layout_matches_engine_sizes() {
+    fn layout_matches_engine_sizes_and_alignment() {
         assert_eq!(core::mem::size_of::<FVector2f>(), 8);
         assert_eq!(core::mem::size_of::<FVector3f>(), 12);
         assert_eq!(core::mem::size_of::<FVector4f>(), 16);
         assert_eq!(core::mem::size_of::<FVector4>(), 32);
+        assert_eq!(core::mem::align_of::<FVector4f>(), 16);
+        assert_eq!(core::mem::align_of::<FVector4>(), 16);
     }
 }

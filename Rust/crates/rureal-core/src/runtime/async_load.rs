@@ -11,7 +11,7 @@ use core::task::{Context, Poll, Waker};
 use std::ffi::CString;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use crate::binding::binds;
+use crate::binding::binds::{self, keyed::Bind_URurealWorldLifecycle};
 use crate::binding::extensions::AssetManager;
 use crate::runtime::async_task;
 use crate::script::primary_asset::FPrimaryAssetId;
@@ -52,13 +52,20 @@ struct LoadState {
     waker: Option<Waker>,
 }
 
-type GetCurrentWorldFn = unsafe extern "C" fn() -> *mut c_void;
+impl LoadState {
+    fn finish(&mut self, result: Option<u64>) -> Option<Waker> {
+        if self.done {
+            return None;
+        }
+        self.done = true;
+        self.result = result;
+        self.waker.take()
+    }
+}
 
 fn current_world() -> ObjectPtr {
-    static BIND: OnceLock<Option<GetCurrentWorldFn>> = OnceLock::new();
-    let get = *BIND.get_or_init(|| {
-        binds::resolve_optional("Bind_URurealWorldLifecycle", "GetCurrentWorld", 0)
-    });
+    static BIND: OnceLock<Option<Bind_URurealWorldLifecycle::GetCurrentWorldFn>> = OnceLock::new();
+    let get = *BIND.get_or_init(|| Bind_URurealWorldLifecycle::GetCurrentWorld.resolve_optional());
 
     let Some(get) = get else {
         return ObjectPtr::null();
@@ -77,6 +84,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn wake_load(waker: Option<Waker>) {
+    if let Some(waker) = waker {
+        // A caller-provided Waker may run user code from a native callback.
+        let _ = crate::guard_invoke(|| waker.wake());
+    }
+}
+
 unsafe extern "C" fn complete(payload: *mut c_void, object_id: u64, success: bool) {
     if payload.is_null() {
         return;
@@ -85,12 +99,8 @@ unsafe extern "C" fn complete(payload: *mut c_void, object_id: u64, success: boo
     // SAFETY: 宿主回传的是 `Loader::poll` 创建的 `Arc<Mutex<LoadState>>` 指针；
     // 销毁函数在此之前不会被调用。
     let state = unsafe { &*(payload as *const Arc<Mutex<LoadState>>) };
-    let mut state = lock(state);
-    state.done = true;
-    state.result = success.then_some(object_id);
-    if let Some(waker) = state.waker.take() {
-        waker.wake();
-    }
+    let waker = lock(state).finish(success.then_some(object_id));
+    wake_load(waker);
 }
 
 unsafe extern "C" fn destroy(payload: *mut c_void) {
@@ -98,8 +108,11 @@ unsafe extern "C" fn destroy(payload: *mut c_void) {
         return;
     }
 
-    // SAFETY: 每个载荷恰好被销毁一次。
-    drop(unsafe { Box::from_raw(payload as *mut Arc<Mutex<LoadState>>) });
+    // A cancellation may destroy the payload without delivering a completion callback.
+    // SAFETY: The host transfers the Box back exactly once.
+    let state = unsafe { Box::from_raw(payload.cast::<Arc<Mutex<LoadState>>>()) };
+    let waker = lock(&state).finish(None);
+    wake_load(waker);
 }
 
 struct Loader {
@@ -147,21 +160,23 @@ impl Loader {
                     (binds.request_async_load)(
                         self.world.raw(),
                         path.as_ptr(),
-                        complete as *const c_void,
-                        destroy as *const c_void,
+                        complete,
+                        destroy,
                         payload,
                     )
                 };
 
                 state = lock(&self.state);
-                if handle != 0 {
-                    self.handle = Some(handle);
-                    state.waker = Some(context.waker().clone());
-                    return Poll::Pending;
+                if state.done {
+                    return Poll::Ready(state.result.take());
                 }
-
-                state.done = true;
-                return Poll::Ready(None);
+                if handle == 0 {
+                    let _ = state.finish(None);
+                    return Poll::Ready(None);
+                }
+                self.handle = Some(handle);
+                state.waker = Some(context.waker().clone());
+                return Poll::Pending;
             }
 
             let request = self.request.clone();
@@ -169,18 +184,16 @@ impl Loader {
             drop(state);
             let scheduled = async_task::run_on_game_thread(move || {
                 let result = request.perform();
-                let mut state = lock(&completed);
-                state.done = true;
-                state.result = result;
-                if let Some(waker) = state.waker.take() {
-                    waker.wake();
-                }
+                let waker = lock(&completed).finish(result);
+                wake_load(waker);
             });
 
             state = lock(&self.state);
+            if state.done {
+                return Poll::Ready(state.result.take());
+            }
             if !scheduled {
-                state.done = true;
-                state.result = None;
+                let _ = state.finish(None);
                 return Poll::Ready(None);
             }
         }
@@ -300,6 +313,77 @@ pub fn load_primary_asset_in_world<T: ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::binds::ReflectionBinds;
+    use core::ffi::c_char;
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    struct WakeProbe {
+        state: Arc<Mutex<LoadState>>,
+        wakes: AtomicUsize,
+    }
+
+    impl Wake for WakeProbe {
+        fn wake(self: Arc<Self>) {
+            // A waker can immediately observe or repoll the load.
+            assert!(self.state.try_lock().is_ok());
+            self.wakes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn pending_load() -> (Arc<WakeProbe>, *mut c_void) {
+        let state = Arc::new(Mutex::new(LoadState {
+            done: false,
+            result: None,
+            waker: None,
+        }));
+        let probe = Arc::new(WakeProbe {
+            state: state.clone(),
+            wakes: AtomicUsize::new(0),
+        });
+        lock(&state).waker = Some(Waker::from(probe.clone()));
+        (probe, Box::into_raw(Box::new(state)).cast())
+    }
+
+    #[test]
+    fn destroying_pending_load_finishes_and_wakes_without_holding_the_lock() {
+        let (probe, payload) = pending_load();
+        // SAFETY: This is the one owner of the boxed payload created by the fixture.
+        unsafe { destroy(payload) };
+        let state = lock(&probe.state);
+        assert!(state.done);
+        assert_eq!(state.result, None);
+        assert_eq!(probe.wakes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cleanup_preserves_an_already_delivered_completion() {
+        let (probe, payload) = pending_load();
+        // SAFETY: Completion borrows the boxed payload; cleanup then consumes it.
+        unsafe {
+            complete(payload, 42, true);
+            destroy(payload);
+        }
+        let state = lock(&probe.state);
+        assert!(state.done);
+        assert_eq!(state.result, Some(42));
+        assert_eq!(probe.wakes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn failed_completion_reports_none_and_wakes_once() {
+        let (probe, payload) = pending_load();
+        // SAFETY: Completion borrows the boxed payload; cleanup then consumes it.
+        unsafe {
+            complete(payload, 42, false);
+            destroy(payload);
+        }
+        let state = lock(&probe.state);
+        assert!(state.done);
+        assert_eq!(state.result, None);
+        assert_eq!(probe.wakes.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn requests_are_typed_and_constructible() {
@@ -307,5 +391,108 @@ mod tests {
         let _class: AsyncClass<()> = load_class_async("/Script/Engine.Actor");
         let id = FPrimaryAssetId::new("Character", "Hero");
         let _asset: AsyncPrimaryAsset<()> = load_primary_asset(id);
+    }
+
+    thread_local! {
+        static PENDING_LOAD: RefCell<Option<(unsafe extern "C" fn(*mut c_void), *mut c_void)>> =
+            const { RefCell::new(None) };
+        static NEXT_LOAD_ID: Cell<u64> = const { Cell::new(7) };
+        static ACCEPT_LOADS: Cell<bool> = const { Cell::new(true) };
+        static LOAD_DESTROYS: Cell<u32> = const { Cell::new(0) };
+        static LOAD_CANCELS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    unsafe extern "C" fn fake_request_async_load(
+        _world: *mut c_void,
+        _path: *const c_char,
+        _complete: unsafe extern "C" fn(*mut c_void, u64, bool),
+        destroy: unsafe extern "C" fn(*mut c_void),
+        payload: *mut c_void,
+    ) -> u64 {
+        if !ACCEPT_LOADS.with(|accept| accept.get()) {
+            // The production host consumes the payload even when it rejects the request.
+            unsafe { destroy(payload) };
+            LOAD_DESTROYS.with(|calls| calls.set(calls.get() + 1));
+            return 0;
+        }
+
+        PENDING_LOAD.with(|slot| *slot.borrow_mut() = Some((destroy, payload)));
+        NEXT_LOAD_ID.with(|next| {
+            let id = next.get();
+            next.set(id + 1);
+            id
+        })
+    }
+
+    unsafe extern "C" fn fake_cancel_async_load(_handle: u64) -> bool {
+        let pending = PENDING_LOAD.with(|slot| slot.borrow_mut().take());
+        let Some((destroy, payload)) = pending else {
+            return false;
+        };
+        LOAD_CANCELS.with(|calls| calls.set(calls.get() + 1));
+        // SAFETY: The host owns the payload until the request completes or is cancelled.
+        unsafe { destroy(payload) };
+        LOAD_DESTROYS.with(|calls| calls.set(calls.get() + 1));
+        true
+    }
+
+    unsafe extern "C" fn fake_get_object_pointer(id: u64) -> *mut c_void {
+        id as usize as *mut c_void
+    }
+
+    unsafe extern "C" fn fake_get_object_id(raw: *const c_void) -> u64 {
+        raw as usize as u64
+    }
+
+    fn reflection() -> &'static ReflectionBinds {
+        static REFLECTION: OnceLock<ReflectionBinds> = OnceLock::new();
+        REFLECTION.get_or_init(|| {
+            let mut reflection = ReflectionBinds::unused_for_test();
+            reflection.request_async_load = fake_request_async_load;
+            reflection.cancel_async_load = fake_cancel_async_load;
+            reflection.get_object_pointer = fake_get_object_pointer;
+            reflection.get_object_id = fake_get_object_id;
+            reflection
+        })
+    }
+
+    fn poll_loader(loader: &mut Loader) -> Poll<Option<u64>> {
+        let mut context = Context::from_waker(Waker::noop());
+        loader.poll(&mut context)
+    }
+
+    #[test]
+    fn rejected_request_completes_with_none_and_consumes_the_payload() {
+        ACCEPT_LOADS.with(|accept| accept.set(false));
+        let mut loader = Loader::new(
+            Request::Object("/Game/Test.Test".to_string()),
+            ObjectPtr::from_raw(std::ptr::dangling_mut::<c_void>()),
+        );
+        let result = binds::delegate_test_support::with_reflection(reflection(), || {
+            poll_loader(&mut loader)
+        });
+        ACCEPT_LOADS.with(|accept| accept.set(true));
+
+        assert!(matches!(result, Poll::Ready(None)));
+        assert_eq!(LOAD_DESTROYS.with(|calls| calls.get()), 1);
+        assert_eq!(LOAD_CANCELS.with(|calls| calls.get()), 0);
+        drop(loader);
+        assert_eq!(LOAD_CANCELS.with(|calls| calls.get()), 0);
+    }
+
+    #[test]
+    fn dropping_a_pending_loader_cancels_the_started_request() {
+        let mut loader = Loader::new(
+            Request::Object("/Game/Test.Test".to_string()),
+            ObjectPtr::from_raw(std::ptr::dangling_mut::<c_void>()),
+        );
+        let first = binds::delegate_test_support::with_reflection(reflection(), || {
+            poll_loader(&mut loader)
+        });
+        assert!(matches!(first, Poll::Pending));
+
+        binds::delegate_test_support::with_reflection(reflection(), || drop(loader));
+        assert_eq!(LOAD_CANCELS.with(|calls| calls.get()), 1);
+        assert_eq!(LOAD_DESTROYS.with(|calls| calls.get()), 1);
     }
 }

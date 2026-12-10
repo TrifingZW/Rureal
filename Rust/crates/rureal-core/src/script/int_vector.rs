@@ -9,7 +9,7 @@ use rureal_sys as sys;
 
 use crate::script::class::StructSync;
 use crate::script::structure::{ScriptStructBlittable, ScriptStructInfo};
-use crate::script::value::{Path, RurealValue};
+use crate::script::value::{Path, PropertyValueEncoder, RurealValue};
 
 /// 反射的 Unreal `FIntPoint`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -114,6 +114,13 @@ impl RurealValue for FIntPoint {
         self.x.write_property(object_id, &path.with_field("X"));
         self.y.write_property(object_id, &path.with_field("Y"));
     }
+
+    fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
+        encoder.node(Self::KIND, |encoder| {
+            encoder.field("X", |encoder| encoder.value(&self.x))
+                && encoder.field("Y", |encoder| encoder.value(&self.y))
+        })
+    }
 }
 
 impl ScriptStructInfo for FIntPoint {
@@ -122,7 +129,8 @@ impl ScriptStructInfo for FIntPoint {
     const ENGINE_PATH_PTR: *const c_char = c"/Script/CoreUObject.IntPoint".as_ptr();
 }
 
-impl ScriptStructBlittable for FIntPoint {}
+// SAFETY: repr(C) mirrors two contiguous i32 coordinates, with no padding.
+unsafe impl ScriptStructBlittable for FIntPoint {}
 
 /// 反射的 Unreal `FIntVector`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -233,6 +241,14 @@ impl RurealValue for FIntVector {
         self.y.write_property(object_id, &path.with_field("Y"));
         self.z.write_property(object_id, &path.with_field("Z"));
     }
+
+    fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
+        encoder.node(Self::KIND, |encoder| {
+            encoder.field("X", |encoder| encoder.value(&self.x))
+                && encoder.field("Y", |encoder| encoder.value(&self.y))
+                && encoder.field("Z", |encoder| encoder.value(&self.z))
+        })
+    }
 }
 
 impl ScriptStructInfo for FIntVector {
@@ -241,7 +257,8 @@ impl ScriptStructInfo for FIntVector {
     const ENGINE_PATH_PTR: *const c_char = c"/Script/CoreUObject.IntVector".as_ptr();
 }
 
-impl ScriptStructBlittable for FIntVector {}
+// SAFETY: repr(C) mirrors three contiguous i32 coordinates, with no padding.
+unsafe impl ScriptStructBlittable for FIntVector {}
 
 #[cfg(test)]
 mod tests {

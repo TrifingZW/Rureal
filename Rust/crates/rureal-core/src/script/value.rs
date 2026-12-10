@@ -11,6 +11,10 @@ use rureal_sys as sys;
 use crate::script::{self, ScriptValue};
 use crate::{RsArray, RsMap, RsSet, UObj};
 
+#[path = "property_value_encoder.rs"]
+mod property_value_encoder;
+pub use property_value_encoder::PropertyValueEncoder;
+
 /// 属性路径：点号分隔的字段名、容器下钻与字段后缀。
 #[derive(Clone, Default)]
 pub struct Path {
@@ -32,6 +36,13 @@ impl Path {
     /// 创建下钻到某个容器元素的子路径。
     pub fn with_segment(&self, kind: u32, index: i32, side: u32) -> Self {
         let mut child = self.clone();
+        // The host resolves the dotted root before container segments and `field` after them.
+        if child.segments.is_empty()
+            && let Some(field) = child.field.take()
+        {
+            child.name = CString::new(format!("{}.{}", child.name(), field.to_string_lossy()))
+                .unwrap_or_default();
+        }
         child.segments.push(sys::RsScriptPathSegment {
             kind,
             index,
@@ -85,16 +96,30 @@ impl Path {
 pub struct OwnedScriptValue {
     kind: u32,
     number: f64,
+    bits: u64,
     string: Option<CString>,
     object: u64,
 }
 
 impl OwnedScriptValue {
-    /// 指定种类的数值。
+    /// 指定种类的数值；`i64` / `u64` 必须使用 `number_bits`。
     pub fn number(kind: u32, number: f64) -> Self {
+        let value = ScriptValue::number(kind, number);
         Self {
-            kind,
-            number,
+            kind: value.kind,
+            number: value.number,
+            bits: value.bits,
+            ..Self::default()
+        }
+    }
+
+    /// 指定种类的精确整数载荷。
+    pub fn number_bits(kind: u32, bits: u64) -> Self {
+        let value = ScriptValue::number_bits(kind, bits);
+        Self {
+            kind: value.kind,
+            number: value.number,
+            bits: value.bits,
             ..Self::default()
         }
     }
@@ -117,14 +142,19 @@ impl OwnedScriptValue {
         }
     }
 
-    /// 以 ABI 形式借用该值；结果不得比 `self` 存活更久。
-    pub fn as_value(&self) -> ScriptValue {
+    /// 构造供同步宿主调用使用的 ABI 值。返回值不携带生命周期，调用方须保持
+    /// `self` 存活，直到宿主不再读取其中的字符串指针。
+    pub(super) fn as_value(&self) -> ScriptValue {
         if let Some(string) = &self.string {
             return ScriptValue::string(self.kind, string.as_ptr());
         }
 
         if is_object_kind(self.kind) {
             return ScriptValue::object_with_kind(self.kind, self.object);
+        }
+
+        if is_integer_kind(self.kind) {
+            return ScriptValue::number_bits(self.kind, self.bits);
         }
 
         ScriptValue::number(self.kind, self.number)
@@ -156,6 +186,23 @@ const fn is_object_kind(kind: u32) -> bool {
     matches!(kind, sys::SCRIPT_TYPE_OBJECT | sys::SCRIPT_TYPE_INTERFACE | sys::SCRIPT_TYPE_CLASS)
 }
 
+/// 是否需要使用 `ScriptValue::bits` 而不是 `number` 传输的数值种类。
+pub const fn is_integer_kind(kind: u32) -> bool {
+    matches!(
+        kind,
+        sys::SCRIPT_TYPE_INT32
+            | sys::SCRIPT_TYPE_UINT32
+            | sys::SCRIPT_TYPE_UINT8
+            | sys::SCRIPT_TYPE_BOOL
+            | sys::SCRIPT_TYPE_INT16
+            | sys::SCRIPT_TYPE_UINT16
+            | sys::SCRIPT_TYPE_INT64
+            | sys::SCRIPT_TYPE_UINT64
+            | sys::SCRIPT_TYPE_INT8
+            | sys::SCRIPT_TYPE_ENUM
+    )
+}
+
 /// 用作 Blueprint 属性的 `#[uenum]` 类型的转换契约。
 pub trait ScriptEnum: Sized {
     /// 将反射的数值转换为枚举（若有效）。
@@ -168,16 +215,102 @@ pub trait ScriptEnum: Sized {
     fn default_value() -> Self;
 }
 
+/// Expected reflected schema for checked script property reads.
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct PropertyReadSchema(sys::RsScriptTypeDescriptor);
+
+impl PropertyReadSchema {
+    pub const fn leaf(kind: u32) -> Self {
+        Self::new(kind, None, None, None)
+    }
+
+    pub const fn named(kind: u32, name: &'static core::ffi::CStr) -> Self {
+        Self::new(kind, Some(name), None, None)
+    }
+
+    pub(super) const fn container(
+        kind: u32,
+        inner: &'static Self,
+        key: Option<&'static Self>,
+    ) -> Self {
+        Self::new(kind, None, Some(inner), key)
+    }
+
+    const fn new(
+        kind: u32,
+        name: Option<&'static core::ffi::CStr>,
+        inner: Option<&'static Self>,
+        key: Option<&'static Self>,
+    ) -> Self {
+        Self(sys::RsScriptTypeDescriptor {
+            kind,
+            pad: 0,
+            type_path: match name {
+                Some(name) => name.as_ptr(),
+                None => core::ptr::null(),
+            },
+            inner: Self::descriptor_ptr(inner),
+            key: Self::descriptor_ptr(key),
+        })
+    }
+
+    const fn descriptor_ptr(schema: Option<&'static Self>) -> *const sys::RsScriptTypeDescriptor {
+        match schema {
+            Some(schema) => &schema.0,
+            None => core::ptr::null(),
+        }
+    }
+
+    pub(super) fn as_raw(&self) -> &sys::RsScriptTypeDescriptor {
+        &self.0
+    }
+}
+
 /// 在宿主与 Rust 镜像之间同步单个脚本字段。
 pub trait RurealValue: Sized {
     /// 该值的 ABI 类型种类。
     const KIND: u32;
+
+    /// Whether generated property synchronization must propagate closed script-enum read failures.
+    #[doc(hidden)]
+    const CONTAINS_SCRIPT_ENUM: bool = false;
+
+    #[doc(hidden)]
+    const PROPERTY_READ_SCHEMA: PropertyReadSchema = PropertyReadSchema::leaf(Self::KIND);
 
     /// 读取 `path` 所指向的值。
     fn read_property(object_id: u64, path: &Path) -> Self;
 
     /// 写入 `path` 所指向的值。
     fn write_property(&self, object_id: u64, path: &Path);
+
+    /// 写入完整值。编码失败、缺少绑定或宿主拒绝时返回 `false`，不回退到逐元素写入。
+    fn try_write_property(&self, object_id: u64, path: &Path) -> bool {
+        script::access::try_replace_property_value(object_id, path, self)
+    }
+
+    /// 发射恰好一个 `Self::KIND` 的节点及其子树。默认不支持整值编码。
+    #[doc(hidden)]
+    fn encode_property_value(&self, _encoder: &mut PropertyValueEncoder) -> bool {
+        false
+    }
+
+    /// 读取 `path` 所指向的值；无法无损表示宿主值时返回 `None`。
+    ///
+    /// 默认实现适用于所有值域封闭的种类；脚本枚举拒绝未知判别值，
+    /// 容器将元素读取失败传递给调用方。
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        Some(Self::read_property(object_id, path))
+    }
+}
+
+macro_rules! encode_owned_leaf {
+    () => {
+        fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
+            encoder.leaf(self.to_owned_script_value())
+        }
+    };
 }
 
 macro_rules! number_value {
@@ -200,38 +333,80 @@ macro_rules! number_value {
                     *self as f64,
                 );
             }
+
+            encode_owned_leaf!();
+        }
+
+        impl ToOwnedScriptValue for $type {
+            fn to_owned_script_value(&self) -> OwnedScriptValue {
+                OwnedScriptValue::number($kind, *self as f64)
+            }
         }
     };
 }
 
-number_value!(i32, sys::SCRIPT_TYPE_INT32);
-number_value!(u32, sys::SCRIPT_TYPE_INT32);
+macro_rules! integer_value {
+    ($type:ty, $kind:expr, $from:expr, $to:expr) => {
+        impl RurealValue for $type {
+            const KIND: u32 = $kind;
+
+            fn read_property(object_id: u64, path: &Path) -> Self {
+                $from(script::access::get_element_bits(object_id, path, 0, Self::KIND, SIDE_VALUE))
+            }
+
+            fn write_property(&self, object_id: u64, path: &Path) {
+                let _ = script::access::set_element_bits(
+                    object_id,
+                    path,
+                    0,
+                    Self::KIND,
+                    SIDE_VALUE,
+                    $to(*self),
+                );
+            }
+
+            encode_owned_leaf!();
+        }
+
+        impl ToOwnedScriptValue for $type {
+            fn to_owned_script_value(&self) -> OwnedScriptValue {
+                OwnedScriptValue::number_bits($kind, $to(*self))
+            }
+        }
+    };
+}
+
 number_value!(f32, sys::SCRIPT_TYPE_FLOAT);
 number_value!(f64, sys::SCRIPT_TYPE_DOUBLE);
-number_value!(u8, sys::SCRIPT_TYPE_UINT8);
-number_value!(i16, sys::SCRIPT_TYPE_INT16);
-number_value!(u16, sys::SCRIPT_TYPE_UINT16);
-number_value!(i64, sys::SCRIPT_TYPE_INT64);
-number_value!(u64, sys::SCRIPT_TYPE_UINT64);
-number_value!(i8, sys::SCRIPT_TYPE_INT8);
+
+integer_value!(i32, sys::SCRIPT_TYPE_INT32, |bits| bits as i32, |value| value as i64 as u64);
+integer_value!(u32, sys::SCRIPT_TYPE_UINT32, |bits| bits as u32, u64::from);
+integer_value!(u8, sys::SCRIPT_TYPE_UINT8, |bits| bits as u8, u64::from);
+integer_value!(i16, sys::SCRIPT_TYPE_INT16, |bits| bits as i16, |value| value as i64 as u64);
+integer_value!(u16, sys::SCRIPT_TYPE_UINT16, |bits| bits as u16, u64::from);
+integer_value!(i64, sys::SCRIPT_TYPE_INT64, |bits| bits as i64, |value| value as u64);
+integer_value!(u64, sys::SCRIPT_TYPE_UINT64, |bits| bits, |value| value);
+integer_value!(i8, sys::SCRIPT_TYPE_INT8, |bits| bits as i8, |value| value as i64 as u64);
 
 impl RurealValue for bool {
     const KIND: u32 = sys::SCRIPT_TYPE_BOOL;
 
     fn read_property(object_id: u64, path: &Path) -> Self {
-        script::access::get_element_number(object_id, path, 0, Self::KIND, SIDE_VALUE) != 0.0
+        script::access::get_element_bits(object_id, path, 0, Self::KIND, SIDE_VALUE) != 0
     }
 
     fn write_property(&self, object_id: u64, path: &Path) {
-        let _ = script::access::set_element_number(
+        let _ = script::access::set_element_bits(
             object_id,
             path,
             0,
             Self::KIND,
             SIDE_VALUE,
-            u8::from(*self) as f64,
+            u64::from(*self),
         );
     }
+
+    encode_owned_leaf!();
 }
 
 impl RurealValue for String {
@@ -245,6 +420,8 @@ impl RurealValue for String {
         let _ =
             script::access::set_element_string(object_id, path, 0, Self::KIND, SIDE_VALUE, self);
     }
+
+    encode_owned_leaf!();
 }
 
 impl<T: ?Sized> RurealValue for UObj<T> {
@@ -257,6 +434,8 @@ impl<T: ?Sized> RurealValue for UObj<T> {
     fn write_property(&self, object_id: u64, path: &Path) {
         let _ = script::access::set_element_object(object_id, path, 0, SIDE_VALUE, self.id());
     }
+
+    encode_owned_leaf!();
 }
 
 /// 对象所实现 Blueprint 接口的非拥有句柄。
@@ -291,7 +470,8 @@ impl<T: ?Sized> UInterface<T> {
 
     /// 以类型化参数调用 Blueprint 接口函数。
     ///
-    /// 函数先在实现类上解析，再在其实现的接口上解析。字符串返回值尚未提供。
+    /// 可变引用、输出参数及 `InterfaceResult` 无法表示的返回类型不受支持。
+    /// 参数或结果无法编组时返回 `None`。
     pub fn call(
         &self,
         function_name: &str,
@@ -299,6 +479,7 @@ impl<T: ?Sized> UInterface<T> {
     ) -> Option<InterfaceResult> {
         let reflection = crate::binds::reflection()?;
         let name = CString::new(function_name).ok()?;
+        let count = i32::try_from(args.len()).ok()?;
         let owned: Vec<OwnedScriptValue> =
             args.iter().map(ToOwnedScriptValue::to_owned_script_value).collect();
         let values: Vec<ScriptValue> = owned.iter().map(OwnedScriptValue::as_value).collect();
@@ -315,7 +496,7 @@ impl<T: ?Sized> UInterface<T> {
                 } else {
                     values.as_ptr()
                 },
-                values.len() as i32,
+                count,
                 &mut result,
             )
         };
@@ -323,15 +504,24 @@ impl<T: ?Sized> UInterface<T> {
             return None;
         }
 
+        InterfaceResult::from_script_value(result)
+    }
+}
+
+impl InterfaceResult {
+    /// Decode only the result discriminants supported by the dynamic interface protocol.
+    fn from_script_value(result: ScriptValue) -> Option<Self> {
         Some(match result.kind {
-            sys::SCRIPT_TYPE_INT32 => InterfaceResult::I32(result.number as i32),
-            sys::SCRIPT_TYPE_FLOAT => InterfaceResult::F32(result.number as f32),
-            sys::SCRIPT_TYPE_DOUBLE => InterfaceResult::F64(result.number),
-            sys::SCRIPT_TYPE_BOOL => InterfaceResult::Bool(result.number != 0.0),
-            sys::SCRIPT_TYPE_UINT8 => InterfaceResult::U8(result.number as u8),
-            sys::SCRIPT_TYPE_INTERFACE => InterfaceResult::Interface(result.object),
-            sys::SCRIPT_TYPE_OBJECT => InterfaceResult::Object(result.object),
-            _ => InterfaceResult::Void,
+            0 => Self::Void,
+            sys::SCRIPT_TYPE_INT32 => Self::I32(result.bits as i32),
+            sys::SCRIPT_TYPE_UINT32 => Self::U32(result.bits as u32),
+            sys::SCRIPT_TYPE_FLOAT => Self::F32(result.number as f32),
+            sys::SCRIPT_TYPE_DOUBLE => Self::F64(result.number),
+            sys::SCRIPT_TYPE_BOOL => Self::Bool(result.bits != 0),
+            sys::SCRIPT_TYPE_UINT8 => Self::U8(result.bits as u8),
+            sys::SCRIPT_TYPE_INTERFACE => Self::Interface(result.object),
+            sys::SCRIPT_TYPE_OBJECT => Self::Object(result.object),
+            _ => return None,
         })
     }
 }
@@ -343,6 +533,8 @@ pub enum InterfaceResult {
     Void,
     /// `int32` 结果。
     I32(i32),
+    /// `uint32` 结果。
+    U32(u32),
     /// `float` 结果。
     F32(f32),
     /// `double` 结果。
@@ -387,10 +579,15 @@ impl<T: ?Sized> RurealValue for UInterface<T> {
     fn write_property(&self, object_id: u64, path: &Path) {
         let _ = script::access::set_element_object(object_id, path, 0, SIDE_VALUE, self.id);
     }
+
+    encode_owned_leaf!();
 }
 
 impl<T: RurealValue> RurealValue for RsArray<T> {
     const KIND: u32 = sys::SCRIPT_TYPE_ARRAY;
+    const CONTAINS_SCRIPT_ENUM: bool = T::CONTAINS_SCRIPT_ENUM;
+    const PROPERTY_READ_SCHEMA: PropertyReadSchema =
+        PropertyReadSchema::container(Self::KIND, &T::PROPERTY_READ_SCHEMA, None);
 
     fn read_property(object_id: u64, path: &Path) -> Self {
         let mut result = Self::new();
@@ -402,12 +599,22 @@ impl<T: RurealValue> RurealValue for RsArray<T> {
         result
     }
 
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        let length = script::access::try_container_length::<Self>(object_id, path)?;
+        (0..length)
+            .map(|index| {
+                let child = path.with_segment(Self::KIND, index, SIDE_VALUE);
+                T::try_read_property(object_id, &child)
+            })
+            .collect()
+    }
+
     fn write_property(&self, object_id: u64, path: &Path) {
-        let _ = script::access::resize_array(object_id, path, self.len() as i32);
-        for (index, value) in self.iter().enumerate() {
-            let child = path.with_segment(Self::KIND, index as i32, SIDE_VALUE);
-            value.write_property(object_id, &child);
-        }
+        script::access::write_property_or_warn(object_id, path, self);
+    }
+
+    fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
+        encoder.node(Self::KIND, |encoder| self.iter().all(|value| encoder.value(value)))
     }
 }
 
@@ -417,6 +624,12 @@ where
     V: RurealValue + ToOwnedScriptValue,
 {
     const KIND: u32 = sys::SCRIPT_TYPE_MAP;
+    const CONTAINS_SCRIPT_ENUM: bool = K::CONTAINS_SCRIPT_ENUM || V::CONTAINS_SCRIPT_ENUM;
+    const PROPERTY_READ_SCHEMA: PropertyReadSchema = PropertyReadSchema::container(
+        Self::KIND,
+        &V::PROPERTY_READ_SCHEMA,
+        Some(&K::PROPERTY_READ_SCHEMA),
+    );
 
     fn read_property(object_id: u64, path: &Path) -> Self {
         let mut result = Self::new();
@@ -432,21 +645,29 @@ where
         result
     }
 
-    fn write_property(&self, object_id: u64, path: &Path) {
-        let _ = script::access::clear_container(object_id, path);
-        for (index, (key, value)) in self.iter().enumerate() {
-            let index = index as i32;
-            let key = key.to_owned_script_value().as_value();
-            let value_path = path.with_segment(Self::KIND, index, SIDE_VALUE);
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        let length = script::access::try_container_length::<Self>(object_id, path)?;
+        (0..length)
+            .map(|index| {
+                let key_path = path.with_segment(Self::KIND, index, SIDE_KEY);
+                let value_path = path.with_segment(Self::KIND, index, SIDE_VALUE);
+                Some((
+                    K::try_read_property(object_id, &key_path)?,
+                    V::try_read_property(object_id, &value_path)?,
+                ))
+            })
+            .collect()
+    }
 
-            if is_complex_kind(V::KIND) {
-                let _ = script::access::add_map_container(object_id, path, &key, V::KIND);
-                value.write_property(object_id, &value_path);
-            } else {
-                let value = value.to_owned_script_value().as_value();
-                let _ = script::access::add_map_value(object_id, path, &key, &value);
-            }
-        }
+    fn write_property(&self, object_id: u64, path: &Path) {
+        script::access::write_property_or_warn(object_id, path, self);
+    }
+
+    fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
+        encoder.node(Self::KIND, |encoder| {
+            self.iter()
+                .all(|(key, value)| encoder.value_or_leaf(key) && encoder.value_or_leaf(value))
+        })
     }
 }
 
@@ -455,6 +676,9 @@ where
     T: RurealValue + ToOwnedScriptValue + crate::script::container::RurealKey,
 {
     const KIND: u32 = sys::SCRIPT_TYPE_SET;
+    const CONTAINS_SCRIPT_ENUM: bool = T::CONTAINS_SCRIPT_ENUM;
+    const PROPERTY_READ_SCHEMA: PropertyReadSchema =
+        PropertyReadSchema::container(Self::KIND, &T::PROPERTY_READ_SCHEMA, None);
 
     fn read_property(object_id: u64, path: &Path) -> Self {
         let mut result = Self::new();
@@ -466,39 +690,24 @@ where
         result
     }
 
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        let length = script::access::try_container_length::<Self>(object_id, path)?;
+        (0..length)
+            .map(|index| {
+                let child = path.with_segment(Self::KIND, index, SIDE_VALUE);
+                T::try_read_property(object_id, &child)
+            })
+            .collect()
+    }
+
     fn write_property(&self, object_id: u64, path: &Path) {
-        let _ = script::access::clear_container(object_id, path);
-        for value in self.iter() {
-            let value = value.to_owned_script_value().as_value();
-            let _ = script::access::add_set_value(object_id, path, &value);
-        }
+        script::access::write_property_or_warn(object_id, path, self);
+    }
+
+    fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
+        encoder.node(Self::KIND, |encoder| self.iter().all(|value| encoder.value_or_leaf(value)))
     }
 }
-
-macro_rules! number_owned_value {
-    ($type:ty, $kind:expr) => {
-        impl ToOwnedScriptValue for $type {
-            fn to_owned_script_value(&self) -> OwnedScriptValue {
-                OwnedScriptValue {
-                    kind: $kind,
-                    number: *self as f64,
-                    ..OwnedScriptValue::default()
-                }
-            }
-        }
-    };
-}
-
-number_owned_value!(i32, sys::SCRIPT_TYPE_INT32);
-number_owned_value!(u32, sys::SCRIPT_TYPE_INT32);
-number_owned_value!(f32, sys::SCRIPT_TYPE_FLOAT);
-number_owned_value!(f64, sys::SCRIPT_TYPE_DOUBLE);
-number_owned_value!(u8, sys::SCRIPT_TYPE_UINT8);
-number_owned_value!(i16, sys::SCRIPT_TYPE_INT16);
-number_owned_value!(u16, sys::SCRIPT_TYPE_UINT16);
-number_owned_value!(i64, sys::SCRIPT_TYPE_INT64);
-number_owned_value!(u64, sys::SCRIPT_TYPE_UINT64);
-number_owned_value!(i8, sys::SCRIPT_TYPE_INT8);
 
 impl<T: ToOwnedScriptValue> ToOwnedScriptValue for Option<T> {
     fn to_owned_script_value(&self) -> OwnedScriptValue {
@@ -517,6 +726,7 @@ impl ToOwnedScriptValue for bool {
         OwnedScriptValue {
             kind: sys::SCRIPT_TYPE_BOOL,
             number: u8::from(*self) as f64,
+            bits: u64::from(*self),
             ..OwnedScriptValue::default()
         }
     }
@@ -562,6 +772,8 @@ impl<T: ?Sized> RurealValue for crate::script::weak_ptr::WeakObjectPtr<T> {
     fn write_property(&self, object_id: u64, path: &Path) {
         let _ = script::access::set_element_object(object_id, path, 0, SIDE_VALUE, self.id());
     }
+
+    encode_owned_leaf!();
 }
 
 impl<T: ?Sized> ToOwnedScriptValue for crate::script::weak_ptr::WeakObjectPtr<T> {
@@ -584,6 +796,8 @@ impl<T: ?Sized> RurealValue for crate::script::lazy_ptr::LazyObjectPtr<T> {
     fn write_property(&self, object_id: u64, path: &Path) {
         let _ = script::access::set_element_object(object_id, path, 0, SIDE_VALUE, self.id());
     }
+
+    encode_owned_leaf!();
 }
 
 impl<T: ?Sized> ToOwnedScriptValue for crate::script::lazy_ptr::LazyObjectPtr<T> {
@@ -606,7 +820,7 @@ impl<T: ?Sized> ToOwnedScriptValue for UInterface<T> {
     }
 }
 
-// 复杂值通过各自的路径写入，而不是作为标量脚本值；
+// 复杂值通过 encode_property_value 递归发射，而不是作为标量脚本值；
 // 这些实现仅用于满足映射/集合的类型约束。
 impl<T> ToOwnedScriptValue for RsArray<T> {
     fn to_owned_script_value(&self) -> OwnedScriptValue {
@@ -633,6 +847,7 @@ impl ToOwnedScriptValue for crate::delegate::Value<'_> {
             Value::I32(value) => OwnedScriptValue {
                 kind: sys::SCRIPT_TYPE_INT32,
                 number: f64::from(value),
+                bits: value as i64 as u64,
                 ..OwnedScriptValue::default()
             },
             Value::F32(value) => OwnedScriptValue {
@@ -648,11 +863,13 @@ impl ToOwnedScriptValue for crate::delegate::Value<'_> {
             Value::Bool(value) => OwnedScriptValue {
                 kind: sys::SCRIPT_TYPE_BOOL,
                 number: u8::from(value) as f64,
+                bits: u64::from(value),
                 ..OwnedScriptValue::default()
             },
             Value::U8(value) => OwnedScriptValue {
                 kind: sys::SCRIPT_TYPE_UINT8,
                 number: f64::from(value),
+                bits: u64::from(value),
                 ..OwnedScriptValue::default()
             },
             Value::Str(value) => OwnedScriptValue {
@@ -665,6 +882,20 @@ impl ToOwnedScriptValue for crate::delegate::Value<'_> {
                 object: value,
                 ..OwnedScriptValue::default()
             },
+            Value::ObjectChecked(value, _, is_class) => OwnedScriptValue {
+                kind: if is_class {
+                    sys::SCRIPT_TYPE_CLASS
+                } else {
+                    sys::SCRIPT_TYPE_OBJECT
+                },
+                object: value,
+                ..OwnedScriptValue::default()
+            },
+            Value::InterfaceChecked(value, _) => OwnedScriptValue {
+                kind: sys::SCRIPT_TYPE_INTERFACE,
+                object: value,
+                ..OwnedScriptValue::default()
+            },
         }
     }
 }
@@ -672,15 +903,385 @@ impl ToOwnedScriptValue for crate::delegate::Value<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::ffi::c_char;
+    use std::ffi::CStr;
+    use std::sync::LazyLock;
+
+    use crate::binds::{ReflectionBinds, delegate_test_support::with_reflection};
+    use crate::script::container::RurealKey;
 
     #[test]
+    fn named_container_inserts_keep_typed_text_alive() {
+        unsafe extern "C" fn add_map(
+            _: u64,
+            _: *const c_char,
+            key: *const ScriptValue,
+            value: *const ScriptValue,
+        ) -> bool {
+            // SAFETY: The insertion wrapper supplies live ABI values backed by owned C strings.
+            unsafe {
+                (*key).kind == sys::SCRIPT_TYPE_STRING
+                    && (*value).kind == sys::SCRIPT_TYPE_STRING
+                    && !(*key).string.is_null()
+                    && !(*value).string.is_null()
+                    && CStr::from_ptr((*key).string).to_bytes() == "键🦀".as_bytes()
+                    && CStr::from_ptr((*value).string).to_bytes().is_empty()
+            }
+        }
+
+        unsafe extern "C" fn add_set(_: u64, _: *const c_char, value: *const ScriptValue) -> bool {
+            // SAFETY: The insertion wrapper supplies a live ABI value backed by an owned C string.
+            unsafe {
+                (*value).kind == sys::SCRIPT_TYPE_STRING
+                    && !(*value).string.is_null()
+                    && CStr::from_ptr((*value).string).to_bytes() == "键🦀".as_bytes()
+            }
+        }
+
+        static REFLECTION: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+            let mut reflection = ReflectionBinds::unused_for_test();
+            reflection.add_map_value = add_map;
+            reflection.add_set_value = add_set;
+            reflection
+        });
+        with_reflection(&REFLECTION, || {
+            let key = String::from("键🦀").to_owned_script_value();
+            assert!(script::map::add(1, "Map", &key, &"".to_owned_script_value()));
+            assert!(script::set::add(1, "Set", &key));
+        });
+    }
+
+    #[test]
+    fn checked_containers_propagate_enum_read_failures_without_losing_empty() {
+        const VALID: u64 = 1;
+        const UNKNOWN: u64 = 2;
+        const MISSING_VALUE: u64 = 3;
+        const MISSING_KEY: u64 = 4;
+        const EMPTY: u64 = 5;
+        const MISSING_CONTAINER: u64 = 6;
+        const WRONG_EMPTY_SCHEMA: u64 = 7;
+        const WRONG_UNSET_SCHEMA: u64 = 8;
+        const UNSET: u64 = 9;
+
+        unsafe extern "C" fn length(id: u64, _: *const sys::RsScriptAccessPath) -> i32 {
+            match id {
+                EMPTY | WRONG_EMPTY_SCHEMA => 0,
+                MISSING_CONTAINER => -1,
+                _ => 2,
+            }
+        }
+
+        unsafe extern "C" fn read_bits(
+            id: u64,
+            path: *const sys::RsScriptAccessPath,
+            _: i32,
+            kind: u32,
+            _: u32,
+            out: *mut u64,
+        ) -> bool {
+            if kind != sys::SCRIPT_TYPE_ENUM {
+                return false;
+            }
+            // SAFETY: The checked wrapper passes a live path and writable output; the path
+            // owns at least `segment_count` segments for the duration of the call.
+            unsafe {
+                let path = &*path;
+                if path.segment_count == 0 {
+                    *out = if id == UNKNOWN {
+                        99
+                    } else {
+                        0
+                    };
+                    return true;
+                }
+                let segment = &*path.segments.add((path.segment_count - 1) as usize);
+                if segment.index == 1
+                    && ((id == MISSING_VALUE && segment.side == SIDE_VALUE)
+                        || (id == MISSING_KEY && segment.side == SIDE_KEY))
+                {
+                    return false;
+                }
+                *out = if id == UNKNOWN && segment.index == 1 {
+                    99
+                } else {
+                    segment.index as u64
+                };
+                true
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+        enum TestEnum {
+            Zero,
+            One,
+        }
+
+        impl RurealValue for TestEnum {
+            const KIND: u32 = sys::SCRIPT_TYPE_ENUM;
+            const CONTAINS_SCRIPT_ENUM: bool = true;
+            const PROPERTY_READ_SCHEMA: PropertyReadSchema =
+                PropertyReadSchema::named(Self::KIND, c"ETestEnum");
+
+            fn read_property(id: u64, path: &Path) -> Self {
+                Self::try_read_property(id, path).unwrap_or(Self::Zero)
+            }
+
+            fn try_read_property(id: u64, path: &Path) -> Option<Self> {
+                match script::access::try_get_element_bits(id, path, 0, Self::KIND, SIDE_VALUE)? {
+                    0 => Some(Self::Zero),
+                    1 => Some(Self::One),
+                    _ => None,
+                }
+            }
+
+            fn write_property(&self, _: u64, _: &Path) {}
+        }
+
+        impl ToOwnedScriptValue for TestEnum {
+            fn to_owned_script_value(&self) -> OwnedScriptValue {
+                OwnedScriptValue::number_bits(Self::KIND, *self as u64)
+            }
+        }
+
+        impl RurealKey for TestEnum {
+            fn key_eq(&self, other: &Self) -> bool {
+                self == other
+            }
+
+            fn key_hash<H: core::hash::Hasher>(&self, state: &mut H) {
+                core::hash::Hash::hash(self, state);
+            }
+        }
+
+        unsafe extern "C" fn container_state(
+            id: u64,
+            path: *const sys::RsScriptAccessPath,
+            schema: *const sys::RsScriptTypeDescriptor,
+        ) -> i32 {
+            // SAFETY: The callback borrows the live path and immutable descriptor tree.
+            unsafe {
+                let schema = &*schema;
+                let inner = &*schema.inner;
+                if schema.kind == sys::SCRIPT_TYPE_MAP {
+                    assert_eq!((*schema.key).kind, sys::SCRIPT_TYPE_ENUM);
+                    assert_eq!(CStr::from_ptr((*schema.key).type_path), c"ETestEnum");
+                } else {
+                    assert!(schema.key.is_null());
+                }
+                let leaf = match inner.kind {
+                    sys::SCRIPT_TYPE_ARRAY | sys::SCRIPT_TYPE_OPTIONAL => &*inner.inner,
+                    _ => inner,
+                };
+                assert_eq!(leaf.kind, sys::SCRIPT_TYPE_ENUM);
+                assert_eq!(CStr::from_ptr(leaf.type_path), c"ETestEnum");
+                match (id, schema.kind) {
+                    (MISSING_CONTAINER | WRONG_EMPTY_SCHEMA | WRONG_UNSET_SCHEMA, _) => -1,
+                    (UNSET | MISSING_KEY, sys::SCRIPT_TYPE_OPTIONAL) => 0,
+                    (_, sys::SCRIPT_TYPE_OPTIONAL) => 1,
+                    (EMPTY, _) => 0,
+                    _ => {
+                        assert!(!(*path).property.is_null());
+                        2
+                    }
+                }
+            }
+        }
+
+        unsafe extern "C" fn optional_is_set(_: u64, _: *const sys::RsScriptAccessPath) -> bool {
+            false
+        }
+
+        static REFLECTION: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+            let mut reflection = ReflectionBinds::unused_for_test();
+            reflection.get_path_container_length = length;
+            reflection.get_path_element_bits_checked = Some(read_bits);
+            reflection.get_path_container_state_checked = Some(container_state);
+            reflection.is_path_optional_set = optional_is_set;
+            reflection
+        });
+        with_reflection(&REFLECTION, || {
+            type Array = RsArray<TestEnum>;
+            type Map = RsMap<TestEnum, TestEnum>;
+            type Set = RsSet<TestEnum>;
+            let path = Path::new("Items");
+            assert!(
+                Array::try_read_property(VALID, &path)
+                    .unwrap()
+                    .iter()
+                    .copied()
+                    .eq([TestEnum::Zero, TestEnum::One])
+            );
+            assert_eq!(Map::try_read_property(VALID, &path).unwrap().len(), 2);
+            assert_eq!(Set::try_read_property(VALID, &path).unwrap().len(), 2);
+            assert!(Array::try_read_property(EMPTY, &path).is_some_and(|array| array.is_empty()));
+            assert!(Map::try_read_property(EMPTY, &path).is_some_and(|map| map.is_empty()));
+            assert!(Set::try_read_property(EMPTY, &path).is_some_and(|set| set.is_empty()));
+            for id in [UNKNOWN, MISSING_VALUE, MISSING_CONTAINER, WRONG_EMPTY_SCHEMA] {
+                assert!(Array::try_read_property(id, &path).is_none());
+                assert!(Map::try_read_property(id, &path).is_none());
+                assert!(Set::try_read_property(id, &path).is_none());
+            }
+            assert!(Map::try_read_property(MISSING_KEY, &path).is_none());
+            assert!(RsArray::<Array>::try_read_property(UNKNOWN, &path).is_none());
+
+            type Optional = Option<TestEnum>;
+            assert_eq!(Optional::try_read_property(UNSET, &path), Some(None));
+            assert_eq!(Optional::try_read_property(VALID, &path), Some(Some(TestEnum::Zero)));
+            for id in [UNKNOWN, MISSING_CONTAINER, WRONG_UNSET_SCHEMA] {
+                assert_eq!(Optional::try_read_property(id, &path), None);
+            }
+            assert_eq!(Option::<i32>::try_read_property(MISSING_CONTAINER, &path), Some(None));
+            assert!(
+                RsArray::<i32>::try_read_property(WRONG_EMPTY_SCHEMA, &path)
+                    .is_some_and(|array| array.is_empty())
+            );
+
+            type OptionalArray = RsArray<Option<TestEnum>>;
+            assert!(
+                OptionalArray::try_read_property(VALID, &path)
+                    .unwrap()
+                    .iter()
+                    .copied()
+                    .eq([Some(TestEnum::Zero), Some(TestEnum::One)])
+            );
+            assert!(OptionalArray::try_read_property(UNKNOWN, &path).is_none());
+            assert!(OptionalArray::try_read_property(MISSING_VALUE, &path).is_none());
+            assert!(
+                OptionalArray::try_read_property(MISSING_KEY, &path)
+                    .is_some_and(|array| array.iter().all(Option::is_none))
+            );
+
+            let field = Path::new("Struct").with_field("Items");
+            let element = field.with_segment(sys::SCRIPT_TYPE_ARRAY, 0, SIDE_VALUE);
+            assert_eq!(element.name(), "Struct.Items");
+            assert!(element.as_raw().field.is_null());
+        });
+
+        static WITHOUT_CHECKED_BITS: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+            let mut reflection = ReflectionBinds::unused_for_test();
+            reflection.get_path_container_state_checked = Some(container_state);
+            reflection
+        });
+        with_reflection(&WITHOUT_CHECKED_BITS, || {
+            let path = Path::new("Items");
+            assert!(RsArray::<TestEnum>::try_read_property(VALID, &path).is_none());
+            assert!(
+                RsArray::<TestEnum>::try_read_property(EMPTY, &path)
+                    .is_some_and(|array| array.is_empty())
+            );
+        });
+
+        static WITHOUT_SCHEMA_PROBE: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+            let mut reflection = ReflectionBinds::unused_for_test();
+            reflection.get_path_container_length = length;
+            reflection.is_path_optional_set = optional_is_set;
+            reflection
+        });
+        with_reflection(&WITHOUT_SCHEMA_PROBE, || {
+            let path = Path::new("Items");
+            assert!(RsArray::<TestEnum>::try_read_property(EMPTY, &path).is_none());
+            assert_eq!(Option::<TestEnum>::try_read_property(UNSET, &path), None);
+        });
+    }
+
+    /// Unknown result kinds cannot be mistaken for an actual void result.
+    #[test]
+    fn dynamic_interface_distinguishes_void_from_unsupported_values() {
+        let decode = InterfaceResult::from_script_value;
+        assert_eq!(decode(ScriptValue::default()), Some(InterfaceResult::Void));
+        assert_eq!(
+            decode(ScriptValue::number(sys::SCRIPT_TYPE_INT32, 42.0)),
+            Some(InterfaceResult::I32(42))
+        );
+        assert_eq!(
+            decode(ScriptValue::number_bits(sys::SCRIPT_TYPE_UINT32, u64::from(u32::MAX))),
+            Some(InterfaceResult::U32(u32::MAX))
+        );
+        assert_eq!(
+            decode(ScriptValue::object_with_kind(sys::SCRIPT_TYPE_OBJECT, 0)),
+            Some(InterfaceResult::Object(0))
+        );
+        for kind in
+            [sys::SCRIPT_TYPE_STRING, sys::SCRIPT_TYPE_INT64, sys::SCRIPT_TYPE_OPTIONAL, u32::MAX]
+        {
+            assert_eq!(
+                decode(ScriptValue {
+                    kind,
+                    ..ScriptValue::default()
+                }),
+                None
+            );
+        }
+    }
+
+    /// 验证拥有式标量保留种类和值。
+    #[test]
     fn scalar_owned_values_keep_their_kind() {
-        let value = 3i32.to_owned_script_value().as_value();
+        let integer = 3i32.to_owned_script_value();
+        let value = integer.as_value();
         assert_eq!(value.kind, sys::SCRIPT_TYPE_INT32);
         assert_eq!(value.number, 3.0);
 
-        let value = true.to_owned_script_value().as_value();
+        let boolean = true.to_owned_script_value();
+        let value = boolean.as_value();
         assert_eq!(value.kind, sys::SCRIPT_TYPE_BOOL);
         assert_eq!(value.number, 1.0);
+    }
+
+    #[test]
+    fn wide_integer_values_use_only_bits() {
+        let boundary = 1_i64 << 53;
+        for value in [i64::MIN, -boundary - 1, 0, boundary - 1, boundary, boundary + 1, i64::MAX] {
+            let raw = value.to_owned_script_value().as_value();
+            assert_eq!(raw.kind, sys::SCRIPT_TYPE_INT64);
+            assert_eq!(raw.bits as i64, value);
+            assert_eq!(raw.number, 0.0);
+        }
+        let boundary = 1_u64 << 53;
+        for value in [0, boundary - 1, boundary, boundary + 1, u64::MAX - 1, u64::MAX] {
+            let raw = value.to_owned_script_value().as_value();
+            assert_eq!(raw.kind, sys::SCRIPT_TYPE_UINT64);
+            assert_eq!(raw.bits, value);
+            assert_eq!(raw.number, 0.0);
+        }
+        for kind in [sys::SCRIPT_TYPE_INT64, sys::SCRIPT_TYPE_UINT64] {
+            assert_eq!(OwnedScriptValue::number(kind, 1.0).as_value().kind, 0);
+        }
+    }
+
+    /// Delegate integer payloads must reach the host's exact `Bits` channel.
+    #[test]
+    fn delegate_integer_values_populate_the_bits_channel() {
+        use crate::delegate::Value as DelegateValue;
+        let integer = DelegateValue::I32(-7).to_owned_script_value().as_value();
+        assert_eq!(integer.kind, sys::SCRIPT_TYPE_INT32);
+        assert_eq!(integer.bits as u32, (-7i32) as u32);
+
+        let boolean = DelegateValue::Bool(true).to_owned_script_value().as_value();
+        assert_eq!(boolean.kind, sys::SCRIPT_TYPE_BOOL);
+        assert_eq!(boolean.bits, 1);
+
+        let byte = DelegateValue::U8(200).to_owned_script_value().as_value();
+        assert_eq!(byte.kind, sys::SCRIPT_TYPE_UINT8);
+        assert_eq!(byte.bits, 200);
+    }
+
+    /// 验证键和值可以独立拥有 ABI 借用的空字符串和非 ASCII 文本。
+    #[test]
+    fn owned_strings_keep_independent_abi_buffers() {
+        let key = String::from("键🦀").to_owned_script_value();
+        let value = "".to_owned_script_value();
+        let raw_key = key.as_value();
+        let raw_value = value.as_value();
+
+        assert_eq!(raw_key.kind, sys::SCRIPT_TYPE_STRING);
+        assert_eq!(raw_value.kind, sys::SCRIPT_TYPE_STRING);
+        assert_eq!(raw_key.string, key.string.as_ref().unwrap().as_ptr());
+        assert_eq!(raw_value.string, value.string.as_ref().unwrap().as_ptr());
+        // SAFETY: 两个 CString 所有者仍存活，ABI 指针指向其 NUL 结尾的缓冲区。
+        unsafe {
+            assert_eq!(std::ffi::CStr::from_ptr(raw_key.string).to_bytes(), "键🦀".as_bytes());
+            assert_eq!(std::ffi::CStr::from_ptr(raw_value.string).to_bytes(), b"");
+        }
     }
 }

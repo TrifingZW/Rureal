@@ -10,7 +10,7 @@ use rureal_sys as sys;
 use crate::script::class::StructSync;
 use crate::script::key::FKey;
 use crate::script::structure::{ScriptStructBlittable, ScriptStructInfo};
-use crate::script::value::{Path, RurealValue};
+use crate::script::value::{Path, PropertyValueEncoder, RurealValue};
 
 /// 反射的 Unreal `FInputEvent`。
 ///
@@ -83,6 +83,8 @@ impl StructSync for FKeyEvent {
     }
 }
 
+// Key, CharacterCode and KeyCode are native members, not reflected fields.
+// Do not emit a whole-property node for this mirror.
 impl RurealValue for FKeyEvent {
     const KIND: u32 = sys::SCRIPT_TYPE_STRUCT;
 
@@ -185,6 +187,15 @@ impl RurealValue for FMargin {
         self.right.write_property(object_id, &path.with_field("Right"));
         self.bottom.write_property(object_id, &path.with_field("Bottom"));
     }
+
+    fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
+        encoder.node(Self::KIND, |encoder| {
+            encoder.field("Left", |encoder| encoder.value(&self.left))
+                && encoder.field("Top", |encoder| encoder.value(&self.top))
+                && encoder.field("Right", |encoder| encoder.value(&self.right))
+                && encoder.field("Bottom", |encoder| encoder.value(&self.bottom))
+        })
+    }
 }
 
 impl ScriptStructInfo for FMargin {
@@ -193,7 +204,8 @@ impl ScriptStructInfo for FMargin {
     const ENGINE_PATH_PTR: *const c_char = c"/Script/SlateCore.Margin".as_ptr();
 }
 
-impl ScriptStructBlittable for FMargin {}
+// SAFETY: repr(C) mirrors the four contiguous f32 fields in engine order.
+unsafe impl ScriptStructBlittable for FMargin {}
 
 #[cfg(test)]
 mod tests {

@@ -96,8 +96,8 @@ fn schedule(
     let timer_id = unsafe {
         (reflection.set_timer)(
             world.raw(),
-            run_timer as *const c_void,
-            destroy_timer as *const c_void,
+            run_timer,
+            destroy_timer,
             payload as *mut c_void,
             delay_seconds.max(0.0),
             repeating,
@@ -203,5 +203,282 @@ pub fn sleep(world: ObjectPtr, seconds: f32) -> Delay {
             waker: None,
         })),
         handle: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binds::{self, ReflectionBinds};
+    use std::cell::{Cell, RefCell};
+    use std::sync::Arc;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The host is replaced with these thread-local doubles. Every Rust test runs on
+    /// its own thread, so the doubles never race with parallel tests.
+    struct FakeTimer {
+        id: u64,
+        callback: unsafe extern "C" fn(*mut c_void),
+        destroy: unsafe extern "C" fn(*mut c_void),
+        payload: *mut c_void,
+    }
+
+    thread_local! {
+        static LAST_TIMER: RefCell<Option<FakeTimer>> = const { RefCell::new(None) };
+        static NEXT_TIMER_ID: Cell<u64> = const { Cell::new(7) };
+        static ACCEPT_TIMERS: Cell<bool> = const { Cell::new(true) };
+        static CLEAR_CALLS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    unsafe extern "C" fn fake_get_object_pointer(id: u64) -> *mut c_void {
+        id as usize as *mut c_void
+    }
+
+    unsafe extern "C" fn fake_get_object_id(raw: *const c_void) -> u64 {
+        raw as usize as u64
+    }
+
+    unsafe extern "C" fn fake_set_timer(
+        world: *mut c_void,
+        callback: unsafe extern "C" fn(*mut c_void),
+        destroy: unsafe extern "C" fn(*mut c_void),
+        payload: *mut c_void,
+        _delay: f32,
+        _repeating: bool,
+    ) -> u64 {
+        if world.is_null() || !ACCEPT_TIMERS.with(|accept| accept.get()) {
+            return 0;
+        }
+
+        let id = NEXT_TIMER_ID.with(|next| {
+            let id = next.get();
+            next.set(id + 1);
+            id
+        });
+        LAST_TIMER.with(|slot| {
+            *slot.borrow_mut() = Some(FakeTimer {
+                id,
+                callback,
+                destroy,
+                payload,
+            });
+        });
+        id
+    }
+
+    unsafe extern "C" fn fake_clear_timer(world: *mut c_void, timer_id: u64) -> bool {
+        if world.is_null() {
+            return false;
+        }
+
+        let timer = LAST_TIMER.with(|slot| {
+            let matches = slot.borrow().as_ref().is_some_and(|timer| timer.id == timer_id);
+            matches.then(|| slot.borrow_mut().take()).flatten()
+        });
+
+        let Some(timer) = timer else {
+            return false;
+        };
+        CLEAR_CALLS.with(|calls| calls.set(calls.get() + 1));
+        // SAFETY: The host owns the payload until it is either fired or cancelled.
+        unsafe { (timer.destroy)(timer.payload) };
+        true
+    }
+
+    fn reflection() -> &'static ReflectionBinds {
+        static REFLECTION: OnceLock<ReflectionBinds> = OnceLock::new();
+        REFLECTION.get_or_init(|| {
+            let mut reflection = ReflectionBinds::unused_for_test();
+            reflection.set_timer = fake_set_timer;
+            reflection.clear_timer = fake_clear_timer;
+            reflection.get_object_pointer = fake_get_object_pointer;
+            reflection.get_object_id = fake_get_object_id;
+            reflection
+        })
+    }
+
+    fn world() -> ObjectPtr {
+        ObjectPtr::from_raw(std::ptr::dangling_mut::<c_void>())
+    }
+
+    fn fire_stored() {
+        let parts = LAST_TIMER
+            .with(|slot| slot.borrow().as_ref().map(|timer| (timer.callback, timer.payload)));
+        if let Some((callback, payload)) = parts {
+            // SAFETY: The fake host invoked the stored callback while the timer is alive.
+            unsafe { callback(payload) };
+        }
+    }
+
+    /// Simulates the host removing a finished one-shot timer and destroying it.
+    fn destroy_stored() {
+        let timer = LAST_TIMER.with(|slot| slot.borrow_mut().take());
+        if let Some(timer) = timer {
+            // SAFETY: The fake host owns the payload and destroys it exactly once.
+            unsafe { (timer.destroy)(timer.payload) };
+        }
+    }
+
+    fn clear_calls() -> u32 {
+        CLEAR_CALLS.with(|calls| calls.get())
+    }
+
+    fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+        let mut context = Context::from_waker(Waker::noop());
+        Pin::new(future).poll(&mut context)
+    }
+
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn one_shot_fires_once_and_ignores_a_duplicate_host_fire() {
+        let fired = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let handle = {
+            let fired = fired.clone();
+            let dropped = dropped.clone();
+            binds::delegate_test_support::with_reflection(reflection(), || {
+                set_timeout(world(), 0.5, move || {
+                    let _guard = DropCounter(dropped);
+                    fired.fetch_add(1, Ordering::Relaxed);
+                })
+            })
+        }
+        .expect("timeout schedules");
+        assert!(handle.is_valid());
+        assert_eq!(handle.id(), 7);
+        assert_eq!(handle.world_id(), 1);
+
+        fire_stored();
+        assert_eq!(fired.load(Ordering::Relaxed), 1);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+
+        // A one-shot wrapper must not run the same FnOnce twice even if a host fires
+        // the same payload again before destroying it.
+        fire_stored();
+        assert_eq!(fired.load(Ordering::Relaxed), 1);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+
+        destroy_stored();
+        binds::delegate_test_support::with_reflection(reflection(), || {
+            assert!(!handle.cancel());
+        });
+        assert_eq!(clear_calls(), 0);
+    }
+
+    #[test]
+    fn interval_repeats_until_explicit_cancel_releases_the_payload_once() {
+        let fired = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let handle = {
+            let fired = fired.clone();
+            let alive = DropCounter(dropped.clone());
+            binds::delegate_test_support::with_reflection(reflection(), || {
+                set_interval(world(), 0.25, move || {
+                    let _keep_alive = &alive;
+                    fired.fetch_add(1, Ordering::Relaxed);
+                })
+            })
+        }
+        .expect("interval schedules");
+
+        fire_stored();
+        fire_stored();
+        assert_eq!(fired.load(Ordering::Relaxed), 2);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+
+        binds::delegate_test_support::with_reflection(reflection(), || {
+            assert!(handle.cancel());
+            assert!(!handle.cancel());
+        });
+        assert_eq!(clear_calls(), 1);
+        assert_eq!(fired.load(Ordering::Relaxed), 2);
+        // Cancelling the host payload drops the captured callback state once.
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn rejected_schedule_returns_none_and_releases_the_callback() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+
+        let missing_world = {
+            let alive = DropCounter(dropped.clone());
+            binds::delegate_test_support::with_reflection(reflection(), || {
+                set_timeout(ObjectPtr::null(), 0.5, move || {
+                    let _keep_alive = &alive;
+                })
+            })
+        };
+        assert!(missing_world.is_none());
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(clear_calls(), 0);
+
+        ACCEPT_TIMERS.with(|accept| accept.set(false));
+        let rejected = {
+            let alive = DropCounter(dropped.clone());
+            binds::delegate_test_support::with_reflection(reflection(), || {
+                set_timeout(world(), 0.5, move || {
+                    let _keep_alive = &alive;
+                })
+            })
+        };
+        ACCEPT_TIMERS.with(|accept| accept.set(true));
+        assert!(rejected.is_none());
+        // The host rejected the request without taking ownership, so Rust releases it.
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(clear_calls(), 0);
+    }
+
+    #[test]
+    fn invalid_handles_are_rejected_without_calling_the_host() {
+        let invalid_world = TimerHandle {
+            world_id: 0,
+            timer_id: 7,
+        };
+        let invalid_timer = TimerHandle {
+            world_id: 9,
+            timer_id: 0,
+        };
+        binds::delegate_test_support::with_reflection(reflection(), || {
+            assert!(!invalid_world.is_valid());
+            assert!(!invalid_timer.is_valid());
+            assert!(!invalid_world.cancel());
+            assert!(!invalid_timer.cancel());
+        });
+        assert_eq!(clear_calls(), 0);
+    }
+
+    #[test]
+    fn delay_completes_after_the_timer_fires() {
+        binds::delegate_test_support::with_reflection(reflection(), || {
+            let mut delay = Box::pin(sleep(world(), 1.0));
+            assert!(poll_once(&mut delay).is_pending());
+
+            fire_stored();
+            assert!(poll_once(&mut delay).is_ready());
+
+            // The one-shot timer is already gone on the host side; the stale Rust
+            // handle must not release a second payload.
+            destroy_stored();
+            drop(delay);
+        });
+        assert_eq!(clear_calls(), 0);
+    }
+
+    #[test]
+    fn delay_without_world_completes_immediately() {
+        binds::delegate_test_support::with_reflection(reflection(), || {
+            let mut delay = Box::pin(sleep(ObjectPtr::null(), 1.0));
+            assert!(poll_once(&mut delay).is_ready());
+            drop(delay);
+        });
+        assert_eq!(clear_calls(), 0);
     }
 }

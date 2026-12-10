@@ -10,7 +10,7 @@ use rureal_sys as sys;
 
 use crate::script::class::StructSync;
 use crate::script::structure::{ScriptStructBlittable, ScriptStructInfo};
-use crate::script::value::{Path, RurealValue};
+use crate::script::value::{Path, PropertyValueEncoder, RurealValue};
 use crate::script::vector4::{FVector4, FVector4f};
 
 /// 反射的 Unreal `FMatrix`（双精度，16 字节对齐）。
@@ -242,6 +242,10 @@ impl RurealValue for FMatrix {
         write_plane(object_id, path, "ZPlane", self.z_plane);
         write_plane(object_id, path, "WPlane", self.w_plane);
     }
+
+    fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
+        encode_matrix(encoder, [&self.x_plane, &self.y_plane, &self.z_plane, &self.w_plane])
+    }
 }
 
 impl ScriptStructInfo for FMatrix {
@@ -250,7 +254,8 @@ impl ScriptStructInfo for FMatrix {
     const ENGINE_PATH_PTR: *const c_char = c"/Script/CoreUObject.Matrix".as_ptr();
 }
 
-impl ScriptStructBlittable for FMatrix {}
+// SAFETY: Four contiguous f64 rows fill the 16-byte-aligned engine layout.
+unsafe impl ScriptStructBlittable for FMatrix {}
 
 /// 反射的 Unreal `FMatrix44f`（单精度，16 字节对齐）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -389,6 +394,10 @@ impl RurealValue for FMatrix44f {
         write_plane_f32(object_id, path, "ZPlane", self.z_plane);
         write_plane_f32(object_id, path, "WPlane", self.w_plane);
     }
+
+    fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
+        encode_matrix(encoder, [&self.x_plane, &self.y_plane, &self.z_plane, &self.w_plane])
+    }
 }
 
 impl ScriptStructInfo for FMatrix44f {
@@ -397,7 +406,22 @@ impl ScriptStructInfo for FMatrix44f {
     const ENGINE_PATH_PTR: *const c_char = c"/Script/CoreUObject.Matrix44f".as_ptr();
 }
 
-impl ScriptStructBlittable for FMatrix44f {}
+// SAFETY: Four contiguous f32 rows fill the 16-byte-aligned engine layout.
+unsafe impl ScriptStructBlittable for FMatrix44f {}
+
+fn encode_matrix<T: RurealValue>(encoder: &mut PropertyValueEncoder, planes: [&[T; 4]; 4]) -> bool {
+    encoder.node(sys::SCRIPT_TYPE_STRUCT, |encoder| {
+        ["XPlane", "YPlane", "ZPlane", "WPlane"].into_iter().zip(planes).all(|(name, plane)| {
+            encoder.field(name, |encoder| {
+                encoder.node(sys::SCRIPT_TYPE_STRUCT, |encoder| {
+                    ["X", "Y", "Z", "W"].into_iter().zip(plane).all(|(name, component)| {
+                        encoder.field(name, |encoder| encoder.value(component))
+                    })
+                })
+            })
+        })
+    })
+}
 
 fn read_plane(object_id: u64, path: &Path, plane: &str) -> [f64; 4] {
     [

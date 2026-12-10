@@ -1,4 +1,6 @@
 //! 反射的软对象与软类引用。
+//!
+//! 路径文本不提供宿主校验未加载资产类型所需的信息；`ReplacePathValue` 不支持这两种引用。
 
 use core::marker::PhantomData;
 use std::ffi::CString;

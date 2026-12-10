@@ -13,29 +13,17 @@ use crate::ObjectPtr;
 use crate::binding::binds;
 
 macro_rules! lazy_bind {
-    ($name:ident, $ty:ty, $binder:literal, $function:literal, $size:expr) => {
-        fn $name() -> Option<$ty> {
-            static BIND: OnceLock<Option<$ty>> = OnceLock::new();
-            *BIND.get_or_init(|| binds::resolve_optional($binder, $function, $size))
+    ($name:ident, $binding:ident, $function:ident => $ty:ident) => {
+        fn $name() -> Option<binds::keyed::$binding::$ty> {
+            static BIND: OnceLock<Option<binds::keyed::$binding::$ty>> = OnceLock::new();
+            *BIND.get_or_init(|| binds::keyed::$binding::$function.resolve_optional())
         }
     };
 }
 
-lazy_bind!(
-    register_world_cleanup,
-    unsafe extern "C" fn(unsafe extern "C" fn(u64)),
-    "Bind_URurealWorldLifecycle",
-    "RegisterWorldCleanup",
-    8
-);
+lazy_bind!(register_world_cleanup, Bind_URurealWorldLifecycle, RegisterWorldCleanup => RegisterWorldCleanupFn);
 
-lazy_bind!(
-    unregister_world_cleanup,
-    unsafe extern "C" fn(unsafe extern "C" fn(u64)),
-    "Bind_URurealWorldLifecycle",
-    "UnregisterWorldCleanup",
-    8
-);
+lazy_bind!(unregister_world_cleanup, Bind_URurealWorldLifecycle, UnregisterWorldCleanup => UnregisterWorldCleanupFn);
 
 unsafe extern "C" fn on_world_cleanup(world_id: u64) {
     clear_world_id(world_id);
@@ -312,5 +300,47 @@ mod tests {
         assert_eq!(value.get_by_id(91), None);
         assert_eq!(value.get_by_id(92).as_deref(), Some("b"));
         value.clear_by_id(92);
+    }
+
+    #[test]
+    fn clearing_a_world_releases_only_that_world_and_ignores_zero() {
+        let value = WorldStaticVar::<u32>::new("tests.world.clear_only");
+        assert!(!value.set_by_id(0, 1));
+        assert_eq!(value.get_by_id(0), None);
+        assert!(!value.is_set_by_id(0));
+
+        assert!(value.set_by_id(101, 5));
+        assert!(value.set_by_id(102, 6));
+        assert_eq!(value.take_by_id(101), Some(5));
+        assert!(!value.is_set_by_id(101));
+
+        assert!(value.set_by_id(101, 7));
+        clear_world_id(0);
+        assert_eq!(value.get_by_id(101), Some(7));
+        assert_eq!(value.get_by_id(102), Some(6));
+
+        clear_world_id(101);
+        assert_eq!(value.get_by_id(101), None);
+        assert_eq!(value.get_by_id(102), Some(6));
+        // Clearing the same world twice must stay a no-op for other worlds.
+        clear_world_id(101);
+        assert_eq!(value.get_by_id(102), Some(6));
+
+        value.clear_by_id(102);
+        assert_eq!(value.get_by_id(102), None);
+    }
+
+    #[test]
+    fn get_or_init_by_id_is_scoped_to_the_world() {
+        let value = WorldStaticVar::<u32>::new("tests.world.get_or_init_by_id");
+        assert_eq!(value.get_or_init_by_id(0, || 9), None);
+        assert_eq!(value.get_or_init_by_id(201, || 3), Some(3));
+        assert_eq!(value.get_or_init_by_id(201, || 4), Some(3));
+        assert_eq!(value.get_or_init_by_id(202, || 4), Some(4));
+
+        clear_world_id(201);
+        clear_world_id(202);
+        assert_eq!(value.get_by_id(201), None);
+        assert_eq!(value.get_by_id(202), None);
     }
 }

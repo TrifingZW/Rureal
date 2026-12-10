@@ -110,10 +110,12 @@ pub struct ModuleMetadata {
     pub crate_version: &'static str,
 }
 
-/// 宿主表副本与模块元数据，在库的整个生命周期内保留。
+/// 宿主回调与元数据副本，在库的整个生命周期内保留。
 struct State {
     host: Host,
     metadata: ModuleMetadata,
+    engine_version: String,
+    project_dir: String,
 }
 
 struct Host {
@@ -125,25 +127,23 @@ unsafe impl Send for Host {}
 unsafe impl Sync for Host {}
 
 impl Host {
-    fn from_raw(raw: *const sys::RsHostTable) -> Result<Self, i32> {
-        if raw.is_null() {
-            return Err(sys::RESULT_INVALID_ARGUMENT);
+    fn from_raw(table: &sys::RsHostTable) -> Result<Self, i32> {
+        let host = Self {
+            // Only callback addresses survive entry; metadata is copied separately into State.
+            table: sys::RsHostTable {
+                engine_version: ptr::null(),
+                project_dir: ptr::null(),
+                ..*table
+            },
+        };
+        if let Some(name) = table.missing_required_callback() {
+            host.report_error(
+                sys::RESULT_ENTRY_FAILED,
+                &format!("required host callback {name} is missing"),
+            );
+            return Err(sys::RESULT_ENTRY_FAILED);
         }
-
-        // SAFETY: 宿主保证该表在 entry 调用期间可读。
-        let table = unsafe { ptr::read(raw) };
-
-        if table.abi_version != sys::ABI_VERSION {
-            return Err(sys::RESULT_ABI_MISMATCH);
-        }
-
-        if table.size != core::mem::size_of::<sys::RsHostTable>() as i32 {
-            return Err(sys::RESULT_ABI_MISMATCH);
-        }
-
-        Ok(Self {
-            table,
-        })
+        Ok(host)
     }
 
     fn log(&self, level: u8, message: &str) {
@@ -169,16 +169,6 @@ impl Host {
 
         // SAFETY: 与 `log` 相同。
         unsafe { report(crate_name.as_ptr(), message.as_ptr(), code) };
-    }
-
-    fn engine_version(&self) -> &'static str {
-        // SAFETY: 宿主保证该字符串的生命周期长于模块。
-        unsafe { c_string_to_str(self.table.engine_version) }
-    }
-
-    fn project_dir(&self) -> &'static str {
-        // SAFETY: 与 `engine_version` 相同。
-        unsafe { c_string_to_str(self.table.project_dir) }
     }
 
     fn get_bound_function(
@@ -216,20 +206,17 @@ fn to_c_string(value: &str) -> CString {
     CString::new(bytes).unwrap_or_default()
 }
 
-/// 将宿主拥有的 C 字符串转换为借用的 `str`。
+/// 同步复制宿主元数据，避免在模块状态中保留宿主字符串的借用。
 ///
-/// # 安全性
-/// 指针必须为空，或指向一个在 `'a` 内保持有效的 NUL 结尾字符串；
-/// 宿主契约在模块生命周期内保证后者。
-unsafe fn c_string_to_str<'a>(pointer: *const core::ffi::c_char) -> &'a str {
+/// # Safety
+/// A non-null pointer must address an immutable NUL-terminated byte string for this call.
+unsafe fn copy_host_text(pointer: *const core::ffi::c_char) -> String {
     if pointer.is_null() {
-        return "<unknown>";
+        return "<unknown>".to_owned();
     }
 
-    match unsafe { CStr::from_ptr(pointer) }.to_str() {
-        Ok(value) => value,
-        Err(_) => "<invalid utf-8>",
-    }
+    // SAFETY: The caller supplies the string for the duration of the copy.
+    unsafe { CStr::from_ptr(pointer) }.to_str().unwrap_or("<invalid utf-8>").to_owned()
 }
 
 fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
@@ -272,6 +259,11 @@ pub fn log_warn(message: &str) {
 /// 将错误级消息路由到宿主日志。
 pub fn log_error(message: &str) {
     with_host(|host| host.log(sys::LOG_ERROR, message));
+}
+
+/// 宿主上报的绝对项目目录；未连接宿主时返回空串。
+pub fn project_dir() -> &'static str {
+    state().map(|state| state.project_dir.as_str()).unwrap_or("")
 }
 
 fn with_host(action: impl FnOnce(&Host)) {
@@ -340,9 +332,31 @@ macro_rules! error {
     };
 }
 
+/// 每个已加载脚本库实例唯一的稳定标识。
+///
+/// 该地址位于本动态库的数据段，因此不同加载实例不会相同。宿主用它把异步
+/// 任务归属到具体模块。
+static MODULE_TOKEN: u8 = 0;
+
+/// 返回当前脚本库的模块令牌。
+pub fn module_token() -> u64 {
+    &MODULE_TOKEN as *const u8 as u64
+}
+
 /// 入口导出实现；由宏生成的 `rureal_entry` 调用。
-pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i32 {
-    let host = match Host::from_raw(host) {
+///
+/// # Safety
+/// The host must meet [`sys::RsHostTable::read_for_entry`]'s pointer contract.
+/// Non-null metadata strings must be readable through entry. Any callback or
+/// resolved function address must remain callable for as long as the module can
+/// use it, and its implementation must follow the host ABI.
+pub unsafe fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i32 {
+    // SAFETY: The caller supplies the prefix and, if compatible, the complete table.
+    let table = match unsafe { sys::RsHostTable::read_for_entry(host) } {
+        Ok(table) => table,
+        Err(code) => return code,
+    };
+    let host = match Host::from_raw(&table) {
         Ok(host) => host,
         Err(code) => return code,
     };
@@ -351,6 +365,10 @@ pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i3
         .set(State {
             host,
             metadata,
+            // SAFETY: Non-null metadata remains valid until entry returns.
+            engine_version: unsafe { copy_host_text(table.engine_version) },
+            // SAFETY: Same entry-borrow contract as EngineVersion.
+            project_dir: unsafe { copy_host_text(table.project_dir) },
         })
         .is_err()
     {
@@ -362,14 +380,43 @@ pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i3
         return sys::RESULT_ENTRY_FAILED;
     }
 
-    install_panic_hook();
-
     let state = state().expect("state is set before use");
+    let Some(registration) = binds::resolve_registration(&state.host) else {
+        state.host.report_error(
+            sys::RESULT_ENTRY_FAILED,
+            "required script registration bindings unavailable",
+        );
+        return sys::RESULT_ENTRY_FAILED;
+    };
 
     if binds::resolve(&state.host).is_err() {
         return sys::RESULT_ENTRY_FAILED;
     }
 
+    // Check the ownership ABI before any registration can publish types or queue descriptors.
+    let class_descriptors = script::build_class_descriptors();
+    let register_script_class_v2 = if class_descriptors
+        .iter()
+        .any(|descriptor| matches!(descriptor, script::ClassDescriptor::Owned(_)))
+    {
+        let Some(register) = binds::keyed::Bind_RsScript::RegisterScriptClassV2.resolve_optional()
+        else {
+            report_error_structured(
+                sys::RESULT_REGISTRATION_FAILED,
+                sys::ERROR_CATEGORY_REGISTRATION,
+                "assembled script class descriptors require a compatible Bind_RsScript.RegisterScriptClassV2",
+                "entry",
+            );
+            return sys::RESULT_REGISTRATION_FAILED;
+        };
+        Some(register)
+    } else {
+        None
+    };
+
+    // Probe independently; absence disables CallBuffer without blocking module registration.
+    let _ = binds::call_frame();
+    install_panic_hook();
     static_vars::install_world_cleanup();
 
     if let Some(resolved) = binds::get() {
@@ -378,9 +425,11 @@ pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i3
         unsafe { (resolved.instance_table_register_deletion_callback)(callback) };
     }
 
-    if let Some(reflection) = binds::reflection() {
+    let mut registration_failed = false;
+    {
         for shard in registry::collect_enums() {
-            if !unsafe { (reflection.register_script_enum)(shard.descriptor) } {
+            if !unsafe { (registration.register_script_enum)(shard.descriptor) } {
+                registration_failed = true;
                 report_error_structured(
                     sys::RESULT_REGISTRATION_FAILED,
                     sys::ERROR_CATEGORY_REGISTRATION,
@@ -396,12 +445,13 @@ pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i3
             let mut deferred = Vec::new();
             for shard in pending_structs {
                 // SAFETY: 描述符在模块生命周期内保持有效。
-                if !unsafe { (reflection.register_script_struct)(shard.descriptor) } {
+                if !unsafe { (registration.register_script_struct)(shard.descriptor) } {
                     deferred.push(shard);
                 }
             }
 
             if deferred.len() == count {
+                registration_failed = true;
                 report_error_structured(
                     sys::RESULT_REGISTRATION_FAILED,
                     sys::ERROR_CATEGORY_REGISTRATION,
@@ -414,7 +464,8 @@ pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i3
         }
 
         for shard in registry::collect_delegates() {
-            if !unsafe { (reflection.register_script_delegate)(shard.descriptor) } {
+            if !unsafe { (registration.register_script_delegate)(shard.descriptor) } {
+                registration_failed = true;
                 report_error_structured(
                     sys::RESULT_REGISTRATION_FAILED,
                     sys::ERROR_CATEGORY_REGISTRATION,
@@ -425,7 +476,8 @@ pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i3
         }
 
         for shard in registry::collect_interfaces() {
-            if !unsafe { (reflection.register_script_interface)(shard.descriptor) } {
+            if !unsafe { (registration.register_script_interface)(shard.descriptor) } {
+                registration_failed = true;
                 report_error_structured(
                     sys::RESULT_REGISTRATION_FAILED,
                     sys::ERROR_CATEGORY_REGISTRATION,
@@ -435,10 +487,20 @@ pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i3
             }
         }
 
-        for descriptor in script::build_class_descriptors() {
-            // SAFETY: 描述符及其函数表在模块生命周期内保持有效。
-            let accepted = unsafe { (reflection.register_script_class)(descriptor) };
+        for descriptor in class_descriptors {
+            let accepted = match descriptor {
+                script::ClassDescriptor::Static(descriptor) => {
+                    // SAFETY: The static descriptor lives until the module is unloaded.
+                    unsafe { (registration.register_script_class)(descriptor) }
+                }
+                script::ClassDescriptor::Owned(descriptor) => {
+                    let register = register_script_class_v2.expect("checked before registration");
+                    // SAFETY: The versioned v2 binding implements the ownership contract.
+                    unsafe { descriptor.register(register) }
+                }
+            };
             if !accepted {
+                registration_failed = true;
                 report_error_structured(
                     sys::RESULT_REGISTRATION_FAILED,
                     sys::ERROR_CATEGORY_REGISTRATION,
@@ -453,8 +515,12 @@ pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i3
                 continue;
             };
             if !unsafe {
-                (reflection.register_script_delegate_impl)(class_name.as_ptr(), shard.property_name)
+                (registration.register_script_delegate_impl)(
+                    class_name.as_ptr(),
+                    shard.property_name,
+                )
             } {
+                registration_failed = true;
                 report_error_structured(
                     sys::RESULT_REGISTRATION_FAILED,
                     sys::ERROR_CATEGORY_REGISTRATION,
@@ -467,6 +533,14 @@ pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i3
 
     register_module_extension();
 
+    if registration_failed {
+        state.host.report_error(
+            sys::RESULT_REGISTRATION_FAILED,
+            "module registration failed; the host must roll back published types",
+        );
+        return sys::RESULT_REGISTRATION_FAILED;
+    }
+
     state.host.log(
         sys::LOG_INFO,
         &format!(
@@ -475,7 +549,7 @@ pub fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i3
             state.metadata.crate_version,
             sys::ABI_VERSION,
             crate::host_capabilities(),
-            state.host.engine_version()
+            state.engine_version
         ),
     );
 
@@ -583,24 +657,16 @@ pub fn host_has_capability(capability: u64) -> bool {
     host_capabilities() & capability != 0
 }
 
-type ReportErrorV2Fn = unsafe extern "C" fn(
-    *const core::ffi::c_char,
-    i32,
-    i32,
-    *const core::ffi::c_char,
-    *const core::ffi::c_char,
-);
-
 /// 通过可选 `Bind_RurealHost.ReportErrorV2` 上报结构化错误；缺失时回退旧回调。
 pub(crate) fn report_error_structured(code: i32, category: i32, message: &str, context: &str) {
     if crate::state().is_none() {
         return;
     }
 
-    static REPORT: OnceLock<Option<ReportErrorV2Fn>> = OnceLock::new();
-    let report = *REPORT.get_or_init(|| {
-        binds::resolve_optional::<ReportErrorV2Fn>("Bind_RurealHost", "ReportErrorV2", 32)
-    });
+    static REPORT: OnceLock<Option<binds::keyed::Bind_RurealHost::ReportErrorV2Fn>> =
+        OnceLock::new();
+    let report =
+        *REPORT.get_or_init(|| binds::keyed::Bind_RurealHost::ReportErrorV2.resolve_optional());
 
     if let Some(report) = report {
         let crate_name = to_c_string(current_crate_name());
@@ -616,9 +682,7 @@ pub(crate) fn report_error_structured(code: i32, category: i32, message: &str, c
 
 /// 注册当前模块的通用扩展；宿主不支持时静默跳过。
 pub(crate) fn register_module_extension() {
-    type RegisterFn = unsafe extern "C" fn(*const sys::RsScriptExtension, i32) -> bool;
-    let Some(register) =
-        binds::resolve_optional::<RegisterFn>("Bind_RsScript", "RegisterScriptExtensions", 12)
+    let Some(register) = binds::keyed::Bind_RsScript::RegisterScriptExtensionsV2.resolve_optional()
     else {
         return;
     };
@@ -632,27 +696,23 @@ pub(crate) fn register_module_extension() {
     let Ok(version) = CString::new(state.metadata.crate_version) else {
         return;
     };
-    let name = name.into_raw();
-    let version = version.into_raw();
-
-    // 扩展记录与载荷的生命周期与模块一致；与描述符一样有意泄漏。
-    let info = Box::into_raw(Box::new(sys::RsModuleInfoExtension {
+    let info = sys::RsModuleInfoExtension {
         schema_version: 1,
         pad: 0,
-        module_name: name,
-        module_version: version,
-    }));
-    let extension = Box::into_raw(Box::new(sys::RsScriptExtension {
+        module_name: name.as_ptr(),
+        module_version: version.as_ptr(),
+    };
+    let extension = sys::RsScriptExtension {
         scope: sys::SCRIPT_EXTENSION_SCOPE_MODULE,
         kind: sys::SCRIPT_EXTENSION_MODULE_INFO,
         size: core::mem::size_of::<sys::RsScriptExtension>() as i32,
         data_size: core::mem::size_of::<sys::RsModuleInfoExtension>() as i32,
-        owner_path: name,
-        data: info as *const core::ffi::c_void,
-    }));
+        owner_path: name.as_ptr(),
+        data: ptr::from_ref(&info).cast(),
+    };
 
-    // SAFETY: 指针在模块生命周期内有效。
-    if !unsafe { register(extension, 1) } {
+    // SAFETY: 记录、载荷和字符串在本次调用期间均有效；v2 宿主同步复制所需数据，不保留调用方地址。
+    if !unsafe { register(&extension, 1) } {
         log_error("module extension registration failed; see host log for details");
     }
 }
@@ -693,12 +753,12 @@ impl InitContext {
 
     /// 宿主上报的引擎版本，例如 `5.8.0-...`。
     pub fn engine_version(&self) -> &'static str {
-        state().map(|state| state.host.engine_version()).unwrap_or("<unknown>")
+        state().map(|state| state.engine_version.as_str()).unwrap_or("<unknown>")
     }
 
     /// 宿主上报的绝对项目目录。
     pub fn project_dir(&self) -> &'static str {
-        state().map(|state| state.host.project_dir()).unwrap_or("<unknown>")
+        state().map(|state| state.project_dir.as_str()).unwrap_or("<unknown>")
     }
 
     /// 将信息级消息路由到宿主日志。
@@ -719,6 +779,23 @@ impl InitContext {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn host_table_rejects_missing_required_lookup() {
+        use super::{Host, sys};
+
+        let table = sys::RsHostTable {
+            abi_version: sys::ABI_VERSION,
+            size: core::mem::size_of::<sys::RsHostTable>() as i32,
+            engine_version: core::ptr::null(),
+            project_dir: core::ptr::null(),
+            log: None,
+            report_error: None,
+            get_bound_function: None,
+        };
+        assert!(matches!(Host::from_raw(&table), Err(sys::RESULT_ENTRY_FAILED)));
+    }
+
     #[test]
     fn guard_invoke_contains_panics() {
         assert!(crate::guard_invoke(|| panic!("contained")).is_none());
