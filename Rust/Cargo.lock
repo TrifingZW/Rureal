@@ -45,6 +45,7 @@ dependencies = [
 name = "rureal-codegen"
 version = "0.1.0"
 dependencies = [
+ "rureal-sys",
  "serde_json",
 ]
 
@@ -70,12 +71,17 @@ version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
+ "rureal-sys",
  "syn",
 ]
 
 [[package]]
 name = "rureal-sys"
 version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "syn",
+]
 
 [[package]]
 name = "serde"
@@ -140,8 +146,11 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "proc-macro2",
  "rureal-codegen",
+ "rureal-sys",
  "serde_json",
+ "syn",
 ]
 
 [[package]]
