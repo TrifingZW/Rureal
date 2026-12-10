@@ -65,36 +65,6 @@ Rureal 安装后会同时占用插件自身目录与项目级的脚本、构建�
 
 项目级目录只承载业务脚本、生成绑定、投放产物和编辑器状态，不修改引擎安装目录。构建中间物与投放产物都可以删除并重建；业务脚本工作区是唯一应当纳入版本管理的项目级脚本资产。
 
-## ABI 与反射快照升级
-
-| 版本线 | 当前值 | 用途 |
-|---|---|---|
-| `host-abi` | `6` | 宿主表、DLL 握手与必需绑定 |
-| `class-abi` | `24` | 脚本类描述符 |
-| `type-abi` | `9` | 脚本枚举、结构体、接口与委托描述符 |
-| `reflection-schema` | `2` | 已有 UHT JSON 模式（`schemaVersion`） |
-| `reflection-ir` | `1` | 导出器与生成器必须匹配的标记（`irVersion`） |
-
-这些版本与投放清单格式、各绑定键版本及宿主可选能力相互独立。当前快照版本不代表所有反射签名都受支持。
-
-1. 关闭编辑器和正在运行的游戏。同版更新 Rureal 宿主与 Rust 依赖，包括外部脚本 crate 使用的依赖。
-2. 清理过期生成物：`<Project>/Intermediate/Rureal/Reflection`、受影响的 Cargo 构建产物（含生成绑定），以及 `<Project>/Binaries/Rust/<Platform>` 下受影响的动态库及 `*.RurealLoad.json` 清单。若有过期的生成版 `RurealLoadOrder.json`，也一并清理。保留脚本源码，删除清单等产物前记录模块依赖、卸载策略和 feature 设置。
-3. 清理并重建所需的 Unreal 目标，让 UBT 重新运行 UHT 和当前的 `RurealGlue` 导出器。UHT 将 `*.rureal.json` 写入 `<Project>/Intermediate/Rureal/Reflection`。取消设置 `RUREAL_REFLECTION_DIR` 以使用该目录，或将其指向同一目标新导出的快照目录。该变量只覆盖 Cargo 和投放工具的读取路径，不改变 UHT 的输出路径。
-4. 由构建后步骤重建并投放项目脚本模块。对于 Unreal 构建未投放的外部 crate，从 `<Project>/Plugins/Rureal/Rust` 运行 `cargo xtask stage`：`--project` 传入项目目录的绝对路径，`--manifest` 传入外部 crate 的 `Cargo.toml` 绝对路径，`--versioned --target <Name> --target-type <Type> --configuration <Configuration> --platform <Platform>` 与本次 Unreal 构建对应。传入 `--manifest` 时，若未显式选包，投放工具从该文件读取包名。`--target-type Editor` 启用编辑器脚本分支；`--editor` 仍可用于简写编辑器模式，但不能替代完整构建身份。参见 [C++/Rust 模板](Templates/Blank/README.md)和 [纯 Rust 模板](Templates/RustOnly/README.md)。
-5. 投放时恢复原设置：按需重复传入 `--dependency <Module>`，用 `--not-unloadable` 或 `--unloadable` 明确卸载策略，并按需传入 `--features`。若需要为本次构建重新生成 `RurealLoadOrder.json`，在最后一次投放时加上 `--load-order`。对所需目标和配置逐一重新导出、构建并投放，再按需用新产物打包。这是源码构建流程，不代表已验证 Cook、Package 或打包后冷启动。
-
-宿主 ABI 6 移除了必需绑定 `GetArrayRawData`。ABI 5 与 ABI 6 的宿主和脚本 DLL 双向不兼容。宿主在调用入口前检查 DLL 导出的版本，Rust 入口在使用绑定前检查宿主表版本。ABI 5 引入的 RFT2 协议不变，普通和空 `FText` 仍须加帧。
-
-schema v1 快照，以及 `irVersion` 缺失或不匹配的 schema v2 快照，均会被拒绝。应重新构建并投放 DLL、重新导出不兼容的快照，不要手改版本字段或复用过期的生成 Rust 代码。旧式 `<Module>.RurealLoad.json` 在被 `<Module>.<Configuration>.<TargetType>.RurealLoad.json` 取代前，仍可供 `stage` 读取模块依赖和卸载设置；这不代表兼容旧 ABI 或 IR。参见 [ABI 契约与发布清单](Docs/Abi-Contract.zh-CN.md)。
-
-Rust 源码迁移：
-
-- **宽整数**：旧 `Number` 通道不再接受 `i64`、`u64` 或底层为 64 位整数的枚举，即使值很小且能精确表示，读取仍返回 `NaN`，写入仍失败。请改用精确的 `Bits` 接口或强类型整数访问器。
-- **声明默认值**：`#[uclass]` 的标量 `i64`/`u64` 属性和 `#[ustruct]` 的同类字段不接受显式 `default`，包括 `0`。省略后隐式为零；需要非零值时，在运行时通过强类型接口设置。
-- **Map 与 Set 插入**：安全的属性接口 `map::add` 和 `set::add` 改为接收 `&OwnedScriptValue`，不再接收 `&ScriptValue`（Map 的键和值都要转换）。可使用 `ToOwnedScriptValue` 或拥有式构造函数。`CallBuffer` 和委托 `ContainerInputs` 的原始帧方法 `add_param_map_value`、`add_param_set_value` 仍接收 `&ScriptValue`，且为 `unsafe`：非空字符串指针必须指向可读、以 NUL 结尾的 UTF-8，且内容在调用返回前始终有效、不变。生成的容器包装函数在内部维持这些缓冲区的生命周期。
-- **结构体按字节复制**：对顶层结构体参数或返回值做按字节复制的生成调用包装函数（含其 `_with_defaults` 变体）现在是 `unsafe`。加入 `unsafe` 调用前，请核实并记录如何满足生成的 `# Safety` 契约：字段偏移与表示须匹配运行时布局，所需字节须已初始化且有效，复制须满足不重叠和所有权要求。`Copy`、槽位路径与大小检查以及 `assert_layouts` 都不足以证明兼容。
-- **字节存储的枚举**：顶层调用帧中以 `FByteProperty` 存储的枚举可能导出为 `uint8`（Rust 中为 `u8`），即使枚举声明的底层类型更宽。请以重新生成的签名为准，不要假定参数或返回值仍使用枚举新类型。
-
 ## 限制
 
 Rureal 仍在成长阶段，当前不适合被描述为 UnrealSharp 或 C++ 的完整替代品。
