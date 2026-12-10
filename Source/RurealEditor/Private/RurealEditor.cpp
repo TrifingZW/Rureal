@@ -1,5 +1,7 @@
 #include "RurealEditor.h"
 
+#include "Rureal.h"
+
 #include "Assets/RsAssetTypeAction_ReadOnly.h"
 #include "Assets/RsAssetTypeActions.h"
 #include "Commands/RsEditorCommands.h"
@@ -14,9 +16,18 @@
 #include "HotReload/RsHotReload.h"
 #include "Navigation/RsSourceCodeNavigation.h"
 #include "RsPaths.h"
+#include "Runtime/RsRuntimeHost.h"
 #include "Types/RsBlueprint.h"
 #include "Types/RsEnum.h"
 #include "Types/RsScriptStruct.h"
+#include "Engine/Blueprint.h"
+#include "Engine/BlueprintGeneratedClass.h"
+#include "Engine/InheritableComponentHandler.h"
+#include "Engine/SCS_Node.h"
+#include "Engine/SimpleConstructionScript.h"
+#include "FileHelpers.h"
+#include "Misc/PackageName.h"
+#include "UObject/SavePackage.h"
 #include "Templates/RsPluginTemplateDescription.h"
 #include "Wizard/RsProjectWizard.h"
 #include "Wizard/RsTypeWizard.h"
@@ -28,6 +39,7 @@
 #include "Interfaces/IPluginManager.h"
 #include "IPluginBrowser.h"
 #include "ISettingsModule.h"
+#include "BlueprintActionDatabase.h"
 #include "BlueprintEditorModule.h"
 #include "KismetCompiler.h"
 #include "KismetCompilerModule.h"
@@ -90,8 +102,73 @@ namespace
 	}
 }
 
+static void RurealMigrateScsOverride()
+{
+	UBlueprint* Blueprint = LoadObject<UBlueprint>(nullptr, TEXT("/Game/BP_Test.BP_Test"));
+	UBlueprintGeneratedClass* Child = Blueprint != nullptr
+		? Cast<UBlueprintGeneratedClass>(Blueprint->GeneratedClass) : nullptr;
+	UBlueprintGeneratedClass* Parent = Child != nullptr
+		? Cast<UBlueprintGeneratedClass>(Child->GetSuperClass()) : nullptr;
+	USimpleConstructionScript* ParentScs = Parent != nullptr ? Parent->SimpleConstructionScript : nullptr;
+	if (Blueprint == nullptr || Child == nullptr || ParentScs == nullptr)
+	{
+		UE_LOG(LogRurealEditor, Error, TEXT("rureal.MigrateScsOverride: missing BP_Test, generated class, or parent SCS."));
+		return;
+	}
+
+	USCS_Node* MeshNode = nullptr;
+	for (USCS_Node* Node : ParentScs->GetAllNodes())
+	{
+		if (Node != nullptr && Node->GetVariableName() == TEXT("mesh"))
+		{
+			MeshNode = Node;
+			break;
+		}
+	}
+	UInheritableComponentHandler* Handler = Child->GetInheritableComponentHandler(false);
+	if (MeshNode == nullptr || Handler == nullptr)
+	{
+		UE_LOG(LogRurealEditor, Error, TEXT("rureal.MigrateScsOverride: mesh SCS node or child override handler not found."));
+		return;
+	}
+
+	int32 Rewritten = 0;
+	for (auto It = Handler->CreateRecordIterator(); It; ++It)
+	{
+		if (It->ComponentKey.GetComponentOwner() == Parent)
+		{
+			It->ComponentKey = FComponentKey(MeshNode);
+			++Rewritten;
+		}
+	}
+	if (Rewritten == 0)
+	{
+		UActorComponent* Template = Handler->CreateOverridenComponentTemplate(FComponentKey(MeshNode));
+		if (Template != nullptr)
+		{
+			++Rewritten;
+		}
+	}
+	Handler->Modify();
+	Blueprint->Modify();
+	UPackage* Package = Blueprint->GetOutermost();
+	Package->MarkPackageDirty();
+	const FString Filename = FPackageName::LongPackageNameToFilename(
+		Package->GetName(), FPackageName::GetAssetPackageExtension());
+	FSavePackageArgs SaveArgs;
+	SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+	const bool bSaved = UPackage::SavePackage(Package, Blueprint, *Filename, SaveArgs);
+	UE_LOG(LogRurealEditor, Display, TEXT("rureal.MigrateScsOverride: rewritten=%d saved=%d stable=%s"),
+		Rewritten, bSaved ? 1 : 0, *MeshNode->VariableGuid.ToString(EGuidFormats::DigitsLower));
+}
+
 void FRurealEditorModule::StartupModule()
 {
+	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
+		TEXT("rureal.MigrateScsOverride"),
+		TEXT("Rewrites /Game/BP_Test inherited SCS component keys to the current parent node identity and saves the asset."),
+		FConsoleCommandDelegate::CreateStatic(&RurealMigrateScsOverride)));
+
 	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
 		TEXT("rureal.TestBlueprintSubclass"),
 		TEXT("Creates, compiles and exercises a Blueprint subclass of the Rust test actor, then exits."),
@@ -178,6 +255,18 @@ void FRurealEditorModule::StartupModule()
 	RegisterToolbar();
 	RegisterPluginTemplates();
 
+	if (FRurealModule* RurealModule = FModuleManager::GetModulePtr<FRurealModule>(TEXT("Rureal")))
+	{
+		ActionDatabaseRefreshHandle = RurealModule->GetRuntimeHost().OnScriptClassRegistered.AddLambda(
+			[](UClass* RegisteredClass)
+			{
+				if (RegisteredClass != nullptr)
+				{
+					FBlueprintActionDatabase::Get().RefreshClassActions(RegisteredClass);
+				}
+			});
+	}
+
 	if (GEditor != nullptr && !IsRunningCommandlet())
 	{
 		RegisterEditorCustomizations();
@@ -261,6 +350,15 @@ void FRurealEditorModule::ShutdownModule()
 	{
 		FCoreDelegates::GetOnPostEngineInit().Remove(PostEngineInitHandle);
 		PostEngineInitHandle.Reset();
+	}
+
+	if (ActionDatabaseRefreshHandle.IsValid())
+	{
+		if (FRurealModule* RurealModule = FModuleManager::GetModulePtr<FRurealModule>(TEXT("Rureal")))
+		{
+			RurealModule->GetRuntimeHost().OnScriptClassRegistered.Remove(ActionDatabaseRefreshHandle);
+		}
+		ActionDatabaseRefreshHandle.Reset();
 	}
 
 	if (SubobjectEditorCustomization.IsValid())

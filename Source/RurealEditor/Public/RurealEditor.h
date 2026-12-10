@@ -51,4 +51,5 @@ private:
 	TArray<TSharedRef<FPluginTemplateDescription>> PluginTemplates;
 
 	FDelegateHandle PostEngineInitHandle;
+	FDelegateHandle ActionDatabaseRefreshHandle;
 };

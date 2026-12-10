@@ -2,6 +2,13 @@
 
 #include "CoreMinimal.h"
 
+/** 热重载运行目录的逐文件备份/恢复；返回是否每个文件都成功。 */
+namespace RurealHotReloadFiles
+{
+	bool BackupRuntime(const FString& RuntimeDir, const FString& BackupDir);
+	bool RestoreRuntime(const FString& RuntimeDir, const FString& BackupDir);
+}
+
 /** 重新编译脚本类的蓝图子类；可选地仅处理标记为脏的类。 */
 void RurealRecompileBlueprints(bool bOnlyDirty = false);
 

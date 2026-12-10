@@ -73,7 +73,7 @@ namespace
 		{
 			if (OutMessage.Len() > 4000)
 			{
-				OutMessage.LeftInline(4000);
+				OutMessage.RightInline(4000);
 			}
 			return false;
 		}
@@ -96,7 +96,7 @@ namespace
 			OutMessage = StdErr.IsEmpty() ? StdOut : StdErr;
 			if (OutMessage.Len() > 4000)
 			{
-				OutMessage.LeftInline(4000);
+				OutMessage.RightInline(4000);
 			}
 			return false;
 		}
@@ -139,6 +139,14 @@ namespace
 		return FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("RurealHotReloadBackup"));
 	}
 
+	/** 二进制复制；IFileManager::Copy 在某些沙箱/路径状态下不报告成功。 */
+	bool CopyRuntimeFile(const FString& Source, const FString& Destination)
+	{
+		TArray<uint8> Data;
+		return FFileHelper::LoadFileToArray(Data, *Source)
+			&& FFileHelper::SaveArrayToFile(Data, *Destination);
+	}
+
 	/** 将 cargo 诊断行映射为对应的消息严重度。 */
 	EMessageSeverity::Type SeverityFromLine(const FString& Line)
 	{
@@ -153,57 +161,72 @@ namespace
 		return EMessageSeverity::Info;
 	}
 
-	bool BackupRuntime(FString& OutBackupDir)
+	bool BackupRuntimeFiles(const FString& RuntimeDir, const FString& BackupDir)
 	{
-		const FString RuntimeDir = RsPaths::GetRuntimeRootDir();
-		OutBackupDir = GetRuntimeBackupDir();
-		IFileManager::Get().DeleteDirectory(*OutBackupDir, false, true);
-		IFileManager::Get().MakeDirectory(*OutBackupDir, true);
+		IFileManager& Filesystem = IFileManager::Get();
+		if ((Filesystem.DirectoryExists(*BackupDir) && !Filesystem.DeleteDirectory(*BackupDir, true, true))
+			|| !Filesystem.MakeDirectory(*BackupDir, true) || !Filesystem.DirectoryExists(*BackupDir))
+		{
+			UE_LOG(LogRurealHotReload, Error, TEXT("Cannot prepare hot reload backup directory: %s"), *BackupDir);
+			return false;
+		}
 
 		TArray<FString> Files;
-		IFileManager::Get().FindFiles(Files, *(FPaths::Combine(RuntimeDir, TEXT("*"))), true, false);
-		bool bCopiedAny = false;
+		Filesystem.FindFiles(Files, *FPaths::Combine(RuntimeDir, TEXT("*")), true, false);
+		bool bAllCopied = true;
 		for (const FString& File : Files)
 		{
 			const FString Source = FPaths::Combine(RuntimeDir, File);
-			const FString Destination = FPaths::Combine(OutBackupDir, File);
-			if (IFileManager::Get().Copy(*Destination, *Source, true, true))
+			const FString Destination = FPaths::Combine(BackupDir, File);
+			if (CopyRuntimeFile(Source, Destination))
 			{
-				bCopiedAny = true;
 				continue;
 			}
-
-			// 在 Windows 上已加载的库可能被锁定。保持其余暂存集可用，
-			// 由重载过程替换被锁定的文件。
-			UE_LOG(LogRurealHotReload, Warning, TEXT("Hot reload backup skipped locked file: %s"), *Source);
+			UE_LOG(LogRurealHotReload, Error, TEXT("Hot reload backup failed: %s"), *Source);
+			bAllCopied = false;
 		}
 
-		return bCopiedAny;
+		return bAllCopied;
 	}
 
-	void RestoreRuntime(const FString& BackupDir)
+	bool RestoreRuntimeFiles(const FString& RuntimeDir, const FString& BackupDir)
 	{
-		const FString RuntimeDir = RsPaths::GetRuntimeRootDir();
-		TArray<FString> RuntimeFiles;
-		IFileManager::Get().FindFiles(RuntimeFiles, *(FPaths::Combine(RuntimeDir, TEXT("*"))), true, false);
-		for (const FString& File : RuntimeFiles)
+		IFileManager& Filesystem = IFileManager::Get();
+		if (!Filesystem.DirectoryExists(*BackupDir) || !Filesystem.MakeDirectory(*RuntimeDir, true)
+			|| !Filesystem.DirectoryExists(*RuntimeDir))
 		{
-			IFileManager::Get().Delete(*FPaths::Combine(RuntimeDir, File), false, true, true);
+			UE_LOG(LogRurealHotReload, Error, TEXT("Cannot restore hot reload files from %s to %s."), *BackupDir, *RuntimeDir);
+			return false;
 		}
 
 		TArray<FString> Files;
-		IFileManager::Get().FindFiles(Files, *(FPaths::Combine(BackupDir, TEXT("*"))), true, false);
+		Filesystem.FindFiles(Files, *FPaths::Combine(BackupDir, TEXT("*")), true, false);
 		for (const FString& File : Files)
 		{
-			IFileManager::Get().Copy(
-				*(FPaths::Combine(RuntimeDir, File)),
-				*(FPaths::Combine(BackupDir, File)),
-				true,
-				true);
+			const FString Source = FPaths::Combine(BackupDir, File);
+			const FString Destination = FPaths::Combine(RuntimeDir, File);
+			if (!CopyRuntimeFile(Source, Destination))
+			{
+				UE_LOG(LogRurealHotReload, Error, TEXT("Hot reload restore failed: %s. Backup retained at %s."), *Destination, *BackupDir);
+				return false;
+			}
 		}
+
+		TArray<FString> RuntimeFiles;
+		Filesystem.FindFiles(RuntimeFiles, *FPaths::Combine(RuntimeDir, TEXT("*")), true, false);
+		for (const FString& File : RuntimeFiles)
+		{
+			const FString Path = FPaths::Combine(RuntimeDir, File);
+			if (!Files.Contains(File) && !Filesystem.Delete(*Path, false, true, true))
+			{
+				UE_LOG(LogRurealHotReload, Error, TEXT("Hot reload restore could not remove %s. Backup retained at %s."), *Path, *BackupDir);
+				return false;
+			}
+		}
+		return true;
 	}
 
-	void ReportCargoDiagnostics(const FString& Output, const FString& WorkingDirectory)
+		void ReportCargoDiagnostics(const FString& Output, const FString& WorkingDirectory)
 	{
 		static const FRegexPattern Pattern(TEXT("([^\\s]+\\.rs):(\\d+)(?::(\\d+))?"));
 		const FName LogName(TEXT("Rureal"));
@@ -259,6 +282,19 @@ namespace
 		{
 			MessageLog.Open(EMessageSeverity::Error);
 		}
+	}
+}
+
+namespace RurealHotReloadFiles
+{
+	bool BackupRuntime(const FString& RuntimeDir, const FString& BackupDir)
+	{
+		return BackupRuntimeFiles(RuntimeDir, BackupDir);
+	}
+
+	bool RestoreRuntime(const FString& RuntimeDir, const FString& BackupDir)
+	{
+		return RestoreRuntimeFiles(RuntimeDir, BackupDir);
 	}
 }
 
@@ -413,45 +449,19 @@ bool RurealRunHotReload()
 	}
 
 	FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
-	if (!Host.WaitForScriptSafePoint(2.0))
-	{
-		UE_LOG(LogRurealHotReload, Error, TEXT("Hot reload aborted: script calls are still in flight."));
-		return false;
-	}
-	const int32 LiveInstances = Host.GetNumLiveScriptInstances();
-	if (LiveInstances > 0)
-	{
-		UE_LOG(LogRurealHotReload, Error,
-			TEXT("Hot reload aborted: %d live script instance(s). Destroy or unload them before reloading."),
-			LiveInstances);
-		return false;
-	}
-
-	TArray<FString> LockedModules = Host.GetNonUnloadableModules();
-	if (LockedModules.Num() > 0)
-	{
-		UE_LOG(LogRurealHotReload, Error,
-			TEXT("Hot reload aborted: non-unloadable module(s): %s."),
-			*FString::Join(LockedModules, TEXT(", ")));
-		return false;
-	}
-
-	if (!Rureal::Interop::PrepareForModuleUnload(5.0))
-	{
-		UE_LOG(LogRurealHotReload, Error,
-			TEXT("Hot reload aborted: script tasks did not drain, or unload was requested from inside a game-thread task; try again once they finish."));
-		Rureal::Interop::ResetTaskTracker();
-		return false;
-	}
-
-	FString BackupDir;
-	const bool bBackedUp = BackupRuntime(BackupDir);
+	const FString RuntimeDir = RsPaths::GetRuntimeRootDir();
+	const FString BackupDir = GetRuntimeBackupDir();
 	const int32 PreviousModuleCount = Host.GetNumLoadedModules();
+	if (!RurealHotReloadFiles::BackupRuntime(RuntimeDir, BackupDir))
+	{
+		return false;
+	}
 
-	// 在库消失前先失效函数绑定。类对象保持存活，使蓝图父类引用仍然有效；
-	// 下一次注册会就地清除并重建其生成的字段。
-	Host.PrepareForHotReload();
-	Host.Shutdown();
+	if (!Host.Shutdown(/*bForHotReload=*/true))
+	{
+		UE_LOG(LogRurealHotReload, Error, TEXT("Hot reload aborted: the runtime could not release its modules."));
+		return false;
+	}
 
 	FString CargoMessage;
 	const bool bBuilt = RunCargoStage(CargoMessage);
@@ -460,12 +470,18 @@ bool RurealRunHotReload()
 		UE_LOG(LogRurealHotReload, Error, TEXT("cargo xtask stage failed:\n%s"), *CargoMessage);
 		ReportCargoDiagnostics(CargoMessage, RsPaths::GetPluginRustDir());
 
-		if (bBackedUp)
+		if (RurealHotReloadFiles::RestoreRuntime(RuntimeDir, BackupDir))
 		{
-			RestoreRuntime(BackupDir);
+			if (Host.Initialize())
+			{
+				RurealRecompileBlueprints(true);
+			}
+			else
+			{
+				UE_LOG(LogRurealHotReload, Error,
+					TEXT("Hot reload rollback could not reload the previous runtime; Blueprint subclasses were left unchanged."));
+			}
 		}
-		Host.Initialize();
-		RurealRecompileBlueprints(true);
 		Host.FinalizeHotReload();
 		return false;
 	}
@@ -475,21 +491,32 @@ bool RurealRunHotReload()
 		UE_LOG(LogRurealHotReload, Log, TEXT("cargo xtask stage:\n%s"), *CargoMessage);
 	}
 
-	Host.Initialize();
-	if (Host.GetNumLoadedModules() < PreviousModuleCount)
+	const bool bAllLoaded = Host.Initialize();
+	if (!bAllLoaded || Host.GetNumLoadedModules() < PreviousModuleCount)
 	{
 		UE_LOG(LogRurealHotReload, Error,
-			TEXT("Hot reload rollback: only %d/%d module(s) loaded; restoring the previous staging set."),
+			TEXT("Hot reload rollback: new staging set did not load completely (%d loaded, %d previously loaded)."),
 			Host.GetNumLoadedModules(), PreviousModuleCount);
 
-		Host.PrepareForHotReload();
-		Host.Shutdown();
-		if (bBackedUp)
+		if (!Host.Shutdown(/*bForHotReload=*/true))
 		{
-			RestoreRuntime(BackupDir);
+			UE_LOG(LogRurealHotReload, Error,
+				TEXT("Hot reload rollback failed: the new runtime could not release its modules."));
+			Host.FinalizeHotReload();
+			return false;
 		}
-		Host.Initialize();
-		RurealRecompileBlueprints(true);
+		if (RurealHotReloadFiles::RestoreRuntime(RuntimeDir, BackupDir))
+		{
+			if (Host.Initialize())
+			{
+				RurealRecompileBlueprints(true);
+			}
+			else
+			{
+				UE_LOG(LogRurealHotReload, Error,
+					TEXT("Hot reload rollback could not reload the previous runtime; Blueprint subclasses were left unchanged."));
+			}
+		}
 		Host.FinalizeHotReload();
 		return false;
 	}

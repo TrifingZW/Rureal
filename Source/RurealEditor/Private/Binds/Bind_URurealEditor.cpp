@@ -1,4 +1,4 @@
-#include "RsBindsRegistry.h"
+#include "RsKeyedBinding.h"
 #include "Runtime/RsObjectId.h"
 
 #include "Editor.h"
@@ -29,8 +29,5 @@ DECLARE_RUREAL_BINDER(Bind_URurealEditor)
 		}
 	}
 
-	BIND_RUREAL_FUNCTION(GetEditor)
-	BIND_RUREAL_FUNCTION(GetEngine)
-	BIND_RUREAL_FUNCTION(IsPIEActive)
-	BIND_RUREAL_FUNCTION(RequestEndPIE)
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealeditor.inl"
 }

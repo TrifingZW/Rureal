@@ -57,9 +57,24 @@ namespace
 	bool IsRuntimePath(const FString& Path)
 	{
 		const FString Normalized = Path.Replace(TEXT("\\"), TEXT("/"));
-		return Normalized.Contains(TEXT("/target/"))
-			|| Normalized.Contains(TEXT("/crates/"))
-			|| Normalized.Contains(TEXT("/xtask/"));
+		if (Normalized.Contains(TEXT("/target/")) || Normalized.Contains(TEXT("/xtask/")))
+		{
+			return true;
+		}
+
+		// 只排除插件自带的运行库 crate；项目脚本模块同样位于 `Rust/crates/`，
+		// 必须参与源码索引。
+		if (const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("Rureal")))
+		{
+			const FString RuntimeCrates = FPaths::Combine(Plugin->GetBaseDir(), TEXT("Rust"), TEXT("crates"))
+				.Replace(TEXT("\\"), TEXT("/"));
+			if (Normalized.StartsWith(RuntimeCrates, ESearchCase::IgnoreCase))
+			{
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	int32 FindDeclarationLine(const FString& Contents, const FString& ClassName)
