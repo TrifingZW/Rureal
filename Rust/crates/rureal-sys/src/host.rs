@@ -1,22 +1,16 @@
 //! 宿主表、结果码与日志回调。
 
-use core::ffi::{c_char, c_void};
+use core::{
+    ffi::{c_char, c_void},
+    mem::size_of,
+    ptr,
+};
 
-/// 握手阶段协商的版本号；不一致时宿主会拒绝加载该库。
-pub const ABI_VERSION: i32 = 3;
+include!(concat!(env!("OUT_DIR"), "/host_abi.rs"));
+include!(concat!(env!("OUT_DIR"), "/module_exports.rs"));
 
-/// 宿主通过 `Bind_RurealHost.GetCapabilities` 暴露的可选能力。
-pub const CAPABILITY_TASK_SCHEDULER_V2: u64 = 1 << 0;
-pub const CAPABILITY_MODULE_DEPENDENCIES: u64 = 1 << 1;
-pub const CAPABILITY_LOAD_ORDER_FILE: u64 = 1 << 2;
-pub const CAPABILITY_UNLOADABLE_MODULES: u64 = 1 << 3;
-pub const CAPABILITY_TASK_DIAGNOSTICS: u64 = 1 << 4;
-pub const CAPABILITY_REENTRANCY_GUARD: u64 = 1 << 5;
-pub const CAPABILITY_HOST_DIAGNOSTICS: u64 = 1 << 6;
-pub const CAPABILITY_STRUCTURED_ERRORS: u64 = 1 << 7;
-pub const CAPABILITY_CLASS_MODULE_INFO: u64 = 1 << 8;
-pub const CAPABILITY_DESCRIPTOR_EXTENSIONS: u64 = 1 << 9;
-pub const CAPABILITY_DIRECT_BINDINGS: u64 = 1 << 10;
+// 宿主通过 `Bind_RurealHost.GetCapabilities` 暴露的可选能力。
+include!(concat!(env!("OUT_DIR"), "/capabilities.rs"));
 
 /// 结构化错误类别；与宿主日志分类保持一致。
 pub const ERROR_CATEGORY_RUNTIME: i32 = 1;
@@ -26,6 +20,11 @@ pub const ERROR_CATEGORY_CALL: i32 = 4;
 pub const ERROR_CATEGORY_TASK: i32 = 5;
 pub const ERROR_CATEGORY_MODULE: i32 = 6;
 pub const ERROR_CATEGORY_PANIC: i32 = 7;
+
+/// 引擎调用布局被宿主拒绝。
+pub const ERROR_CODE_LAYOUT_REJECTED: i32 = 100;
+/// 引擎调用帧槽位被宿主拒绝。
+pub const ERROR_CODE_FRAME_SLOT_REJECTED: i32 = 101;
 
 /// 调用成功时导出函数返回该值。
 pub const RESULT_OK: i32 = 0;
@@ -54,37 +53,29 @@ pub const SELF_TEST_REENTRANCY: u32 = 3;
 pub const SELF_TEST_STRINGS: u32 = 4;
 pub const SELF_TEST_ENGINE: u32 = 5;
 
-/// 由宿主实现的 UTF-8 日志回调。
-pub type LogFn = unsafe extern "C" fn(crate_name: *const c_char, message: *const c_char, level: u8);
-
-/// 由宿主实现的 UTF-8 错误回调。
-pub type ErrorFn =
-    unsafe extern "C" fn(crate_name: *const c_char, message: *const c_char, code: i32);
-
-/// 在宿主的扁平 C API 注册表中进行命名查找。
-///
-/// 绑定缺失或其参数大小与注册时不一致时返回空指针。名称采用 UTF-8 并以 NUL 结尾。
-pub type GetBoundFunctionFn = unsafe extern "C" fn(
-    binder_name: *const c_char,
-    function_name: *const c_char,
-    param_size: i32,
-) -> *const c_void;
-
-/// 入口调用时交给 Rureal 库的宿主能力集合。
-#[repr(C)]
-pub struct RsHostTable {
-    pub abi_version: i32,
-    pub size: i32,
-    pub engine_version: *const c_char,
-    pub project_dir: *const c_char,
-    pub log: Option<LogFn>,
-    pub report_error: Option<ErrorFn>,
-    pub get_bound_function: Option<GetBoundFunctionFn>,
+impl RsHostTable {
+    /// Copy an entry-borrowed table after checking its fixed prefix and alignment.
+    /// Callback presence is checked separately so entry can report a missing required callback.
+    ///
+    /// # Safety
+    /// Null is accepted. Any non-null pointer must allow reading an initialized
+    /// [`RsHostHeader`] (possibly unaligned). If the header matches and the address
+    /// is table-aligned, the caller must supply a readable, initialized table.
+    /// The borrowed bytes must not change during the read. This does not dereference
+    /// metadata pointers or call callbacks, and cannot validate their provenance.
+    pub unsafe fn read_for_entry(raw: *const Self) -> Result<Self, i32> {
+        if raw.is_null() {
+            return Err(RESULT_INVALID_ARGUMENT);
+        }
+        // SAFETY: The caller provides the prefix even for incompatible tables.
+        let header = unsafe { ptr::read_unaligned(raw.cast::<RsHostHeader>()) };
+        if header.abi_version != ABI_VERSION || header.size != HOST_TABLE_SIZE {
+            return Err(RESULT_ABI_MISMATCH);
+        }
+        if !raw.is_aligned() {
+            return Err(RESULT_INVALID_ARGUMENT);
+        }
+        // SAFETY: A matching prefix and alignment require a complete table from the caller.
+        Ok(unsafe { ptr::read(raw) })
+    }
 }
-
-// 4 + 4 + 5 个指针：64 位下为 48 字节，32 位下为 28 字节。与 FRsHostTable 保持一致。
-const _: () = {
-    let pointer_size = core::mem::size_of::<usize>();
-    assert!(core::mem::align_of::<RsHostTable>() == pointer_size);
-    assert!(core::mem::size_of::<RsHostTable>() == pointer_size * 5 + 8);
-};

@@ -6,3 +6,10 @@ license.workspace = true
 version.workspace = true
 publish.workspace = true
 description = "C ABI contract types between the Unreal host and Rureal dynamic libraries."
+
+[features]
+syntax = ["dep:proc-macro2", "dep:syn"]
+
+[dependencies]
+proc-macro2 = { version = "1.0.107", optional = true }
+syn = { version = "3.0.10", features = ["full"], optional = true }

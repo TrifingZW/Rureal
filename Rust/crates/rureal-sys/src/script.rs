@@ -5,9 +5,7 @@ use core::ffi::{c_char, c_void};
 // 脚本类与类型描述符
 
 /// 交给宿主的脚本类描述符版本。
-pub const SCRIPT_ABI_VERSION: i32 = 23;
-/// 宿主仍接受的最低脚本类描述符版本。
-pub const SCRIPT_MIN_ABI_VERSION: i32 = 22;
+pub const SCRIPT_ABI_VERSION: i32 = 24;
 
 /// 脚本类描述符可选特性位。
 pub const SCRIPT_CLASS_FEATURE_MODULE_INFO: u64 = 1 << 0;
@@ -21,33 +19,8 @@ pub const SCRIPT_EXTENSION_SCOPE_PROPERTY: u32 = 4;
 /// 已知扩展类型。
 pub const SCRIPT_EXTENSION_MODULE_INFO: u32 = 1;
 
-/// 按作用域与所有者路径键控的通用扩展记录。
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RsScriptExtension {
-    pub scope: u32,
-    pub kind: u32,
-    pub size: i32,
-    pub data_size: i32,
-    pub owner_path: *const c_char,
-    pub data: *const c_void,
-}
-
-/// 模块信息扩展载荷。
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RsModuleInfoExtension {
-    pub schema_version: i32,
-    pub pad: i32,
-    pub module_name: *const c_char,
-    pub module_version: *const c_char,
-}
-
-const _: () = {
-    let pointer = core::mem::size_of::<usize>();
-    assert!(core::mem::size_of::<RsScriptExtension>() == pointer * 2 + 16);
-    assert!(core::mem::size_of::<RsModuleInfoExtension>() == pointer * 2 + 8);
-};
+// 扩展记录与模块信息载荷由共享 `script_descriptors.inl` 清单生成；
+// 它们由 Extension 注册入口在读取前按声明尺寸与可空性校验。
 
 /// 脚本函数描述符使用的函数标志。
 pub const SCRIPT_FUNCTION_CALLABLE: u32 = 1;
@@ -68,45 +41,7 @@ pub const SCRIPT_FUNCTION_WITH_VALIDATION: u32 = 16384;
 pub const SCRIPT_FUNCTION_STATIC: u32 = 32768;
 pub const SCRIPT_FUNCTION_BLUEPRINT_IMPLEMENTABLE_EVENT: u32 = 65536;
 
-/// 单个元数据键值对；键与值均为 UTF-8。
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RsScriptMetadataEntry {
-    pub key: *const c_char,
-    pub value: *const c_char,
-}
-
-/// 函数参数、属性与结构体字段共用的类型种类。
-pub const SCRIPT_TYPE_INT32: u32 = 1;
-pub const SCRIPT_TYPE_FLOAT: u32 = 2;
-pub const SCRIPT_TYPE_DOUBLE: u32 = 3;
-pub const SCRIPT_TYPE_BOOL: u32 = 4;
-pub const SCRIPT_TYPE_UINT8: u32 = 5;
-pub const SCRIPT_TYPE_STRING: u32 = 6;
-pub const SCRIPT_TYPE_NAME: u32 = 7;
-pub const SCRIPT_TYPE_OBJECT: u32 = 8;
-pub const SCRIPT_TYPE_STRUCT: u32 = 9;
-pub const SCRIPT_TYPE_DELEGATE: u32 = 10;
-pub const SCRIPT_TYPE_ARRAY: u32 = 11;
-pub const SCRIPT_TYPE_MAP: u32 = 12;
-pub const SCRIPT_TYPE_SET: u32 = 13;
-pub const SCRIPT_TYPE_INTERFACE: u32 = 14;
-pub const SCRIPT_TYPE_ENUM: u32 = 15;
-pub const SCRIPT_TYPE_CLASS: u32 = 16;
-pub const SCRIPT_TYPE_TEXT: u32 = 17;
-pub const SCRIPT_TYPE_SOFT_OBJECT: u32 = 18;
-pub const SCRIPT_TYPE_SOFT_CLASS: u32 = 19;
-pub const SCRIPT_TYPE_OPTIONAL: u32 = 20;
-pub const SCRIPT_TYPE_DELEGATE_SINGLE: u32 = 21;
-pub const SCRIPT_TYPE_INT64: u32 = 22;
-pub const SCRIPT_TYPE_UINT64: u32 = 23;
-pub const SCRIPT_TYPE_INT16: u32 = 24;
-pub const SCRIPT_TYPE_UINT16: u32 = 25;
-pub const SCRIPT_TYPE_INT8: u32 = 26;
-pub const SCRIPT_TYPE_WEAK_OBJECT: u32 = 27;
-pub const SCRIPT_TYPE_UTF8_STRING: u32 = 28;
-pub const SCRIPT_TYPE_LAZY_OBJECT: u32 = 29;
-pub const SCRIPT_TYPE_FIELD_PATH: u32 = 30;
+pub use crate::type_rules::wire_tags::*;
 
 /// 容器元素访问时的选择侧。
 pub const SCRIPT_SIDE_VALUE: u32 = 0;
@@ -162,236 +97,486 @@ pub const SCRIPT_PARAM_RETURN: u32 = 2;
 pub const SCRIPT_PARAM_REFERENCE: u32 = 4;
 pub const SCRIPT_PARAM_CONST: u32 = 8;
 
+/// 生成布局使用的参数方向码。
+pub const PARAM_DIRECTION_IN: u8 = 0;
+pub const PARAM_DIRECTION_OUT: u8 = 1;
+pub const PARAM_DIRECTION_INOUT: u8 = 2;
+pub const PARAM_DIRECTION_CONST_REF: u8 = 3;
+
+include!(concat!(env!("OUT_DIR"), "/ue_param_directions.rs"));
+
+/// Logical direction of a non-return UE parameter, independent of storage and write-back.
+pub const fn ue_param_direction(out: bool, by_ref: bool, is_const: bool) -> u8 {
+    let index = (out as usize) | ((by_ref as usize) << 1) | ((is_const as usize) << 2);
+    UE_PARAM_DIRECTIONS[index]
+}
+
 /// 组件描述符标志。
 pub const SCRIPT_COMPONENT_OVERRIDE: u32 = 1;
 
-/// 单次脚本函数调用的缓冲区布局。
+// 脚本回调类型由共享 `script_callbacks.inl` 清单生成；描述符字段使用
+// `fn_<RustAlias>` 键，构建期核对键与回调类型一致。
+include!(concat!(env!("OUT_DIR"), "/script_callbacks.rs"));
+
+/// 单次脚本函数调用的缓冲区布局由共享清单生成；此处补一条宿主对齐核对。
 ///
 /// `param_offsets` 按描述符顺序为每个非返回值参数提供一个条目。
 /// 当调用方不需要返回值时，`return_address` 为 null。
-#[repr(C)]
-pub struct RsScriptCallContext {
-    pub params: *mut u8,
-    pub param_offsets: *const i32,
-    pub return_address: *mut u8,
-    pub reserved: i32,
-    /// 当前调用的宿主 `UFunction`；脚本调用之外为 null。
-    pub function: *const core::ffi::c_void,
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn script_call_context_layout_matches_host() {
+    use core::mem::{align_of, offset_of, size_of};
+
+    // FRsScriptCallContext in Source/Rureal/Public/Interop/RsInterop.h.
+    assert_eq!(size_of::<RsScriptCallContext>(), 40);
+    assert_eq!(align_of::<RsScriptCallContext>(), 8);
+    assert_eq!(offset_of!(RsScriptCallContext, params), 0);
+    assert_eq!(offset_of!(RsScriptCallContext, param_offsets), 8);
+    assert_eq!(offset_of!(RsScriptCallContext, return_address), 16);
+    assert_eq!(offset_of!(RsScriptCallContext, reserved), 24);
+    assert_eq!(offset_of!(RsScriptCallContext, function), 32);
 }
 
-/// 为某个对象调用脚本函数；成功时返回 0，panic 时返回非 0。
-pub type ScriptInvokeFn =
-    unsafe extern "C" fn(object_id: u64, context: *const RsScriptCallContext) -> i32;
+// 元数据条目、参数、函数、属性、类型描述、路径段、访问路径、擦除值、
+// 属性值节点、组件、枚举值、结构体字段、调用上下文、扩展与模块信息载荷
+// 均由共享 `script_descriptors.inl` 清单生成；它们没有 AbiVersion/Size 头部，
+// 由所属描述符或调用边界在读取前校验 ABI、尺寸与可空性。
+include!(concat!(env!("OUT_DIR"), "/script_payloads.rs"));
 
-/// RPC 校验函数；返回 0 表示通过，非 0 表示拒绝。
-pub type ScriptValidateFn =
-    unsafe extern "C" fn(object_id: u64, context: *const RsScriptCallContext) -> i32;
+impl RsScriptValue {
+    /// 数值；`i64` / `u64` 必须使用 `number_bits`，否则返回不可写入的空值。
+    pub fn number(kind: u32, number: f64) -> Self {
+        if matches!(kind, SCRIPT_TYPE_INT64 | SCRIPT_TYPE_UINT64) {
+            return Self::default();
+        }
+        Self {
+            kind,
+            number,
+            bits: number as i64 as u64,
+            ..Self::default()
+        }
+    }
 
-/// 自定义复制条件回调；返回位掩码。
-pub type ScriptCustomReplicationFn = unsafe extern "C" fn(object_id: u64) -> u32;
+    /// 整数或布尔的精确载荷；`i64` / `u64` 不填充 `number`。
+    pub fn number_bits(kind: u32, bits: u64) -> Self {
+        let number = if matches!(kind, SCRIPT_TYPE_INT64 | SCRIPT_TYPE_UINT64) {
+            0.0
+        } else {
+            bits as f64
+        };
+        Self {
+            kind,
+            number,
+            bits,
+            ..Self::default()
+        }
+    }
 
-/// 创建或销毁脚本对象的 Rust 侧内容。
-pub type ScriptInstanceFn = unsafe extern "C" fn(object_id: u64);
+    /// 字符串值；其 C 字符串必须比宿主调用存活更久。
+    pub fn string(kind: u32, string: *const c_char) -> Self {
+        Self {
+            kind,
+            string,
+            ..Self::default()
+        }
+    }
 
-/// 一个脚本函数参数或返回值。
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RsScriptParamDescriptor {
-    pub name: *const c_char,
-    pub kind: u32,
-    pub flags: u32,
-    /// 对象类路径、结构体路径，或其他类型的无 NUL 静态字符串。
-    pub type_path: *const c_char,
-    /// 递归类型树；优先于上述扁平字段。
-    pub type_tree: *const RsScriptTypeDescriptor,
-    /// 参数级元数据。
-    pub metadata: *const RsScriptMetadataEntry,
-    pub metadata_count: i32,
+    /// 普通对象 ID。
+    pub fn object(id: u64) -> Self {
+        Self::object_with_kind(SCRIPT_TYPE_OBJECT, id)
+    }
+
+    /// 指定种类的对象或接口 ID。
+    pub fn object_with_kind(kind: u32, id: u64) -> Self {
+        Self {
+            kind,
+            object: id,
+            ..Self::default()
+        }
+    }
 }
 
-/// 一个导出到宿主的脚本函数。
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RsScriptFunctionDescriptor {
-    pub name: *const c_char,
-    pub flags: u32,
-    pub params: *const RsScriptParamDescriptor,
-    pub param_count: i32,
-    pub invoke: Option<ScriptInvokeFn>,
-    /// RPC 校验跳板；仅 `with_validation` 函数非空。
-    pub validate: Option<ScriptValidateFn>,
-    /// 函数级元数据。
-    pub metadata: *const RsScriptMetadataEntry,
-    pub metadata_count: i32,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_script_values_require_bits() {
+        for (kind, values) in [
+            (SCRIPT_TYPE_INT64, [0, 1 << 53, (1 << 53) + 1, i64::MIN as u64, i64::MAX as u64]),
+            (SCRIPT_TYPE_UINT64, [0, 1 << 53, (1 << 53) + 1, u64::MAX - 1, u64::MAX]),
+        ] {
+            for bits in values {
+                let value = RsScriptValue::number_bits(kind, bits);
+                assert_eq!(value.kind, kind);
+                assert_eq!(value.bits, bits);
+                assert_eq!(value.number, 0.0);
+            }
+            for number in [0.0, 1.0, (1_u64 << 53) as f64] {
+                assert_eq!(RsScriptValue::number(kind, number).kind, 0);
+            }
+        }
+        assert_eq!(
+            RsScriptValue::number(SCRIPT_TYPE_DOUBLE, -0.0).number.to_bits(),
+            (-0.0_f64).to_bits()
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn script_callbacks_and_keys_are_schema_derived() {
+        use core::mem::size_of;
+
+        const KEYS: [&str; 4] = [
+            "fn_ScriptInstanceFn",
+            "fn_ScriptInvokeFn",
+            "fn_ScriptValidateFn",
+            "fn_ScriptCustomReplicationFn",
+        ];
+        let mut seen = [false; 4];
+        assert_eq!(SCRIPT_CALLBACK_CONTRACTS.len(), KEYS.len());
+        for contract in SCRIPT_CALLBACK_CONTRACTS {
+            assert_eq!(
+                contract.native,
+                match contract.name {
+                    "ScriptInstanceFn" => "FScriptInstanceFn",
+                    "ScriptInvokeFn" => "FScriptInvokeFn",
+                    "ScriptValidateFn" => "FScriptValidateFn",
+                    "ScriptCustomReplicationFn" => "FScriptCustomReplicationFn",
+                    other => panic!("unknown script callback alias: {other}"),
+                }
+            );
+            let index = KEYS
+                .iter()
+                .position(|key| *key == contract.key)
+                .unwrap_or_else(|| panic!("unknown script callback key: {}", contract.key));
+            assert!(!seen[index], "duplicate script callback key");
+            seen[index] = true;
+        }
+        assert!(seen.iter().all(|seen| *seen));
+        assert_eq!(size_of::<ScriptInstanceFn>(), size_of::<usize>());
+        assert_eq!(size_of::<ScriptInvokeFn>(), size_of::<usize>());
+        assert_eq!(size_of::<ScriptValidateFn>(), size_of::<usize>());
+        assert_eq!(size_of::<ScriptCustomReplicationFn>(), size_of::<usize>());
+
+        // Every `fn_` wire token in the descriptor schema must name one of the
+        // callback aliases declared by script_callbacks.inl.
+        let schema = include_str!("../script_descriptors.inl");
+        let mut used = [false; 4];
+        for line in schema.lines().map(str::trim) {
+            let row = line
+                .strip_prefix("RUREAL_SCRIPT_DESCRIPTOR_FIELD(")
+                .or_else(|| line.strip_prefix("RUREAL_SCRIPT_PAYLOAD_FIELD("))
+                .or_else(|| line.strip_prefix("RUREAL_SCRIPT_PAYLOAD_FIELD_DEFAULT("));
+            let Some(row) = row.and_then(|row| row.strip_suffix(')')) else {
+                continue;
+            };
+            let wire = row.split(',').nth(1).expect("descriptor wire type").trim();
+            if wire.starts_with("fn_") {
+                let index = KEYS
+                    .iter()
+                    .position(|key| *key == wire)
+                    .unwrap_or_else(|| panic!("unknown script callback key: {wire}"));
+                used[index] = true;
+            }
+        }
+        assert_eq!(used, seen);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn descriptor_payloads_are_schema_derived() {
+        use core::mem::{align_of, offset_of, size_of};
+
+        // The layouts come from the RUREAL_SCRIPT_PAYLOAD sections in
+        // `script_descriptors.inl`; the C++ pass asserts the same numbers.
+        assert_eq!(size_of::<RsScriptMetadataEntry>(), 16);
+        assert_eq!(align_of::<RsScriptMetadataEntry>(), 8);
+        assert_eq!(offset_of!(RsScriptMetadataEntry, key), 0);
+        assert_eq!(offset_of!(RsScriptMetadataEntry, value), 8);
+
+        assert_eq!(size_of::<RsScriptParamDescriptor>(), 48);
+        assert_eq!(align_of::<RsScriptParamDescriptor>(), 8);
+        assert_eq!(offset_of!(RsScriptParamDescriptor, name), 0);
+        assert_eq!(offset_of!(RsScriptParamDescriptor, kind), 8);
+        assert_eq!(offset_of!(RsScriptParamDescriptor, flags), 12);
+        assert_eq!(offset_of!(RsScriptParamDescriptor, type_path), 16);
+        assert_eq!(offset_of!(RsScriptParamDescriptor, type_tree), 24);
+        assert_eq!(offset_of!(RsScriptParamDescriptor, metadata), 32);
+        assert_eq!(offset_of!(RsScriptParamDescriptor, metadata_count), 40);
+
+        assert_eq!(size_of::<RsScriptFunctionDescriptor>(), 64);
+        assert_eq!(align_of::<RsScriptFunctionDescriptor>(), 8);
+        assert_eq!(offset_of!(RsScriptFunctionDescriptor, name), 0);
+        assert_eq!(offset_of!(RsScriptFunctionDescriptor, flags), 8);
+        assert_eq!(offset_of!(RsScriptFunctionDescriptor, params), 16);
+        assert_eq!(offset_of!(RsScriptFunctionDescriptor, param_count), 24);
+        assert_eq!(offset_of!(RsScriptFunctionDescriptor, invoke), 32);
+        assert_eq!(offset_of!(RsScriptFunctionDescriptor, validate), 40);
+        assert_eq!(offset_of!(RsScriptFunctionDescriptor, metadata), 48);
+        assert_eq!(offset_of!(RsScriptFunctionDescriptor, metadata_count), 56);
+
+        assert_eq!(size_of::<RsScriptPropertyDescriptor>(), 144);
+        assert_eq!(align_of::<RsScriptPropertyDescriptor>(), 8);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, name), 0);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, kind), 8);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, flags), 12);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, type_path), 16);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, default_value), 24);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, default_string), 32);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, pad), 40);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, inner_kind), 44);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, inner_type_path), 48);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, key_kind), 56);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, key_type_path), 64);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, value_kind), 72);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, value_type_path), 80);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, type_tree), 88);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, rep_notify), 96);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, getter), 104);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, setter), 112);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, lifetime_condition), 120);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, metadata), 128);
+        assert_eq!(offset_of!(RsScriptPropertyDescriptor, metadata_count), 136);
+
+        assert_eq!(size_of::<RsScriptTypeDescriptor>(), 32);
+        assert_eq!(align_of::<RsScriptTypeDescriptor>(), 8);
+        assert_eq!(offset_of!(RsScriptTypeDescriptor, kind), 0);
+        assert_eq!(offset_of!(RsScriptTypeDescriptor, pad), 4);
+        assert_eq!(offset_of!(RsScriptTypeDescriptor, type_path), 8);
+        assert_eq!(offset_of!(RsScriptTypeDescriptor, inner), 16);
+        assert_eq!(offset_of!(RsScriptTypeDescriptor, key), 24);
+
+        assert_eq!(size_of::<RsScriptPathSegment>(), 16);
+        assert_eq!(align_of::<RsScriptPathSegment>(), 4);
+        assert_eq!(offset_of!(RsScriptPathSegment, kind), 0);
+        assert_eq!(offset_of!(RsScriptPathSegment, index), 4);
+        assert_eq!(offset_of!(RsScriptPathSegment, side), 8);
+        assert_eq!(offset_of!(RsScriptPathSegment, pad), 12);
+
+        assert_eq!(size_of::<RsScriptAccessPath>(), 32);
+        assert_eq!(align_of::<RsScriptAccessPath>(), 8);
+        assert_eq!(offset_of!(RsScriptAccessPath, property), 0);
+        assert_eq!(offset_of!(RsScriptAccessPath, segments), 8);
+        assert_eq!(offset_of!(RsScriptAccessPath, segment_count), 16);
+        assert_eq!(offset_of!(RsScriptAccessPath, pad), 20);
+        assert_eq!(offset_of!(RsScriptAccessPath, field), 24);
+
+        assert_eq!(size_of::<RsScriptValue>(), 40);
+        assert_eq!(align_of::<RsScriptValue>(), 8);
+        assert_eq!(offset_of!(RsScriptValue, kind), 0);
+        assert_eq!(offset_of!(RsScriptValue, pad), 4);
+        assert_eq!(offset_of!(RsScriptValue, number), 8);
+        assert_eq!(offset_of!(RsScriptValue, string), 16);
+        assert_eq!(offset_of!(RsScriptValue, object), 24);
+        assert_eq!(offset_of!(RsScriptValue, bits), 32);
+
+        assert_eq!(size_of::<RsPropertyValueNode>(), 56);
+        assert_eq!(align_of::<RsPropertyValueNode>(), 8);
+        assert_eq!(offset_of!(RsPropertyValueNode, value), 0);
+        assert_eq!(offset_of!(RsPropertyValueNode, field), 40);
+        assert_eq!(offset_of!(RsPropertyValueNode, child_count), 48);
+        assert_eq!(offset_of!(RsPropertyValueNode, subtree_size), 52);
+
+        // A leaf created by aggregate initialization keeps a single-node subtree.
+        let leaf = RsPropertyValueNode::default();
+        assert_eq!(leaf.child_count, 0);
+        assert_eq!(leaf.subtree_size, 1);
+        assert!(leaf.field.is_null());
+
+        assert_eq!(size_of::<RsScriptComponentDescriptor>(), 56);
+        assert_eq!(align_of::<RsScriptComponentDescriptor>(), 8);
+        assert_eq!(offset_of!(RsScriptComponentDescriptor, name), 0);
+        assert_eq!(offset_of!(RsScriptComponentDescriptor, class_path), 8);
+        assert_eq!(offset_of!(RsScriptComponentDescriptor, flags), 16);
+        assert_eq!(offset_of!(RsScriptComponentDescriptor, pad), 20);
+        assert_eq!(offset_of!(RsScriptComponentDescriptor, attachment_component), 24);
+        assert_eq!(offset_of!(RsScriptComponentDescriptor, attachment_socket), 32);
+        assert_eq!(offset_of!(RsScriptComponentDescriptor, metadata), 40);
+        assert_eq!(offset_of!(RsScriptComponentDescriptor, metadata_count), 48);
+
+        assert_eq!(size_of::<RsScriptEnumValueDescriptor>(), 32);
+        assert_eq!(align_of::<RsScriptEnumValueDescriptor>(), 8);
+        assert_eq!(offset_of!(RsScriptEnumValueDescriptor, name), 0);
+        assert_eq!(offset_of!(RsScriptEnumValueDescriptor, value), 8);
+        assert_eq!(offset_of!(RsScriptEnumValueDescriptor, metadata), 16);
+        assert_eq!(offset_of!(RsScriptEnumValueDescriptor, metadata_count), 24);
+
+        assert_eq!(size_of::<RsScriptStructFieldDescriptor>(), 72);
+        assert_eq!(align_of::<RsScriptStructFieldDescriptor>(), 8);
+        assert_eq!(offset_of!(RsScriptStructFieldDescriptor, name), 0);
+        assert_eq!(offset_of!(RsScriptStructFieldDescriptor, kind), 8);
+        assert_eq!(offset_of!(RsScriptStructFieldDescriptor, flags), 12);
+        assert_eq!(offset_of!(RsScriptStructFieldDescriptor, type_path), 16);
+        assert_eq!(offset_of!(RsScriptStructFieldDescriptor, offset), 24);
+        assert_eq!(offset_of!(RsScriptStructFieldDescriptor, pad), 28);
+        assert_eq!(offset_of!(RsScriptStructFieldDescriptor, default_value), 32);
+        assert_eq!(offset_of!(RsScriptStructFieldDescriptor, default_string), 40);
+        assert_eq!(offset_of!(RsScriptStructFieldDescriptor, type_tree), 48);
+        assert_eq!(offset_of!(RsScriptStructFieldDescriptor, metadata), 56);
+        assert_eq!(offset_of!(RsScriptStructFieldDescriptor, metadata_count), 64);
+
+        assert_eq!(size_of::<RsScriptCallContext>(), 40);
+        assert_eq!(align_of::<RsScriptCallContext>(), 8);
+        assert_eq!(offset_of!(RsScriptCallContext, params), 0);
+        assert_eq!(offset_of!(RsScriptCallContext, param_offsets), 8);
+        assert_eq!(offset_of!(RsScriptCallContext, return_address), 16);
+        assert_eq!(offset_of!(RsScriptCallContext, reserved), 24);
+        assert_eq!(offset_of!(RsScriptCallContext, function), 32);
+
+        assert_eq!(size_of::<RsScriptExtension>(), 32);
+        assert_eq!(align_of::<RsScriptExtension>(), 8);
+        assert_eq!(offset_of!(RsScriptExtension, scope), 0);
+        assert_eq!(offset_of!(RsScriptExtension, kind), 4);
+        assert_eq!(offset_of!(RsScriptExtension, size), 8);
+        assert_eq!(offset_of!(RsScriptExtension, data_size), 12);
+        assert_eq!(offset_of!(RsScriptExtension, owner_path), 16);
+        assert_eq!(offset_of!(RsScriptExtension, data), 24);
+
+        assert_eq!(size_of::<RsModuleInfoExtension>(), 24);
+        assert_eq!(align_of::<RsModuleInfoExtension>(), 8);
+        assert_eq!(offset_of!(RsModuleInfoExtension, schema_version), 0);
+        assert_eq!(offset_of!(RsModuleInfoExtension, pad), 4);
+        assert_eq!(offset_of!(RsModuleInfoExtension, module_name), 8);
+        assert_eq!(offset_of!(RsModuleInfoExtension, module_version), 16);
+
+        // The v1 payload schema is the aggregate-initialized default.
+        let module_info = RsModuleInfoExtension::default();
+        assert_eq!(module_info.schema_version, 1);
+
+        // Guard the single-declaration property: every field must still come
+        // from the shared schema row, not a hand-written mirror.
+        let schema = include_str!("../script_descriptors.inl");
+        for (payload, fields) in [
+            ("RsScriptMetadataEntry", 2),
+            ("RsScriptTypeDescriptor", 5),
+            ("RsScriptPathSegment", 4),
+            ("RsScriptAccessPath", 5),
+            ("RsScriptValue", 6),
+            ("RsPropertyValueNode", 4),
+            ("RsScriptParamDescriptor", 7),
+            ("RsScriptFunctionDescriptor", 8),
+            ("RsScriptPropertyDescriptor", 20),
+            ("RsScriptComponentDescriptor", 8),
+            ("RsScriptEnumValueDescriptor", 4),
+            ("RsScriptStructFieldDescriptor", 11),
+            ("RsScriptCallContext", 5),
+            ("RsScriptExtension", 6),
+            ("RsModuleInfoExtension", 4),
+        ] {
+            let count = schema
+                .lines()
+                .filter(|line| {
+                    let rest = line
+                        .strip_prefix("RUREAL_SCRIPT_PAYLOAD_FIELD(")
+                        .or_else(|| line.strip_prefix("RUREAL_SCRIPT_PAYLOAD_FIELD_DEFAULT("));
+                    rest.is_some_and(|rest| {
+                        rest.starts_with(payload) && rest[payload.len()..].starts_with(',')
+                    })
+                })
+                .count();
+            assert_eq!(count, fields);
+        }
+
+        let first_payload = schema
+            .lines()
+            .position(|line| line.starts_with("RUREAL_SCRIPT_PAYLOAD("))
+            .expect("payload rows");
+        let first_descriptor = schema
+            .lines()
+            .position(|line| line.starts_with("RUREAL_SCRIPT_DESCRIPTOR("))
+            .expect("descriptor rows");
+        assert!(first_payload < first_descriptor);
+
+        // The canonical form emitted by the macros pairs a null table with a
+        // zero count; a non-positive count reads no table.
+        let param = RsScriptParamDescriptor {
+            name: c"Value".as_ptr(),
+            kind: SCRIPT_TYPE_INT32,
+            flags: SCRIPT_PARAM_OUT,
+            type_path: core::ptr::null(),
+            type_tree: core::ptr::null(),
+            metadata: core::ptr::null(),
+            metadata_count: 0,
+        };
+        assert!(param.metadata.is_null());
+        assert_eq!(param.metadata_count, 0);
+
+        let function = RsScriptFunctionDescriptor {
+            name: c"Probe".as_ptr(),
+            flags: 0,
+            params: core::ptr::null(),
+            param_count: 0,
+            invoke: None,
+            validate: None,
+            metadata: core::ptr::null(),
+            metadata_count: 0,
+        };
+        assert!(function.params.is_null());
+        assert!(function.metadata.is_null());
+        assert_eq!(function.metadata_count, 0);
+
+        let property = RsScriptPropertyDescriptor {
+            name: c"Value".as_ptr(),
+            kind: SCRIPT_TYPE_INT32,
+            flags: 0,
+            type_path: core::ptr::null(),
+            default_value: 0.0,
+            default_string: core::ptr::null(),
+            pad: 0,
+            inner_kind: 0,
+            inner_type_path: core::ptr::null(),
+            key_kind: 0,
+            key_type_path: core::ptr::null(),
+            value_kind: 0,
+            value_type_path: core::ptr::null(),
+            type_tree: core::ptr::null(),
+            rep_notify: core::ptr::null(),
+            getter: core::ptr::null(),
+            setter: core::ptr::null(),
+            lifetime_condition: core::ptr::null(),
+            metadata: core::ptr::null(),
+            metadata_count: 0,
+        };
+        assert!(property.metadata.is_null());
+        assert_eq!(property.metadata_count, 0);
+
+        // Canonical null/zero pairings for the newly migrated payloads.
+        let path = RsScriptAccessPath {
+            property: c"Items".as_ptr(),
+            segments: core::ptr::null(),
+            segment_count: 0,
+            pad: 0,
+            field: core::ptr::null(),
+        };
+        assert!(path.segments.is_null());
+        assert_eq!(path.segment_count, 0);
+
+        let call = RsScriptCallContext {
+            params: core::ptr::null_mut(),
+            param_offsets: core::ptr::null(),
+            return_address: core::ptr::null_mut(),
+            reserved: 0,
+            function: core::ptr::null(),
+        };
+        assert!(call.params.is_null());
+        assert!(call.param_offsets.is_null());
+        assert!(call.return_address.is_null());
+        assert_eq!(call.reserved, 0);
+
+        let extension = RsScriptExtension {
+            scope: SCRIPT_EXTENSION_SCOPE_MODULE,
+            kind: SCRIPT_EXTENSION_MODULE_INFO,
+            size: size_of::<RsScriptExtension>() as i32,
+            data_size: size_of::<RsModuleInfoExtension>() as i32,
+            owner_path: c"Tests".as_ptr(),
+            data: core::ptr::null(),
+        };
+        assert_eq!(extension.scope, 1);
+        assert_eq!(extension.data_size, 24);
+        assert!(!extension.owner_path.is_null());
+    }
 }
 
-/// 用于嵌套容器与接口值的递归类型描述。
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RsScriptTypeDescriptor {
-    pub kind: u32,
-    pub pad: u32,
-    /// 对象/结构体/接口路径；基元类型为 null。
-    pub type_path: *const c_char,
-    /// 数组/集合元素或映射值类型；叶节点为 null。
-    pub inner: *const RsScriptTypeDescriptor,
-    /// 映射键类型；其他情况为 null。
-    pub key: *const RsScriptTypeDescriptor,
-}
-
-/// 访问路径中的一段容器下钻。
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RsScriptPathSegment {
-    /// 容器种类：数组、映射或集合。
-    pub kind: u32,
-    /// 容器内的元素索引。
-    pub index: i32,
-    /// 映射的选择侧：值或键。
-    pub side: u32,
-    pub pad: u32,
-}
-
-/// 嵌套容器访问器使用的属性路径。
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RsScriptAccessPath {
-    /// 属性名；点号分隔的名称用于寻址嵌套结构体字段。
-    pub property: *const c_char,
-    pub segments: *const RsScriptPathSegment,
-    pub segment_count: i32,
-    pub pad: i32,
-    /// 在容器下钻之后应用的点号分隔结构体字段。
-    pub field: *const c_char,
-}
-
-/// 一个导出到宿主的脚本属性。
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RsScriptPropertyDescriptor {
-    pub name: *const c_char,
-    pub kind: u32,
-    pub flags: u32,
-    /// 对象类路径或结构体路径；基元类型为 null。
-    pub type_path: *const c_char,
-    pub default_value: f64,
-    /// 字符串属性的 UTF-8 默认值；其他情况为 null。
-    pub default_string: *const c_char,
-    pub pad: u32,
-    /// 数组/集合属性的元素种类；标量属性为 0。
-    pub inner_kind: u32,
-    pub inner_type_path: *const c_char,
-    /// 映射属性的键种类；其他情况为 0。
-    pub key_kind: u32,
-    pub key_type_path: *const c_char,
-    /// 映射属性的值种类；其他情况为 0。
-    pub value_kind: u32,
-    pub value_type_path: *const c_char,
-    /// 递归类型树；优先于上述扁平字段。
-    pub type_tree: *const RsScriptTypeDescriptor,
-    /// RepNotify 函数名；其他情况为 null。
-    pub rep_notify: *const c_char,
-    /// Blueprint getter 函数名；其他情况为 null。
-    pub getter: *const c_char,
-    /// Blueprint setter 函数名；其他情况为 null。
-    pub setter: *const c_char,
-    /// 复制生命周期条件；null 表示无条件。
-    pub lifetime_condition: *const c_char,
-    /// 属性级元数据。
-    pub metadata: *const RsScriptMetadataEntry,
-    pub metadata_count: i32,
-}
-
-/// 用于映射/集合写入的类型擦除值。
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RsScriptValue {
-    pub kind: u32,
-    pub pad: u32,
-    pub number: f64,
-    /// UTF-8 字符串指针；仅在宿主调用期间有效。
-    pub string: *const c_char,
-    pub object: u64,
-}
-
-/// 一个导出到宿主的默认组件。
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RsScriptComponentDescriptor {
-    pub name: *const c_char,
-    pub class_path: *const c_char,
-    pub flags: u32,
-    pub pad: u32,
-    /// 父组件变量名；null 表示挂在根组件下。
-    pub attachment_component: *const c_char,
-    /// 父组件上的插槽名；null 表示无插槽。
-    pub attachment_socket: *const c_char,
-    /// 组件级元数据。
-    pub metadata: *const RsScriptMetadataEntry,
-    pub metadata_count: i32,
-}
-
-/// 一个导出到宿主的脚本类。
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RsScriptClassDescriptor {
-    pub abi_version: i32,
-    pub size: i32,
-    pub class_name: *const c_char,
-    pub base_class_path: *const c_char,
-    pub functions: *const RsScriptFunctionDescriptor,
-    pub function_count: i32,
-    pub properties: *const RsScriptPropertyDescriptor,
-    pub property_count: i32,
-    pub components: *const RsScriptComponentDescriptor,
-    pub component_count: i32,
-    pub create_instance: Option<ScriptInstanceFn>,
-    pub destroy_instance: Option<ScriptInstanceFn>,
-    /// 本类实现的接口名称列表。
-    pub interfaces: *const *const c_char,
-    pub interface_count: i32,
-    /// 由 [`SCRIPT_CLASS_*`] 位掩码组合的类标志。
-    pub class_flags: u32,
-    /// 自定义复制条件回调；未声明时为 `None`。
-    pub get_custom_replication_state: Option<ScriptCustomReplicationFn>,
-    /// 类级元数据。
-    pub metadata: *const RsScriptMetadataEntry,
-    pub metadata_count: i32,
-    /// 自定义配置文件名称；null 表示沿用基类。
-    pub config_name: *const c_char,
-    /// ABI 23 可选尾部：模块名与版本；旧模块可以省略。
-    pub module_name: *const c_char,
-    pub module_version: *const c_char,
-    pub feature_flags: u64,
-}
-
-const _: () = {
-    assert!(core::mem::align_of::<RsScriptClassDescriptor>() == core::mem::size_of::<usize>());
-};
-
-// SAFETY: 这些描述符仅在游戏线程上读取。
-unsafe impl Send for RsScriptParamDescriptor {}
-unsafe impl Sync for RsScriptParamDescriptor {}
-unsafe impl Send for RsScriptMetadataEntry {}
-unsafe impl Sync for RsScriptMetadataEntry {}
-unsafe impl Send for RsScriptFunctionDescriptor {}
-unsafe impl Sync for RsScriptFunctionDescriptor {}
-unsafe impl Send for RsScriptPropertyDescriptor {}
-unsafe impl Sync for RsScriptPropertyDescriptor {}
-unsafe impl Send for RsScriptTypeDescriptor {}
-unsafe impl Sync for RsScriptTypeDescriptor {}
-unsafe impl Send for RsScriptPathSegment {}
-unsafe impl Sync for RsScriptPathSegment {}
-unsafe impl Send for RsScriptAccessPath {}
-unsafe impl Sync for RsScriptAccessPath {}
-
-const _: () = {
-    let pointer = core::mem::size_of::<usize>();
-    assert!(core::mem::size_of::<RsScriptTypeDescriptor>() == pointer * 3 + 8);
-    assert!(core::mem::size_of::<RsScriptPathSegment>() == 16);
-    assert!(core::mem::size_of::<RsScriptAccessPath>() == pointer * 3 + 8);
-};
-unsafe impl Send for RsScriptComponentDescriptor {}
-unsafe impl Sync for RsScriptComponentDescriptor {}
-unsafe impl Send for RsScriptClassDescriptor {}
-unsafe impl Sync for RsScriptClassDescriptor {}
+// 未迁移的手写载荷布局已全部移除；上述类型的大小、对齐和字段偏移
+// 由 `build.rs` 从 `script_descriptors.inl` 生成并断言。
