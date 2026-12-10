@@ -6,7 +6,7 @@
 use core::ffi::c_char;
 
 use rureal_core::script::StructSync;
-use rureal_core::script::structure::{ScriptStructBlittable, ScriptStructInfo};
+use rureal_core::script::structure::ScriptStructInfo;
 use rureal_core::value::{Path, RurealValue};
 use rureal_sys as sys;
 
@@ -133,7 +133,7 @@ impl ScriptStructInfo for FPlane {
     const ENGINE_PATH_PTR: *const c_char = c"/Script/CoreUObject.Plane".as_ptr();
 }
 
-impl ScriptStructBlittable for FPlane {}
+// The generated repr(C) mirror lacks native TPlane's 16-byte alignment.
 
 #[cfg(test)]
 mod tests {

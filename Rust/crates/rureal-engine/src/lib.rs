@@ -5,7 +5,14 @@
 //!
 //! 需要额外运算的值类型在 `math`/`plane`/`transform` 中为生成的镜像补齐方法。
 
-#[allow(non_camel_case_types, non_snake_case, dead_code, unused_variables, clippy::all)]
+#[allow(
+    non_camel_case_types,
+    non_snake_case,
+    non_upper_case_globals,
+    dead_code,
+    unused_variables,
+    clippy::all
+)]
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 }

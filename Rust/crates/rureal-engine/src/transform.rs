@@ -1,12 +1,12 @@
 //! `FTransform` 的 Rust 镜像与字段同步。
 //!
-//! 布局与引擎 `FTransform` 一致：旋转、平移、缩放依次排列。
+//! 此镜像用于字段访问，不作为原生 `FTransform` 的逐字节布局。
 //! 变换顺序对齐引擎语义——先缩放、再旋转、最后平移。
 
 use core::ffi::c_char;
 
 use rureal_core::script::StructSync;
-use rureal_core::script::structure::{ScriptStructBlittable, ScriptStructInfo};
+use rureal_core::script::structure::ScriptStructInfo;
 use rureal_core::value::{Path, RurealValue};
 use rureal_sys as sys;
 
@@ -194,8 +194,6 @@ impl ScriptStructInfo for FTransform {
     const ENGINE_PATH: &'static str = "/Script/CoreUObject.Transform";
     const ENGINE_PATH_PTR: *const c_char = c"/Script/CoreUObject.Transform".as_ptr();
 }
-
-impl ScriptStructBlittable for FTransform {}
 
 #[cfg(test)]
 mod tests {

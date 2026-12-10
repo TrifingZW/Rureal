@@ -7,7 +7,7 @@ use core::ffi::c_char;
 use core::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
 use rureal_core::script::StructSync;
-use rureal_core::script::structure::{ScriptStructBlittable, ScriptStructInfo};
+use rureal_core::script::structure::ScriptStructInfo;
 use rureal_core::script::value::{Path, RurealValue};
 use rureal_sys as sys;
 
@@ -249,7 +249,7 @@ impl ScriptStructInfo for FInputActionValue {
     const ENGINE_PATH_PTR: *const c_char = c"/Script/EnhancedInput.InputActionValue".as_ptr();
 }
 
-impl ScriptStructBlittable for FInputActionValue {}
+// No raw-copy impl: ValueType has restricted discriminants and the struct has padding.
 
 #[cfg(test)]
 mod tests {
