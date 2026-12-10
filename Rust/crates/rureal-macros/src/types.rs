@@ -40,37 +40,7 @@ fn enum_override(ident: &str) -> Option<String> {
     ENUM_OVERRIDES.with(|cell| cell.borrow().get(ident).cloned())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum ValueKind {
-    Int32,
-    Float,
-    Double,
-    Bool,
-    UInt8,
-    Int16,
-    UInt16,
-    Int64,
-    UInt64,
-    Int8,
-    String,
-    Name,
-    Text,
-    Utf8String,
-    FieldPath,
-    Object,
-    Interface,
-    WeakObject,
-    LazyObject,
-    Class,
-    SoftObject,
-    SoftClass,
-    Optional,
-    Enum,
-    Struct,
-    Array,
-    Map,
-    Set,
-}
+pub(crate) use rureal_sys::type_rules::TypeKind as ValueKind;
 
 #[derive(Clone)]
 pub(crate) struct TypeInfo {
@@ -82,6 +52,28 @@ pub(crate) struct TypeInfo {
     pub(crate) inner: Option<Box<TypeInfo>>,
     pub(crate) key: Option<Box<TypeInfo>>,
     pub(crate) rust_type: Option<Type>,
+}
+
+pub(crate) fn validate_optional_slot(info: &TypeInfo, span: proc_macro2::Span) -> syn::Result<()> {
+    if info.kind != ValueKind::Optional {
+        return Ok(());
+    }
+
+    let Some(inner) = &info.inner else {
+        return Err(syn::Error::new(span, "an Optional function slot requires a payload type"));
+    };
+    if inner.is_reference
+        || !inner.kind.is_optional_payload()
+        || info.rust_type.as_ref().is_some_and(|ty| {
+            matches!(ty, Type::Path(path) if path.path.segments.last().is_some_and(|seg| seg.ident == "str"))
+        })
+    {
+        return Err(syn::Error::new(
+            span,
+            "unsupported Optional function payload; use an owned scalar, string, enum or object reference",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn return_type_info(output: &ReturnType) -> syn::Result<Option<TypeInfo>> {
@@ -111,6 +103,9 @@ pub(crate) fn type_info(ty: &Type, explicit_path: Option<&str>) -> syn::Result<T
         ));
     };
 
+    if let Some(span) = rureal_sys::syntax::invalid_map_key(path) {
+        return Err(syn::Error::new(span, "Option<T> map keys are not supported"));
+    }
     let segment =
         path.path.segments.last().ok_or_else(|| syn::Error::new(ty.span(), "empty type path"))?;
     let ident = segment.ident.to_string();
@@ -119,42 +114,13 @@ pub(crate) fn type_info(ty: &Type, explicit_path: Option<&str>) -> syn::Result<T
     let kind = if explicit_enum.is_some() {
         ValueKind::Enum
     } else {
-        match ident.as_str() {
-            "i32" => ValueKind::Int32,
-            "u32" => {
-                return Err(syn::Error::new(
-                    ty.span(),
-                    "u32 has no distinct reflected property; use i32 or u64",
-                ));
+        ValueKind::from_rust_name(&ident).unwrap_or_else(|| {
+            if is_enum_ident(&ident) {
+                ValueKind::Enum
+            } else {
+                ValueKind::Struct
             }
-            "i64" => ValueKind::Int64,
-            "u64" => ValueKind::UInt64,
-            "i16" => ValueKind::Int16,
-            "u16" => ValueKind::UInt16,
-            "i8" => ValueKind::Int8,
-            "f32" => ValueKind::Float,
-            "f64" => ValueKind::Double,
-            "bool" => ValueKind::Bool,
-            "u8" => ValueKind::UInt8,
-            "String" | "str" => ValueKind::String,
-            "FName" => ValueKind::Name,
-            "FText" => ValueKind::Text,
-            "FUtf8String" => ValueKind::Utf8String,
-            "FFieldPath" => ValueKind::FieldPath,
-            "UObj" => ValueKind::Object,
-            "WeakObjectPtr" => ValueKind::WeakObject,
-            "LazyObjectPtr" => ValueKind::LazyObject,
-            "UInterface" => ValueKind::Interface,
-            "SubclassOf" => ValueKind::Class,
-            "SoftObjectPtr" => ValueKind::SoftObject,
-            "SoftClassPtr" => ValueKind::SoftClass,
-            "Option" | "Optional" => ValueKind::Optional,
-            "RsArray" => ValueKind::Array,
-            "RsMap" => ValueKind::Map,
-            "RsSet" => ValueKind::Set,
-            _ if is_enum_ident(&ident) => ValueKind::Enum,
-            _ => ValueKind::Struct,
-        }
+        })
     };
 
     let generics: Vec<Type> = match &segment.arguments {
@@ -326,36 +292,8 @@ fn engine_struct_path(ident: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn kind_const(kind: ValueKind) -> TokenStream2 {
-    match kind {
-        ValueKind::Int32 => quote! { ::rureal::sys::SCRIPT_TYPE_INT32 },
-        ValueKind::Float => quote! { ::rureal::sys::SCRIPT_TYPE_FLOAT },
-        ValueKind::Double => quote! { ::rureal::sys::SCRIPT_TYPE_DOUBLE },
-        ValueKind::Bool => quote! { ::rureal::sys::SCRIPT_TYPE_BOOL },
-        ValueKind::UInt8 => quote! { ::rureal::sys::SCRIPT_TYPE_UINT8 },
-        ValueKind::Int16 => quote! { ::rureal::sys::SCRIPT_TYPE_INT16 },
-        ValueKind::UInt16 => quote! { ::rureal::sys::SCRIPT_TYPE_UINT16 },
-        ValueKind::Int64 => quote! { ::rureal::sys::SCRIPT_TYPE_INT64 },
-        ValueKind::UInt64 => quote! { ::rureal::sys::SCRIPT_TYPE_UINT64 },
-        ValueKind::Int8 => quote! { ::rureal::sys::SCRIPT_TYPE_INT8 },
-        ValueKind::String => quote! { ::rureal::sys::SCRIPT_TYPE_STRING },
-        ValueKind::Name => quote! { ::rureal::sys::SCRIPT_TYPE_NAME },
-        ValueKind::Text => quote! { ::rureal::sys::SCRIPT_TYPE_TEXT },
-        ValueKind::Utf8String => quote! { ::rureal::sys::SCRIPT_TYPE_UTF8_STRING },
-        ValueKind::FieldPath => quote! { ::rureal::sys::SCRIPT_TYPE_FIELD_PATH },
-        ValueKind::Object => quote! { ::rureal::sys::SCRIPT_TYPE_OBJECT },
-        ValueKind::WeakObject => quote! { ::rureal::sys::SCRIPT_TYPE_WEAK_OBJECT },
-        ValueKind::LazyObject => quote! { ::rureal::sys::SCRIPT_TYPE_LAZY_OBJECT },
-        ValueKind::Interface => quote! { ::rureal::sys::SCRIPT_TYPE_INTERFACE },
-        ValueKind::Class => quote! { ::rureal::sys::SCRIPT_TYPE_CLASS },
-        ValueKind::SoftObject => quote! { ::rureal::sys::SCRIPT_TYPE_SOFT_OBJECT },
-        ValueKind::SoftClass => quote! { ::rureal::sys::SCRIPT_TYPE_SOFT_CLASS },
-        ValueKind::Optional => quote! { ::rureal::sys::SCRIPT_TYPE_OPTIONAL },
-        ValueKind::Enum => quote! { ::rureal::sys::SCRIPT_TYPE_ENUM },
-        ValueKind::Struct => quote! { ::rureal::sys::SCRIPT_TYPE_STRUCT },
-        ValueKind::Array => quote! { ::rureal::sys::SCRIPT_TYPE_ARRAY },
-        ValueKind::Map => quote! { ::rureal::sys::SCRIPT_TYPE_MAP },
-        ValueKind::Set => quote! { ::rureal::sys::SCRIPT_TYPE_SET },
-    }
+    let constant = format_ident!("{}", kind.wire_constant());
+    quote! { ::rureal::sys::#constant }
 }
 
 #[cfg(test)]
@@ -382,8 +320,9 @@ mod tests {
     }
 
     #[test]
-    fn unsigned_integer_is_rejected() {
-        assert!(type_info(&parse_quote!(u32), None).is_err());
+    fn uint32_has_its_own_reflected_kind() {
+        let info = type_info(&parse_quote!(u32), None).expect("type info");
+        assert_eq!(info.kind, ValueKind::UInt32);
     }
 
     #[test]

@@ -4,26 +4,20 @@ use crate::args::TypeArgs;
 use crate::emit::{emit_type_tree, signature_descriptor};
 use crate::metadata::{Metadata, emit_metadata};
 use crate::prelude::*;
-use crate::property::{is_uproperty, parse_property};
+use crate::property::{checked_property_read, container_sync_from, is_uproperty, parse_property};
 use crate::types::{ValueKind, kind_const};
-use crate::util::{c_lit, expr_to_i64, pascal_case, validate_prefixed_name, validate_type_path};
+use crate::util::{c_lit, c_str_lit, pascal_case};
+use rureal_sys::syntax::{self, PropertyOwner, type_identity};
 
 pub(crate) fn expand_udelegate(attributes: TokenStream, item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as ItemTrait);
     let args = parse_macro_input!(attributes as TypeArgs);
     let _enum_overrides = crate::types::enum_overrides(&args.enums);
-    let trait_name = input.ident.to_string();
-    let ue_name = args.name.as_ref().map(syn::LitStr::value).unwrap_or_else(|| trait_name.clone());
-    let path = args
-        .path
-        .as_ref()
-        .map(syn::LitStr::value)
-        .unwrap_or_else(|| format!("/Script/RurealGenerated.{ue_name}"));
-    if let Err(error) = validate_prefixed_name(&ue_name, 'F', input.ident.span())
-        .and_then(|()| validate_type_path(&path, &ue_name, input.ident.span()))
-    {
-        return error.to_compile_error().into();
-    }
+    let (ue_name, path) =
+        match type_identity(&input.ident, args.name.as_ref(), args.path.as_ref(), 'F') {
+            Ok(identity) => identity,
+            Err(error) => return error.to_compile_error().into(),
+        };
 
     let methods: Vec<_> = input
         .items
@@ -43,6 +37,7 @@ pub(crate) fn expand_udelegate(attributes: TokenStream, item: TokenStream) -> To
         .into();
     }
 
+    let trait_name = input.ident.to_string();
     let signature = match signature_descriptor(methods[0], &trait_name, 0) {
         Ok(signature) => signature,
         Err(error) => return error.to_compile_error().into(),
@@ -90,21 +85,15 @@ pub(crate) fn expand_uinterface(attributes: TokenStream, item: TokenStream) -> T
     let input = parse_macro_input!(item as ItemTrait);
     let args = parse_macro_input!(attributes as TypeArgs);
     let _enum_overrides = crate::types::enum_overrides(&args.enums);
-    let trait_name = input.ident.to_string();
-    let ue_name = args.name.as_ref().map(syn::LitStr::value).unwrap_or_else(|| trait_name.clone());
-    let path = args
-        .path
-        .as_ref()
-        .map(syn::LitStr::value)
-        .unwrap_or_else(|| format!("/Script/RurealGenerated.{ue_name}"));
-    if let Err(error) = validate_prefixed_name(&ue_name, 'I', input.ident.span())
-        .and_then(|()| validate_type_path(&path, &ue_name, input.ident.span()))
-    {
-        return error.to_compile_error().into();
-    }
+    let (ue_name, path) =
+        match type_identity(&input.ident, args.name.as_ref(), args.path.as_ref(), 'I') {
+            Ok(identity) => identity,
+            Err(error) => return error.to_compile_error().into(),
+        };
 
     let mut declarations = Vec::new();
     let mut function_initializers = Vec::new();
+    let mut names = rureal_sys::syntax::MemberNames::default();
     for item in &input.items {
         let TraitItem::Fn(method) = item else {
             continue;
@@ -113,6 +102,10 @@ pub(crate) fn expand_uinterface(attributes: TokenStream, item: TokenStream) -> T
         let ue_method = pascal_case(&method.sig.ident);
         match signature_descriptor(method, &ue_method, 1) {
             Ok(signature) => {
+                // Register only after the shared signature preflight succeeds.
+                if let Err(error) = names.insert(&ue_method, "function", method.sig.ident.span()) {
+                    return error.to_compile_error().into();
+                }
                 declarations.push(signature.declarations);
                 function_initializers.push(signature.initializer);
             }
@@ -163,37 +156,21 @@ pub(crate) fn expand_uinterface(attributes: TokenStream, item: TokenStream) -> T
 }
 
 pub(crate) fn expand_uenum(attributes: TokenStream, item: TokenStream) -> TokenStream {
-    let mut input = parse_macro_input!(item as ItemEnum);
+    let input = parse_macro_input!(item as ItemEnum);
     let args = parse_macro_input!(attributes as TypeArgs);
-    let enum_name = input.ident.to_string();
-    let ue_name = args.name.as_ref().map(syn::LitStr::value).unwrap_or_else(|| enum_name.clone());
-    let path = args
-        .path
-        .as_ref()
-        .map(syn::LitStr::value)
-        .unwrap_or_else(|| format!("/Script/RurealGenerated.{ue_name}"));
-    if let Err(error) = validate_prefixed_name(&ue_name, 'E', input.ident.span())
-        .and_then(|()| validate_type_path(&path, &ue_name, input.ident.span()))
-    {
-        return error.to_compile_error().into();
-    }
+    emit_uenum(input, args).unwrap_or_else(|error| error.to_compile_error()).into()
+}
+
+fn emit_uenum(mut input: ItemEnum, args: TypeArgs) -> syn::Result<TokenStream2> {
+    let (ue_name, path) = type_identity(&input.ident, args.name.as_ref(), args.path.as_ref(), 'E')?;
 
     let mut entries = Vec::new();
     let mut variant_matches = Vec::new();
     let mut default_variant: Option<syn::Ident> = None;
     let mut metadata_declarations = Vec::new();
     let mut metadata_counter = 0usize;
-    let mut next_value = 0i64;
-    for variant in &input.variants {
-        let value = match &variant.discriminant {
-            Some((_, expression)) => match expr_to_i64(expression) {
-                Ok(value) => value,
-                Err(error) => return error.to_compile_error().into(),
-            },
-            None => next_value,
-        };
-        next_value = value + 1;
-
+    let values = rureal_sys::syntax::enum_values(&input)?;
+    for (variant, value) in input.variants.iter().zip(values) {
         let variant_ident = &variant.ident;
         if default_variant.is_none() || value == 0 {
             default_variant = Some(variant_ident.clone());
@@ -205,7 +182,7 @@ pub(crate) fn expand_uenum(attributes: TokenStream, item: TokenStream) -> TokenS
         let full_name = format!("{ue_name}::{}", variant.ident);
         let name = c_lit(&full_name);
         let mut variant_metadata = Metadata::default();
-        variant_metadata.apply_attributes(&variant.attrs);
+        variant_metadata.apply_attributes(&variant.attrs)?;
         let (metadata_ptr, metadata_count) =
             emit_metadata(&variant_metadata, &mut metadata_counter, &mut metadata_declarations);
         entries.push(quote! {
@@ -219,22 +196,23 @@ pub(crate) fn expand_uenum(attributes: TokenStream, item: TokenStream) -> TokenS
     }
 
     for variant in &mut input.variants {
-        variant.attrs.retain(|attribute| {
-            !(attribute.path().is_ident("meta") || attribute.path().is_ident("metadata"))
-        });
+        variant.attrs.retain(|attr| !rureal_sys::syntax::is_metadata_attribute(attr));
     }
+
+    let mut metadata = args.metadata.clone();
+    metadata.apply_attributes(&input.attrs)?;
+    input.attrs.retain(|attr| !rureal_sys::syntax::is_metadata_attribute(attr));
 
     let entry_count = entries.len();
     let enum_ident = &input.ident;
+    let enum_name = c_str_lit(&ue_name);
     let name = c_lit(&ue_name);
     let path = c_lit(&path);
 
-    let mut metadata = args.metadata.clone();
-    metadata.apply_attributes(&input.attrs);
     let (metadata_ptr, metadata_count) =
         emit_metadata(&metadata, &mut metadata_counter, &mut metadata_declarations);
 
-    quote! {
+    Ok(quote! {
         #input
 
         impl ::rureal::core::value::ScriptEnum for #enum_ident {
@@ -256,21 +234,31 @@ pub(crate) fn expand_uenum(attributes: TokenStream, item: TokenStream) -> TokenS
 
         impl ::rureal::core::value::RurealValue for #enum_ident {
             const KIND: u32 = ::rureal::sys::SCRIPT_TYPE_ENUM;
+            const CONTAINS_SCRIPT_ENUM: bool = true;
+            const PROPERTY_READ_SCHEMA: ::rureal::core::value::PropertyReadSchema =
+                ::rureal::core::value::PropertyReadSchema::named(Self::KIND, #enum_name);
 
             fn read_property(
                 object_id: u64,
                 path: &::rureal::core::value::Path,
             ) -> Self {
+                <Self as ::rureal::core::value::RurealValue>::try_read_property(object_id, path)
+                    .unwrap_or_else(::rureal::core::value::ScriptEnum::default_value)
+            }
+
+            fn try_read_property(
+                object_id: u64,
+                path: &::rureal::core::value::Path,
+            ) -> ::core::option::Option<Self> {
                 <Self as ::rureal::core::value::ScriptEnum>::from_i64(
-                    ::rureal::core::script::access::get_element_number(
+                    ::rureal::core::script::access::try_get_element_bits(
                         object_id,
                         path,
                         0,
                         Self::KIND,
                         ::rureal::core::value::SIDE_VALUE,
-                    ) as i64,
+                    )? as i64,
                 )
-                .unwrap_or_else(::rureal::core::value::ScriptEnum::default_value)
             }
 
             fn write_property(
@@ -278,14 +266,21 @@ pub(crate) fn expand_uenum(attributes: TokenStream, item: TokenStream) -> TokenS
                 object_id: u64,
                 path: &::rureal::core::value::Path,
             ) {
-                let _ = ::rureal::core::script::access::set_element_number(
+                let _ = ::rureal::core::script::access::set_element_bits(
                     object_id,
                     path,
                     0,
                     Self::KIND,
                     ::rureal::core::value::SIDE_VALUE,
-                    <Self as ::rureal::core::value::ScriptEnum>::as_i64(self) as f64,
+                    <Self as ::rureal::core::value::ScriptEnum>::as_i64(self) as u64,
                 );
+            }
+
+            fn encode_property_value(
+                &self,
+                encoder: &mut ::rureal::core::value::PropertyValueEncoder,
+            ) -> bool {
+                encoder.leaf(::rureal::core::value::ToOwnedScriptValue::to_owned_script_value(self))
             }
         }
 
@@ -293,9 +288,9 @@ pub(crate) fn expand_uenum(attributes: TokenStream, item: TokenStream) -> TokenS
             fn to_owned_script_value(
                 &self,
             ) -> ::rureal::core::value::OwnedScriptValue {
-                ::rureal::core::value::OwnedScriptValue::number(
+                ::rureal::core::value::OwnedScriptValue::number_bits(
                     ::rureal::sys::SCRIPT_TYPE_ENUM,
-                    <Self as ::rureal::core::value::ScriptEnum>::as_i64(self) as f64,
+                    <Self as ::rureal::core::value::ScriptEnum>::as_i64(self) as u64,
                 )
             }
         }
@@ -322,75 +317,36 @@ pub(crate) fn expand_uenum(attributes: TokenStream, item: TokenStream) -> TokenS
 
             ::rureal::script_enum_shard!(__RUREAL_ENUM_DESCRIPTOR);
         };
-    }
-    .into()
+    })
 }
 
 pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> TokenStream {
-    let mut input = parse_macro_input!(item as ItemStruct);
+    let input = parse_macro_input!(item as ItemStruct);
     let args = parse_macro_input!(attributes as TypeArgs);
-    let struct_ident = input.ident.clone();
-    let ue_name =
-        args.name.as_ref().map(syn::LitStr::value).unwrap_or_else(|| struct_ident.to_string());
-    let path = args
-        .path
-        .as_ref()
-        .map(syn::LitStr::value)
-        .unwrap_or_else(|| format!("/Script/RurealGenerated.{ue_name}"));
-    if let Err(error) = validate_prefixed_name(&ue_name, 'F', input.ident.span())
-        .and_then(|()| validate_type_path(&path, &ue_name, input.ident.span()))
-    {
-        return error.to_compile_error().into();
-    }
+    emit_ustruct(input, args).unwrap_or_else(|error| error.to_compile_error()).into()
+}
 
+fn emit_ustruct(mut input: ItemStruct, args: TypeArgs) -> syn::Result<TokenStream2> {
+    let (ue_name, path) = type_identity(&input.ident, args.name.as_ref(), args.path.as_ref(), 'F')?;
+    syntax::properties(&input.fields, PropertyOwner::Struct)?;
+    let struct_ident = input.ident.clone();
     let mut fields = Vec::new();
     let mut sync_from = Vec::new();
-    let mut sync_to = Vec::new();
     let mut mirror_read = Vec::new();
-    let mut mirror_write = Vec::new();
+    let mut checked_mirror_read = Vec::new();
+    let mut field_enum_checks = Vec::new();
+    let mut checked_sync_fields = Vec::new();
+    let mut encode_fields = Vec::new();
     let mut type_declarations = Vec::new();
     let mut type_counter = 0usize;
     let mut metadata_declarations = Vec::new();
     let mut metadata_counter = 0usize;
-    let mut blittable = true;
-    let mut nested_assertions = Vec::new();
     for field in &input.fields {
         let Some(attribute) = field.attrs.iter().find(|attr| is_uproperty(attr)) else {
-            blittable = false;
             continue;
         };
 
-        let property = match parse_property(field, attribute) {
-            Ok(property) => property,
-            Err(error) => return error.to_compile_error().into(),
-        };
-
-        match property.kind {
-            ValueKind::Int32
-            | ValueKind::Float
-            | ValueKind::Double
-            | ValueKind::UInt8
-            | ValueKind::Object
-            | ValueKind::WeakObject
-            | ValueKind::LazyObject
-            | ValueKind::Interface
-            | ValueKind::Class => {}
-            ValueKind::Struct => {
-                if let Some(rust_type) = &property.rust_type {
-                    nested_assertions.push(quote! {
-                        const _: () = {
-                            fn __rureal_assert_blittable<
-                                T: ::rureal::core::script::structure::ScriptStructBlittable,
-                            >() {}
-                            let _ = __rureal_assert_blittable::<#rust_type>;
-                        };
-                    });
-                } else {
-                    blittable = false;
-                }
-            }
-            _ => blittable = false,
-        }
+        let property = parse_property(field, attribute)?;
 
         let ident = &property.ident;
         let name = c_lit(&property.ue_name);
@@ -427,6 +383,7 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
             }
         });
 
+        let sync_start = sync_from.len();
         match property.kind {
             ValueKind::Int32 => {
                 sync_from.push(quote! {
@@ -434,9 +391,11 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                         object_id, property_name, #field_name,
                     );
                 });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_i32(
-                        object_id, property_name, #field_name, self.#ident,
+            }
+            ValueKind::UInt32 => {
+                sync_from.push(quote! {
+                    self.#ident = ::rureal::core::script::structure::get_u32(
+                        object_id, property_name, #field_name,
                     );
                 });
             }
@@ -446,21 +405,11 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                         object_id, property_name, #field_name,
                     );
                 });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_f32(
-                        object_id, property_name, #field_name, self.#ident,
-                    );
-                });
             }
             ValueKind::Double => {
                 sync_from.push(quote! {
                     self.#ident = ::rureal::core::script::structure::get_f64(
                         object_id, property_name, #field_name,
-                    );
-                });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_f64(
-                        object_id, property_name, #field_name, self.#ident,
                     );
                 });
             }
@@ -470,21 +419,11 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                         object_id, property_name, #field_name,
                     );
                 });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_bool(
-                        object_id, property_name, #field_name, self.#ident,
-                    );
-                });
             }
             ValueKind::UInt8 => {
                 sync_from.push(quote! {
                     self.#ident = ::rureal::core::script::structure::get_u8(
                         object_id, property_name, #field_name,
-                    );
-                });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_u8(
-                        object_id, property_name, #field_name, self.#ident,
                     );
                 });
             }
@@ -494,21 +433,11 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                         object_id, property_name, #field_name,
                     );
                 });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_i16(
-                        object_id, property_name, #field_name, self.#ident,
-                    );
-                });
             }
             ValueKind::UInt16 => {
                 sync_from.push(quote! {
                     self.#ident = ::rureal::core::script::structure::get_u16(
                         object_id, property_name, #field_name,
-                    );
-                });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_u16(
-                        object_id, property_name, #field_name, self.#ident,
                     );
                 });
             }
@@ -518,21 +447,11 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                         object_id, property_name, #field_name,
                     );
                 });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_i64(
-                        object_id, property_name, #field_name, self.#ident,
-                    );
-                });
             }
             ValueKind::UInt64 => {
                 sync_from.push(quote! {
                     self.#ident = ::rureal::core::script::structure::get_u64(
                         object_id, property_name, #field_name,
-                    );
-                });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_u64(
-                        object_id, property_name, #field_name, self.#ident,
                     );
                 });
             }
@@ -542,21 +461,11 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                         object_id, property_name, #field_name,
                     );
                 });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_i8(
-                        object_id, property_name, #field_name, self.#ident,
-                    );
-                });
             }
             ValueKind::String => {
                 sync_from.push(quote! {
                     self.#ident = ::rureal::core::script::structure::get_string(
                         object_id, property_name, #field_name,
-                    );
-                });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_string(
-                        object_id, property_name, #field_name, &self.#ident,
                     );
                 });
             }
@@ -568,11 +477,6 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                         ),
                     );
                 });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_name(
-                        object_id, property_name, #field_name, self.#ident.as_str(),
-                    );
-                });
             }
             ValueKind::Text => {
                 sync_from.push(quote! {
@@ -580,11 +484,6 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                         ::rureal::core::script::structure::get_text(
                             object_id, property_name, #field_name,
                         ),
-                    );
-                });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_text(
-                        object_id, property_name, #field_name, self.#ident.as_str(),
                     );
                 });
             }
@@ -596,11 +495,6 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                         ),
                     );
                 });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_string(
-                        object_id, property_name, #field_name, self.#ident.as_str(),
-                    );
-                });
             }
             ValueKind::FieldPath => {
                 sync_from.push(quote! {
@@ -608,11 +502,6 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                         ::rureal::core::script::structure::get_string(
                             object_id, property_name, #field_name,
                         ),
-                    );
-                });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_string(
-                        object_id, property_name, #field_name, self.#ident.as_str(),
                     );
                 });
             }
@@ -624,11 +513,6 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                         ),
                     );
                 });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_object(
-                        object_id, property_name, #field_name, self.#ident.id(),
-                    );
-                });
             }
             ValueKind::WeakObject => {
                 sync_from.push(quote! {
@@ -636,11 +520,6 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                         ::rureal::core::script::structure::get_object(
                             object_id, property_name, #field_name,
                         ),
-                    );
-                });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_object(
-                        object_id, property_name, #field_name, self.#ident.id(),
                     );
                 });
             }
@@ -652,11 +531,6 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                         ),
                     );
                 });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_object(
-                        object_id, property_name, #field_name, self.#ident.id(),
-                    );
-                });
             }
             ValueKind::Interface => {
                 sync_from.push(quote! {
@@ -664,11 +538,6 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                         ::rureal::core::script::structure::get_object(
                             object_id, property_name, #field_name,
                         ),
-                    );
-                });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_object(
-                        object_id, property_name, #field_name, self.#ident.id(),
                     );
                 });
             }
@@ -680,11 +549,6 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                         ),
                     );
                 });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_object(
-                        object_id, property_name, #field_name, self.#ident.id(),
-                    );
-                });
             }
             ValueKind::SoftObject => {
                 sync_from.push(quote! {
@@ -692,11 +556,6 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                         ::rureal::core::script::structure::get_soft_path(
                             object_id, property_name, #field_name,
                         ),
-                    );
-                });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_soft_path(
-                        object_id, property_name, #field_name, self.#ident.as_str(),
                     );
                 });
             }
@@ -708,29 +567,21 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                         ),
                     );
                 });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_soft_path(
-                        object_id, property_name, #field_name, self.#ident.as_str(),
-                    );
-                });
             }
             ValueKind::Enum => {
                 let field_type = &property.rust_field_ty;
                 sync_from.push(quote! {
-                    self.#ident = <#field_type as ::rureal::core::value::ScriptEnum>::from_i64(
-                        i64::from(::rureal::core::script::structure::get_i32(
+                    if let ::core::option::Option::Some(raw) =
+                        ::rureal::core::script::structure::try_get_i32(
                             object_id, property_name, #field_name,
-                        )),
-                    )
-                    .unwrap_or_else(::rureal::core::value::ScriptEnum::default_value);
-                });
-                sync_to.push(quote! {
-                    let _ = ::rureal::core::script::structure::set_i32(
-                        object_id,
-                        property_name,
-                        #field_name,
-                        self.#ident.as_i64() as i32,
-                    );
+                        )
+                        && let ::core::option::Option::Some(value) =
+                            <#field_type as ::rureal::core::value::ScriptEnum>::from_i64(
+                                i64::from(raw),
+                            )
+                    {
+                        self.#ident = value;
+                    }
                 });
             }
             ValueKind::Struct => {
@@ -742,67 +593,59 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                             &::std::format!("{}.{}", property_name, #field_name),
                         );
                     });
-                    sync_to.push(quote! {
-                        <#rust_type as ::rureal::core::script::StructSync>::sync_to_host(
-                            &self.#ident,
-                            object_id,
-                            &::std::format!("{}.{}", property_name, #field_name),
-                        );
-                    });
                 }
             }
             ValueKind::Array | ValueKind::Map | ValueKind::Set | ValueKind::Optional => {
-                let field_type = &property.rust_field_ty;
-                sync_from.push(quote! {
-                    self.#ident = <#field_type as ::rureal::core::value::RurealValue>::read_property(
-                        object_id,
-                        &::rureal::core::value::Path::new(&::std::format!(
-                            "{}.{}",
-                            property_name,
-                            #field_name,
-                        )),
-                    );
-                });
-                sync_to.push(quote! {
-                    <#field_type as ::rureal::core::value::RurealValue>::write_property(
-                        &self.#ident,
-                        object_id,
-                        &::rureal::core::value::Path::new(&::std::format!(
-                            "{}.{}",
-                            property_name,
-                            #field_name,
-                        )),
-                    );
-                });
+                let name = quote! { &::std::format!("{}.{}", property_name, #field_name) };
+                sync_from.push(container_sync_from(&property, name, false));
+            }
+            ValueKind::Delegate | ValueKind::DelegateSingle => {
+                unreachable!("not a Rust field type")
             }
         }
 
-        mirror_read.push(quote! {
-            value.#ident = <#field_ty as ::rureal::core::value::RurealValue>::read_property(
+        let field_path = quote! { &::std::format!("{}.{}", property_name, #field_name) };
+        if let Some(checked) = checked_property_read(&property, field_path) {
+            checked_sync_fields.push(checked);
+        } else {
+            checked_sync_fields.extend_from_slice(&sync_from[sync_start..]);
+        }
+
+        if property.allows_storage_write() {
+            encode_fields.push(quote! {
+                encoder.field(#field_name, |encoder| encoder.value(&self.#ident))
+            });
+        }
+
+        let read = quote! {
+            <#field_ty as ::rureal::core::value::RurealValue>::try_read_property(
                 object_id,
                 &path.with_field(#field_name),
-            );
+            )
+        };
+        let read_or_keep_default = quote! {
+            if let ::core::option::Option::Some(read) = #read {
+                value.#ident = read;
+            }
+        };
+        let contains_script_enum = quote! {
+            <#field_ty as ::rureal::core::value::RurealValue>::CONTAINS_SCRIPT_ENUM
+        };
+        field_enum_checks.push(contains_script_enum.clone());
+        checked_mirror_read.push(quote! {
+            if #contains_script_enum {
+                value.#ident = #read?;
+            } else {
+                #read_or_keep_default
+            }
         });
-        mirror_write.push(quote! {
-            <#field_ty as ::rureal::core::value::RurealValue>::write_property(
-                &self.#ident,
-                object_id,
-                &path.with_field(#field_name),
-            );
-        });
+        mirror_read.push(read_or_keep_default);
     }
 
-    let nested_assertions = if blittable {
-        nested_assertions
+    let encode_children = if encode_fields.is_empty() {
+        quote! { |_| true }
     } else {
-        Vec::new()
-    };
-    let blittable_impl = if blittable {
-        quote! {
-            impl ::rureal::core::script::structure::ScriptStructBlittable for #struct_ident {}
-        }
-    } else {
-        quote! {}
+        quote! { |encoder| #(#encode_fields)&&* }
     };
 
     for field in &mut input.fields {
@@ -810,6 +653,7 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
     }
 
     let field_count = fields.len();
+    let struct_name = c_str_lit(&ue_name);
     let name = c_lit(&ue_name);
     let ue_name_lit = syn::LitStr::new(&ue_name, Span::call_site());
     let path_lit = syn::LitStr::new(&path, Span::call_site());
@@ -821,7 +665,7 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
     let (struct_metadata_ptr, struct_metadata_count) =
         emit_metadata(&struct_metadata, &mut metadata_counter, &mut metadata_declarations);
 
-    quote! {
+    Ok(quote! {
         #input
 
         impl ::rureal::core::script::structure::ScriptStructInfo for #struct_ident {
@@ -830,22 +674,38 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
             const ENGINE_PATH_PTR: *const ::core::ffi::c_char = #path_c;
         }
 
-        #(#nested_assertions)*
-
-        #blittable_impl
-
         impl ::rureal::core::script::StructSync for #struct_ident {
             fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
                 #(#sync_from)*
             }
 
+            fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+                #(#checked_sync_fields)*
+                true
+            }
+
             fn sync_to_host(&self, object_id: u64, property_name: &str) {
-                #(#sync_to)*
+                <Self as ::rureal::core::value::RurealValue>::write_property(
+                    self,
+                    object_id,
+                    &::rureal::core::value::Path::new(property_name),
+                );
+            }
+
+            fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+                <Self as ::rureal::core::value::RurealValue>::try_write_property(
+                    self,
+                    object_id,
+                    &::rureal::core::value::Path::new(property_name),
+                )
             }
         }
 
         impl ::rureal::core::value::RurealValue for #struct_ident {
             const KIND: u32 = ::rureal::sys::SCRIPT_TYPE_STRUCT;
+            const CONTAINS_SCRIPT_ENUM: bool = false #(|| #field_enum_checks)*;
+            const PROPERTY_READ_SCHEMA: ::rureal::core::value::PropertyReadSchema =
+                ::rureal::core::value::PropertyReadSchema::named(Self::KIND, #struct_name);
 
             fn read_property(
                 object_id: u64,
@@ -856,12 +716,36 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
                 value
             }
 
+            fn try_read_property(
+                object_id: u64,
+                path: &::rureal::core::value::Path,
+            ) -> ::core::option::Option<Self> {
+                let mut value = <Self as ::core::default::Default>::default();
+                #(#checked_mirror_read)*
+                ::core::option::Option::Some(value)
+            }
+
             fn write_property(
                 &self,
                 object_id: u64,
                 path: &::rureal::core::value::Path,
             ) {
-                #(#mirror_write)*
+                if !<Self as ::rureal::core::value::RurealValue>::try_write_property(self, object_id, path) {
+                    ::rureal::core::log_warn(&::std::format!(
+                        "ReplacePathValue failed for object {}, property {:?}, kind {} ({}); no incremental write attempted",
+                        object_id,
+                        path.name(),
+                        <Self as ::rureal::core::value::RurealValue>::KIND,
+                        ::core::any::type_name::<Self>(),
+                    ));
+                }
+            }
+
+            fn encode_property_value(
+                &self,
+                encoder: &mut ::rureal::core::value::PropertyValueEncoder,
+            ) -> bool {
+                encoder.node(Self::KIND, #encode_children)
             }
         }
 
@@ -898,6 +782,242 @@ pub(crate) fn expand_ustruct(attributes: TokenStream, item: TokenStream) -> Toke
 
             ::rureal::script_struct_shard!(__RUREAL_STRUCT_DESCRIPTOR);
         };
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn struct_fixture() -> TokenStream2 {
+        emit_ustruct(
+            syn::parse_quote! {
+                struct FFixture {
+                    #[uproperty(name = "Renamed")]
+                    items: RsArray<FText>,
+                    #[uproperty(struct_path = "/Script/RurealGenerated.Nested")]
+                    nested: FNested,
+                    #[uproperty]
+                    mode: EFixture,
+                    local_only: i32,
+                }
+            },
+            syn::parse_quote!(path = "/Script/RurealGenerated.FFixture"),
+        )
+        .unwrap()
     }
-    .into()
+
+    #[test]
+    fn wide_struct_fields_only_emit_implicit_zero_defaults() {
+        for field in [
+            quote! { #[uproperty(default = 18_446_744_073_709_551_615u64)] value: u64 },
+            quote! { #[uproperty(default = -0)] value: i64 },
+            quote! { #[uproperty(default = true)] value: i64 },
+        ] {
+            let error =
+                emit_ustruct(syn::parse_quote!(struct FFixture { #field }), syn::parse_quote!())
+                    .unwrap_err();
+            assert!(error.to_string().contains("explicit defaults for i64/u64 properties"));
+        }
+
+        let tokens = emit_ustruct(
+            syn::parse_quote! {
+                struct FFixture {
+                    #[uproperty]
+                    signed: i64,
+                    #[uproperty]
+                    unsigned: u64,
+                }
+            },
+            syn::parse_quote!(),
+        )
+        .unwrap()
+        .to_string();
+        assert_eq!(tokens.matches("default_value : 0f64").count(), 2);
+    }
+
+    #[test]
+    fn struct_registration_does_not_opt_into_raw_copy() {
+        let tokens = emit_ustruct(
+            syn::parse_quote! {
+                #[repr(C)]
+                #[derive(Clone, Copy, Default)]
+                struct FFixture {
+                    #[uproperty]
+                    small: u8,
+                    #[uproperty]
+                    large: i32,
+                }
+            },
+            syn::parse_quote!(path = "/Script/RurealGenerated.FFixture"),
+        )
+        .unwrap()
+        .to_string();
+
+        assert!(tokens.contains("ScriptStructInfo"));
+        assert!(!tokens.contains("ScriptStructBlittable"));
+    }
+
+    #[test]
+    fn struct_writes_submit_one_whole_value() {
+        let tokens = struct_fixture().to_string();
+        let (_, legacy) = tokens.split_once("fn sync_to_host").unwrap();
+        let (legacy, checked) = legacy.split_once("fn try_sync_to_host").unwrap();
+        let (checked, value_impl) = checked.split_once("impl").unwrap();
+        let (_, void_write) = value_impl.split_once("fn write_property").unwrap();
+        let (void_write, _) = void_write.split_once("fn encode_property_value").unwrap();
+
+        let root = "& :: rureal :: core :: value :: Path :: new (property_name)";
+        assert!(legacy.contains(&format!(
+            "< Self as :: rureal :: core :: value :: RurealValue > :: write_property (self , object_id , {root} ,)"
+        )));
+        assert!(checked.contains(&format!(
+            "< Self as :: rureal :: core :: value :: RurealValue > :: try_write_property (self , object_id , {root} ,)"
+        )));
+        assert!(void_write.contains(
+            "if ! < Self as :: rureal :: core :: value :: RurealValue > :: try_write_property (self , object_id , path)"
+        ));
+        assert_eq!(tokens.matches(":: write_property (").count(), 1);
+        assert_eq!(tokens.matches(":: try_write_property (").count(), 2);
+        assert!(void_write.contains(":: log_warn"));
+        for write in [legacy, checked, void_write] {
+            assert!(!write.contains("with_field"));
+            assert!(!write.contains("structure :: set_"));
+            assert!(!write.contains("StructSync > ::"));
+        }
+    }
+
+    #[test]
+    fn struct_encoding_uses_only_reflected_fields_and_preserves_default_reads() {
+        let tokens = struct_fixture().to_string();
+        assert!(tokens.contains("Default > :: default ()"));
+        assert!(tokens.contains("RurealValue > :: try_read_property"));
+        assert!(tokens.contains("path . with_field (\"Renamed\")"));
+        assert!(tokens.contains("StructSync > :: sync_from_host"));
+        assert!(!tokens.contains(". local_only"));
+        let (_, encoder) = tokens.split_once("fn encode_property_value").unwrap();
+        assert!(encoder.contains("encoder . node (Self :: KIND"));
+        for (name, field) in [("Renamed", "items"), ("Nested", "nested"), ("Mode", "mode")] {
+            assert!(encoder.contains(&format!(
+                "encoder . field (\"{name}\" , | encoder | encoder . value (& self . {field})"
+            )));
+        }
+        assert!(encoder.contains("&&"));
+    }
+
+    #[test]
+    fn enum_container_and_optional_field_reads_propagate_failure_on_checked_paths() {
+        let tokens = emit_ustruct(
+            syn::parse_quote! {
+                struct FFixture {
+                    #[uproperty(name = "Modes")]
+                    modes: RsMap<i32, EMode>,
+                    #[uproperty(name = "OptionalMode")]
+                    optional_mode: Option<EMode>,
+                }
+            },
+            syn::parse_quote!(path = "/Script/RurealGenerated.FFixture"),
+        )
+        .unwrap()
+        .to_string();
+        let (_, sync) = tokens.split_once("fn try_sync_from_host").unwrap();
+        let (sync, _) = sync.split_once("fn sync_to_host").unwrap();
+        assert!(sync.contains("RurealValue > :: try_read_property"));
+        assert!(sync.contains("property_name , \"Modes\""));
+        assert!(sync.contains("property_name , \"OptionalMode\""));
+        assert_eq!(sync.matches("return false").count(), 2);
+
+        let (_, read) = tokens.split_once("fn try_read_property").unwrap();
+        let (read, _) = read.split_once("fn write_property").unwrap();
+        assert!(read.contains("path . with_field (\"Modes\") ,) ?"));
+    }
+
+    #[test]
+    fn struct_encoding_requires_replacement_support_for_writable_fields() {
+        for (ty, expected) in [
+            (quote!(FFieldPath), "`FFieldPath` does not support whole-property replacement"),
+            (
+                quote!(RsSet<FText>),
+                "`FText` does not support hashing for whole-property replacement",
+            ),
+            (
+                quote!(RsArray<RsSet<Option<FText>>>),
+                "`FText` does not support hashing for whole-property replacement",
+            ),
+        ] {
+            let error = emit_ustruct(
+                syn::parse_quote!(struct FFixture { #[uproperty] value: #ty }),
+                syn::parse_quote!(),
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn struct_encoding_omits_only_storage_write_restricted_fields() {
+        let tokens = emit_ustruct(
+            syn::parse_quote! {
+                struct FFixture {
+                    #[uproperty(blueprint_read_only, name = "ReadOnly")]
+                    read_only: FFieldPath,
+                    #[uproperty(meta(BlueprintSetter = "WriteField"))]
+                    accessor: RsSet<FText>,
+                    #[uproperty]
+                    writable: i32,
+                }
+            },
+            syn::parse_quote!(path = "/Script/RurealGenerated.FFixture"),
+        )
+        .unwrap()
+        .to_string();
+        let (_, sync) = tokens.split_once("fn sync_from_host").unwrap();
+        let (sync, _) = sync.split_once("fn sync_to_host").unwrap();
+        let (_, read) = tokens.split_once("fn read_property").unwrap();
+        let (read, _) = read.split_once("fn write_property").unwrap();
+        let (_, encoder) = tokens.split_once("fn encode_property_value").unwrap();
+        let (encoder, descriptors) =
+            encoder.split_once(":: rureal :: sys :: RsScriptStructFieldDescriptor").unwrap();
+        for (name, field) in [("ReadOnly", "read_only"), ("Accessor", "accessor")] {
+            assert!(sync.contains(&format!("self . {field} =")));
+            assert!(read.contains(&format!("path . with_field (\"{name}\")")));
+            assert!(descriptors.contains(&format!("name : c\"{name}\"")));
+            assert!(!encoder.contains(&format!("\"{name}\"")));
+        }
+        assert!(tokens.contains("value : c\"WriteField\""));
+        assert!(encoder.contains("encoder . field (\"Writable\""));
+        assert_eq!(encoder.matches("encoder . field (").count(), 1);
+    }
+
+    #[test]
+    fn struct_with_no_writable_fields_encodes_an_empty_node() {
+        for field in
+            [quote! { local_only: i32 }, quote! { #[uproperty(blueprint_read_only)] value: i32 }]
+        {
+            let tokens = emit_ustruct(
+                syn::parse_quote!(struct FFixture { #field }),
+                syn::parse_quote!(path = "/Script/RurealGenerated.FFixture"),
+            )
+            .unwrap()
+            .to_string();
+            assert!(tokens.contains("encoder . node (Self :: KIND , | _ | true)"));
+        }
+    }
+
+    #[test]
+    fn enum_encoder_uses_the_owned_enum_bits_leaf() {
+        let tokens = emit_uenum(
+            syn::parse_quote!(
+                enum EFixture {
+                    Zero,
+                    Negative = -1,
+                }
+            ),
+            syn::parse_quote!(path = "/Script/RurealGenerated.EFixture"),
+        )
+        .unwrap()
+        .to_string();
+        assert!(tokens.contains("encoder . leaf (:: rureal :: core :: value :: ToOwnedScriptValue :: to_owned_script_value (self))"));
+        assert!(tokens.contains("number_bits (:: rureal :: sys :: SCRIPT_TYPE_ENUM"));
+    }
 }

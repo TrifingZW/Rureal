@@ -4,9 +4,13 @@ use crate::args::UClassArgs;
 use crate::emit::emit_type_tree;
 use crate::metadata::emit_metadata;
 use crate::prelude::*;
-use crate::property::{is_uproperty, parse_property, sync_from_host, sync_to_host};
+use crate::property::{
+    checked_sync_from_host, checked_sync_to_host, is_uproperty, parse_property, sync_from_host,
+    sync_to_host,
+};
 use crate::types::kind_const;
 use crate::util::{c_lit, pascal_case};
+use rureal_sys::syntax::{self, PropertyOwner};
 
 const COMPONENT_OVERRIDE_FLAG: u32 = 1;
 
@@ -18,55 +22,43 @@ struct ComponentEntry {
     flags: u32,
 }
 
-/// 脚本类必须使用 `A`（Actor）或 `U`（对象）前缀。
-fn validate_script_class_name(name: &str, span: Span) -> syn::Result<()> {
-    if name.len() > 1 && (name.starts_with('A') || name.starts_with('U')) {
-        return Ok(());
-    }
-
-    Err(syn::Error::new(span, format!("script class name '{name}' must start with 'A' or 'U'")))
+pub(crate) fn expand(attributes: TokenStream, item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as ItemStruct);
+    let args = parse_macro_input!(attributes as UClassArgs);
+    emit_class(input, args).unwrap_or_else(|error| error.to_compile_error()).into()
 }
 
-pub(crate) fn expand(attributes: TokenStream, item: TokenStream) -> TokenStream {
-    let mut input = parse_macro_input!(item as ItemStruct);
-    let args = parse_macro_input!(attributes as UClassArgs);
-
+fn emit_class(mut input: ItemStruct, args: UClassArgs) -> syn::Result<TokenStream2> {
+    let (class_name, named_fields) = syntax::class_declaration(
+        &input,
+        args.name.as_ref(),
+        args.custom_replication,
+        Span::call_site(),
+    )?;
     let struct_name = input.ident.clone();
-    let class_name =
-        args.name.as_ref().map(syn::LitStr::value).unwrap_or_else(|| struct_name.to_string());
-    if let Err(error) = validate_script_class_name(&class_name, struct_name.span()) {
-        return error.to_compile_error().into();
-    }
     let base_path = match &args.base {
         Some(base) => base.value(),
         None => "/Script/Engine.Actor".to_string(),
     };
 
+    syntax::class_properties(
+        &input.fields,
+        PropertyOwner::Class,
+        &args.delegates,
+        &args.single_delegates,
+    )?;
     let mut properties = Vec::new();
-    let fields: Vec<Field> = match &input.fields {
-        Fields::Named(named) => named.named.iter().cloned().collect(),
-        _ => {
-            return syn::Error::new(
-                input.ident.span(),
-                "#[uclass] requires a struct with named fields",
-            )
-            .to_compile_error()
-            .into();
-        }
-    };
+    let fields = &named_fields.named;
 
     let has_base_field =
         fields.iter().any(|field| field.ident.as_ref().is_some_and(|ident| ident == "base"));
 
-    for field in &fields {
+    for field in fields {
         let Some(attribute) = field.attrs.iter().find(|attr| is_uproperty(attr)) else {
             continue;
         };
 
-        match parse_property(field, attribute) {
-            Ok(property) => properties.push(property),
-            Err(error) => return error.to_compile_error().into(),
-        }
+        properties.push(parse_property(field, attribute)?);
     }
 
     for field in &mut input.fields {
@@ -90,30 +82,8 @@ pub(crate) fn expand(attributes: TokenStream, item: TokenStream) -> TokenStream 
         None => quote! { ::core::ptr::null() },
     };
 
-    let (custom_replication_tokens, custom_replication_binding) = if args.custom_replication {
-        (
-            quote! {
-                unsafe extern "C" fn __rureal_custom_replication(object_id: u64) -> u32 {
-                    match ::rureal::core::guard_invoke(|| {
-                        ::rureal::core::instance::with::<#struct_name, _>(object_id, |value| {
-                            <#struct_name as ::rureal::core::script::ScriptClass>::sync_from_host(
-                                value,
-                                object_id,
-                            );
-                            value.custom_replication_state()
-                        })
-                        .unwrap_or(0)
-                    }) {
-                        ::core::option::Option::Some(mask) => mask,
-                        ::core::option::Option::None => 0,
-                    }
-                }
-            },
-            quote! { ::core::option::Option::Some(__rureal_custom_replication) },
-        )
-    } else {
-        (quote! {}, quote! { ::core::option::Option::None })
-    };
+    let custom_replication_tokens = quote! {};
+    let custom_replication_binding = quote! { ::core::option::Option::None };
 
     let delegate_entry = |delegate: &crate::args::DelegateSpec, kind: TokenStream2| {
         let name = c_lit(&pascal_case(&delegate.ident));
@@ -307,7 +277,16 @@ pub(crate) fn expand(attributes: TokenStream, item: TokenStream) -> TokenStream 
     });
 
     let sync_from = properties.iter().map(sync_from_host);
-    let sync_to = properties.iter().map(sync_to_host);
+    let try_sync_from = properties.iter().map(checked_sync_from_host);
+    // The host applies the class descriptor's named setter as BlueprintSetter metadata.
+    let writable = properties
+        .iter()
+        .filter(|property| property.setter.is_none() && property.allows_storage_write());
+    let sync_to = writable.clone().map(sync_to_host);
+    let try_sync_to = writable.map(|property| {
+        let name = syn::LitStr::new(&property.ue_name, Span::call_site());
+        checked_sync_to_host(property, quote! { #name }).unwrap_or_else(|| sync_to_host(property))
+    });
 
     let base_init = if has_base_field {
         quote! { value.base = ::rureal::core::Base::new(object_id); }
@@ -315,7 +294,7 @@ pub(crate) fn expand(attributes: TokenStream, item: TokenStream) -> TokenStream 
         quote! {}
     };
 
-    quote! {
+    Ok(quote! {
         #input
 
         const _: () = {
@@ -323,11 +302,11 @@ pub(crate) fn expand(attributes: TokenStream, item: TokenStream) -> TokenStream 
             #(#metadata_declarations)*
             #custom_replication_tokens
 
-            			static __RUREAL_PROPERTIES: [::rureal::sys::RsScriptPropertyDescriptor; #property_count] = [
-            				#(#property_entries,)*
-            				#(#delegate_entries,)*
-            				#(#single_delegate_entries),*
-            			];
+                        static __RUREAL_PROPERTIES: [::rureal::sys::RsScriptPropertyDescriptor; #property_count] = [
+                            #(#property_entries,)*
+                            #(#delegate_entries,)*
+                            #(#single_delegate_entries),*
+                        ];
 
             static __RUREAL_COMPONENTS: [::rureal::sys::RsScriptComponentDescriptor; #component_count] = [
                 #(#component_entries),*
@@ -391,14 +370,232 @@ pub(crate) fn expand(attributes: TokenStream, item: TokenStream) -> TokenStream 
                     #(#sync_from)*
                 }
 
+                fn try_sync_from_host(&mut self, object_id: u64) -> bool {
+                    let _ = object_id;
+                    #(#try_sync_from)*
+                    true
+                }
+
                 fn sync_to_host(&self, object_id: u64) {
                     let _ = object_id;
                     #(#sync_to)*
+                }
+
+                fn try_sync_to_host(&self, object_id: u64) -> bool {
+                    let _ = object_id;
+                    #(#try_sync_to)*
+                    true
                 }
             }
 
             ::rureal::script_class_shard!(__RUREAL_DESCRIPTOR);
         };
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_class_properties_only_emit_implicit_zero_defaults() {
+        for field in [
+            quote! { #[uproperty(default = -9_007_199_254_740_993i64)] value: i64 },
+            quote! { #[uproperty(default = 0)] value: u64 },
+            quote! { #[uproperty(default = 1)] value: u64 },
+            quote! { #[uproperty(default = "1")] value: ::core::primitive::u64 },
+        ] {
+            let error =
+                emit_class(syn::parse_quote!(struct UFixture { #field }), syn::parse_quote!())
+                    .unwrap_err();
+            assert!(error.to_string().contains("explicit defaults for i64/u64 properties"));
+        }
+
+        let tokens = emit_class(
+            syn::parse_quote! {
+                struct UFixture {
+                    #[uproperty]
+                    signed: i64,
+                    #[uproperty]
+                    unsigned: u64,
+                }
+            },
+            syn::parse_quote!(),
+        )
+        .unwrap()
+        .to_string();
+        assert_eq!(tokens.matches("default_value : 0f64").count(), 2);
     }
-    .into()
+
+    #[test]
+    fn generated_class_overrides_checked_sync_but_keeps_legacy_and_scalar_writes() {
+        let tokens = emit_class(
+            syn::parse_quote! {
+                struct UFixture {
+                    #[uproperty]
+                    items: RsArray<FText>,
+                    #[uproperty(struct_path = "/Script/RurealGenerated.Nested")]
+                    nested: FNested,
+                    #[uproperty]
+                    scalar: FFieldPath,
+                }
+            },
+            syn::parse_quote!(),
+        )
+        .unwrap()
+        .to_string();
+        let (_, writes) = tokens.split_once("fn sync_to_host").unwrap();
+        let (legacy, checked) = writes.split_once("fn try_sync_to_host").unwrap();
+        assert!(legacy.contains("RurealValue > :: write_property"));
+        assert!(checked.contains("RurealValue > :: try_write_property"));
+        assert!(checked.contains("StructSync > :: try_sync_to_host"));
+        assert!(checked.contains("let _ = :: rureal :: core :: script :: property :: set_string"));
+        assert_eq!(checked.matches("return false").count(), 2);
+    }
+
+    #[test]
+    fn enum_container_reads_check_both_map_sides_without_migrating_other_properties() {
+        let tokens = emit_class(
+            syn::parse_quote! {
+                struct UFixture {
+                    #[uproperty(name = "Renamed")]
+                    items: RsArray<EMode>,
+                    #[uproperty]
+                    keys: RsMap<EMode, i32>,
+                    #[uproperty]
+                    values: RsMap<i32, EMode>,
+                    #[uproperty]
+                    set: RsSet<EMode>,
+                    #[uproperty]
+                    nested: RsArray<RsMap<i32, Option<EMode>>>,
+                    #[uproperty]
+                    plain: RsArray<i32>,
+                }
+            },
+            syn::parse_quote!(),
+        )
+        .unwrap()
+        .to_string();
+        let (_, reads) = tokens.split_once("fn sync_from_host").unwrap();
+        let (legacy, checked) = reads.split_once("fn try_sync_from_host").unwrap();
+        let (checked, _) = checked.split_once("fn sync_to_host").unwrap();
+        for read in [legacy, checked] {
+            assert_eq!(read.matches("RurealValue > :: CONTAINS_SCRIPT_ENUM").count(), 6);
+            assert_eq!(read.matches("RurealValue > :: try_read_property").count(), 6);
+            assert_eq!(read.matches("RurealValue > :: read_property").count(), 6);
+            assert!(read.contains("Path :: new (\"Renamed\")"));
+            assert!(read.contains("self . plain ="));
+        }
+        assert!(!legacy.contains("return false"));
+        assert_eq!(checked.matches("return false").count(), 6);
+    }
+
+    #[test]
+    fn delegate_properties_share_the_field_name_scope() {
+        let error = emit_class(
+            syn::parse_quote! {
+                struct UFixture {
+                    #[uproperty]
+                    value: i32,
+                }
+            },
+            syn::parse_quote!(delegates = { value: "FSignal" }),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("duplicate reflected delegate name 'Value'"));
+    }
+
+    #[test]
+    fn accessor_names_are_emitted_without_resolving_ufunctions() {
+        // The macro sees only the struct, so accessor resolution stays with the
+        // offline checker and the host registry.
+        let tokens = emit_class(
+            syn::parse_quote! {
+                struct UFixture {
+                    #[uproperty(getter = "ReadValue", setter = "WriteValue")]
+                    value: i32,
+                }
+            },
+            syn::parse_quote!(),
+        )
+        .unwrap()
+        .to_string();
+        assert!(tokens.contains("getter : c\"ReadValue\""));
+        assert!(tokens.contains("setter : c\"WriteValue\""));
+    }
+
+    #[test]
+    fn writable_compound_properties_require_replacement_support() {
+        for (field, expected) in [
+            (
+                quote! { #[uproperty] value: RsSet<FText> },
+                "`FText` does not support hashing for whole-property replacement",
+            ),
+            (
+                quote! { #[uproperty(getter = "ReadValue")] value: RsArray<RsMap<FText, i32>> },
+                "`FText` does not support hashing for whole-property replacement",
+            ),
+            (
+                quote! { #[uproperty] value: Option<FFieldPath> },
+                "`FFieldPath` does not support whole-property replacement",
+            ),
+            (
+                quote! { #[uproperty(blueprint_read_only)] value: RsArray<RsMap<Option<FText>, i32>> },
+                "Option<T> map keys are not supported",
+            ),
+        ] {
+            let error =
+                emit_class(syn::parse_quote!(struct UFixture { #field }), syn::parse_quote!())
+                    .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn storage_write_restrictions_do_not_remove_class_reads_or_descriptors() {
+        let tokens = emit_class(
+            syn::parse_quote! {
+                struct UFixture {
+                    #[uproperty(blueprint_read_only)]
+                    read_only_array: RsArray<i32>,
+                    #[uproperty(blueprint_read_only)]
+                    read_only_map: RsMap<String, i32>,
+                    #[uproperty(blueprint_read_only)]
+                    read_only_set: RsSet<FText>,
+                    #[uproperty(blueprint_read_only)]
+                    read_only_optional: Option<i32>,
+                    #[uproperty(blueprint_read_only, struct_path = "/Script/RurealGenerated.Nested")]
+                    read_only_struct: FNested,
+                    #[uproperty(setter = "WriteNamed")]
+                    named: RsSet<FText>,
+                    #[uproperty(meta(blueprintsetter = "WriteMetadata"))]
+                    metadata_setter: Option<FFieldPath>,
+                    #[uproperty(getter = "ReadWritable")]
+                    writable: RsArray<i32>,
+                }
+            },
+            syn::parse_quote!(),
+        )
+        .unwrap()
+        .to_string();
+        let (descriptors, sync) = tokens.split_once("fn sync_from_host").unwrap();
+        let (reads, writes) = sync.split_once("fn sync_to_host").unwrap();
+        for (name, field) in [
+            ("ReadOnlyArray", "read_only_array"),
+            ("ReadOnlyMap", "read_only_map"),
+            ("ReadOnlySet", "read_only_set"),
+            ("ReadOnlyOptional", "read_only_optional"),
+            ("ReadOnlyStruct", "read_only_struct"),
+            ("Named", "named"),
+            ("MetadataSetter", "metadata_setter"),
+        ] {
+            assert!(descriptors.contains(&format!("name : c\"{name}\"")));
+            assert!(reads.contains(&format!("self . {field}")));
+            assert!(!writes.contains(&format!("self . {field}")));
+        }
+        assert!(descriptors.contains("setter : c\"WriteNamed\""));
+        assert!(descriptors.contains("value : c\"WriteMetadata\""));
+        assert_eq!(writes.matches("& self . writable").count(), 2);
+        assert_eq!(writes.matches("return false").count(), 1);
+    }
 }

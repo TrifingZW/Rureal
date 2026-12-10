@@ -2,7 +2,9 @@
 
 use crate::metadata::{Metadata, emit_metadata};
 use crate::prelude::*;
-use crate::types::{TypeInfo, ValueKind, kind_const, return_type_info, type_info};
+use crate::types::{
+    TypeInfo, ValueKind, kind_const, return_type_info, type_info, validate_optional_slot,
+};
 use crate::util::{c_lit, is_self_type, pascal_case, pascal_case_from_type};
 
 /// 为单个属性或结构体字段生成静态类型树，并返回其根节点的标识符。
@@ -76,6 +78,7 @@ pub(crate) fn signature_descriptor(
     ue_name: &str,
     flags: u32,
 ) -> syn::Result<SignatureDescriptor> {
+    rureal_sys::syntax::signature(&method.sig, true)?;
     let mut param_descriptors = Vec::new();
     for input in &method.sig.inputs {
         let FnArg::Typed(pat_type) = input else {
@@ -83,10 +86,7 @@ pub(crate) fn signature_descriptor(
         };
 
         let info = type_info(&pat_type.ty, None)?;
-        if matches!(
-            info.kind,
-            ValueKind::Array | ValueKind::Map | ValueKind::Set | ValueKind::Optional
-        ) {
+        if !info.kind.is_flat_signature_slot() {
             return Err(syn::Error::new(
                 pat_type.ty.span(),
                 "interface/delegate parameters support scalars, strings, objects, enums and registration-backed structs only",
@@ -117,10 +117,7 @@ pub(crate) fn signature_descriptor(
     }
 
     if let Some(info) = return_type_info(&method.sig.output)? {
-        if matches!(
-            info.kind,
-            ValueKind::Array | ValueKind::Map | ValueKind::Set | ValueKind::Optional
-        ) {
+        if !info.kind.is_flat_signature_slot() {
             return Err(syn::Error::new(
                 method.sig.output.span(),
                 "interface/delegate return values support scalars, strings, objects, enums and registration-backed structs only",
@@ -190,6 +187,7 @@ pub(crate) fn build_function(
     trait_path: Option<&Path>,
     options: FunctionOptions<'_>,
 ) -> syn::Result<TokenStream2> {
+    rureal_sys::syntax::signature(&method.sig, false)?;
     let method_name = &method.sig.ident;
     let mut param_descriptors = Vec::new();
     let mut param_reads = Vec::new();
@@ -217,45 +215,19 @@ pub(crate) fn build_function(
         }
 
         let info = type_info(&pat_type.ty, None)?;
-        if info.kind == ValueKind::FieldPath {
+        validate_optional_slot(&info, pat_type.ty.span())?;
+        let is_explicit_out =
+            pat_type.attrs.iter().any(|attribute| attribute.path().is_ident("out"));
+        if is_explicit_out && !info.is_mutable_reference {
+            return Err(syn::Error::new(
+                pat_type.ty.span(),
+                "#[out] requires a mutable reference parameter",
+            ));
+        }
+        if !info.kind.is_script_call_slot() {
             return Err(syn::Error::new(
                 pat_type.ty.span(),
                 "FFieldPath is supported as a property or struct field only",
-            ));
-        }
-        if info.is_mutable_reference
-            && !matches!(
-                info.kind,
-                ValueKind::Int32
-                    | ValueKind::Float
-                    | ValueKind::Double
-                    | ValueKind::Bool
-                    | ValueKind::UInt8
-                    | ValueKind::Int16
-                    | ValueKind::UInt16
-                    | ValueKind::Int64
-                    | ValueKind::UInt64
-                    | ValueKind::Int8
-                    | ValueKind::Name
-                    | ValueKind::Text
-                    | ValueKind::Enum
-                    | ValueKind::Object
-                    | ValueKind::WeakObject
-                    | ValueKind::LazyObject
-                    | ValueKind::Interface
-                    | ValueKind::Class
-                    | ValueKind::SoftObject
-                    | ValueKind::SoftClass
-                    | ValueKind::Struct
-                    | ValueKind::Array
-                    | ValueKind::Map
-                    | ValueKind::Set
-                    | ValueKind::Optional
-            )
-        {
-            return Err(syn::Error::new(
-                pat_type.ty.span(),
-                "mutable reference parameters support scalar, enum, struct and array types only",
             ));
         }
 
@@ -263,16 +235,15 @@ pub(crate) fn build_function(
         let descriptor_name = c_lit(&param_name);
         let kind = kind_const(info.kind);
         let type_path = descriptor_type_path(&info);
-        let type_tree = if matches!(
-            info.kind,
-            ValueKind::Array | ValueKind::Map | ValueKind::Set | ValueKind::Optional
-        ) {
+        let type_tree = if info.kind.needs_type_tree() {
             let root = emit_type_tree(&info, &mut type_counter, &mut type_declarations);
             quote! { &#root }
         } else {
             quote! { ::core::ptr::null() }
         };
-        let param_flags = if info.is_mutable_reference {
+        let param_flags = if is_explicit_out {
+            quote! { ::rureal::sys::SCRIPT_PARAM_OUT }
+        } else if info.is_mutable_reference {
             quote! { ::rureal::sys::SCRIPT_PARAM_OUT | ::rureal::sys::SCRIPT_PARAM_REFERENCE }
         } else if info.is_reference {
             quote! { ::rureal::sys::SCRIPT_PARAM_CONST }
@@ -281,19 +252,26 @@ pub(crate) fn build_function(
         };
 
         param_descriptors.push(quote! {
-            ::rureal::sys::RsScriptParamDescriptor {
-                name: #descriptor_name,
-                kind: #kind,
-                flags: #param_flags,
-                type_path: #type_path,
-                type_tree: #type_tree,
+                    ::rureal::sys::RsScriptParamDescriptor {
+                        name: #descriptor_name,
+                        kind: #kind,
+                        flags: #param_flags,
+                        type_path: #type_path,
+                        type_tree: #type_tree,
                 metadata: ::core::ptr::null(),
                 metadata_count: 0,
             }
         });
 
         let local = format_ident!("__rureal_arg_{}", param_index);
-        param_reads.push(param_read(&local, &info, param_index));
+        if is_explicit_out {
+            // 纯 out 参数不读取调用方内存，由 Rust 侧默认值开始。
+            param_reads.push(quote! {
+                let mut #local: _ = ::core::default::Default::default();
+            });
+        } else {
+            param_reads.push(param_read(&local, &info, param_index));
+        }
         if info.is_mutable_reference {
             param_writes.push(param_write(&local, &info, param_index));
         }
@@ -303,6 +281,9 @@ pub(crate) fn build_function(
     }
 
     let return_info = return_type_info(&method.sig.output)?;
+    if let Some(info) = &return_info {
+        validate_optional_slot(info, method.sig.output.span())?;
+    }
     if options.return_class.is_some()
         && !return_info.as_ref().is_some_and(|info| {
             matches!(
@@ -321,7 +302,7 @@ pub(crate) fn build_function(
         ));
     }
     if let Some(info) = &return_info
-        && info.kind == ValueKind::FieldPath
+        && !info.kind.is_script_call_slot()
     {
         return Err(syn::Error::new(
             method.sig.output.span(),
@@ -335,7 +316,7 @@ pub(crate) fn build_function(
             Some(path) => c_lit(path),
             None => descriptor_type_path(info),
         };
-        let type_tree = if info.kind == ValueKind::Optional {
+        let type_tree = if info.kind.needs_type_tree() {
             let root = emit_type_tree(info, &mut type_counter, &mut type_declarations);
             quote! { &#root }
         } else {
@@ -374,6 +355,28 @@ pub(crate) fn build_function(
         None => quote! {},
     };
 
+    // 生成的回调可能因函数体触发 reinstance、蓝图重编译、GC 或模块生命周期
+    // 变化而使宿主帧失效。入口处记录反射世代，发布任何参数或返回值之前
+    // 再核对一次；只有存在回写时才付出这次宿主查询的开销。
+    let (generation_snapshot, generation_recheck) =
+        if !param_writes.is_empty() || !write_return.is_empty() {
+            (
+                quote! {
+                    let __rureal_reflection_generation =
+                        ::rureal::core::engine::reflection_generation();
+                },
+                quote! {
+                    if ::rureal::core::engine::reflection_generation()
+                        != __rureal_reflection_generation
+                    {
+                        return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+                    }
+                },
+            )
+        } else {
+            (quote! {}, quote! {})
+        };
+
     let mut metadata = options.metadata.clone();
     for (name, value) in options.defaults {
         metadata.push(&format!("CPP_Default_{name}"), value.clone());
@@ -401,11 +404,10 @@ pub(crate) fn build_function(
                         let accepted = ::rureal::core::instance::with::<#self_ty, _>(
                             object_id,
                             |value| {
-                                <#self_ty as ::rureal::core::script::ScriptClass>::sync_from_host(
+                                <#self_ty as ::rureal::core::script::ScriptClass>::try_sync_from_host(
                                     value,
                                     object_id,
-                                );
-                                value.#validate_name(#(#arguments),*)
+                                ) && value.#validate_name(#(#arguments),*)
                             },
                         )
                         .unwrap_or(false);
@@ -423,17 +425,19 @@ pub(crate) fn build_function(
 
     let body = if has_receiver {
         quote! {
-            let outcome = ::rureal::core::instance::with::<#self_ty, _>(object_id, |value| {
-                <#self_ty as ::rureal::core::script::ScriptClass>::sync_from_host(value, object_id);
+            let Some(result) = ::rureal::core::instance::with::<#self_ty, _>(object_id, |value| {
+                if !<#self_ty as ::rureal::core::script::ScriptClass>::try_sync_from_host(value, object_id) {
+                    return None;
+                }
                 let result = #call;
-                <#self_ty as ::rureal::core::script::ScriptClass>::sync_to_host(value, object_id);
-                result
-            });
+                <#self_ty as ::rureal::core::script::ScriptClass>::try_sync_to_host(value, object_id)
+                    .then_some(result)
+            }).flatten() else {
+                return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+            };
         }
     } else {
-        quote! {
-            let outcome = ::rureal::core::guard_invoke(|| #call);
-        }
+        quote! { let result = #call; }
     };
 
     Ok(quote! {
@@ -452,15 +456,16 @@ pub(crate) fn build_function(
             ) -> i32 {
                 match ::rureal::core::guard_invoke(|| {
                     let _call_guard = ::rureal::core::CallGuard::enter();
+                    #generation_snapshot
                     #(#param_reads)*
                     #body
-                    if let Some(result) = outcome {
-                        let _ = result;
-                        #(#param_writes)*
-                        #write_return
-                    }
+                    let _ = result;
+                    #generation_recheck
+                    #(#param_writes)*
+                    #write_return
+                    ::rureal::sys::RESULT_OK
                 }) {
-                    Some(()) => ::rureal::sys::RESULT_OK,
+                    Some(code) => code,
                     None => ::rureal::sys::RESULT_PANIC,
                 }
             }
@@ -486,6 +491,7 @@ pub(crate) fn build_function(
 }
 
 pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenStream2 {
+    let kind = kind_const(info.kind);
     let mutability = if info.is_mutable_reference {
         quote! { mut }
     } else {
@@ -495,6 +501,9 @@ pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenS
     match info.kind {
         ValueKind::Int32 => quote! {
             let #mutability #local: i32 = unsafe { ::rureal::core::script::param::read_i32(context, #index) };
+        },
+        ValueKind::UInt32 => quote! {
+            let #mutability #local: u32 = unsafe { ::rureal::core::script::param::read_u32(context, #index) };
         },
         ValueKind::Float => quote! {
             let #mutability #local: f32 = unsafe { ::rureal::core::script::param::read_f32(context, #index) };
@@ -524,7 +533,7 @@ pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenS
             let #mutability #local: i8 = unsafe { ::rureal::core::script::param::read_i8(context, #index) };
         },
         ValueKind::String => quote! {
-            let #local: String = unsafe { ::rureal::core::script::param::read_string(context, #index) };
+            let #mutability #local: String = unsafe { ::rureal::core::script::param::read_string(context, #index) };
         },
         ValueKind::Name => quote! {
             let #mutability #local: ::rureal::FName = ::rureal::FName::new(
@@ -532,9 +541,9 @@ pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenS
             );
         },
         ValueKind::Text => quote! {
-            let #mutability #local: ::rureal::FText = ::rureal::FText::new(
-                unsafe { ::rureal::core::script::param::read_text(context, #index) },
-            );
+            let #mutability #local: ::rureal::FText = unsafe {
+                ::rureal::core::script::param::read_text(context, #index)
+            };
         },
         ValueKind::Utf8String => quote! {
             let #mutability #local: ::rureal::FUtf8String = ::rureal::FUtf8String::new(
@@ -548,7 +557,7 @@ pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenS
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
             quote! {
-                let #mutability #local: u64 = unsafe { ::rureal::core::script::param::read_object(context, #index) };
+                let #mutability #local: u64 = unsafe { ::rureal::core::script::param::read_object(context, #index, #kind) };
                 let #mutability #local = ::rureal::core::UObj::<#inner>::from_id(#local);
             }
         }
@@ -559,7 +568,7 @@ pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenS
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
             quote! {
-                let #mutability #local: u64 = unsafe { ::rureal::core::script::param::read_object(context, #index) };
+                let #mutability #local: u64 = unsafe { ::rureal::core::script::param::read_object(context, #index, #kind) };
                 let #mutability #local = ::rureal::core::UInterface::<#inner>::from_id(#local);
             }
         }
@@ -570,7 +579,7 @@ pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenS
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
             quote! {
-                let #mutability #local: u64 = unsafe { ::rureal::core::script::param::read_object(context, #index) };
+                let #mutability #local: u64 = unsafe { ::rureal::core::script::param::read_object(context, #index, #kind) };
                 let #mutability #local = ::rureal::WeakObjectPtr::<#inner>::from_id(#local);
             }
         }
@@ -581,7 +590,7 @@ pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenS
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
             quote! {
-                let #mutability #local: u64 = unsafe { ::rureal::core::script::param::read_object(context, #index) };
+                let #mutability #local: u64 = unsafe { ::rureal::core::script::param::read_object(context, #index, #kind) };
                 let #mutability #local = ::rureal::LazyObjectPtr::<#inner>::from_id(#local);
             }
         }
@@ -592,7 +601,7 @@ pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenS
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
             quote! {
-                let #local: u64 = unsafe { ::rureal::core::script::param::read_object(context, #index) };
+                let #local: u64 = unsafe { ::rureal::core::script::param::read_object(context, #index, #kind) };
                 let #local = ::rureal::SubclassOf::<#inner>::from_id(#local);
             }
         }
@@ -626,21 +635,14 @@ pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenS
                 .as_ref()
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
-            if info.is_mutable_reference {
-                quote! {
-                    let #mutability #local: #rust_type =
-                        <#rust_type as ::rureal::core::value::ScriptEnum>::from_i64(i64::from(
-                            unsafe { ::rureal::core::script::param::read_i32(context, #index) },
-                        ))
-                        .unwrap_or_else(::rureal::core::value::ScriptEnum::default_value);
-                }
-            } else {
-                quote! {
-                    let #local: i32 = unsafe { ::rureal::core::script::param::read_i32(context, #index) };
-                    let #local: #rust_type =
-                        <#rust_type as ::rureal::core::value::ScriptEnum>::from_i64(i64::from(#local))
-                            .unwrap_or_else(::rureal::core::value::ScriptEnum::default_value);
-                }
+            quote! {
+                let ::core::option::Option::Some(#mutability #local) = (unsafe {
+                    ::rureal::core::script::param::read_enum_discriminant(context, #index)
+                })
+                .and_then(<#rust_type as ::rureal::core::value::ScriptEnum>::from_i64)
+                else {
+                    return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+                };
             }
         }
         ValueKind::Struct => {
@@ -653,7 +655,9 @@ pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenS
                 let #mutability #local: #rust_type =
                     match unsafe { ::rureal::core::script::param::read_value::<#rust_type>(context, #index) } {
                         ::core::option::Option::Some(value) => value,
-                        ::core::option::Option::None => return,
+                        ::core::option::Option::None => {
+                            return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+                        }
                     };
             }
         }
@@ -664,13 +668,14 @@ pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenS
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
             quote! {
-                let #mutability #local: #rust_type =
-                    unsafe {
+                let ::core::result::Result::Ok(#mutability #local) = (unsafe {
                         <#rust_type as ::rureal::core::script::param::ParamArray>::read_param_array(
                             context,
                             #index,
                         )
-                    };
+                }) else {
+                    return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+                };
             }
         }
         ValueKind::Map => {
@@ -680,13 +685,14 @@ pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenS
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
             quote! {
-                let #mutability #local: #rust_type =
-                    unsafe {
+                let ::core::result::Result::Ok(#mutability #local) = (unsafe {
                         <#rust_type as ::rureal::core::script::param::ParamMap>::read_param_map(
                             context,
                             #index,
                         )
-                    };
+                }) else {
+                    return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+                };
             }
         }
         ValueKind::Set => {
@@ -696,13 +702,14 @@ pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenS
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
             quote! {
-                let #mutability #local: #rust_type =
-                    unsafe {
+                let ::core::result::Result::Ok(#mutability #local) = (unsafe {
                         <#rust_type as ::rureal::core::script::param::ParamSet>::read_param_set(
                             context,
                             #index,
                         )
-                    };
+                }) else {
+                    return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+                };
             }
         }
         ValueKind::Optional => {
@@ -711,164 +718,106 @@ pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenS
                 .as_ref()
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
+            if let Some(inner) = info.inner.as_deref() {
+                let wrapper = match inner.kind {
+                    ValueKind::Object => Some(quote! { UObj }),
+                    ValueKind::Class => Some(quote! { SubclassOf }),
+                    ValueKind::Interface => Some(quote! { UInterface }),
+                    ValueKind::WeakObject => Some(quote! { WeakObjectPtr }),
+                    ValueKind::LazyObject => Some(quote! { LazyObjectPtr }),
+                    _ => None,
+                };
+                if let Some(wrapper) = wrapper {
+                    let kind = kind_const(inner.kind);
+                    let target = inner
+                        .object_inner
+                        .as_ref()
+                        .map(ToTokens::to_token_stream)
+                        .unwrap_or_else(|| quote! { () });
+                    return quote! {
+                        let ::core::result::Result::Ok(#local) = (unsafe {
+                            ::rureal::core::script::param::read_optional_object_checked(context, #index, #kind)
+                        }) else {
+                            return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+                        };
+                        let #mutability #local = #local.map(::rureal::#wrapper::<#target>::from_id);
+                    };
+                }
+            }
+            let checked_read = match info.inner.as_deref().map(|inner| inner.kind) {
+                Some(ValueKind::Enum) => Some(quote! { read_optional_enum::<#rust_type> }),
+                Some(ValueKind::Int8) => Some(quote! { read_optional_i8_checked }),
+                Some(ValueKind::UInt8) => Some(quote! { read_optional_u8_checked }),
+                Some(ValueKind::Int16) => Some(quote! { read_optional_i16_checked }),
+                Some(ValueKind::UInt16) => Some(quote! { read_optional_u16_checked }),
+                Some(ValueKind::Int32) => Some(quote! { read_optional_i32_checked }),
+                Some(ValueKind::UInt32) => Some(quote! { read_optional_u32_checked }),
+                Some(ValueKind::Int64) => Some(quote! { read_optional_i64 }),
+                Some(ValueKind::UInt64) => Some(quote! { read_optional_u64 }),
+                Some(ValueKind::Bool) => Some(quote! { read_optional_bool_checked }),
+                Some(ValueKind::Float) => Some(quote! { read_optional_f32_checked }),
+                Some(ValueKind::Double) => Some(quote! { read_optional_f64_checked }),
+                Some(ValueKind::String) => Some(quote! { read_optional_string_checked }),
+                Some(ValueKind::Name) => Some(quote! { read_optional_name_checked }),
+                Some(ValueKind::Text) => Some(quote! { read_optional_text_checked }),
+                Some(ValueKind::Utf8String) => Some(quote! { read_optional_utf8_string_checked }),
+                Some(kind @ (ValueKind::SoftObject | ValueKind::SoftClass)) => {
+                    let target = info
+                        .inner
+                        .as_deref()
+                        .and_then(|inner| inner.object_inner.as_ref())
+                        .map(ToTokens::to_token_stream)
+                        .unwrap_or_else(|| quote! { () });
+                    if kind == ValueKind::SoftObject {
+                        Some(quote! { read_optional_soft_object_checked::<#target> })
+                    } else {
+                        Some(quote! { read_optional_soft_class_checked::<#target> })
+                    }
+                }
+                _ => None,
+            };
+            if let Some(read) = checked_read {
+                return quote! {
+                    let ::core::result::Result::Ok(#mutability #local) = (unsafe {
+                        ::rureal::core::script::param::#read(context, #index)
+                    }) else {
+                        return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+                    };
+                };
+            }
             let inner = info
                 .inner
                 .as_deref()
                 .map_or_else(|| quote! { () }, |inner| optional_inner_expression(inner, index));
             quote! {
-                let #mutability #local: ::core::option::Option<#rust_type> =
-                    if unsafe { ::rureal::core::script::param::is_param_optional_set(context, #index) } {
-                        ::core::option::Option::Some(#inner)
-                    } else {
-                        ::core::option::Option::None
-                    };
+                let #mutability #local: ::core::option::Option<#rust_type> = match unsafe {
+                    ::rureal::core::script::param::is_param_optional_set_checked(context, #index)
+                } {
+                    ::core::result::Result::Ok(true) => ::core::option::Option::Some(#inner),
+                    ::core::result::Result::Ok(false) => ::core::option::Option::None,
+                    ::core::result::Result::Err(_) => return ::rureal::sys::RESULT_INVALID_ARGUMENT,
+                };
             }
         }
         ValueKind::FieldPath => quote! {},
+        ValueKind::Delegate | ValueKind::DelegateSingle => unreachable!("not a Rust slot type"),
     }
 }
 
 fn optional_inner_expression(info: &TypeInfo, index: usize) -> TokenStream2 {
     match info.kind {
-        ValueKind::Int32 => {
-            quote! { unsafe { ::rureal::core::script::param::read_optional_i32(context, #index) } }
-        }
-        ValueKind::Float => {
-            quote! { unsafe { ::rureal::core::script::param::read_optional_f32(context, #index) } }
-        }
-        ValueKind::Double => {
-            quote! { unsafe { ::rureal::core::script::param::read_optional_f64(context, #index) } }
-        }
-        ValueKind::Bool => {
-            quote! { unsafe { ::rureal::core::script::param::read_optional_bool(context, #index) } }
-        }
-        ValueKind::UInt8 => {
-            quote! { unsafe { ::rureal::core::script::param::read_optional_u8(context, #index) } }
-        }
-        ValueKind::Int16 => {
-            quote! { unsafe { ::rureal::core::script::param::read_optional_i16(context, #index) } }
-        }
-        ValueKind::UInt16 => {
-            quote! { unsafe { ::rureal::core::script::param::read_optional_u16(context, #index) } }
-        }
-        ValueKind::Int64 => {
-            quote! { unsafe { ::rureal::core::script::param::read_optional_i64(context, #index) } }
-        }
-        ValueKind::UInt64 => {
-            quote! { unsafe { ::rureal::core::script::param::read_optional_u64(context, #index) } }
-        }
-        ValueKind::Int8 => {
-            quote! { unsafe { ::rureal::core::script::param::read_optional_i8(context, #index) } }
-        }
-        ValueKind::String => {
-            quote! { unsafe { ::rureal::core::script::param::read_optional_string(context, #index) } }
-        }
-        ValueKind::Name => quote! {
-            ::rureal::FName::new(unsafe { ::rureal::core::script::param::read_optional_string(context, #index) })
-        },
-        ValueKind::Text => quote! {
-            ::rureal::FText::new(unsafe { ::rureal::core::script::param::read_optional_string(context, #index) })
-        },
-        ValueKind::Utf8String => quote! {
-            ::rureal::FUtf8String::new(unsafe { ::rureal::core::script::param::read_optional_string(context, #index) })
-        },
-        ValueKind::Object => {
-            let inner = info
-                .object_inner
-                .as_ref()
-                .map(ToTokens::to_token_stream)
-                .unwrap_or_else(|| quote! { () });
-            quote! {
-                ::rureal::UObj::<#inner>::from_id(unsafe {
-                    ::rureal::core::script::param::read_optional_object(context, #index)
-                })
-            }
-        }
-        ValueKind::Interface => {
-            let inner = info
-                .object_inner
-                .as_ref()
-                .map(ToTokens::to_token_stream)
-                .unwrap_or_else(|| quote! { () });
-            quote! {
-                ::rureal::UInterface::<#inner>::from_id(unsafe {
-                    ::rureal::core::script::param::read_optional_object(context, #index)
-                })
-            }
-        }
-        ValueKind::WeakObject => {
-            let inner = info
-                .object_inner
-                .as_ref()
-                .map(ToTokens::to_token_stream)
-                .unwrap_or_else(|| quote! { () });
-            quote! {
-                ::rureal::WeakObjectPtr::<#inner>::from_id(unsafe {
-                    ::rureal::core::script::param::read_optional_object(context, #index)
-                })
-            }
-        }
-        ValueKind::LazyObject => {
-            let inner = info
-                .object_inner
-                .as_ref()
-                .map(ToTokens::to_token_stream)
-                .unwrap_or_else(|| quote! { () });
-            quote! {
-                ::rureal::LazyObjectPtr::<#inner>::from_id(unsafe {
-                    ::rureal::core::script::param::read_optional_object(context, #index)
-                })
-            }
-        }
-        ValueKind::Class => {
-            let inner = info
-                .object_inner
-                .as_ref()
-                .map(ToTokens::to_token_stream)
-                .unwrap_or_else(|| quote! { () });
-            quote! {
-                ::rureal::SubclassOf::<#inner>::from_id(unsafe {
-                    ::rureal::core::script::param::read_optional_object(context, #index)
-                })
-            }
-        }
-        ValueKind::SoftObject => {
-            let inner = info
-                .object_inner
-                .as_ref()
-                .map(ToTokens::to_token_stream)
-                .unwrap_or_else(|| quote! { () });
-            quote! {
-                ::rureal::SoftObjectPtr::<#inner>::new(unsafe {
-                    ::rureal::core::script::param::read_optional_string(context, #index)
-                })
-            }
-        }
-        ValueKind::SoftClass => {
-            let inner = info
-                .object_inner
-                .as_ref()
-                .map(ToTokens::to_token_stream)
-                .unwrap_or_else(|| quote! { () });
-            quote! {
-                ::rureal::SoftClassPtr::<#inner>::new(unsafe {
-                    ::rureal::core::script::param::read_optional_string(context, #index)
-                })
-            }
-        }
-        ValueKind::Enum => {
-            let rust_type = info
-                .rust_type
-                .as_ref()
-                .map(ToTokens::to_token_stream)
-                .unwrap_or_else(|| quote! { () });
-            quote! {
-                <#rust_type as ::rureal::core::value::ScriptEnum>::from_i64(i64::from(unsafe {
-                    ::rureal::core::script::param::read_optional_i32(context, #index)
-                }))
-                .unwrap_or_else(::rureal::core::value::ScriptEnum::default_value)
-            }
-        }
+        ValueKind::String
+        | ValueKind::Name
+        | ValueKind::Text
+        | ValueKind::Utf8String
+        | ValueKind::SoftObject
+        | ValueKind::SoftClass => unreachable!("text Optionals use checked readers"),
+        ValueKind::Object
+        | ValueKind::Class
+        | ValueKind::Interface
+        | ValueKind::WeakObject
+        | ValueKind::LazyObject => unreachable!("object Optionals use checked readers"),
+
         ValueKind::Struct => {
             let rust_type = info
                 .rust_type
@@ -905,58 +854,63 @@ pub(crate) fn arg_expression_for_validation(local: &Ident, info: &TypeInfo) -> T
 }
 
 pub(crate) fn param_write(local: &Ident, info: &TypeInfo, index: usize) -> TokenStream2 {
-    match info.kind {
-        ValueKind::Int32 => quote! {
-            unsafe { ::rureal::core::script::param::write_param_i32(context, #index, #local) };
-        },
-        ValueKind::Float => quote! {
-            unsafe { ::rureal::core::script::param::write_param_f32(context, #index, #local) };
-        },
-        ValueKind::Double => quote! {
-            unsafe { ::rureal::core::script::param::write_param_f64(context, #index, #local) };
-        },
-        ValueKind::Bool => quote! {
-            unsafe { ::rureal::core::script::param::write_param_bool(context, #index, #local) };
-        },
-        ValueKind::UInt8 => quote! {
-            unsafe { ::rureal::core::script::param::write_param_u8(context, #index, #local) };
-        },
-        ValueKind::Int16 => quote! {
-            unsafe { ::rureal::core::script::param::write_param_i16(context, #index, #local) };
-        },
-        ValueKind::UInt16 => quote! {
-            unsafe { ::rureal::core::script::param::write_param_u16(context, #index, #local) };
-        },
-        ValueKind::Int64 => quote! {
-            unsafe { ::rureal::core::script::param::write_param_i64(context, #index, #local) };
-        },
-        ValueKind::UInt64 => quote! {
-            unsafe { ::rureal::core::script::param::write_param_u64(context, #index, #local) };
-        },
-        ValueKind::Int8 => quote! {
-            unsafe { ::rureal::core::script::param::write_param_i8(context, #index, #local) };
-        },
-        ValueKind::Name => quote! {
-            unsafe { ::rureal::core::script::param::write_param_name(context, #index, #local.as_str()) };
-        },
-        ValueKind::Text => quote! {
-            unsafe { ::rureal::core::script::param::write_param_text(context, #index, #local.as_str()) };
-        },
-        ValueKind::Class => quote! {
-            unsafe { ::rureal::core::script::param::write_param_object(context, #index, #local.id()) };
-        },
-        ValueKind::Object | ValueKind::Interface => quote! {
-            unsafe { ::rureal::core::script::param::write_param_object(context, #index, #local.id()) };
-        },
-        ValueKind::WeakObject => quote! {
-            unsafe { ::rureal::core::script::param::write_param_object(context, #index, #local.id()) };
-        },
-        ValueKind::LazyObject => quote! {
-            unsafe { ::rureal::core::script::param::write_param_object(context, #index, #local.id()) };
-        },
-        ValueKind::SoftObject | ValueKind::SoftClass => quote! {
-            unsafe { ::rureal::core::script::param::write_param_soft_path(context, #index, #local.as_str()) };
-        },
+    let kind = kind_const(info.kind);
+    let write = match info.kind {
+        ValueKind::Int32 => {
+            quote! { ::rureal::core::script::param::write_param_i32(context, #index, #local) }
+        }
+        ValueKind::UInt32 => {
+            quote! { ::rureal::core::script::param::write_param_u32(context, #index, #local) }
+        }
+        ValueKind::Float => {
+            quote! { ::rureal::core::script::param::write_param_f32(context, #index, #local) }
+        }
+        ValueKind::Double => {
+            quote! { ::rureal::core::script::param::write_param_f64(context, #index, #local) }
+        }
+        ValueKind::Bool => {
+            quote! { ::rureal::core::script::param::write_param_bool(context, #index, #local) }
+        }
+        ValueKind::UInt8 => {
+            quote! { ::rureal::core::script::param::write_param_u8(context, #index, #local) }
+        }
+        ValueKind::Int16 => {
+            quote! { ::rureal::core::script::param::write_param_i16(context, #index, #local) }
+        }
+        ValueKind::UInt16 => {
+            quote! { ::rureal::core::script::param::write_param_u16(context, #index, #local) }
+        }
+        ValueKind::Int64 => {
+            quote! { ::rureal::core::script::param::write_param_i64(context, #index, #local) }
+        }
+        ValueKind::UInt64 => {
+            quote! { ::rureal::core::script::param::write_param_u64(context, #index, #local) }
+        }
+        ValueKind::Int8 => {
+            quote! { ::rureal::core::script::param::write_param_i8(context, #index, #local) }
+        }
+        ValueKind::String => {
+            quote! { ::rureal::core::script::param::write_param_string(context, #index, #local.as_str()) }
+        }
+        ValueKind::Name => {
+            quote! { ::rureal::core::script::param::write_param_name(context, #index, #local.as_str()) }
+        }
+        ValueKind::Text => {
+            quote! { ::rureal::core::script::param::write_param_text(context, #index, &#local) }
+        }
+        ValueKind::Utf8String => {
+            quote! { ::rureal::core::script::param::write_param_utf8_string(context, #index, #local.as_str()) }
+        }
+        ValueKind::Object
+        | ValueKind::Interface
+        | ValueKind::Class
+        | ValueKind::WeakObject
+        | ValueKind::LazyObject => {
+            quote! { ::rureal::core::script::param::write_param_object(context, #index, #kind, #local.id()) }
+        }
+        ValueKind::SoftObject | ValueKind::SoftClass => {
+            quote! { ::rureal::core::script::param::write_param_soft_path(context, #index, #local.as_str()) }
+        }
         ValueKind::Enum => {
             let rust_type = info
                 .rust_type
@@ -964,13 +918,11 @@ pub(crate) fn param_write(local: &Ident, info: &TypeInfo, index: usize) -> Token
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
             quote! {
-                unsafe {
-                    ::rureal::core::script::param::write_param_i32(
-                        context,
-                        #index,
-                        <#rust_type as ::rureal::core::value::ScriptEnum>::as_i64(&#local) as i32,
-                    )
-                };
+                ::rureal::core::script::param::write_param_i32(
+                    context,
+                    #index,
+                    <#rust_type as ::rureal::core::value::ScriptEnum>::as_i64(&#local) as i32,
+                )
             }
         }
         ValueKind::Struct => {
@@ -980,9 +932,7 @@ pub(crate) fn param_write(local: &Ident, info: &TypeInfo, index: usize) -> Token
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
             quote! {
-                unsafe {
-                    ::rureal::core::script::param::write_param_value::<#rust_type>(context, #index, #local)
-                };
+                ::rureal::core::script::param::write_param_value::<#rust_type>(context, #index, #local)
             }
         }
         ValueKind::Array => {
@@ -991,15 +941,17 @@ pub(crate) fn param_write(local: &Ident, info: &TypeInfo, index: usize) -> Token
                 .as_ref()
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
-            quote! {
-                unsafe {
+            return quote! {
+                if !unsafe {
                     <#rust_type as ::rureal::core::script::param::ParamArray>::write_param_array(
                         &#local,
                         context,
                         #index,
-                    );
+                    )
+                } {
+                    return ::rureal::sys::RESULT_INVALID_ARGUMENT;
                 }
-            }
+            };
         }
         ValueKind::Map => {
             let rust_type = info
@@ -1007,15 +959,17 @@ pub(crate) fn param_write(local: &Ident, info: &TypeInfo, index: usize) -> Token
                 .as_ref()
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
-            quote! {
-                unsafe {
+            return quote! {
+                if !unsafe {
                     <#rust_type as ::rureal::core::script::param::ParamMap>::write_param_map(
                         &#local,
                         context,
                         #index,
-                    );
+                    )
+                } {
+                    return ::rureal::sys::RESULT_INVALID_ARGUMENT;
                 }
-            }
+            };
         }
         ValueKind::Set => {
             let rust_type = info
@@ -1023,192 +977,150 @@ pub(crate) fn param_write(local: &Ident, info: &TypeInfo, index: usize) -> Token
                 .as_ref()
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
-            quote! {
-                unsafe {
+            return quote! {
+                if !unsafe {
                     <#rust_type as ::rureal::core::script::param::ParamSet>::write_param_set(
                         &#local,
                         context,
                         #index,
-                    );
+                    )
+                } {
+                    return ::rureal::sys::RESULT_INVALID_ARGUMENT;
                 }
-            }
+            };
         }
-        ValueKind::Optional => {
-            let inner = info.inner.as_deref().map_or_else(
-                || quote! {},
-                |inner| optional_write_expression(inner, index, quote! { value }),
-            );
-            quote! {
-                match &#local {
-                    ::core::option::Option::Some(value) => {
-                        #inner
-                    }
-                    ::core::option::Option::None => {
-                        unsafe {
-                            let _ = ::rureal::core::script::param::write_param_optional_none(
-                                context,
-                                #index,
-                            );
-                        }
-                    }
-                }
-            }
+        ValueKind::Optional => return write_optional(info, quote! { &#local }, Some(index)),
+        _ => return quote! {},
+    };
+
+    // Reverse outputs must fail the call instead of reporting success without a write.
+    quote! {
+        if !unsafe { #write } {
+            return ::rureal::sys::RESULT_INVALID_ARGUMENT;
         }
-        _ => quote! {},
     }
 }
 
-fn optional_write_expression(info: &TypeInfo, index: usize, value: TokenStream2) -> TokenStream2 {
-    let kind = kind_const(info.kind);
-    match info.kind {
+fn write_optional(info: &TypeInfo, option: TokenStream2, index: Option<usize>) -> TokenStream2 {
+    let inner = info.inner.as_deref().expect("validated Optional payload");
+    let kind = kind_const(inner.kind);
+    let (codec, args) = match inner.kind {
+        ValueKind::Int64 | ValueKind::UInt64 => ("bits", quote! { #kind, *value as u64 }),
+        ValueKind::Bool => ("number", quote! { #kind, if *value { 1.0 } else { 0.0 } }),
         ValueKind::Int32
+        | ValueKind::UInt32
         | ValueKind::Float
         | ValueKind::Double
-        | ValueKind::Bool
         | ValueKind::UInt8
         | ValueKind::Int16
         | ValueKind::UInt16
-        | ValueKind::Int64
-        | ValueKind::UInt64
-        | ValueKind::Int8 => quote! {
-            unsafe {
-                let _ = ::rureal::core::script::param::write_param_optional_number(
-                    context,
-                    #index,
-                    #kind,
-                    *#value as f64,
-                );
-            }
-        },
-        ValueKind::Enum => quote! {
-            unsafe {
-                let _ = ::rureal::core::script::param::write_param_optional_number(
-                    context,
-                    #index,
-                    #kind,
-                    <_ as ::rureal::core::value::ScriptEnum>::as_i64(#value) as f64,
-                );
-            }
-        },
-        ValueKind::String => quote! {
-            unsafe {
-                let _ = ::rureal::core::script::param::write_param_optional_string(
-                    context,
-                    #index,
-                    #value,
-                );
-            }
-        },
-        ValueKind::Name
-        | ValueKind::Text
-        | ValueKind::Utf8String
-        | ValueKind::SoftObject
-        | ValueKind::SoftClass => {
+        | ValueKind::Int8 => ("number", quote! { #kind, *value as f64 }),
+        ValueKind::Enum => (
+            "number",
             quote! {
-                unsafe {
-                    let _ = ::rureal::core::script::param::write_param_optional_string(
-                        context,
-                        #index,
-                        #value.as_str(),
-                    );
-                }
-            }
+                #kind, <_ as ::rureal::core::value::ScriptEnum>::as_i64(value) as f64
+            },
+        ),
+        ValueKind::String => ("string", quote! { value }),
+        ValueKind::Text => ("text", quote! { value }),
+        ValueKind::Name | ValueKind::Utf8String | ValueKind::SoftObject | ValueKind::SoftClass => {
+            ("string", quote! { value.as_str() })
         }
-        ValueKind::Object | ValueKind::Interface | ValueKind::Class => quote! {
-            unsafe {
-                let _ = ::rureal::core::script::param::write_param_optional_object(
-                    context,
-                    #index,
-                    #value.id(),
-                );
-            }
-        },
-        ValueKind::WeakObject => quote! {
-            unsafe {
-                let _ = ::rureal::core::script::param::write_param_optional_object(
-                    context,
-                    #index,
-                    #value.id(),
-                );
-            }
-        },
-        ValueKind::LazyObject => quote! {
-            unsafe {
-                let _ = ::rureal::core::script::param::write_param_optional_object(
-                    context,
-                    #index,
-                    #value.id(),
-                );
-            }
-        },
-        _ => quote! {},
+        ValueKind::Object
+        | ValueKind::Interface
+        | ValueKind::Class
+        | ValueKind::WeakObject
+        | ValueKind::LazyObject => ("object", quote! { value.id() }),
+        _ => unreachable!("validated Optional payload"),
+    };
+    let (write, clear, slot) = if let Some(index) = index {
+        (
+            format_ident!("write_param_optional_{}", codec),
+            format_ident!("write_param_optional_none"),
+            quote! { context, #index },
+        )
+    } else {
+        (
+            format_ident!("write_return_optional_{}", codec),
+            format_ident!("clear_return_optional"),
+            quote! { context },
+        )
+    };
+    quote! {
+        let written = match #option {
+            ::core::option::Option::Some(value) => unsafe {
+                ::rureal::core::script::param::#write(#slot, #args)
+            },
+            ::core::option::Option::None => unsafe {
+                ::rureal::core::script::param::#clear(#slot)
+            },
+        };
+        if !written {
+            return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+        }
     }
 }
 
 pub(crate) fn write_return_value(info: &TypeInfo) -> TokenStream2 {
-    match info.kind {
+    let kind = kind_const(info.kind);
+    let write = match info.kind {
         ValueKind::Int32 => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_i32(context, result as i32) }; }
+            quote! { ::rureal::core::script::param::write_return_i32(context, result as i32) }
+        }
+        ValueKind::UInt32 => {
+            quote! { ::rureal::core::script::param::write_return_u32(context, result as u32) }
         }
         ValueKind::Float => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_f32(context, result) }; }
+            quote! { ::rureal::core::script::param::write_return_f32(context, result) }
         }
         ValueKind::Double => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_f64(context, result) }; }
+            quote! { ::rureal::core::script::param::write_return_f64(context, result) }
         }
         ValueKind::Bool => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_bool(context, result) }; }
+            quote! { ::rureal::core::script::param::write_return_bool(context, result) }
         }
         ValueKind::UInt8 => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_u8(context, result) }; }
+            quote! { ::rureal::core::script::param::write_return_u8(context, result) }
         }
         ValueKind::Int16 => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_i16(context, result) }; }
+            quote! { ::rureal::core::script::param::write_return_i16(context, result) }
         }
         ValueKind::UInt16 => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_u16(context, result) }; }
+            quote! { ::rureal::core::script::param::write_return_u16(context, result) }
         }
         ValueKind::Int64 => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_i64(context, result) }; }
+            quote! { ::rureal::core::script::param::write_return_i64(context, result) }
         }
         ValueKind::UInt64 => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_u64(context, result) }; }
+            quote! { ::rureal::core::script::param::write_return_u64(context, result) }
         }
         ValueKind::Int8 => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_i8(context, result) }; }
+            quote! { ::rureal::core::script::param::write_return_i8(context, result) }
         }
         ValueKind::String => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_string(context, &result) }; }
+            quote! { ::rureal::core::script::param::write_return_string(context, &result) }
         }
         ValueKind::Name => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_name(context, result.as_str()) }; }
+            quote! { ::rureal::core::script::param::write_return_name(context, result.as_str()) }
         }
         ValueKind::Text => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_text(context, result.as_str()) }; }
+            quote! { ::rureal::core::script::param::write_return_text(context, &result) }
         }
         ValueKind::Utf8String => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_utf8_string(context, result.as_str()) }; }
+            quote! { ::rureal::core::script::param::write_return_utf8_string(context, result.as_str()) }
         }
-        ValueKind::Object => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_object(context, result.id()) }; }
-        }
-        ValueKind::Interface => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_object(context, result.id()) }; }
-        }
-        ValueKind::WeakObject => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_object(context, result.id()) }; }
-        }
-        ValueKind::LazyObject => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_object(context, result.id()) }; }
-        }
-        ValueKind::Class => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_object(context, result.id()) }; }
+        ValueKind::Object
+        | ValueKind::Interface
+        | ValueKind::WeakObject
+        | ValueKind::LazyObject
+        | ValueKind::Class => {
+            quote! { ::rureal::core::script::param::write_return_object(context, #kind, result.id()) }
         }
         ValueKind::SoftObject | ValueKind::SoftClass => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_soft_path(context, result.as_str()) }; }
+            quote! { ::rureal::core::script::param::write_return_soft_path(context, result.as_str()) }
         }
         ValueKind::Enum => {
-            quote! { unsafe { ::rureal::core::script::param::write_return_i32(context, result.as_i64() as i32) }; }
+            quote! { ::rureal::core::script::param::write_return_i32(context, result.as_i64() as i32) }
         }
         ValueKind::Struct => {
             let rust_type = info
@@ -1216,107 +1128,397 @@ pub(crate) fn write_return_value(info: &TypeInfo) -> TokenStream2 {
                 .as_ref()
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
-            quote! { unsafe { ::rureal::core::script::param::write_return_value::<#rust_type>(context, result) }; }
+            quote! { ::rureal::core::script::param::write_return_value::<#rust_type>(context, result) }
         }
-        ValueKind::Array | ValueKind::Map | ValueKind::Set => quote! {},
-        ValueKind::Optional => {
-            let inner = info.inner.as_deref().map_or_else(
-                || quote! {},
-                |inner| optional_return_expression(inner, quote! { value }),
-            );
-            quote! {
-                match result {
-                    ::core::option::Option::Some(value) => {
-                        #inner
-                    }
-                    ::core::option::Option::None => {
-                        unsafe {
-                            let _ = ::rureal::core::script::param::clear_return_optional(context);
-                        }
-                    }
+        ValueKind::Array => {
+            return quote! {
+                if !unsafe { ::rureal::core::script::param::write_return_array(context, &result) } {
+                    return ::rureal::sys::RESULT_INVALID_ARGUMENT;
                 }
-            }
+            };
         }
-        ValueKind::FieldPath => quote! {},
+        ValueKind::Map => {
+            return quote! {
+                if !unsafe { ::rureal::core::script::param::write_return_map(context, &result) } {
+                    return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+                }
+            };
+        }
+        ValueKind::Set => {
+            return quote! {
+                if !unsafe { ::rureal::core::script::param::write_return_set(context, &result) } {
+                    return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+                }
+            };
+        }
+        ValueKind::Optional => return write_optional(info, quote! { &result }, None),
+        ValueKind::FieldPath => return quote! {},
+        ValueKind::Delegate | ValueKind::DelegateSingle => unreachable!("not a Rust slot type"),
+    };
+
+    // A missing or rejected return slot must fail the call instead of leaving the
+    // UE-visible default and reporting success.
+    quote! {
+        if !unsafe { #write } {
+            return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+        }
     }
 }
 
-fn optional_return_expression(info: &TypeInfo, value: TokenStream2) -> TokenStream2 {
-    let kind = kind_const(info.kind);
-    match info.kind {
-        ValueKind::Int32
-        | ValueKind::Float
-        | ValueKind::Double
-        | ValueKind::Bool
-        | ValueKind::UInt8
-        | ValueKind::Int16
-        | ValueKind::UInt16
-        | ValueKind::Int64
-        | ValueKind::UInt64
-        | ValueKind::Int8 => quote! {
-            unsafe {
-                let _ = ::rureal::core::script::param::write_return_optional_number(
-                    context,
-                    #kind,
-                    #value as f64,
-                );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expand(method: syn::ImplItemFn) -> syn::Result<TokenStream2> {
+        build_function(
+            &syn::parse_quote!(UFixture),
+            &method,
+            "OptionalFixture",
+            0,
+            None,
+            FunctionOptions {
+                metadata: &Metadata::default(),
+                defaults: &[],
+                return_class: None,
+                validate_method: None,
+            },
+        )
+    }
+
+    #[test]
+    fn instance_sync_failure_exits_before_publishing_outputs() {
+        let tokens = expand(syn::parse_quote! {
+            fn fixture(&mut self, #[out] out: &mut i32) -> i32 {
+                *out = 1;
+                2
             }
-        },
-        ValueKind::Enum => quote! {
-            unsafe {
-                let _ = ::rureal::core::script::param::write_return_optional_number(
-                    context,
-                    #kind,
-                    <_ as ::rureal::core::value::ScriptEnum>::as_i64(&#value) as f64,
-                );
+        })
+        .unwrap()
+        .to_string();
+        assert!(tokens.contains("let Some (result) = :: rureal :: core :: instance :: with"));
+        let (_, after_read) = tokens.split_once("ScriptClass > :: try_sync_from_host").unwrap();
+        let (before_call, after_call) = after_read.split_once("value . fixture").unwrap();
+        assert!(before_call.contains("return None"));
+        let (_, before_publish) =
+            after_call.split_once("ScriptClass > :: try_sync_to_host").unwrap();
+        let (sync, publish) = before_publish.split_once("write_param_i32").unwrap();
+        assert!(sync.contains("then_some (result)"));
+        assert!(sync.contains("flatten ()"));
+        assert!(sync.contains("return :: rureal :: sys :: RESULT_INVALID_ARGUMENT"));
+        assert!(publish.contains("write_return_i32"));
+    }
+
+    #[test]
+    fn generated_writes_are_guarded_by_a_stable_reflection_generation() {
+        let tokens = expand(syn::parse_quote! {
+            fn fixture(&mut self, #[out] out: &mut i32) -> i32 {
+                *out = 1;
+                2
             }
-        },
-        ValueKind::String => quote! {
-            unsafe {
-                let _ = ::rureal::core::script::param::write_return_optional_string(
-                    context,
-                    &#value,
-                );
+        })
+        .unwrap()
+        .to_string();
+
+        assert_eq!(
+            tokens.matches("engine :: reflection_generation").count(),
+            2,
+            "one snapshot at entry and one recheck before writes"
+        );
+
+        let (snapshot, after_snapshot) = tokens
+            .split_once("let __rureal_reflection_generation =")
+            .expect("the thunk records the entry generation");
+        assert!(!snapshot.contains("read_i32"), "capture precedes reads");
+        assert!(after_snapshot.contains("engine :: reflection_generation ()"));
+
+        let (before_recheck, after_recheck) = after_snapshot
+            .split_once("if :: rureal :: core :: engine :: reflection_generation ()")
+            .expect("the thunk rechecks the generation");
+        assert!(before_recheck.contains("try_sync_to_host"));
+        assert!(!before_recheck.contains("write_param_i32"));
+        assert!(!before_recheck.contains("write_return_i32"));
+        assert!(after_recheck.contains("return :: rureal :: sys :: RESULT_INVALID_ARGUMENT"));
+        assert!(after_recheck.contains("write_param_i32"));
+        assert!(after_recheck.contains("write_return_i32"));
+    }
+
+    #[test]
+    fn functions_without_writes_do_not_query_the_generation() {
+        let tokens = expand(syn::parse_quote! {
+            fn fixture(value: i32) {
+                let _ = value;
             }
-        },
-        ValueKind::Name
-        | ValueKind::Text
-        | ValueKind::Utf8String
-        | ValueKind::SoftObject
-        | ValueKind::SoftClass => {
-            quote! {
-                unsafe {
-                    let _ = ::rureal::core::script::param::write_return_optional_string(
-                        context,
-                        #value.as_str(),
-                    );
-                }
+        })
+        .unwrap()
+        .to_string();
+
+        assert!(!tokens.contains("reflection_generation"));
+    }
+
+    #[test]
+    fn static_string_ref_out_uses_mutable_locals_and_skips_pure_out_read() {
+        let tokens = expand(syn::parse_quote! {
+            fn fixture(
+                input: &String,
+                value: &mut String,
+                #[out] out: &mut String,
+            ) -> RsArray<String> {
+                value.push_str(input);
+                *out = value.clone();
+                RsArray::new()
             }
+        })
+        .unwrap()
+        .to_string();
+
+        assert!(tokens.contains("let __rureal_arg_0 : String ="));
+        assert!(tokens.contains("let mut __rureal_arg_1 : String ="));
+        assert!(tokens.contains(concat!(
+            "let mut __rureal_arg_2 : _ = ",
+            ":: core :: default :: Default :: default",
+        )));
+        assert_eq!(tokens.matches("read_string").count(), 2);
+        assert!(tokens.contains(concat!(
+            "fixture (& __rureal_arg_0 , ",
+            "& mut __rureal_arg_1 , & mut __rureal_arg_2)",
+        )));
+        assert_eq!(tokens.matches("write_param_string").count(), 2);
+        assert!(tokens.contains("write_return_array"));
+    }
+
+    #[test]
+    fn all_container_returns_publish_through_host_helpers() {
+        let cases = [
+            (
+                syn::parse_quote!(
+                    fn fixture() -> rureal::RsArray<i32> {
+                        rureal::RsArray::new()
+                    }
+                ),
+                "write_return_array",
+            ),
+            (
+                syn::parse_quote!(
+                    fn fixture() -> rureal::RsMap<String, i32> {
+                        rureal::RsMap::new()
+                    }
+                ),
+                "write_return_map",
+            ),
+            (
+                syn::parse_quote!(
+                    fn fixture() -> rureal::RsSet<i32> {
+                        rureal::RsSet::new()
+                    }
+                ),
+                "write_return_set",
+            ),
+        ];
+        for (signature, helper) in cases {
+            let tokens = expand(signature).expect("container return is supported").to_string();
+            assert!(tokens.contains(helper), "missing {helper}");
         }
-        ValueKind::Object | ValueKind::Interface | ValueKind::Class => quote! {
-            unsafe {
-                let _ = ::rureal::core::script::param::write_return_optional_object(
-                    context,
-                    #value.id(),
-                );
+    }
+
+    #[test]
+    fn wide_optional_slots_generate_checked_exact_io() {
+        let tokens = expand(syn::parse_quote! {
+            fn fixture(input: Option<i64>, value: &mut Option<u64>, #[out] out: &mut Option<i64>) -> Option<u64> {
+                *out = input;
+                value.take()
             }
-        },
-        ValueKind::WeakObject => quote! {
-            unsafe {
-                let _ = ::rureal::core::script::param::write_return_optional_object(
-                    context,
-                    #value.id(),
-                );
+        })
+        .unwrap()
+        .to_string();
+        for helper in [
+            "read_optional_i64",
+            "read_optional_u64",
+            "write_param_optional_bits",
+            "write_return_optional_bits",
+        ] {
+            assert!(tokens.contains(helper), "missing {helper}");
+        }
+        assert_eq!(tokens.matches("read_optional_i64").count(), 1, "pure out is not read");
+        assert!(!tokens.contains("is_param_optional_set"), "wide Optionals use one checked read");
+        assert!(!tokens.contains("optional_number"));
+        assert_eq!(tokens.matches("if ! written").count(), 3);
+    }
+
+    #[test]
+    fn scalar_optional_slots_generate_one_checked_read_and_skip_pure_out() {
+        let tokens = expand(syn::parse_quote! {
+            fn fixture(
+                a: Option<i8>, b: Option<u8>, c: Option<i16>, d: Option<u16>,
+                e: Option<i32>, f: Option<u32>, g: Option<bool>, h: Option<f32>,
+                i: &mut Option<f64>, mode: Option<EFixtureMode>, #[out] out: &mut Option<i32>,
+            ) {
+                *out = e;
             }
-        },
-        ValueKind::LazyObject => quote! {
-            unsafe {
-                let _ = ::rureal::core::script::param::write_return_optional_object(
-                    context,
-                    #value.id(),
-                );
+        })
+        .unwrap()
+        .to_string();
+        for (index, ty) in
+            ["i8", "u8", "i16", "u16", "i32", "u32", "bool", "f32", "f64"].into_iter().enumerate()
+        {
+            let helper = format!("read_optional_{ty}_checked");
+            assert_eq!(tokens.matches(helper.as_str()).count(), 1, "{ty}");
+            assert!(tokens.contains(&format!("{helper} (context , {index}usize)")));
+            assert!(tokens.contains(&format!("{helper} (context , {index}usize) }}) else {{ return :: rureal :: sys :: RESULT_INVALID_ARGUMENT ; }}")));
+            assert!(!tokens.contains(&format!("read_optional_{ty} (")));
+        }
+        assert!(tokens.contains("Result :: Ok (mut __rureal_arg_8)"));
+        assert!(tokens.contains("read_optional_enum :: < EFixtureMode > (context , 9usize)"));
+        let (_, after_enum_read) = tokens.split_once("read_optional_enum").unwrap();
+        assert!(
+            after_enum_read
+                .contains("else { return :: rureal :: sys :: RESULT_INVALID_ARGUMENT ; }")
+        );
+        assert!(!tokens.contains("is_param_optional_set"));
+        assert!(tokens.contains("__rureal_arg_10 : _ = :: core :: default :: Default :: default"));
+    }
+
+    #[test]
+    fn text_optional_slots_use_checked_readers_and_skip_pure_out() {
+        let tokens = expand(syn::parse_quote! {
+            fn fixture(
+                string: Option<String>, name: Option<FName>, text: &mut Option<FText>,
+                utf8: Option<FUtf8String>, object: Option<SoftObjectPtr<UObject>>,
+                class: Option<SoftClassPtr<UObject>>, #[out] out: &mut Option<FText>,
+            ) {
+                *out = text.clone();
             }
-        },
-        _ => quote! {},
+        })
+        .unwrap()
+        .to_string();
+        for (index, helper) in [
+            "read_optional_string_checked",
+            "read_optional_name_checked",
+            "read_optional_text_checked",
+            "read_optional_utf8_string_checked",
+            "read_optional_soft_object_checked :: < UObject >",
+            "read_optional_soft_class_checked :: < UObject >",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(tokens.matches(helper).count(), 1, "{helper}");
+            assert!(tokens.contains(&format!("{helper} (context , {index}usize) }}) else {{ return :: rureal :: sys :: RESULT_INVALID_ARGUMENT ; }}")));
+        }
+        assert!(tokens.contains("Result :: Ok (mut __rureal_arg_2)"));
+        assert!(tokens.contains("__rureal_arg_6 : _ = :: core :: default :: Default :: default"));
+        assert!(!tokens.contains("is_param_optional_set"));
+        assert!(!tokens.contains("read_optional_string ("));
+        assert!(!tokens.contains("read_optional_text ("));
+        assert_eq!(tokens.matches("write_param_optional_text").count(), 2);
+    }
+
+    #[test]
+    fn object_optional_slots_use_exact_checked_kinds_and_skip_pure_out() {
+        let tokens = expand(syn::parse_quote! {
+            fn fixture(
+                object: Option<UObj<UObject>>, class: Option<SubclassOf<UObject>>,
+                interface: Option<UInterface<IFixture>>,
+                weak: &mut Option<WeakObjectPtr<UObject>>, lazy: Option<LazyObjectPtr<UObject>>,
+                #[out] out: &mut Option<UObj<UObject>>,
+            ) {
+                *out = object;
+            }
+        })
+        .unwrap()
+        .to_string();
+        assert_eq!(tokens.matches("read_optional_object_checked").count(), 5);
+        for (index, (kind, wrapper, target)) in [
+            ("OBJECT", "UObj", "UObject"),
+            ("CLASS", "SubclassOf", "UObject"),
+            ("INTERFACE", "UInterface", "IFixture"),
+            ("WEAK_OBJECT", "WeakObjectPtr", "UObject"),
+            ("LAZY_OBJECT", "LazyObjectPtr", "UObject"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(tokens.contains(&format!("read_optional_object_checked (context , {index}usize , :: rureal :: sys :: SCRIPT_TYPE_{kind}) }}) else {{ return :: rureal :: sys :: RESULT_INVALID_ARGUMENT ; }}")));
+            assert!(tokens.contains(&format!(
+                "__rureal_arg_{index} . map (:: rureal :: {wrapper} :: < {target} > :: from_id)"
+            )));
+        }
+        assert!(tokens.contains("let mut __rureal_arg_3 ="));
+        assert!(tokens.contains("__rureal_arg_5 : _ = :: core :: default :: Default :: default"));
+        assert!(!tokens.contains("is_param_optional_set"));
+        assert!(!tokens.contains("read_optional_object ("));
+        assert_eq!(tokens.matches("write_param_optional_object").count(), 2);
+    }
+
+    #[test]
+    fn reverse_call_keeps_reference_containers_that_forward_frames_cannot_detach() {
+        let tokens = expand(syn::parse_quote! {
+            fn fixture(values: RsArray<UObj<UObject>>) -> RsMap<SubclassOf<UObject>, UObj<UObject>> {
+                RsMap::new()
+            }
+        })
+        .unwrap()
+        .to_string();
+        assert!(tokens.contains("read_param_array"));
+        assert!(tokens.contains("write_return_map"));
+        assert!(tokens.contains("SCRIPT_TYPE_OBJECT"));
+        assert!(tokens.contains("SCRIPT_TYPE_CLASS"));
+    }
+
+    #[test]
+    fn optional_container_params_use_fallible_readers_and_skip_pure_out() {
+        let tokens = expand(syn::parse_quote! {
+            fn fixture(
+                array: RsArray<Option<i32>>,
+                map: RsMap<String, Option<EFixtureMode>>,
+                set: RsSet<Option<u64>>,
+                #[out] out: &mut RsArray<Option<i32>>,
+            ) {}
+        })
+        .unwrap()
+        .to_string();
+        for (helper, index) in
+            [("read_param_array", 0), ("read_param_map", 1), ("read_param_set", 2)]
+        {
+            assert_eq!(tokens.matches(helper).count(), 1, "{helper}");
+            let call = format!("{helper} (context , {index}usize ,)");
+            let (_, after_read) = tokens.split_once(&call).unwrap();
+            assert!(
+                after_read.starts_with(
+                    " }) else { return :: rureal :: sys :: RESULT_INVALID_ARGUMENT ; }"
+                )
+            );
+        }
+        assert!(tokens.contains("__rureal_arg_3 : _ = :: core :: default :: Default :: default"));
+    }
+
+    #[test]
+    fn both_optional_write_arms_feed_the_failure_check() {
+        let tokens = expand(syn::parse_quote! {
+            fn fixture(value: &mut Option<String>) -> Option<bool> {
+                *value = Some(String::from("bad\0value"));
+                None
+            }
+        })
+        .unwrap()
+        .to_string();
+        for (set, clear) in [
+            ("write_param_optional_string", "write_param_optional_none"),
+            ("write_return_optional_number", "clear_return_optional"),
+        ] {
+            let (_, after_set) = tokens.split_once(set).unwrap();
+            let (_, after_clear) = after_set.split_once(clear).unwrap();
+            assert!(after_clear.trim_start().starts_with("(context"));
+            let (_, after_check) = after_clear.split_once("if ! written").unwrap();
+            assert!(after_check.split_once("}").unwrap().0.contains("RESULT_INVALID_ARGUMENT"));
+        }
+    }
+
+    #[test]
+    fn unsupported_optional_function_payload_is_a_macro_error() {
+        let err = expand(syn::parse_quote! {
+            fn fixture() -> Option<RsArray<i64>> { None }
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("unsupported Optional function payload"));
     }
 }

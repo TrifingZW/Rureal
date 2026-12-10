@@ -11,6 +11,7 @@ description = "Procedural macros for Rureal script crates."
 proc-macro = true
 
 [dependencies]
+rureal-sys = { workspace = true, features = ["syntax"] }
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 syn = { version = "3.0.10", features = ["full"] }

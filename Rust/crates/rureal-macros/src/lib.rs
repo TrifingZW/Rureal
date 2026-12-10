@@ -63,6 +63,7 @@ pub fn uenum(attributes: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// 标注 `#[uproperty]` 的字段成为结构体属性；其 Rust 字节偏移会被记录，
 /// 以便在注册时对比引擎与 Rust 的内存布局。
+/// 此宏不实现 `ScriptStructBlittable`；需要原始字节拷贝时，须审查其安全契约并显式实现。
 #[proc_macro_attribute]
 pub fn ustruct(attributes: TokenStream, item: TokenStream) -> TokenStream {
     macros::ty::expand_ustruct(attributes, item)

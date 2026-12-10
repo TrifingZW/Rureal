@@ -1,9 +1,11 @@
 //! 属性解析、同步与默认值处理。
 
-use crate::metadata::{Metadata, parse_meta_entry, push_sugar};
+use crate::metadata::Metadata;
 use crate::prelude::*;
 use crate::types::{TypeInfo, ValueKind, type_info};
-use crate::util::{expr_to_f64, pascal_case};
+use crate::util::pascal_case;
+use rureal_sys::SCRIPT_PROPERTY_BLUEPRINT_READ_ONLY;
+use rureal_sys::syntax::PropertyOptions;
 
 pub(crate) struct PropertySpec {
     pub(crate) ident: Ident,
@@ -31,8 +33,20 @@ pub(crate) struct PropertySpec {
     pub(crate) metadata: Metadata,
 }
 
+impl PropertySpec {
+    /// Checks the flags and metadata that forbid direct storage writes on the host.
+    pub(crate) fn allows_storage_write(&self) -> bool {
+        self.flags & SCRIPT_PROPERTY_BLUEPRINT_READ_ONLY == 0
+            && !self
+                .metadata
+                .entries()
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("BlueprintSetter"))
+    }
+}
+
 pub(crate) fn is_uproperty(attribute: &Attribute) -> bool {
-    attribute.path().segments.last().is_some_and(|segment| segment.ident == "uproperty")
+    rureal_sys::syntax::attribute_is(attribute, "uproperty")
 }
 
 fn unresolved_struct_path(info: &TypeInfo) -> Option<&str> {
@@ -91,240 +105,24 @@ pub(crate) fn parse_property(field: &Field, attribute: &Attribute) -> syn::Resul
         .clone()
         .ok_or_else(|| syn::Error::new(field.span(), "#[uproperty] requires a named field"))?;
 
-    let mut flags = 0u32;
-    let mut type_path: Option<String> = None;
-    let mut enum_path: Option<String> = None;
-    let mut default_number: Option<f64> = None;
-    let mut default_string: Option<String> = None;
-    let mut rep_notify: Option<String> = None;
-    let mut getter: Option<String> = None;
-    let mut setter: Option<String> = None;
-    let mut lifetime_condition: Option<String> = None;
-    let mut attachment_component: Option<String> = None;
-    let mut attachment_socket: Option<String> = None;
-    let mut override_name: Option<String> = None;
+    let PropertyOptions {
+        name,
+        flags,
+        type_path,
+        enum_path,
+        mut default_number,
+        default_string,
+        rep_notify,
+        getter,
+        setter,
+        lifetime_condition,
+        attachment_component,
+        attachment_socket,
+        metadata: entries,
+    } = PropertyOptions::from_attribute(attribute, &field.ty)?;
     let mut metadata = Metadata::default();
-
-    if !attribute.meta.require_path_only().is_ok() {
-        let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
-        let metas = attribute.parse_args_with(parser)?;
-
-        for meta in metas {
-            match meta {
-                Meta::Path(path) => {
-                    let name = path
-                        .segments
-                        .last()
-                        .map(|segment| segment.ident.to_string())
-                        .unwrap_or_default();
-                    match name.as_str() {
-                        "edit" => flags |= 1,
-                        "blueprint_visible" | "blueprint_read_write" => flags |= 2,
-                        "blueprint_read_only" => flags |= 2 | 4,
-                        "default_component" => flags |= 2 | 8,
-                        "root_component" => flags |= 2 | 8 | 64,
-                        "replicated" => flags |= 32,
-                        "edit_defaults_only" => flags |= 128,
-                        "edit_instance_only" => flags |= 256,
-                        "advanced_display" => flags |= 512,
-                        "expose_on_spawn" => flags |= 1024,
-                        "save_game" => flags |= 2048,
-                        "transient" => flags |= 4096,
-                        "duplicate_transient" => flags |= 8192,
-                        "no_clear" => flags |= 16384,
-                        "field_notify" => flags |= 32768,
-                        "internal" | "blueprint_internal_use_only" => flags |= 65536,
-                        "config" => flags |= 1 << 17,
-                        "instanced" => flags |= 1 << 18,
-                        "export" => flags |= 1 << 19,
-                        "edit_fixed_size" => flags |= 1 << 20,
-                        "edit_const" => flags |= 1 << 21,
-                        "asset_registry" => flags |= 1 << 22,
-                        "simple_display" => flags |= 1 << 23,
-                        "protected" => flags |= 1 << 24,
-                        "global_config" => flags |= 1 << 25,
-                        "non_pie_duplicate_transient" => flags |= 1 << 26,
-                        "editor_only" => flags |= 1 << 27,
-                        "rep_skip" => flags |= 1 << 28,
-                        "text_export_transient" => flags |= 1 << 29,
-                        "persistent_instance" => flags |= 1 << 30,
-                        "non_transactional" => flags |= 1 << 31,
-                        "visible_anywhere" => flags |= 1 | (1 << 21),
-                        "visible_defaults_only" => flags |= 1 | (1 << 21) | 128,
-                        "visible_instance_only" => flags |= 1 | (1 << 21) | 256,
-                        "blueprint_assignable" => flags |= 2 | 4 | 16,
-                        other => {
-                            return Err(syn::Error::new(
-                                path.span(),
-                                format!("unsupported #[uproperty] option '{other}'"),
-                            ));
-                        }
-                    }
-                }
-                Meta::NameValue(value) => {
-                    let name = value
-                        .path
-                        .segments
-                        .last()
-                        .map(|segment| segment.ident.to_string())
-                        .unwrap_or_default();
-
-                    if push_sugar(&mut metadata, &name, &value.value)? {
-                        continue;
-                    }
-
-                    match name.as_str() {
-                        "default" => {
-                            if let Expr::Lit(ExprLit {
-                                lit: Lit::Str(text),
-                                ..
-                            }) = &value.value
-                            {
-                                default_string = Some(text.value());
-                            } else {
-                                default_number = Some(expr_to_f64(&value.value)?);
-                            }
-                        }
-                        "class" | "object" | "struct_path" => {
-                            if let Expr::Lit(ExprLit {
-                                lit: Lit::Str(text),
-                                ..
-                            }) = &value.value
-                            {
-                                type_path = Some(text.value());
-                            } else {
-                                return Err(syn::Error::new(
-                                    value.value.span(),
-                                    "property type path must be a string literal",
-                                ));
-                            }
-                        }
-                        "enum" | "enum_path" => {
-                            if let Expr::Lit(ExprLit {
-                                lit: Lit::Str(text),
-                                ..
-                            }) = &value.value
-                            {
-                                enum_path = Some(text.value());
-                            } else {
-                                return Err(syn::Error::new(
-                                    value.value.span(),
-                                    "enum path must be a string literal",
-                                ));
-                            }
-                        }
-                        "rep_notify" => {
-                            if let Expr::Lit(ExprLit {
-                                lit: Lit::Str(text),
-                                ..
-                            }) = &value.value
-                            {
-                                rep_notify = Some(text.value());
-                            } else {
-                                return Err(syn::Error::new(
-                                    value.value.span(),
-                                    "rep_notify must be a string literal",
-                                ));
-                            }
-                        }
-                        "lifetime" | "lifetime_condition" => {
-                            if let Expr::Lit(ExprLit {
-                                lit: Lit::Str(text),
-                                ..
-                            }) = &value.value
-                            {
-                                lifetime_condition = Some(text.value());
-                            } else {
-                                return Err(syn::Error::new(
-                                    value.value.span(),
-                                    "lifetime condition must be a string literal",
-                                ));
-                            }
-                        }
-                        "getter" | "setter" => {
-                            if let Expr::Lit(ExprLit {
-                                lit: Lit::Str(text),
-                                ..
-                            }) = &value.value
-                            {
-                                if name == "getter" {
-                                    getter = Some(text.value());
-                                } else {
-                                    setter = Some(text.value());
-                                }
-                            } else {
-                                return Err(syn::Error::new(
-                                    value.value.span(),
-                                    "getter/setter must be a string literal",
-                                ));
-                            }
-                        }
-                        "name" => {
-                            if let Expr::Lit(ExprLit {
-                                lit: Lit::Str(text),
-                                ..
-                            }) = &value.value
-                            {
-                                override_name = Some(text.value());
-                            } else {
-                                return Err(syn::Error::new(
-                                    value.value.span(),
-                                    "property name override must be a string literal",
-                                ));
-                            }
-                        }
-                        "attachment_component" | "attachment_socket" => {
-                            if let Expr::Lit(ExprLit {
-                                lit: Lit::Str(text),
-                                ..
-                            }) = &value.value
-                            {
-                                if name == "attachment_component" {
-                                    attachment_component = Some(text.value());
-                                } else {
-                                    attachment_socket = Some(text.value());
-                                }
-                            } else {
-                                return Err(syn::Error::new(
-                                    value.value.span(),
-                                    "attachment options must be string literals",
-                                ));
-                            }
-                        }
-                        other => {
-                            return Err(syn::Error::new(
-                                value.path.span(),
-                                format!("unsupported #[uproperty] option '{other}'"),
-                            ));
-                        }
-                    }
-                }
-                Meta::List(list) => {
-                    let name = list
-                        .path
-                        .segments
-                        .last()
-                        .map(|segment| segment.ident.to_string())
-                        .unwrap_or_default();
-                    if name != "meta" && name != "metadata" {
-                        return Err(syn::Error::new(
-                            list.span(),
-                            "nested #[uproperty] options are not supported",
-                        ));
-                    }
-                    for (key, value) in parse_meta_entry(&list)? {
-                        metadata.push(&key, value);
-                    }
-                }
-            }
-        }
-    }
-
-    if flags == 0 {
-        flags = 1 | 2;
-    }
-    if rep_notify.is_some() {
-        flags |= 32;
+    for (key, value) in entries {
+        metadata.push(&key, value);
     }
 
     metadata.apply_docs(&field.attrs);
@@ -350,7 +148,6 @@ pub(crate) fn parse_property(field: &Field, attribute: &Attribute) -> syn::Resul
         ));
     }
 
-    let mut default_number = default_number.unwrap_or(0.0);
     if info.kind == ValueKind::Bool && default_number != 0.0 {
         default_number = 1.0;
     }
@@ -368,6 +165,7 @@ pub(crate) fn parse_property(field: &Field, attribute: &Attribute) -> syn::Resul
             inner_kind,
             Some(
                 ValueKind::Int32
+                    | ValueKind::UInt32
                     | ValueKind::Float
                     | ValueKind::Double
                     | ValueKind::Bool
@@ -453,7 +251,7 @@ pub(crate) fn parse_property(field: &Field, attribute: &Attribute) -> syn::Resul
 
     Ok(PropertySpec {
         ident: ident.clone(),
-        ue_name: override_name.unwrap_or_else(|| pascal_case(&ident)),
+        ue_name: name.map(|text| text.value()).unwrap_or_else(|| pascal_case(&ident)),
         kind: info.kind,
         flags,
         type_path: info.type_path.clone(),
@@ -485,6 +283,9 @@ pub(crate) fn sync_from_host(property: &PropertySpec) -> TokenStream2 {
     match property.kind {
         ValueKind::Int32 => {
             quote! { self.#ident = ::rureal::core::script::property::get_i32(object_id, #name); }
+        }
+        ValueKind::UInt32 => {
+            quote! { self.#ident = ::rureal::core::script::property::get_u32(object_id, #name); }
         }
         ValueKind::Float => {
             quote! { self.#ident = ::rureal::core::script::property::get_f32(object_id, #name); }
@@ -593,22 +394,18 @@ pub(crate) fn sync_from_host(property: &PropertySpec) -> TokenStream2 {
                 );
             }
         }
-        ValueKind::Optional => {
-            let field_type = &property.rust_field_ty;
-            quote! {
-                self.#ident = <#field_type as ::rureal::core::value::RurealValue>::read_property(
-                    object_id,
-                    &::rureal::core::value::Path::new(#name),
-                );
-            }
-        }
+        ValueKind::Optional => container_sync_from(property, quote! { #name }, false),
         ValueKind::Enum => {
             let field_type = &property.rust_field_ty;
             quote! {
-                self.#ident = <#field_type as ::rureal::core::value::RurealValue>::read_property(
-                    object_id,
-                    &::rureal::core::value::Path::new(#name),
-                );
+                if let ::core::option::Option::Some(value) =
+                    <#field_type as ::rureal::core::value::RurealValue>::try_read_property(
+                        object_id,
+                        &::rureal::core::value::Path::new(#name),
+                    )
+                {
+                    self.#ident = value;
+                }
             }
         }
         ValueKind::Struct => match &property.rust_type {
@@ -621,7 +418,10 @@ pub(crate) fn sync_from_host(property: &PropertySpec) -> TokenStream2 {
             },
             None => quote! {},
         },
-        ValueKind::Array | ValueKind::Map | ValueKind::Set => container_sync_from(property),
+        ValueKind::Array | ValueKind::Map | ValueKind::Set => {
+            container_sync_from(property, quote! { #name }, false)
+        }
+        ValueKind::Delegate | ValueKind::DelegateSingle => unreachable!("not a Rust field type"),
     }
 }
 
@@ -632,6 +432,9 @@ pub(crate) fn sync_to_host(property: &PropertySpec) -> TokenStream2 {
     match property.kind {
         ValueKind::Int32 => quote! {
             let _ = ::rureal::core::script::property::set_i32(object_id, #name, self.#ident);
+        },
+        ValueKind::UInt32 => quote! {
+            let _ = ::rureal::core::script::property::set_u32(object_id, #name, self.#ident);
         },
         ValueKind::Float => quote! {
             let _ = ::rureal::core::script::property::set_f32(object_id, #name, self.#ident);
@@ -764,19 +567,110 @@ pub(crate) fn sync_to_host(property: &PropertySpec) -> TokenStream2 {
             None => quote! {},
         },
         ValueKind::Array | ValueKind::Map | ValueKind::Set => container_sync_to(property),
+        ValueKind::Delegate | ValueKind::DelegateSingle => unreachable!("not a Rust field type"),
     }
 }
 
-pub(crate) fn container_sync_from(property: &PropertySpec) -> TokenStream2 {
+/// Emit a checked write for compound properties, retaining the old write for other kinds.
+pub(crate) fn checked_sync_to_host(
+    property: &PropertySpec,
+    name: TokenStream2,
+) -> Option<TokenStream2> {
     let ident = &property.ident;
-    let name = syn::LitStr::new(&property.ue_name, Span::call_site());
-    let field_type = &property.rust_field_ty;
+    let written = match property.kind {
+        ValueKind::Array | ValueKind::Map | ValueKind::Set | ValueKind::Optional => {
+            let field_type = &property.rust_field_ty;
+            quote! {
+                <#field_type as ::rureal::core::value::RurealValue>::try_write_property(
+                    &self.#ident,
+                    object_id,
+                    &::rureal::core::value::Path::new(#name),
+                )
+            }
+        }
+        ValueKind::Struct => {
+            let rust_type = property.rust_type.as_ref()?;
+            quote! {
+                <#rust_type as ::rureal::core::script::StructSync>::try_sync_to_host(
+                    &self.#ident,
+                    object_id,
+                    #name,
+                )
+            }
+        }
+        _ => return None,
+    };
+    Some(quote! {
+        if !#written {
+            return false;
+        }
+    })
+}
 
-    quote! {
-        self.#ident = <#field_type as ::rureal::core::value::RurealValue>::read_property(
+pub(crate) fn checked_sync_from_host(property: &PropertySpec) -> TokenStream2 {
+    let name = syn::LitStr::new(&property.ue_name, Span::call_site());
+    checked_property_read(property, quote! { #name }).unwrap_or_else(|| sync_from_host(property))
+}
+
+pub(crate) fn checked_property_read(
+    property: &PropertySpec,
+    name: TokenStream2,
+) -> Option<TokenStream2> {
+    match property.kind {
+        ValueKind::Array | ValueKind::Map | ValueKind::Set | ValueKind::Optional => {
+            Some(container_sync_from(property, name, true))
+        }
+        ValueKind::Struct => {
+            let rust_type = property.rust_type.as_ref()?;
+            let ident = &property.ident;
+            Some(quote! {
+                if !<#rust_type as ::rureal::core::script::StructSync>::try_sync_from_host(
+                    &mut self.#ident,
+                    object_id,
+                    #name,
+                ) {
+                    return false;
+                }
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn container_sync_from(
+    property: &PropertySpec,
+    name: TokenStream2,
+    checked: bool,
+) -> TokenStream2 {
+    let ident = &property.ident;
+    let field_type = &property.rust_field_ty;
+    let read = quote! {
+        <#field_type as ::rureal::core::value::RurealValue>::try_read_property(
             object_id,
             &::rureal::core::value::Path::new(#name),
-        );
+        )
+    };
+    let checked_read = if checked {
+        quote! {
+            let ::core::option::Option::Some(value) = #read else { return false; };
+            self.#ident = value;
+        }
+    } else {
+        quote! {
+            if let ::core::option::Option::Some(value) = #read {
+                self.#ident = value;
+            }
+        }
+    };
+    quote! {
+        if <#field_type as ::rureal::core::value::RurealValue>::CONTAINS_SCRIPT_ENUM {
+            #checked_read
+        } else {
+            self.#ident = <#field_type as ::rureal::core::value::RurealValue>::read_property(
+                object_id,
+                &::rureal::core::value::Path::new(#name),
+            );
+        }
     }
 }
 
@@ -808,6 +702,56 @@ mod tests {
             .cloned()
             .expect("uproperty attribute");
         (field, attribute)
+    }
+
+    #[test]
+    fn compound_properties_check_atomic_writes_without_scalar_fallback() {
+        for ty in [
+            quote! { RsArray<i32> },
+            quote! { RsMap<String, i32> },
+            quote! { RsSet<i32> },
+            quote! { Option<i32> },
+        ] {
+            let (field, attr) = parse_field(quote! {
+                struct Dummy { #[uproperty(name = "CustomName")] value: #ty }
+            });
+            let property = parse_property(&field, &attr).unwrap();
+            let name = &property.ue_name;
+            let checked = checked_sync_to_host(&property, quote! { #name }).unwrap().to_string();
+            assert!(checked.contains("RurealValue > :: try_write_property"), "{ty}");
+            assert!(checked.contains("Path :: new (\"CustomName\")"), "{ty}");
+            assert!(checked.contains("return false"), "{ty}");
+            assert!(!checked.contains(":: write_property"), "{ty}");
+        }
+
+        let (field, attr) = parse_field(quote! { struct Dummy { #[uproperty] value: i32 } });
+        let property = parse_property(&field, &attr).unwrap();
+        assert!(checked_sync_to_host(&property, quote! { "Value" }).is_none());
+        assert!(sync_to_host(&property).to_string().contains("set_i32"));
+    }
+
+    #[test]
+    fn property_options_keep_independent_defaults_and_metadata_order() {
+        let (field, attribute) = parse_field(quote::quote! {
+            struct Dummy {
+                /// Doc fallback.
+                #[uproperty(default = "old", default = -2, default = "new",
+                    rep_notify = "OnRep", meta(Category = "Old", ToolTip = "Explicit"),
+                    ue::category = "New", metadata { Extra = true })]
+                value: i32,
+            }
+        });
+        let spec = parse_property(&field, &attribute).expect("property");
+        assert_eq!(spec.flags, 1 | 2 | 32);
+        assert_eq!(spec.default_number, -2.0);
+        assert_eq!(spec.default_string.as_deref(), Some("new"));
+        let metadata: Vec<_> = spec
+            .metadata
+            .entries()
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(metadata, [("Category", "New"), ("ToolTip", "Explicit"), ("Extra", "true")]);
     }
 
     #[test]
