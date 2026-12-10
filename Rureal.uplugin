@@ -52,15 +52,18 @@
       "LoadingPhase": "Default",
     },
   ],
+  "SupportedTargetPlatforms": [
+    "Win64",
+  ],
   "PostBuildSteps": {
     "Win64": [
-      "if exist \"$(ProjectDir)\\Rust\\Cargo.toml\" (cd /d \"$(PluginDir)\\Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\")",
+      "if exist \"$(ProjectDir)\\Rust\\Cargo.toml\" (cd /d \"$(PluginDir)\\Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\")",
     ],
     "Mac": [
-      "if [ -f \"$(ProjectDir)/Rust/Cargo.toml\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\"; fi",
+      "if [ -f \"$(ProjectDir)/Rust/Cargo.toml\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\"; fi",
     ],
     "Linux": [
-      "if [ -f \"$(ProjectDir)/Rust/Cargo.toml\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\"; fi",
+      "if [ -f \"$(ProjectDir)/Rust/Cargo.toml\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\"; fi",
     ],
   },
 }
