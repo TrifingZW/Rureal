@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::project::find_project_root;
 
-pub(crate) fn generate(arguments: Vec<String>) -> Result<(), String> {
+pub fn generate(arguments: Vec<String>) -> Result<(), String> {
     let mut project_root: Option<PathBuf> = None;
     let mut index = 0;
     while index < arguments.len() {

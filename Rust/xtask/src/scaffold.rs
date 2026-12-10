@@ -59,7 +59,7 @@ struct ScaffoldType {
     kind: ScriptKind,
 }
 
-pub(crate) fn new_module(arguments: Vec<String>) -> Result<(), String> {
+pub fn new_module(arguments: Vec<String>) -> Result<(), String> {
     let mut module: Option<String> = None;
     let mut plugin: Option<String> = None;
     let mut game: Option<String> = None;
