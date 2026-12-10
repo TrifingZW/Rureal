@@ -1,0 +1,4 @@
+// Shared by Bind_URurealExtensions.cpp and rureal-core/build.rs. No include guard.
+RUREAL_KEYED_BINDING(Bind_URurealWorldLifecycle, RegisterWorldCleanup, "Bind_URurealWorldLifecycle_RegisterWorldCleanup_v1_void_worldcleanupcallback_c64", Void, WorldCleanupCallback)
+RUREAL_KEYED_BINDING(Bind_URurealWorldLifecycle, UnregisterWorldCleanup, "Bind_URurealWorldLifecycle_UnregisterWorldCleanup_v1_void_worldcleanupcallback_c64", Void, WorldCleanupCallback)
+RUREAL_KEYED_BINDING(Bind_URurealWorldLifecycle, GetCurrentWorld, "Bind_URurealWorldLifecycle_GetCurrentWorld_v1_object_c64", Object)
