@@ -1,18 +1,33 @@
 # PLUGIN_NAME
 
-Rureal C++/Rust 联合插件模板。
+Rureal C++/Rust 联合插件模板 / Rureal C++/Rust plugin template
 
-## 构建
+脚本入口 / Script entry: `Rust/PLUGIN_NAME/src/lib.rs`.
 
-1. 使用同一版本的 Rureal 宿主和 Rust 依赖重建所需的 Unreal 目标，先由 UBT/UHT 导出本次构建的反射快照。C++ 模块随 Unreal 目标构建。
-2. 若该构建未投放本插件的 Rust crate，从项目内的 Rureal Rust 工作区投放：
+| 版本线 / Contract | 当前值 / Current | 用途 / Use |
+|---|---|---|
+| `host-abi` | `6` | 宿主 / Host |
+| `class-abi` | `24` | 类 / Class |
+| `type-abi` | `9` | 类型 / Type |
+| `reflection-schema` | `2` | UHT `schemaVersion` |
+| `reflection-ir` | `1` | 独立必填 / Required `irVersion` |
 
-```bash
-cd "<Project>/Plugins/Rureal/Rust"
-cargo xtask stage --project "<Project>" --manifest "<Project>/Plugins/PLUGIN_NAME/Rust/PLUGIN_NAME/Cargo.toml" --versioned \
-  --target "<TargetName>" --target-type "<TargetType>" --configuration "<Configuration>" --platform "<Platform>"
+## 构建与升级 / Build and upgrade
+
+1. 统一宿主、导出器和 Rust 依赖版本。停掉编辑器、游戏及 watch，备份源码和投放设置（依赖、feature、卸载策略）。按 `Plugins/Rureal/README.zh-CN.md`「ABI 与反射快照升级」隔离旧快照、生成绑定、收据、加载清单与库；不清空共享目录。
+
+   Align host, exporter and Rust dependencies. Stop Editor, game and watch. Preserve sources and deployment settings (dependencies, features, unload policy). Follow “ABI and reflection snapshot migration” in `Plugins/Rureal/README.md` to isolate old snapshots, generated bindings, receipts, manifests and libraries. Do not wipe shared directories.
+2. 用 UBT/UHT 重建 UE 目标及本插件 C++ 模块，先由 `RurealGlue` 重新导出该目标的反射分片。遇到旧 DLL 或不兼容快照要重建，不能手改版本。
+
+   Rebuild the UE target and this plugin's C++ module with UBT/UHT. First get fresh reflection shards for that target from `RurealGlue`. Rebuild stale DLLs and regenerate incompatible snapshots; never patch version numbers.
+3. 项目构建后步骤若未投放本 crate，在切换目标前，从 `Plugins/Rureal/Rust` 执行下例。`stage` 负责构建和投放，绑定由 Cargo 构建脚本生成。
+
+   If the project post-build step did not stage this crate, run the following from `Plugins/Rureal/Rust` before switching targets. `stage` builds and deploys; Cargo build scripts generate the bindings.
+
+```text
+cargo xtask stage --project "<Project>" --manifest "<Project>/Plugins/PLUGIN_NAME/Rust/PLUGIN_NAME/Cargo.toml" --versioned --target "<TargetName>" --target-type "<TargetType>" --configuration "<Configuration>" --platform "<Platform>" --architecture "<Architecture>"
 ```
 
-`<Project>` 是项目目录的绝对路径；若 Rureal 插件不在 `<Project>/Plugins/Rureal`，同时替换命令中的 `cd` 路径和 `--manifest` 路径。包名由该清单的 `[package].name` 确定。目标参数须与刚构建的 Unreal 目标一致；`--target-type Editor` 已启用编辑器脚本分支，无需再加 `--editor`。
+`<Project>` 用项目绝对目录，按实际位置调整工作目录、依赖路径和 `--manifest`；包名取自 `[package].name`。目标名、类型、配置、平台和架构须与刚构建的目标一致（例如 `--platform Win64 --architecture x64`）；Editor 自动启用编辑器分支。按需恢复 `--dependency`、`--features`、`--not-unloadable`。逐目标核对 `Binaries/Rust/<Platform>/` 中的清单、库与收据，Game 重新 Cook/Package，冷启动核对实际加载。确认无引用且不再用于回滚后才回收旧库。
 
-脚本源码位于 `Rust/PLUGIN_NAME/src/lib.rs`。ABI/IR 升级时，先按 `Plugins/Rureal/README.zh-CN.md` 中的「ABI 与反射快照升级」清理生成物并记录投放设置，再按上面的顺序导出、重建和投放；不要复用旧动态库、反射快照或生成绑定。
+Use an absolute project directory for `<Project>`; adjust the workspace, dependency paths and `--manifest` for your installation. The package comes from `[package].name`. Match target name, type, configuration, platform and architecture (for example `--platform Win64 --architecture x64`). Editor enables editor code automatically. Restore `--dependency`, `--features` and `--not-unloadable` as needed. For each target match manifests and libraries under `Binaries/Rust/<Platform>/` to receipts, Cook/Package Game again and confirm actual loads on cold start. Retire old libraries only when unreferenced and no longer needed for rollback.

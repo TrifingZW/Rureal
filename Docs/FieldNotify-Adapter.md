@@ -1,172 +1,140 @@
-# Native FieldNotify adapter for script-exposed fields (G2 M4-04)
+# Native FieldNotify adapter for script-exposed fields (M4-04)
 
-Rureal provides a native `INotifyFieldValueChanged` adapter for a single
-script-exposed reflected field, plus an automation fixture that exercises real
-subscription, get, set and notification against a runtime-registered script class.
-
-The fixture, `Rureal.Runtime.FieldNotifyAdapter`, was executed as part of a full audit
-run in which all 144 registered tests passed; see [Evidence](#evidence) for the log
-location. That run confirms the fixture path, but it does not extend coverage to the
-boundaries listed under [Limits](#limits).
-
-## Why an adapter
-
-`FRurealRuntimeHost::CompileScriptClass` deliberately rejects a script property whose
-descriptor requests `FieldNotify` (`EScriptPropertyFlags::FieldNotify`): dynamic
-`URsClass` classes cannot implement the native `INotifyFieldValueChanged` interface, so
-publishing the field would advertise notifications that never happen. The documented
-escape hatch is a hand-written native adapter.
-
-`URsFieldNotifyAdapter` is that boundary. It is a normal `UObject` that:
-
-- owns the `INotifyFieldValueChanged` implementation and a one-field descriptor;
-- binds to a target object plus a reflected field name;
-- reads and writes that field's int32 storage through reflection;
-- broadcasts the field id after a successful, value-changing write;
-- exposes the standard `AddFieldValueChangedDelegate` / `Remove...` /
-  `BroadcastFieldValueChanged` API, so the engine's normal FieldNotify lookup and
-  Blueprint/script reflection can reach it.
-
-The script object remains a plain script class; the adapter is a separate native
-object that publishes the field under its own identity. The adapter keeps only a weak
-reference to the target and never owns it.
+`URsFieldNotifyAdapter` is a **separate native UObject**, not an implementation of
+`INotifyFieldValueChanged` on a dynamically generated `URsClass`. Subscribe to the
+adapter and read through its typed methods. Its one-field descriptor is per instance;
+it does not add a reflected property to the adapter class or its CDO. It does not make
+the target discoverable as a native FieldNotify/MVVM source.
 
 ## Evidence
 
-The adapter and its fixture are exercised by the automation test run recorded below.
+`Saved/Logs/RurealUnifiedValidation.log` recorded the **previous**
+`Rureal.Runtime.FieldNotifyAdapter` in the 144/144 Editor audit. That version covered
+a Blueprint-visible script `int32`, actual subscription, read/write, unchanged writes,
+explicit notification, handle/user removal and unbind, plus rejected null/missing/array
+bindings. The log predates the changes below; it does not validate the expanded fixture,
+the class policy, the additional types, accessor dispatch, reentry or packaged use.
+**New source only; no new run or pass is claimed.**
 
-- **Run log:** `Saved/Logs/RurealUnifiedValidation.log` — the audit run in which all 144 tests passed. The `Rureal.Runtime.FieldNotifyAdapter` fixture executed within that run.
-- **Entry point:** `Automation RunTests Rureal.Runtime.FieldNotifyAdapter` (see [Running the fixture](#running-the-fixture)). Running the full audit suite also covers it.
-- **What passed:** the fixture's real subscription/get/set/notification path (steps 1–11 under [Fixture evidence](#fixture-evidence)) completed without failure in that run.
+## Host integration
 
-This is runtime evidence for the single-field int32 fixture path; it is not evidence for the edge cases called out under [Limits](#limits).
+- Keep the existing `EScriptPropertyFlags::FieldNotify` rejection in
+  `FRurealRuntimeHost::CompileScriptClass`. Adding a native interface with a synthetic
+  pointer offset is not a substitute for a C++ implementation.
+- Include `Runtime/RsFieldNotifyAdapterBinding.h` in `RsScriptClasses.cpp`. After the
+  interface loop and immediately **before** assigning `NewClass->ClassConstructor`,
+  call the following on the unpublished class, while the descriptor is still borrowed:
 
-## Implementation files
+  ```cpp
+  FString AdapterError;
+  if (!URsFieldNotifyAdapterBinding::Install(*NewClass, *Descriptor, AdapterError))
+  {
+      return Fail(*AdapterError);
+  }
+  ```
 
-- `Source/Rureal/Public/Runtime/RsFieldNotifyAdapter.h` — production adapter boundary.
-- `Source/Rureal/Private/Runtime/RsFieldNotifyAdapter.cpp` — reflection get/set,
-  descriptor, delegate registry and broadcast.
-- `Source/Rureal/Private/Runtime/RsFieldNotifyAdapterTest.cpp` — automation fixture.
-- `Source/Rureal/Rureal.Build.cs` — declares `FieldNotification` as a public dependency.
-- `Docs/FieldNotify-Adapter.md` — this document.
+  This is a required integration step in the separately owned host file. It rejects
+  an explicit native `INotifyFieldValueChanged` entry (including a derived interface),
+  **not** a real native implementation inherited from an engine base. The adapter
+  refuses a missing policy; omitting this call does not silently enable raw access.
+- `Source/Rureal/Private/Runtime/RsFieldNotifyAdapterBinding.{h,cpp}` stores copied
+  `FName` routes on the declaring class via `DynamicBindingObjects`. No delegate is
+  installed by that object. Rebuilding replaces only this policy; there is no global
+  class map, borrowed descriptor memory or retained `FProperty*`. The route does not
+  rely on `WITH_METADATA` and is installed again when the script class is reconstructed
+  in a game. If Kismet rebuilds a consolidated event graph, `FRsCompilerContext` restores
+  surviving host-owned transient bindings after CDO compilation without replacing a new
+  binding of the same class. The private reflected types require the usual UHT build,
+  not committed generated files.
+- `Source/Rureal/Public/Runtime/RsFieldNotifyAdapter.h` and its private `.cpp` contain
+  the public control surface and the actual native delegate boundary. `FieldNotification`
+  is already a public dependency of `Rureal`. The accessor path uses the host's
+  declaration/receiver check `CanDispatchScriptFunction` and normal `ProcessEvent`.
 
 ## Adapter contract
 
-`BindToField(UObject* Target, FName FieldName)` succeeds only when:
+The owner creates and retains the adapter, for example as a native `UPROPERTY` or a
+`TStrongObjectPtr`. The target is weak. A normal game-thread `BindToField(Target, Name)`
+clears prior subscriptions, even if the new bind fails. Duplicate or reinstanced
+objects do not inherit a live binding: explicitly rebind the intended new instance.
+Class/policy replacement, invalid targets and removed script objects make lookup,
+subscription, notification and typed access fail closed. Call `Unbind` to release any
+remaining subscriptions. Repeated unbind is safe.
 
-- the target is non-null;
-- the field exists on the target's class;
-- the field is an `FIntProperty` with `ArrayDim == 1` (no static array).
+**Compatibility change:** this is not a general native memory editor. The target must
+be a live host-tracked instance, not a template/CDO. The field must be declared by a
+script class, single-valued, Blueprint-visible and writable. Native property thunks,
+read-only/edit-const/defaults-only, protected, replicated/RepNotify, deprecated and
+editor-only fields are refused, as are static arrays, containers and unsupported types.
+A hidden property or an arbitrary native `int32` that previously happened to match by
+name is not admitted. Do not use the adapter to bypass another property's write policy.
 
-It rejects missing fields, containers, and every other property type. Binding always
-replaces the previous state: `BindToField` unbinds first, so a failed bind leaves the
-adapter unbound and clears any previous binding and subscriptions.
+| Script field | Adapter methods | Semantics |
+| --- | --- | --- |
+| `int32` | `GetInt32`, `SetInt32` | Ordinary storage or a matched pair of declared script accessors. |
+| `int64` | `GetInt64`, `SetInt64` | Exact signed value, no conversion to `double`. |
+| `bool` | `GetBool`, `SetBool` | `FBoolProperty` access, not a reinterpretation of the storage byte. |
+| `FString` | `GetString`, `SetString` | Owned string copy. |
+| `FName` | `GetNameValue`, `SetNameValue` | UE name equality. |
 
-`GetInt32` and `SetInt32` operate on the property storage via
-`FIntProperty::GetPropertyValue_InContainer` / `SetPropertyValue_InContainer`.
-`SetInt32` broadcasts once only when the stored value changes. `NotifyFieldChanged`
-broadcasts without writing, which covers callers that already changed storage through
-another path. `Unbind` clears the target, field name, descriptor name and all
-subscriptions.
+A typed mismatch is rejected, not converted. Failed native reads leave their output
+unchanged. No-op writes succeed without notification. Explicit `NotifyFieldChanged`
+broadcasts without writing. **Direct** script, Blueprint or editor writes are not
+intercepted. There is no automatic routing, owner creation, replication dirty marking,
+listener migration or multi-field aggregation.
 
-The public control methods (`BindToField`, `Unbind`, `IsBound`, `GetTarget`,
-`GetFieldName`, `GetInt32`, `SetInt32`, `NotifyFieldChanged`) are `UFUNCTION`s so the
-existing reflection binder can reach them. `GetFieldId` stays native because
-`FFieldId` is not a UHT type.
+### Paired int32 accessors
 
-All operations are game-thread operations. UE's FieldNotify delegate container is not
-thread-safe. Subscriptions live on the adapter and are cleared by `Unbind`; bind the
-delegate to a `UObject` user object (for example with `CreateWeakLambda`) when the
-subscriber needs automatic lifetime tracking.
+Both names must come from the property descriptor; one-sided declarations and
+free-form `BlueprintGetter`/`BlueprintSetter` metadata do not authorize storage or
+function dispatch. Both reflected functions must be registered public native script
+thunks on the field's declaring class with exactly one plain `int32` slot: a return
+for the getter or a by-value input for the setter. No static, network, event, delegate,
+exec, authority/cosmetic-only, shadowed, out/ref setter or type-coercing route is used.
 
-## Fixture evidence
+`SetInt32` reads the visible value first, skips the setter on equality, then invokes
+the setter and reads back through the getter. It signals once only if the **observed**
+value changed. Normalization can turn a different request into a successful no-op.
+The adapter checks the receiver, declaration, reflection generation, scoped script
+exceptions and successful thunk count across `ProcessEvent` (which returns void).
+It requires a single successful
+entry; recursive/shared-thunk dispatch is not a supported accessor contract. Do not
+use accessors with side effects in the getter. A failed setter or failed readback
+suppresses notification; it cannot roll back side effects already performed by script.
 
-`Rureal.Runtime.FieldNotifyAdapter` registers a unique dynamic script class through
-`FRurealRuntimeHost::RegisterScriptClassV2` with two reflected `BlueprintVisible`
-properties. The descriptor is constructed in the test instead of being generated by
-the shared Rust macro, because the macro has no fixture-specific entry. It still
-travels through the same host registration and property-creation path, so the
-resulting `FProperty` is indistinguishable from a generated script field.
+### Subscribers and lifetime
 
-- `NotifyValue` (`Int32`) — the script-exposed field under test;
-- `ContainerValue` (`Array<Int32>`) — a real reflected field that the adapter must
-  reject.
+Use the instance descriptor's `GetField(Adapter->GetClass(), Name)` or native
+`GetFieldId()` and subscribe with `AddFieldValueChangedDelegate`. `GetFieldId()` is
+native because `FFieldId` is not a UHT type. The event sender is the adapter. Both the
+name and index zero must match, even though UE compares `FFieldId` by name alone.
+Re-adding a delegate with the same handle replaces it; separately created delegates
+remain independent. Remove by handle or by a bound user object. Use `CreateWeakLambda`
+for an object-owned subscriber; captured raw pointers have no lifetime guarantee.
 
-The fixture then:
+All operations belong on the game thread. Reads are allowed during delivery, but nested
+writes, binds, subscription adds and broadcasts on the same adapter are refused.
+`Unbind` during delivery takes effect after the current broadcast, so an executing
+lambda's captures are not destroyed underneath it. No FieldNotify lock protects
+cross-thread use. Explicit teardown and a fresh subscription are required on rebind.
 
-1. creates a script instance with `NewObject` against the published `URsClass`;
-2. rejects a null target, a missing field and the array field;
-3. checks the adapter is visible through `TScriptInterface<INotifyFieldValueChanged>`,
-   binds to `NotifyValue`, and verifies the descriptor resolves the same field id;
-4. reads the initial zero;
-5. subscribes a delegate and rejects a subscription for a different field id;
-6. verifies an unchanged write does not notify;
-7. writes `42`, reads it back, checks the reflected property storage, and verifies
-   exactly one notification carrying the adapter and `NotifyValue`;
-8. verifies `NotifyFieldChanged` broadcasts without a write;
-9. removes the handle and verifies later writes do not notify;
-10. binds a user-object delegate, removes it with
-    `RemoveAllFieldValueChangedDelegates`, and verifies later writes do not notify;
-11. unbinds and verifies read, write, target, field id and field name are cleared.
+## Fixture source
 
-That covers real subscription, get, set and notification rather than editor metadata
-inspection. The descriptor is owned by the host through the V2 release callback, so a
-queued registration cannot outlive its borrowed UTF-8 buffers or property table.
+`Source/Rureal/Private/Runtime/RsFieldNotifyAdapterTest.cpp` builds unique V2
+registrations with owned tables. They use C++ ABI callbacks instead of a staged Rust
+library and persist until host teardown; no saved asset or Template project is needed.
 
-## Limits
+- `Rureal.Runtime.FieldNotifyAdapter`: previous behavior plus native-interface separation,
+  wrong-index rejection, duplicate handles and repeat removal.
+- `Rureal.Runtime.FieldNotifyAdapterSafety`: real registered getter and setter, clamping,
+  transformed storage, a second receiver, pre-read and post-setter invalidation, typed round trips,
+  mismatches, failed rebind, deferred unbind and expired target/descriptor. The getter
+  returns storage plus ten, while the setter clamps to `[10, 99]` and subtracts ten;
+  raw slot access cannot satisfy the assertions. A dedicated `-1` setter sentinel tests
+  failed readback after an already completed write.
+- `Rureal.Runtime.FieldNotifyInterfaceRejection`: the interface array must not bypass the
+  existing property-flag rejection. This negative fixture expects the specific rejection.
 
-- **int32 only.** `FIntProperty` is the only supported storage. Bool, float, double,
-  int64, enums, strings, names, structs, objects and containers are rejected by
-  `BindToField` until the boundary grows typed codecs.
-- **Storage-level access.** The adapter writes the reflected slot directly. It does not
-  invoke a script property's custom getter/setter functions, and it does not detect
-  editor-only `BlueprintGetter` / `BlueprintSetter` metadata. Use it for auto-properties
-  without accessors.
-- **No automatic notification.** A direct write by Rust/script/Blueprint to the script
-  property does not notify. Notification happens only through `SetInt32` or an explicit
-  `NotifyFieldChanged`.
-- **No automatic script routing.** The adapter's control methods are `UFUNCTION`s and
-the generator emits reflection wrappers for them, but no production path routes a
-direct script property write through `SetInt32`. A production integration still
-needs a generated or hand-written call site for that routing.
-- **No automatic discovery.** The adapter is a separate `UObject`; it is not attached to
-  the script object as a subobject or component. The native/script owner must create it,
-  keep it alive, and expose it to subscribers.
-- **No replication integration.** RepNotify, push-model dirty marking and network
-  conditions are not wired into the adapter; those remain part of the property's own
-  replication path.
-- **No reinstance tracking.** The adapter binds to one target instance. A Blueprint
-  reinstance or duplication leaves the weak target pointing at the old object; the owner
-  must rebind the adapter to the new instance.
-- **One field per adapter.** The descriptor intentionally reports exactly the bound
-  field. It does not aggregate a class's fields or support subclass descriptors.
-- **Test fixture, not shipped content.** The script class is minted at runtime with a
-  unique GUID name and is not a saved asset. It is not unregistered when the test ends.
-- **Public build dependency.** `Rureal.Build.cs` declares `FieldNotification` as a
-  public dependency because `RsFieldNotifyAdapter.h` is public; modules that include
-  the header inherit the dependency through the module rules.
-- **Single verified fixture path only.** The passing 144-test audit run verifies the
-  single-field int32 fixture described under [Fixture evidence](#fixture-evidence). It
-  does not verify the edge cases listed above: non-int32 storage, custom getter/setter
-  properties, direct-write notification, a generated Rust call site, adapter discovery
-  and lifetime by an owner, replication integration, reinstance/duplication rebinding,
-  or multi-field descriptors. Those remain unexercised and should not be reported as
-  passing.
-
-## Running the fixture
-
-Run the automation test in the UE 5.8 editor:
-
-```text
-Automation RunTests Rureal.Runtime.FieldNotifyAdapter
-```
-
-Expected result: the test passes without `AddExpectedError` entries, and the script
-class registration path is exercised synchronously. If the host is not engine-ready,
-the test fails at `FindScriptClass` instead of leaving a dangling descriptor, because
-the V2 release callback owns the fixture.
-
-This fixture ran in the 144-test all-pass audit recorded in
-`Saved/Logs/RurealUnifiedValidation.log` (see [Evidence](#evidence)); rerunning the command
-above re-executes the same path. Coverage is limited to the single-field int32 fixture;
-see [Limits](#limits) for what the run does not cover.
+These are automation names, not results. A future run must include the host integration
+above. No assertion here covers automatic MVVM discovery, a generated Rust call site,
+true DLL reload, actual packaging or arbitrary Blueprint accessor functions.

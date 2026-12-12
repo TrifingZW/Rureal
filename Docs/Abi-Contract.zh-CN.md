@@ -1,7 +1,8 @@
 # Rureal 共享 ABI 与帧契约
 
-本文件描述宿主与脚本模块之间稳定可核验的跨 DLL 约定。它只记录已实现的
-语义；新增不兼容形状必须引入新的版本化键，不能静默改变现有键。
+本文件描述宿主与脚本模块的跨 DLL 约定。新增不兼容形状必须引入新的版本化键，不能静默改变现有键。
+
+**证据范围**：本文新增的分层实例、网络、适配器、帧复用、快路和目标投放约束来自当前源码，本次未编译、未运行。既有 UE 5.8 / Win64 x86_64 的 Editor Development、Game Development 与 Shipping 认证范围不变，不为新增路径背书。
 
 ## 版本与能力
 
@@ -25,13 +26,12 @@
   常量与控制台标签，Rust `build.rs` 生成 `CAPABILITY_*` 常量。
 - 脚本描述符使用独立的 `SCRIPT_ABI_VERSION`，与宿主表、UHT 快照和
   `RUREAL_*` 版本化绑定键互不共用版本号。
-- 目录、清单和内容快照按构建身份隔离；加载失败时报告缺失项并跳过，
-  不回退到其它配置的目录。
+- 正常加载要求按配置和目标类型命名的 schema 2 投放清单，且完整目标身份匹配。`stage` 可读取旧清单的迁移设置，不代表宿主接受无身份投放。共享反射或内容快照目录时，跨目标切换须重新导出，或使用隔离工作区。
 - `keyed_bindings_rsscript.inl` 派生六个无条件必需的脚本登记项；首个缺失项即终止入口预检。`keyed_binding_policy.inl` 派生独立的启动必需组与惰性反射组：启动组缺必需项则入口失败，反射组缺必需项只关闭反射。反射组内的可选项（如事件/RPC、方向查询及精确读取）独立查找，缺失时记录告警并保留为 `None`。两个旧的不带状态的整数读取键仍仅参加反射预检；检查读取不回退到这些键。
 - `RegisterScriptClassV2` 只在模块含动态装配描述符时必需；缺失则在提交登记前失败。`RegisterScriptExtensionsV2` 缺失只跳过模块扩展登记。两者均不回退到 v1。
 - 版本化绑定以 `keyed_bindings_*.inl`、`reflection_bindings_*.inl` 或
   `forward_frame_abi.inl` 中的对应声明为准，同一 binder 的同一逻辑入口不应
-  并行声明两次。C++ 注册及 Rust 查找使用共享声明，不回退到旧的裸函数名。
+  并行声明两次。新代码的 C++ 注册及 Rust 查找使用共享声明，不回退到裸函数名。仅供存量 ABI 6 DLL 使用的 Actor 指针键由宿主单独保留，见下文「Actor 读取与旧键」。
   - 版本键不能替代对签名、大小、所有权与运行时行为的核验。早期反射清单保留已发布的键和参数字节数；
   `RUREAL_PUBLISHED_BINDING` 与新键共用类型表和解析器，并在 C++ 与 Rust 两侧核对参数字节数。
   注册表对这些已发布键和 canonical c64 键都拒绝未受检登记、歧义、大小写或参数宽度不匹配，也不回退到裸名。
@@ -53,7 +53,7 @@
   计数为零时不读取表，允许非空的空表指针。元数据表遵循同一规则；访问路径也要求
   段计数为正时提供段表。生成端始终发出 null/0 的无表组合。表内字符串、类型树和
   元数据条目只在登记或调用期间借用，宿主同步复制所需内容后不保留、不释放。
-- 类登记还要求 `CreateInstance` 与 `DestroyInstance` 同时为空或同时非空；函数的
+- `CreateInstance` 与 `DestroyInstance` 必须成对；仅未声明 `DeclaredInstanceState` 的独立类允许两者均为空。类函数的
   `Invoke` 对类函数不可为空，`Validate` 必须恰好在声明 `WithValidation` 时非空。
   参数、函数、属性、组件、枚举值、结构体字段和接口函数的元数据计数同样在登记时
   按上述规则核对，不能以声明长度替代对实际内存、对齐和寿命的保证。
@@ -83,6 +83,13 @@
 - 表地址只借用到 `rureal_entry` 返回，当前 Rust 入口同步复制 `EngineVersion` 和 `ProjectDir`，不保留宿主字符串指针。原生宿主仍为旧 ABI 6 模块保留原有缓冲区生命周期。回调地址和查找结果必须在模块可能调用它们期间有效；传给回调的非空文本是仅限调用期借用的 NUL 结尾 UTF-8，回调不保留。查找失败返回 null。
 - 入口是 Rust `unsafe extern "C"` 边界，符号与机器调用 ABI 不变。检查不探测映射内存：调用方必须提供可读前缀，且匹配的对齐表必须完整有效；不能运行时证明任意非空指针的来源、可读性、NUL 终止或实际函数签名。此清单不生成 DLL 导出、结果码、脚本描述符或绑定注册表，也不引入运行时签名指纹。
 
+### 脚本继承与实例挂接
+
+- `class-abi` 仍为 24。新 `#[uclass]` 分片在类描述符 `FeatureFlags` 中置 `DeclaredInstanceState`（`SCRIPT_CLASS_FEATURE_DECLARED_INSTANCE_STATE = 1 << 1`）。它不同于 `ModuleInfo` 和宿主能力位。`script_class_shard!` 仅为已置位且回调成对的分片建立声明作用域，不给旧分片补位或补回调。未置位的同 ABI 分片可独立使用，但不能作为 Rust 继承链的父层或子层；须重建并重新投放整条链。
+- Rust 直接继承 Rust 时，每层均须满足上述条件，父类须解析到已登记的原类。不可拿 PIE/REINST 副本充当声明，也不可跨中间蓝图继承；蓝图可继续派生而不增加 Rust 状态。先登记父类，跨库依赖显式写入投放清单。不得遮蔽继承的字段、普通函数或覆盖 RPC。只有可覆盖事件才能按相同反射签名和正确的 Super 关系重写。
+- **登记类不等于挂接实例。** 游戏线程对有效非 CDO、非原型对象，按同一个带序列号的 UObject ID 从基类到派生类逐层创建独立 Rust 值，阻止同 ID 重复或重入挂接。全链就绪才发布实例和对象映射，再按最终方法签名挂接声明的委托。构造失败经现有异常通道报告；失败或对象、声明链失效时，从当前尝试层开始反向清理，不触碰尚未开始的层。正常销毁先撤销映射，再从派生类到基类逐层幂等清理。
+- 实例方法只借用其声明类型的状态。`invoke_parent` / `InvokeParent` 仅在游戏线程的有效 Rust 实例分派内接受同一接收者，从**当前声明类**的父类向上查找，同名时须命中实际 Super。目标必须是无参、无返回的 Rust 实例方法或已反射的原生蓝图事件；静态、私有、网络、委托目标及普通 C++ 虚函数不走此入口。带参数的继承方法仍须走完整调用帧。
+
 ## 数值与文本
 
 - 定宽标量按声明宽度读写：`i8/u8` 1 字节，`i16/u16` 2 字节，
@@ -106,7 +113,7 @@
   现有 FText 属性、参数、Optional、容器元素与返回值共用该编码；不接受 RFT1 或无帧输入。
   宿主拒绝畸形帧；带状态的写入返回失败，旧有无返回状态的直接参数写入保留原槽。Rust 无错误返回的读取接口仍使用空 `FText` 作为失败默认值。
   写回 UE 时有身份的文本按命名空间、键和源字符串重建，显示由 UE 的本地化系统决定；无身份时用显示字段构建普通文本。帧不是任意 `FText` 历史的序列化格式。
-浮点 Map 键、嵌套容器帧、调用帧中的 Optional、Weak/Lazy 槽仍按稳定
+- 浮点 Map 键、嵌套容器帧、生成的前向调用帧中的 Optional、Weak/Lazy 槽仍按稳定
   原因码拒绝，不静默降级。
 
 ## 结构体
@@ -125,20 +132,38 @@
   方向；缺少该查询时，声明了方向预期的布局拒绝创建。不声明方向预期的
   底层布局和零参布局不依赖该查询。
 - 调用帧由宿主分配、初始化并持有析构描述；Rust 只在游戏线程按不复用
-  的 ID 使用和释放。空闲帧立即回收，在途帧等调用或委托分派退出后析构。
+  的 ID 使用和释放。释放时退役 ID；在途帧须等调用或委托分派退出后才能清理。默认不保留空闲帧。
 - 新版 Rust 分配持有式帧前要求 `OwnedCallFrameLiveV1`。宿主版本相同但缺少此键时，拒绝创建帧，不回退。向旧指针入口传递帧地址前须确认反射代际仍匹配，且存活查询恰好返回 `1`；零参数帧也执行查询。查询不延长借用寿命，分派期间仍由宿主固定帧。
 - 普通原生调用走 `InvokeFunction`/`InvokeStaticFunction`；Blueprint 或
-  原生事件走 `InvokeEvent` → `ProcessEvent`；原生 RPC 走 `InvokeRpc` →
-  `ProcessEvent` 的 callspace 逻辑，远端发送与本地执行遵循引擎规则。
-  事件与 RPC 均不接受返回槽；被完全吸收的 RPC 报告失败，带返回值或
-  出参的非原生 RPC 由生成期隔离。
-- 对象引用以索引加 serial 表达；强、弱、懒、接口和类槽按实际
+  原生事件走 `InvokeEvent` → `ProcessEvent`；`InvokeRpc` 通过 `ProcessEvent` 的 callspace 决定发送或本地执行。两条专用入口均不接受返回槽；被完全吸收的 RPC 报告失败。前向生成要求 `FUNC_Native`、`FUNC_Net` 和唯一网络目标，隔离非原生 RPC、服务请求/响应、返回值及 Out/InOut 等不合规签名。
+- 对象引用以索引加 serial 表达；对象、接口和类槽按实际
   `FProperty` 种类校验后转换。字符串与容器写入前由宿主同步复制。
   `FInterfaceProperty` 槽按 `FScriptInterface` 读写，并在写入时校验目标对象实现
   声明的接口；生成调用在写入带完整路径的普通对象/类参数前调用可选
   `ValidateFrameObject`，核验反射路径、`IsA`/子类关系与 `CPF_NonNullable`；
   接口写入由 `WriteFrameInterface` 完成路径与实现校验。缺少检查绑定时，
   对应的检查读写失败，不重试未检查的读写。
+
+### 脚本 RPC 与复制条件
+
+- 脚本 Server、Client、NetMulticast 方法的发送端是生成的类型化包装器 `T::rpc_<方法名>(&target, ...) -> bool`，目标为 `&UObj<T>`。直接调用 Rust 方法体只执行本地代码。包装器按接收描述符的同一组输入核对布局和方向，使用受检帧进入 `InvokeRpc`，不跨分派持有实例借用。`true` 仅表示宿主分派，不保证远端收到或 `WithValidation` 通过。
+- 接收方法为同步、非泛型的安全实例方法。只接受可编码的值或只读输入，包括标量、字符串/名称、枚举、受检对象/类/接口和部分扁平 `RsArray`；不接收可变引用、出参或同步返回值。需要结果时另设响应 RPC。
+- 仅直接继承原生适配器的 `#[uclass(base = "/Script/Rureal.RsReplicationActor", custom_replication)]` 可声明掩码。普通 `impl` 提供无副作用的 `fn custom_replication_state(&self) -> u32`，按声明顺序只计 1–32 个 `#[uproperty(replicated, lifetime = "Custom")]` 字段，首个占第 0 位。条件用于初始状态与 `PreReplication`，按实例而非连接查询。Rust 借用、同步或查询失败时掩码为零；更深的派生类不能另设掩码。见[复制夹具说明](../Build/Scripts/Win64ReplicationFixture.zh-CN.md)。
+
+### 类型化适配器
+
+- 原始 `CustomThunk` 和通配占位签名仍被隔离。`/Script/Rureal.RsTypedThunkLibrary` 的七个具体静态入口为 `ArrayAddInt`、`ArrayAddUniqueInt`、`ArrayAddUniqueString`、`ArrayFindInt`、`ArrayRemoveItemInt`、`MapFindIntString`、`SetContainsInt`。`RurealTypedThunk` 仅标明原节点；生成器还核对所属库、目标、参数名、顺序、方向、类型和返回槽，不改写原节点或放宽普通帧准入。
+- 动态类不能声明原生 `INotifyFieldValueChanged` 或直接标记 `FieldNotify` 属性。独立 `URsFieldNotifyAdapter` 在游戏线程以自身身份发布一个字段，弱引用已挂接的非模板对象。`BindToField` 只接受符合声明策略的蓝图可见、实例可写、非复制字段：`int32`、`int64`、`bool`、`FString`、`FName`。只有 `int32` 可另用成对的脚本 getter/setter。适配器写入后仅在可观察值确实变化时广播；其它写入不自动通知，可显式调用 `NotifyFieldChanged`。
+
+### 帧复用与失效
+
+默认关闭。启动前显式设置 `RUREAL_FRAME_REUSE=1`，才启用 Rust 模块的具名布局缓存和宿主的有界计划缓存。计划命中不等于存储复用：仅符合槽类型、尺寸及对齐限制的小帧可保留空闲存储，不保留对象、结构体、枚举、容器或位域掩码。每次仍须校验代际和签名，使用新帧 ID；在途帧不能借给重入调用。缓存命中不是性能结论，见[采样说明](../Build/Scripts/MeasureBenchmark.zh-CN.md)。
+
+### Actor 读取与旧键
+
+- 生成器不按方法名自动选快路。`fastpath::read_actor` 默认 `Reflected`，使用独立的受检 `Reflect*` 键。可选直绑 v2 限 UE 5.8 的 Actor 位置、旋转、缩放和速度读取，不绕过事件、RPC 或子类虚派发。两条路径都要求游戏线程、有效非模板 Actor 的带序列号 ID、预期反射代际、匹配的完整签名和三个互不别名的可写 `double` 输出，输出地址仅借用到调用返回。
+- `1` 表示提交结果，直绑 `0` 表示派发前不适用（例如子类的虚 `GetVelocity`）。只有 `PreferDirect` 在直绑键缺失或上述 `0` 时允许一次等价反射回退。`DirectOnly` 不回退；`-1`、未知状态、代际变化或派发后失败均不得重试。按实际 `Read::route` 区分命中与回退。
+- `Bind_URurealFastPath::Abi6` 单独保留四个旧 `v1_bool_ptr` 键供存量 DLL 调用；它们不是新 Rust 端的回退键。旧地址只能与当前存活 Actor 比较，不能排除调用前的地址复用。现有 Rust `ObjectPtr` 便捷入口也有此限制，新调用应保留原始 ID。
 
 ### 整属性替换
 
@@ -190,24 +215,56 @@
 
 ## 发布检查
 
-发布前核对三条 ABI 版本在 Rust/C++ 对应、快照版本在 exporter/codegen
-对应、两个 README 与本契约的版本表一致。确认未跟踪生成绑定、反射快照、
-部署及构建产物，共享清单没有重复的绑定逻辑项或键、非版本键或旧式注册调用。
-小型手写测试夹具仍可追踪。修改 ABI 或 IR 时更新对应声明及文档，
-不要恢复旧查找或另加一套生效声明。
+### 只读源码预检（M6-05）
 
-在插件的 `Rust` 目录运行 `cargo test --locked -p rureal --test entry_handshake`。
-Rust 夹具验证完整的 ABI 5 与 ABI 4 宿主表在调用宿主回调或用户初始化前返回
-`RESULT_ABI_MISMATCH`，并保留当前 ABI 短表和空指针的拒绝检查。
+在**插件根目录**用 PowerShell 7 分别调用下列入口。第一条是[规则正反例](../Build/Scripts/Test-RurealReleaseContractFixtures.ps1)，第二条是[发布预检](../Build/Scripts/Test-RurealReleaseContract.ps1)；均复用[同一套规则](../Build/Scripts/RurealReleaseContract.ps1)。任一非零退出码都应阻断后续发布，不能把缺输入或未执行记为通过。
 
-版本表检查不能验证自然语言中的能力声明。发布审核仍需拒绝超出源码或证据的
-声明，核对 UHT 导出 → 生成 → Cargo 编译 → UE 行为 → 打包冷启动的独立证据，
-并分别标明已验证的目标/平台/配置。委托数组、Map、Set 的有限源码覆盖、可选能力位
-以及 schema v2 元数据，都不能代替行为验证。未验证的配置不得标为受支持。
+```powershell
+pwsh -NoProfile -File Build/Scripts/Test-RurealReleaseContractFixtures.ps1
+pwsh -NoProfile -File Build/Scripts/Test-RurealReleaseContract.ps1
+```
+
+- 预检读取工作树声明，**不**从文档、生成文件或脚本内的固定版本元组反推。宿主从 `rureal-sys/host_abi.inl` 取值，核对 `RsHostAbi.h` 宏投影、Rust 构建脚本、`OUT_DIR` 引入和入口宏。类/类型以 `RsInterop.h` 与 `rureal-sys/src/{script,descriptor}.rs` 互校，检查 C++ 描述符家族宏和 `rureal-macros` 的 `abi_version` 投影；类还核对 `keyed_binding_policy.inl` 中 `RegisterScriptClassV2` 的载荷版本。反射以 `ReflectionSpecs.cs`、`ReflectionExporter.cs` 和 `rureal-codegen/src/model.rs` 互校，检查生成和投放使用 `check_snapshot_version`。两个 README、本契约、Blank 和 RustOnly 模板的五行版本表各须唯一且相符。两个 README 和两个模板各保留一条单行的外部 crate 投放示例；预检对照 `xtask/src/options.rs` 中的选项名，要求显式传入目标身份，不执行示例或推断参数值是否可用。
+- 将 `rureal-core/build.rs` 引用的绑定清单与磁盘清单、原生 `Private/Binds` 引入点对照。按忽略大小写的 `binder.function` 及 wire key 跨清单判重；必需登记行、已发布键和前向帧也参加。已发布的 `_vN` 键不强加 `_c64`；新键须编码版本及签名。原生源码和模板不新增 `BIND_RUREAL_FUNCTION`、直接注册表调用或绕开共享行的新键。既有注册表声明/实现、宏展开和隔离反例只按具体形式放行。宿主单独登记的四个旧 Actor 键仍需与预检规则对齐，不能因此豁免整个文件或恢复裸名查找。
+- 预检可传 `-PluginRoot`。需要 Git 和插件自身的索引（子模块须已检出）；`git ls-files -z --cached` 检查已追踪路径，`git grep --cached` 查带生成器标头的 Rust 文件。不得追踪 `Intermediate/`、`Binaries/`、Cargo `target/`、C# 输出、反射与内容快照、生成绑定、部署库、清单及目标收据等。不要把整个 `Build/` 当成产物。小型夹具用手写源码、内联数据或非保留文件名，不把实际导出目录当夹具。发现误入库时人工复核归属及索引变更；工具不删除文件，也不改索引。
+- 这是**声明和常见调用形式的文本检查**，不是 C++ 预处理器或 Rust 编译器。改动声明语法需同步调整规则与正反例。仅覆盖插件，不覆盖父项目或其它子模块；发布时应使用与索引一致的干净工作树，单独审核父项目及示例。不能据此证明 ABI 布局、快照内容、动态注册、自然语言能力声明或目标产物可用。
+
+### 迁移、回收与兼容期限
+
+按[中文](../README.zh-CN.md#abi-与反射快照升级)或[英文](../README.md#abi-and-reflection-snapshot-migration)顺序操作。停用旧进程并备份设置，隔离确认归属的失效产物，再逐目标执行 **UBT/UHT 导出 → `cargo xtask stage` 生成/编译/投放 → 核对清单和收据 → 适用的 Cook/Package 与冷启动**。优先在干净副本重建；不要清空用户工作区、共享缓存或整个平台目录。`RurealLoadOrder.json` 默认在同一运行目录不按配置分文件；不要跨目标复用。版本化库可能仍被其它清单、`.target`、`TargetMetadata.json`、已打包版本或回滚集引用；逐一解除引用后再由所有者回收，不按时间或文件名批量删除。
+
+UE 5.8 构建后步骤向 `stage` 传入本轮 `--ubt-metadata`；手动调用传明目标名、目标类型、配置、平台及架构（如 `--platform Win64 --architecture x64`）。`stage` 优先使用显式 `RUREAL_REFLECTION_DIR`；否则在 `Intermediate/Rureal/Reflection/` 下，如果已存在 `Targets/`，需要 `Targets/<platform>/<arch>/<targetName>/<configuration>/<targetType>/RurealSchema.json`（规范架构如 `x86_64`），缺失时报错而非尝试共享分片。未启用该布局时，使用共享目录须串行导出和投放；共享目录的 `RurealSchema.json` 可选。身份文件不能替代每片 JSON 内的两条版本，也不能据此推断所有导出器均已按目标发布。
+
+**跨目标必须重新投放。** 每次只构建一种架构。`Binaries/Rust/` 下，x64 使用 `Win64/`、`Mac/` 或 `Linux/`；ARM64 使用 `Win64/arm64/`、`Mac/arm64/` 或独立 UE 平台 `LinuxArm64/`。详见[目录和目标矩阵](../Build/Scripts/Win64ReleaseEvidence.md)。
+
+正常加载先按 `<module>.<Configuration>.<TargetType>.RurealLoad.json` 选择文件，再核对投放 schema 2 及 `identity` 的模块、目标名、目标类型、配置、平台、架构、目标三元组和 profile。缺失、无身份或跨目标的清单不能用改名补救；同后缀不同目标名须隔离投放。版本化库名须匹配 `libraryHash` 的 SHA-256 前 16 位十六进制数字；存在其它目标同包清单时，无版本库名有歧义。文件名检查不替代对库内容的独立哈希核验。逐目标重新投放全部模块和依赖后再生成该目标的加载顺序，不能用顺序文件覆盖身份检查。
+
+以下是**迁移约束和移除门槛**，不是已完成移除的声明。过渡项仅保留至下一次宿主 ABI 破坏性发布前；届时须给出以下退出证据再移除，缺证据则阻断该迁移验收，不静默延续或恢复回退。
+
+| 过渡项 | 唯一迁移路径与移除条件 |
+|---|---|
+| 旧投放清单的元数据继承 | 仅 `stage` 可从可解析的 v1 清单迁移依赖和卸载策略，正常运行时不回退。备份设置并隔离有冲突的旧文件，用同目标 `cargo xtask stage --versioned` 重新投放；所有发行模块及回滚集迁移、拒绝和冷启动取证后再退役旧元数据读取。 |
+| 旧 Actor 指针键 | 迁至 `fastpath::read_actor` 的带序列号 ID 路径。待存量 ABI 6 调用方及回滚集退出、缺键和虚派发行为取证后再移除原生兼容桥。 |
+| 旧裸名宏及未受检注册接口 | 迁入共享版本化行，由受检宏注册、生成的 Rust 绑定查找；不新增裸名调用。确认外部 binder 已迁移、歧义及错误签名仍有独立反例后再移除旧入口。已发布的版本化反射键不是裸名。 |
+| 旧整数探测键和扩展登记 v1 | 整数读取分别使用 `GetPathElementBitsChecked`、`GetStructFieldBitsChecked`，扩展使用 `RegisterScriptExtensionsV2`。待旧预检依赖和旧模块退出、缺能力及失败语义有证据后协调移除。不要把仍属无条件必需组的 `RegisterScriptClass` 当作可删回退。 |
+
+宿主 ABI、描述符版本或完整尺寸不匹配，以及旧反射 schema/IR，**不做兼容回退**。同版描述符缺少分层状态位是能力限制，不是版本不匹配。发生 `ABI mismatch`、`descriptor ABI/size mismatch` 或 `incompatible reflection snapshot` 时，保留原始诊断并按上面顺序重建；不修补 DLL、快照版本号或手工复制生成绑定。
+
+### 发布验收另行取证
+
+以下为**待执行入口**，不表示本次已运行。在插件 `Rust/` 工作区分别执行：
+
+```text
+cargo test --locked -p rureal --test entry_handshake
+cargo test --locked -p rureal-codegen --test generated_compile stale_snapshots_require_regeneration
+cargo test --locked -p xtask --test stage
+```
+
+握手夹具要求完整 ABI 5 与 ABI 4 宿主表在调用宿主回调或用户初始化前返回 `RESULT_ABI_MISMATCH`，并覆盖当前 ABI 短表和空指针。生成与投放夹具分别覆盖旧快照拒绝和分片身份等约束。另须核对新鲜快照的生成及编译、UE 行为、实际投放及打包冷启动；可复用 [Win64 证据流水线](../Build/Scripts/Win64ReleasePipelineEvidence.md)，不能用源码预检替代。按修订、UE 版本、目标、平台、架构、配置保存命令、结果和产物摘要；既有证据不自动适用于此次变更。人工审核中英说明、示例和模板，拒绝超出证据的声明；委托容器的有限源码覆盖、可选能力位或 schema v2 元数据均不代表运行时验证。
 
 ### Win64 旧 DLL 冷启动拒绝
 
 1. 在独立项目副本中使用已构建的 ABI 6 Win64 Development Editor 宿主。关闭该副本的所有进程，准备同平台的原始 ABI 5 脚本 DLL 及其依赖，不修改 DLL 或 ABI 导出。
-2. 在该副本的 `Binaries/Rust/Win64` 中，用匹配 `Development` / `Editor` 的隔离清单指向旧 DLL 的文件名。确保该模块只有一份生效清单，不依赖其他脚本模块；移走旧的 `RurealLoadOrder.json`，避免加载顺序文件掩盖这个夹具。
+2. 在该副本的 `Binaries/Rust/Win64` 中，准备符合上述 schema 2、完整身份和库名规则的隔离清单，目标为该副本的 Development Editor。清单指向原始 ABI 5 DLL，版本化文件名与实际库哈希一致。只保留该模块的一份生效清单，不依赖其它脚本模块；隔离旧 `RurealLoadOrder.json`。清单或库名先被拒绝不能证明 ABI 拒绝。
 3. 启动一个新的 `UnrealEditor-Cmd.exe` 进程，传入该副本的 `.uproject` 和 `-unattended -nop4 -nullrhi -abslog=<独立日志绝对路径>`。核对目标 DLL 路径对应的 `ABI mismatch (host 6, library 5); refusing to load`，且该模块没有 `entry failed` 或 `Rureal module loaded` 记录。缺文件、缺依赖或缺导出不算通过。
 4. 退出进程，移除隔离夹具，恢复正常 ABI 6 投放。Rust 握手测试不替代此宿主冷启动证据。
