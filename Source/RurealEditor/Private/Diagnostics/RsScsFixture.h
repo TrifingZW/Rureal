@@ -177,7 +177,9 @@ namespace Rureal::ScsEditorFixture
 		int32 Count = 0;
 		for (const UActorComponent* Component : Actor.GetComponents())
 		{
-			Count += IsValid(Component) && Component->CreationMethod == EComponentCreationMethod::SimpleConstructionScript ? 1 : 0;
+			// Editor sprite components are created for visualized scene components and are not part of the runtime layout.
+			Count += IsValid(Component) && !Component->IsVisualizationComponent()
+				&& Component->CreationMethod == EComponentCreationMethod::SimpleConstructionScript ? 1 : 0;
 		}
 		return Count;
 	}
