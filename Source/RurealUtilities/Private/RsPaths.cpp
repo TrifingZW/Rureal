@@ -11,15 +11,39 @@ namespace
 
 FString RsPaths::GetRuntimeRootDir()
 {
-	return FPaths::ConvertRelativePathToFull(FPaths::Combine(
-		FPaths::ProjectDir(),
-		TEXT("Binaries"),
-		TEXT("Rust"),
-		FPlatformProcess::GetBinariesSubdirectory()));
+	// LinuxArm64 已有独立的 UE 平台目录。只对共享平台名的 ARM64 目标再分层。
+	const FString Platform = GetRuntimePlatformName();
+	const FString Architecture = GetRuntimeArchitectureName();
+	FString Directory = FPaths::Combine(FPaths::ProjectDir(), TEXT("Binaries"), TEXT("Rust"), Platform);
+	if (Architecture == TEXT("arm64") && (Platform == TEXT("Win64") || Platform == TEXT("Mac")))
+	{
+		Directory /= Architecture;
+	}
+	return FPaths::ConvertRelativePathToFull(Directory);
+}
+
+FString RsPaths::GetRuntimePlatformName()
+{
+	return FPlatformProcess::GetBinariesSubdirectory();
+}
+
+FString RsPaths::GetRuntimeArchitectureName()
+{
+#if PLATFORM_WINDOWS_ARM64EC
+	// 与 xtask 的单架构白名单一致，不能因 x64 兼容宏而选择 x86_64 库。
+	return TEXT("Unknown");
+#elif PLATFORM_64BITS && PLATFORM_CPU_ARM_FAMILY
+	return TEXT("arm64");
+#elif PLATFORM_64BITS && PLATFORM_CPU_X86_FAMILY
+	return TEXT("x86_64");
+#else
+	return TEXT("Unknown");
+#endif
 }
 
 FString RsPaths::GetRuntimeConfigurationName()
 {
+	// Development 引擎也能以 DebugGame 加载项目模块，不能只看 UE_BUILD_DEVELOPMENT。
 	switch (FApp::GetBuildConfiguration())
 	{
 	case EBuildConfiguration::Debug:
@@ -39,6 +63,7 @@ FString RsPaths::GetRuntimeConfigurationName()
 
 FString RsPaths::GetRuntimeTargetTypeName()
 {
+	// PIE、Cook commandlet 和 -server 不会把 Editor 二进制变成独立 Client/Server。
 	switch (FApp::GetBuildTargetType())
 	{
 	case EBuildTargetType::Editor:

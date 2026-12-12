@@ -1,6 +1,8 @@
 #include "Compiler/RsCompilerContext.h"
 
 #include "Engine/Blueprint.h"
+#include "Engine/DynamicBlueprintBinding.h"
+#include "Engine/SimpleConstructionScript.h"
 #include "Kismet2/CompilerResultsLog.h"
 #include "Types/RsBlueprint.h"
 #include "Types/RsClass.h"
@@ -57,5 +59,41 @@ void FRsCompilerContext::FinishCompilingClass(UClass* Class)
 	if (URsClass* ScriptClass = Cast<URsClass>(Class))
 	{
 		ScriptClass->ClassGeneratedBy = Blueprint;
+		if (Blueprint->GeneratedClass == ScriptClass)
+		{
+			// The host owns this layout, including a null SCS after the last declaration
+			// was removed. Do not import a stale editor placeholder or append overrides.
+			Blueprint->SkeletonGeneratedClass = ScriptClass;
+			Blueprint->SimpleConstructionScript = ScriptClass->SimpleConstructionScript;
+			Blueprint->ComponentClassOverrides = ScriptClass->ComponentClassOverrides;
+
+			// Kismet's non-virtual BuildDynamicBindingObjects clears the array after this
+			// callback when a consolidated graph exists. Keep host-owned transient bindings
+			// (including the adapter policy), but never overwrite a freshly rebuilt binding.
+			if (ConsolidatedEventGraph && !ScriptClass->DynamicBindingObjects.IsEmpty())
+			{
+				TArray<TWeakObjectPtr<UDynamicBlueprintBinding>> Saved;
+				for (UDynamicBlueprintBinding* Binding : ScriptClass->DynamicBindingObjects)
+				{
+					if (IsValid(Binding) && Binding->GetOuter() == ScriptClass && Binding->HasAnyFlags(RF_Transient))
+					{
+						Saved.Add(Binding);
+					}
+				}
+				AddPostCDOCompiledStep([Saved = MoveTemp(Saved)](const UObject::FPostCDOCompiledContext&, UObject* CDO)
+				{
+					URsClass* Owner = IsValid(CDO) ? Cast<URsClass>(CDO->GetClass()) : nullptr;
+					for (const TWeakObjectPtr<UDynamicBlueprintBinding>& Weak : Saved)
+					{
+						UDynamicBlueprintBinding* Binding = Weak.Get();
+						if (Owner && Binding && Binding->GetOuter() == Owner
+							&& !UBlueprintGeneratedClass::GetDynamicBindingObject(Owner, Binding->GetClass()))
+						{
+							Owner->DynamicBindingObjects.Add(Binding);
+						}
+					}
+				});
+			}
+		}
 	}
 }

@@ -13,6 +13,7 @@
 #include "Diagnostics/RsBenchmark.h"
 #include "Diagnostics/RsBlueprintSmoke.h"
 #include "Diagnostics/RsPIESmoke.h"
+#include "Extensions/RsSettingsRegistration.h"
 #include "HotReload/RsHotReload.h"
 #include "Navigation/RsSourceCodeNavigation.h"
 #include "RsPaths.h"
@@ -201,12 +202,12 @@ void FRurealEditorModule::StartupModule()
 
 	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
 		TEXT("rureal.BenchmarkScriptStacks"),
-		TEXT("Measures native, Rust, C# and Blueprint class dispatch and writes Saved/Rureal/Benchmark.md."),
+		TEXT("Measures cold layout resolution and hot dispatch for available native, Rust, UnrealSharp and Blueprint fixtures. Writes Saved/Rureal/Benchmark.md (Markdown) and Saved/Rureal/Benchmark.tsv (TSV)."),
 		FConsoleCommandDelegate::CreateStatic(&RurealRunStackBenchmark)));
 
 	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
 		TEXT("rureal.TestPIE"),
-		TEXT("Starts PIE, spawns the Rust test actor, validates BeginPlay/Tick dispatch, then exits."),
+		TEXT("Dedicated -unattended -NoWrite -ExecCmds=\"rureal.TestPIE\" only: validates actor and subsystem dispatch through PIE shutdown, then exits."),
 		FConsoleCommandDelegate::CreateStatic(&RurealRunPIESmokeTest)));
 
 	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
@@ -257,6 +258,7 @@ void FRurealEditorModule::StartupModule()
 
 	if (FRurealModule* RurealModule = FModuleManager::GetModulePtr<FRurealModule>(TEXT("Rureal")))
 	{
+		Rureal::Settings::Startup(RurealModule->GetRuntimeHost());
 		ActionDatabaseRefreshHandle = RurealModule->GetRuntimeHost().OnScriptClassRegistered.AddLambda(
 			[](UClass* RegisteredClass)
 			{
@@ -346,6 +348,8 @@ void FRurealEditorModule::StartupModule()
 
 void FRurealEditorModule::ShutdownModule()
 {
+	RurealDetachPIESmokeTest();
+	Rureal::Settings::Shutdown();
 	if (PostEngineInitHandle.IsValid())
 	{
 		FCoreDelegates::GetOnPostEngineInit().Remove(PostEngineInitHandle);

@@ -1,164 +1,210 @@
 #include "Diagnostics/RsPIESmoke.h"
 
-#include "RurealEditor.h"
-
-#include "Rureal.h"
-#include "Runtime/RsRuntimeHost.h"
-#include "Types/RsClass.h"
-
+#include "Containers/Ticker.h"
+#include "Diagnostics/RsPieLifecycle.h"
 #include "Editor.h"
+#include "Editor/EditorEngine.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformTime.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "PlayInEditorDataTypes.h"
-#include "Tickable.h"
+#include "Rureal.h"
+#include "RurealEditor.h"
+#include "Runtime/RsObjectId.h"
+#include "Runtime/RsRuntimeHost.h"
+#include "Settings/LevelEditorPlaySettings.h"
+#include "UObject/GarbageCollection.h"
 
 namespace
 {
-	enum class EPIESmokeState
-	{
-		WaitingForPlayWorld,
-		WaitingForDispatch,
-	};
-
-	class FRsPIESmoke final : public FTickableGameObject
+	// 不能由 PlayWorld 的 Tick 驱动：最后一个检查点在 EndPIE、World 清理和 ShutdownPIE 之后。
+	class FRsPIESmoke final
 	{
 	public:
-		virtual void Tick(float DeltaTime) override
-		{
-			if (GEditor == nullptr)
-			{
-				Finish(false, TEXT("GEditor unavailable"));
-				return;
-			}
-
-			const double Now = FPlatformTime::Seconds();
-			switch (State)
-			{
-			case EPIESmokeState::WaitingForPlayWorld:
-				if (Now - StartTime > 30.0)
-				{
-					Finish(false, TEXT("PIE did not start within 30 seconds"));
-					return;
-				}
-				if (GEditor->PlayWorld == nullptr)
-				{
-					return;
-				}
-				if (!SpawnActor())
-				{
-					Finish(false, TEXT("failed to spawn script actor in PIE"));
-					return;
-				}
-				State = EPIESmokeState::WaitingForDispatch;
-				DispatchStart = Now;
-				break;
-
-			case EPIESmokeState::WaitingForDispatch:
-				if (Now - DispatchStart > 2.5)
-				{
-					Finish(ValidateDispatch(), TEXT("PIE dispatch"));
-				}
-				break;
-			}
-		}
-
-		virtual bool IsTickable() const override
-		{
-			return !bFinished;
-		}
-
-		virtual TStatId GetStatId() const override
-		{
-			RETURN_QUICK_DECLARE_CYCLE_STAT(FRsPIESmoke, STATGROUP_Tickables);
-		}
-
 		void Start()
 		{
-			if (GEditor == nullptr)
+			FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
+			if (!Host.FindScriptClass(TEXT("ATestRustActor")) || !Lifecycle.Prepare(Host))
 			{
-				UE_LOG(LogRurealEditor, Error, TEXT("PIE smoke: GEditor unavailable."));
-				FPlatformMisc::RequestExit(true);
+				Finish(false, TEXT("script actor or subsystem publication unavailable"));
 				return;
 			}
 
-			const FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
-			if (Host.FindScriptClass(TEXT("ATestRustActor")) == nullptr)
+			StartedHandle = FEditorDelegates::PostPIEStarted.AddLambda([this](bool bSimulating)
 			{
-				UE_LOG(LogRurealEditor, Error, TEXT("PIE smoke: ATestRustActor is not registered."));
-				FPlatformMisc::RequestExit(true);
+				bStarted = !bSimulating;
+			});
+			EndHandle = FEditorDelegates::EndPIE.AddLambda([this](bool bSimulating)
+			{
+				bEndObserved = !bSimulating && bRequestedEnd;
+			});
+			CleanupHandle = FWorldDelegates::OnWorldCleanup.AddLambda([this](UWorld* World, bool, bool)
+			{
+				if (WorldId && Rureal::Interop::MakeObjectId(World) == WorldId)
+				{
+					bCleaned = bEndObserved;
+				}
+			});
+			ShutdownHandle = FEditorDelegates::ShutdownPIE.AddLambda([this](bool bSimulating)
+			{
+				bShutdown = !bSimulating && bEndObserved && bCleaned;
+			});
+			Deadline = FPlatformTime::Seconds() + 60.0;
+			// 使用临时副本，避免写用户的联机/多客户端 PIE 偏好或启动额外服务器。
+			auto* Play = DuplicateObject<ULevelEditorPlaySettings>(GetMutableDefault<ULevelEditorPlaySettings>(), GetTransientPackage());
+			if (!IsValid(Play))
+			{
+				Finish(false, TEXT("could not create private play settings"));
 				return;
 			}
-
-			StartTime = FPlatformTime::Seconds();
-			State = EPIESmokeState::WaitingForPlayWorld;
-
+			Play->SetPlayNetMode(PIE_Standalone);
+			Play->SetRunUnderOneProcess(true);
+			Play->SetPlayNumberOfClients(1);
+			Play->bLaunchSeparateServer = false;
 			FRequestPlaySessionParams Params;
+			Params.EditorPlaySettings = Play;
+			Params.bAllowOnlineSubsystem = false;
+			Ticker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FRsPIESmoke::Tick));
 			GEditor->RequestPlaySession(Params);
 			UE_LOG(LogRurealEditor, Log, TEXT("PIE smoke: session requested."));
 		}
 
-	private:
-		bool SpawnActor()
+		void Detach()
 		{
-			URsClass* ScriptClass = FRurealModule::Get().GetRuntimeHost().FindScriptClass(TEXT("ATestRustActor"));
-			if (GEditor->PlayWorld == nullptr || ScriptClass == nullptr)
+			if (Ticker.IsValid())
+			{
+				FTSTicker::RemoveTicker(Ticker);
+				Ticker.Reset();
+			}
+			FEditorDelegates::PostPIEStarted.Remove(StartedHandle);
+			FEditorDelegates::EndPIE.Remove(EndHandle);
+			FEditorDelegates::ShutdownPIE.Remove(ShutdownHandle);
+			FWorldDelegates::OnWorldCleanup.Remove(CleanupHandle);
+			if (!bReleased && GIsRunning && IsInGameThread() && !IsGarbageCollecting())
+			{
+				bReleased = true;
+				Lifecycle.Release();
+			}
+		}
+
+	private:
+		bool Tick(float)
+		{
+			const double Now = FPlatformTime::Seconds();
+			if (!GEditor || Now >= Deadline)
+			{
+				if (GEditor && GEditor->IsPlaySessionRequestQueued())
+				{
+					GEditor->CancelRequestPlaySession();
+				}
+				if (GEditor && GEditor->PlayWorld && !bRequestedEnd)
+				{
+					RequestEnd(false);
+					return true;
+				}
+				return Finish(false, TEXT("editor unavailable or timed out waiting for PIE lifecycle"));
+			}
+			if (bRequestedEnd)
+			{
+				if (GEditor->PlayWorld || GEditor->IsPlaySessionInProgress())
+				{
+					return true;
+				}
+				const bool bBalanced = Lifecycle.VerifyShutdown();
+				return Finish(bDispatch && bShutdown && bBalanced, TEXT("PIE dispatch, cleanup or deinitialization"));
+			}
+			UWorld* World = GEditor->PlayWorld;
+			if (!bStarted || !IsValid(World) || !World->HasBegunPlay())
+			{
+				return true;
+			}
+			if (!WorldId)
+			{
+				WorldId = Rureal::Interop::MakeObjectId(World);
+				if (!Lifecycle.Observe(FRurealModule::Get().GetRuntimeHost(), World) || !SpawnActor(World))
+				{
+					RequestEnd(false);
+					return true;
+				}
+				DispatchStart = Now;
+			}
+			else if (Now - DispatchStart > 2.5)
+			{
+				RequestEnd(Actor.IsValid() && Actor->GetWorld() == World
+					&& WorldId == Rureal::Interop::MakeObjectId(World) && ValidateDispatch());
+			}
+			return true;
+		}
+
+		bool SpawnActor(UWorld* World)
+		{
+			const auto& Host = FRurealModule::Get().GetRuntimeHost();
+			URsClass* Class = Host.FindScriptClass(TEXT("ATestRustActor"));
+			if (!Class || !Class->IsChildOf(AActor::StaticClass()))
 			{
 				return false;
 			}
-
-			FActorSpawnParameters SpawnParameters;
-			SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-			Actor = GEditor->PlayWorld->SpawnActor<AActor>(ScriptClass, FTransform::Identity, SpawnParameters);
+			BeginBaseline = Host.GetFunctionInvokeCount(TEXT("ATestRustActor"), TEXT("ReceiveBeginPlay"));
+			TickBaseline = Host.GetFunctionInvokeCount(TEXT("ATestRustActor"), TEXT("ReceiveTick"));
+			FActorSpawnParameters Params;
+			Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+			Actor = World->SpawnActor<AActor>(Class, FTransform::Identity, Params);
 			return Actor.IsValid();
 		}
 
 		bool ValidateDispatch() const
 		{
-			const FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
-			const int32 Instances = Host.GetNumScriptInstances();
-			const int32 BeginPlay = Host.GetFunctionInvokeCount(TEXT("ATestRustActor"), TEXT("ReceiveBeginPlay"));
-			const int32 TickCount = Host.GetFunctionInvokeCount(TEXT("ATestRustActor"), TEXT("ReceiveTick"));
-			UE_LOG(LogRurealEditor, Log, TEXT("PIE smoke: instances=%d beginPlay=%d tick=%d."), Instances, BeginPlay, TickCount);
-			return Instances > 0 && BeginPlay > 0 && TickCount > 0;
+			const auto& Host = FRurealModule::Get().GetRuntimeHost();
+			const int32 BeginPlay = Host.GetFunctionInvokeCount(TEXT("ATestRustActor"), TEXT("ReceiveBeginPlay")) - BeginBaseline;
+			const int32 TickCount = Host.GetFunctionInvokeCount(TEXT("ATestRustActor"), TEXT("ReceiveTick")) - TickBaseline;
+			UE_LOG(LogRurealEditor, Log, TEXT("PIE smoke: instances=%d beginPlay=%d tick=%d."), Host.GetNumScriptInstances(), BeginPlay, TickCount);
+			return Host.FindScriptObject(Rureal::Interop::MakeObjectId(Actor.Get())) == Actor.Get() && BeginPlay > 0 && TickCount > 0;
 		}
 
-		void Finish(bool bInSuccess, const TCHAR* InReason)
+		void RequestEnd(bool bSuccess)
 		{
-			if (bFinished)
-			{
-				return;
-			}
+			bRequestedEnd = true;
+			bDispatch = bSuccess;
+			Deadline = FPlatformTime::Seconds() + 30.0;
+			GEditor->RequestEndPlayMap();
+		}
 
-			bFinished = true;
-			if (bInSuccess)
+		bool Finish(bool bSuccess, const TCHAR* Reason)
+		{
+			// 当前 ticker 返回 false 后由 UE 移除，不在回调内等待自己结束。
+			Ticker.Reset();
+			Detach();
+			if (bSuccess)
 			{
 				UE_LOG(LogRurealEditor, Log, TEXT("PIE smoke: PASSED."));
 			}
 			else
 			{
-				UE_LOG(LogRurealEditor, Error, TEXT("PIE smoke: FAILED (%s)."), InReason != nullptr ? InReason : TEXT("unknown"));
+				UE_LOG(LogRurealEditor, Error, TEXT("PIE smoke: FAILED (%s)."), Reason);
 			}
-
-			if (Actor.IsValid())
-			{
-				Actor->Destroy();
-				Actor.Reset();
-			}
-			if (GEditor != nullptr)
-			{
-				GEditor->RequestEndPlayMap();
-			}
-
-			FPlatformMisc::RequestExit(true);
+			FPlatformMisc::RequestExitWithStatus(false, bSuccess ? 0 : 1);
+			return false;
 		}
 
-		EPIESmokeState State = EPIESmokeState::WaitingForPlayWorld;
-		double StartTime = 0.0;
-		double DispatchStart = 0.0;
+		FRsPieLifecycle Lifecycle;
+		FTSTicker::FDelegateHandle Ticker;
+		FDelegateHandle StartedHandle, EndHandle, CleanupHandle, ShutdownHandle;
 		TWeakObjectPtr<AActor> Actor;
-		bool bFinished = false;
+		uint64 WorldId = 0;
+		double Deadline = 0.0;
+		double DispatchStart = 0.0;
+		int32 BeginBaseline = 0;
+		int32 TickBaseline = 0;
+		bool bReleased = false;
+		bool bStarted = false;
+		bool bRequestedEnd = false;
+		bool bEndObserved = false;
+		bool bCleaned = false;
+		bool bShutdown = false;
+		bool bDispatch = false;
 	};
 
 	TUniquePtr<FRsPIESmoke> GPIESmoke;
@@ -166,6 +212,31 @@ namespace
 
 void RurealRunPIESmokeTest()
 {
+	const TCHAR* CommandLine = FCommandLine::GetOriginal();
+	FString Commands;
+	if (!IsInGameThread() || !GEditor || IsRunningCommandlet() || GPIESmoke || GEditor->IsPlaySessionInProgress()
+		|| GEditor->PlayWorld || !FParse::Param(CommandLine, TEXT("unattended"))
+		|| !FParse::Value(CommandLine, TEXT("ExecCmds="), Commands) || Commands != TEXT("rureal.TestPIE"))
+	{
+		UE_LOG(LogRurealEditor, Error, TEXT("PIE smoke requires a fresh editor with -unattended -NoWrite -ExecCmds=\"rureal.TestPIE\" and no active session."));
+		return;
+	}
+	// 即使请求使用临时 PlaySettings，UE 的 EndPlayMap 仍会保存窗口位置到用户 ini。
+	if (!FParse::Param(FCommandLine::Get(), TEXT("NoWrite")))
+	{
+		UE_LOG(LogRurealEditor, Error, TEXT("PIE smoke: FAILED (dedicated launch requires -NoWrite to protect editor settings)."));
+		FPlatformMisc::RequestExitWithStatus(false, 1);
+		return;
+	}
 	GPIESmoke = MakeUnique<FRsPIESmoke>();
 	GPIESmoke->Start();
+}
+
+void RurealDetachPIESmokeTest()
+{
+	if (GPIESmoke)
+	{
+		GPIESmoke->Detach();
+		GPIESmoke.Reset();
+	}
 }

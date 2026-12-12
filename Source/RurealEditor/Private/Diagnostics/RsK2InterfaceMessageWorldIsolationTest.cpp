@@ -25,6 +25,9 @@
 #include "UObject/UnrealType.h"
 #include "UObject/WeakObjectPtrTemplates.h"
 
+namespace RurealK2InterfaceWorldIsolationTest
+{
+
 namespace
 {
 	bool LinkMessagePins(const UEdGraphSchema_K2& Schema, UEdGraphPin* Output, UEdGraphPin* Input)
@@ -290,4 +293,5 @@ bool FRsK2InterfaceMessageWorldIsolationTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+} // namespace RurealK2InterfaceWorldIsolationTest
 #endif // WITH_DEV_AUTOMATION_TESTS

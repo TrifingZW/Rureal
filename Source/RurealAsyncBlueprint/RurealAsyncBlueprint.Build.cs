@@ -13,6 +13,8 @@ public class RurealAsyncBlueprint : ModuleRules
 				"Engine",
 				"BlueprintGraph",
 				"Kismet",
+				"KismetCompiler",
+				"UnrealEd",
 				"Rureal"
 			]
 		);

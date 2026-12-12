@@ -5,10 +5,12 @@
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/CommandLine.h"
 #include "Misc/CString.h"
 #include "Misc/DateTime.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Guid.h"
+#include "Misc/Parse.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
 
@@ -27,26 +29,59 @@ namespace
 		return Test.TestTrue(TEXT("published snapshot is readable"), FFileHelper::LoadFileToString(Text, *Path));
 	}
 
-	/** Mirrors the generator's ASCII-only Rust symbol mapping so conflicts fail in the editor. */
-	FString SnapshotSymbol(const TCHAR* Prefix, const FString& Name)
+	/** Compare bytes and a sentinel mtime; equal filesystem ticks alone do not prove a no-op. */
+	bool CheckCatalogExport(FAutomationTestBase& Test, const FString& Path,
+		bool (*Export)(const FString&), const TCHAR* ExpectedConflict = nullptr)
 	{
-		FString Symbol(Prefix);
-		for (TCHAR Character : Name)
+		IFileManager& Files = IFileManager::Get();
+		if (!ExpectedConflict && !Test.TestTrue(TEXT("first catalog export succeeds"), Export(Path)))
 		{
-			if ((Character >= TEXT('a') && Character <= TEXT('z'))
-				|| (Character >= TEXT('A') && Character <= TEXT('Z'))
-				|| (Character >= TEXT('0') && Character <= TEXT('9')))
-			{
-				Symbol.AppendChar(Character >= TEXT('a') && Character <= TEXT('z')
-					? static_cast<TCHAR>(Character - TEXT('a') + TEXT('A'))
-					: Character);
-			}
-			else
-			{
-				Symbol.AppendChar(TEXT('_'));
-			}
+			return false;
 		}
-		return Symbol;
+		TArray<uint8> Before, After;
+		const FDateTime Earlier(2000, 1, 1);
+		if (!Test.TestTrue(TEXT("previous catalog exists"), FFileHelper::LoadFileToArray(Before, *Path) && !Before.IsEmpty()))
+		{
+			return false;
+		}
+		Files.SetTimeStamp(*Path, Earlier);
+		if (!Test.TestEqual(TEXT("catalog timestamp was set"), Files.GetTimeStamp(*Path), Earlier))
+		{
+			return false;
+		}
+		if (ExpectedConflict)
+		{
+			Test.AddExpectedError(FString(TEXT("Catalog conflict at Rust constant ")) + ExpectedConflict,
+				EAutomationExpectedErrorFlags::Contains, 1);
+		}
+		return Test.TestEqual(TEXT("catalog publication result"), Export(Path), ExpectedConflict == nullptr)
+			&& Test.TestTrue(TEXT("catalog bytes unchanged"), FFileHelper::LoadFileToArray(After, *Path) && After == Before)
+			&& Test.TestEqual(TEXT("catalog not rewritten"), Files.GetTimeStamp(*Path), Earlier);
+	}
+
+	/** Negative controls use the same live collectors, never the normal publication paths. */
+	bool CheckCatalogConflict(FAutomationTestBase& Test, const FString& Root, const FString& Conflict)
+	{
+		using namespace RurealContentSnapshot;
+		const bool bTag = Conflict == TEXT("tag");
+		const bool bChannel = Conflict == TEXT("channel");
+		if (!Test.TestTrue(TEXT("known catalog conflict"), bTag || bChannel || Conflict == TEXT("profile")))
+		{
+			return false;
+		}
+		const TCHAR* Symbol = bTag ? TEXT("TAG_RUREAL_CATALOG_CLASH_ID")
+			: bChannel ? TEXT("CHANNEL_RUREALCATALOGCLASH_ID") : TEXT("PROFILE_RUREALCATALOGCLASH_ID");
+		const TCHAR* File = bTag ? TEXT("GameplayTags.tsv") : TEXT("Collision.tsv");
+		if (!CheckCatalogExport(Test, FPaths::Combine(Root, File), bTag ? ExportGameplayTags : ExportCollision, Symbol))
+		{
+			return false;
+		}
+		// The CLI must also reject the real, unfiltered inputs. These are diagnostics, not a successful capture.
+		const FString Rejected = FPaths::Combine(Root, TEXT("Rejected"));
+		TArray<FString> Tags, Collision;
+		return CollectGameplayTags(Tags) && CollectCollision(Collision)
+			&& Publish(FPaths::Combine(Rejected, TEXT("GameplayTags.tsv")), TEXT("rureal-gameplay-tags\t1"), Tags)
+			&& Publish(FPaths::Combine(Rejected, TEXT("Collision.tsv")), TEXT("rureal-collision\t1"), Collision);
 	}
 
 	bool ValidCatalogName(const FString& Name)
@@ -100,6 +135,22 @@ bool FRsContentSnapshotPublishTest::RunTest(const FString& Parameters)
 	FString Text;
 	TestTrue(TEXT("replacement is readable"), FFileHelper::LoadFileToString(Text, *Output));
 	TestEqual(TEXT("replacement removes stale rows"), Text, FString(TEXT("rureal-test\t1\ntag\tKeep\ntag\tNew\n")));
+
+	// Production name conflicts must also fail closed without requiring a modified test project.
+	const FString LastGood = Text;
+	Files.SetTimeStamp(*Output, Earlier);
+	const auto RejectCatalog = [&](const TCHAR* Schema, const TCHAR* Constant, TArray<FString> Conflicting)
+	{
+		AddExpectedError(FString(TEXT("Catalog conflict at Rust constant ")) + Constant, EAutomationExpectedErrorFlags::Contains, 1);
+		TestFalse(TEXT("Rust symbol collision blocks publication"), RurealContentSnapshot::PublishCatalog(Output, Schema, Conflicting));
+		TestTrue(TEXT("last good catalog remains readable"), FFileHelper::LoadFileToString(Text, *Output));
+		TestEqual(TEXT("last good catalog remains intact"), Text, LastGood);
+		TestEqual(TEXT("conflict did not touch catalog"), Files.GetTimeStamp(*Output), Earlier);
+	};
+	RejectCatalog(TEXT("rureal-gameplay-tags\t1"), TEXT("TAG_A_B"), {TEXT("tag\tA.B"), TEXT("tag\tA_B")});
+	RejectCatalog(TEXT("rureal-collision\t1"), TEXT("CHANNEL_A_B"),
+		{TEXT("channel\tA-B\t1\tobject\t0"), TEXT("channel\tA_B\t2\ttrace\t0")});
+	RejectCatalog(TEXT("rureal-collision\t1"), TEXT("PROFILE_A_B"), {TEXT("profile\tA-B"), TEXT("profile\tA_B")});
 
 	AddExpectedError(TEXT("Could not create content snapshot directory"), EAutomationExpectedErrorFlags::Contains, 1);
 	const FString BlockedChild = FPaths::Combine(Output, TEXT("Child"), TEXT("Snapshot.tsv"));
@@ -197,21 +248,35 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FRsContentSnapshotCatalogExportTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
+	using namespace RurealContentSnapshot;
+	FString Capture, Conflict;
+	const bool bCapture = FParse::Value(FCommandLine::Get(), TEXT("RurealCatalogCapture="), Capture);
+	const bool bConflict = FParse::Value(FCommandLine::Get(), TEXT("RurealCatalogConflict="), Conflict);
+	FGuid Run = FGuid::NewGuid();
+	if ((bCapture && (!FGuid::ParseExact(Capture, EGuidFormats::Digits, Run) || !Run.IsValid()))
+		|| (bConflict && !bCapture))
+	{
+		AddError(TEXT("A catalog fixture requires a fresh, nonzero 32-hex-digit capture ID."));
+		return false;
+	}
+	const FString Root = GetSnapshotPath(*FPaths::Combine(TEXT("Catalog"), Run.ToString(EGuidFormats::Digits).ToLower()));
 	IFileManager& Files = IFileManager::Get();
-	const FDateTime Earlier(2000, 1, 1);
-
-	// A second exporter run over unchanged registries must be a byte-for-byte no-op.
-	const FString TagPath = RurealContentSnapshot::GetSnapshotPath(TEXT("GameplayTags.tsv"));
-	if (!TestTrue(TEXT("gameplay tag export succeeds"), RurealContentSnapshot::ExportGameplayTags()))
+	if (bConflict)
+	{
+		// The runner seeds this private directory with the last successful pair.
+		return TestFalse(TEXT("new conflict capture"), Files.DirectoryExists(*FPaths::Combine(Root, TEXT("Rejected"))))
+			&& CheckCatalogConflict(*this, Root, Conflict);
+	}
+	if (!TestFalse(TEXT("fresh catalog directory"), Files.DirectoryExists(*Root)))
 	{
 		return false;
 	}
-	Files.SetTimeStamp(*TagPath, Earlier);
-	if (!TestTrue(TEXT("second gameplay tag export succeeds"), RurealContentSnapshot::ExportGameplayTags()))
+	ON_SCOPE_EXIT { if (!bCapture) { Files.DeleteDirectory(*Root, false, true); } };
+	const FString TagPath = FPaths::Combine(Root, TEXT("GameplayTags.tsv"));
+	if (!CheckCatalogExport(*this, TagPath, ExportGameplayTags))
 	{
 		return false;
 	}
-	TestEqual(TEXT("unchanged gameplay tag export is not rewritten"), Files.GetTimeStamp(*TagPath), Earlier);
 
 	FString TagText;
 	if (!TestTrue(TEXT("gameplay tag snapshot is readable"), FFileHelper::LoadFileToString(TagText, *TagPath)))
@@ -226,7 +291,7 @@ bool FRsContentSnapshotCatalogExportTest::RunTest(const FString& Parameters)
 		return false;
 	}
 	TSet<FString> TagNames;
-	TSet<FString> TagSymbols;
+
 	for (int32 Index = 1; Index < TagRows.Num(); ++Index)
 	{
 		const FString& Row = TagRows[Index];
@@ -247,26 +312,15 @@ bool FRsContentSnapshotCatalogExportTest::RunTest(const FString& Parameters)
 			return false;
 		}
 		TagNames.Add(Name);
-		const FString Symbol = SnapshotSymbol(TEXT("TAG_"), Name);
-		if (!TestFalse(FString::Printf(TEXT("unique gameplay tag symbol %d"), Index), TagSymbols.Contains(Symbol)))
-		{
-			return false;
-		}
-		TagSymbols.Add(Symbol);
+
 	}
 	TestTrue(TEXT("gameplay tag snapshot contains tags"), TagNames.Num() > 0);
 
-	const FString CollisionPath = RurealContentSnapshot::GetSnapshotPath(TEXT("Collision.tsv"));
-	if (!TestTrue(TEXT("collision export succeeds"), RurealContentSnapshot::ExportCollision()))
+	const FString CollisionPath = FPaths::Combine(Root, TEXT("Collision.tsv"));
+	if (!CheckCatalogExport(*this, CollisionPath, ExportCollision))
 	{
 		return false;
 	}
-	Files.SetTimeStamp(*CollisionPath, Earlier);
-	if (!TestTrue(TEXT("second collision export succeeds"), RurealContentSnapshot::ExportCollision()))
-	{
-		return false;
-	}
-	TestEqual(TEXT("unchanged collision export is not rewritten"), Files.GetTimeStamp(*CollisionPath), Earlier);
 
 	FString CollisionText;
 	if (!TestTrue(TEXT("collision snapshot is readable"), FFileHelper::LoadFileToString(CollisionText, *CollisionPath)))
@@ -282,7 +336,7 @@ bool FRsContentSnapshotCatalogExportTest::RunTest(const FString& Parameters)
 	}
 	TSet<FString> ChannelNames;
 	TSet<FString> ProfileNames;
-	TSet<FString> CollisionSymbols;
+
 	TSet<int32> ChannelSlots;
 	TSet<uint64> QuerySlots;
 	for (int32 Index = 1; Index < CollisionRows.Num(); ++Index)
@@ -301,8 +355,18 @@ bool FRsContentSnapshotCatalogExportTest::RunTest(const FString& Parameters)
 			{
 				return false;
 			}
+			if (!TestTrue(TEXT("bounded decimal channel and query slots"),
+				Fields[2].Len() <= 2 && Fields[4].Len() <= 2 && Fields[2].IsNumeric() && Fields[4].IsNumeric()))
+			{
+				return false;
+			}
 			const int32 ChannelSlot = FCString::Atoi(*Fields[2]);
 			const int32 QuerySlot = FCString::Atoi(*Fields[4]);
+			if (!TestTrue(TEXT("canonical decimal slot spelling"),
+				Fields[2] == FString::FromInt(ChannelSlot) && Fields[4] == FString::FromInt(QuerySlot)))
+			{
+				return false;
+			}
 			const bool bObject = Fields[3] == TEXT("object");
 			const bool bTrace = Fields[3] == TEXT("trace");
 			if (!TestTrue(FString::Printf(TEXT("channel slot range %d"), Index), ChannelSlot >= 0 && ChannelSlot < 64)
@@ -322,12 +386,10 @@ bool FRsContentSnapshotCatalogExportTest::RunTest(const FString& Parameters)
 				return false;
 			}
 			QuerySlots.Add(QueryKey);
-			const FString Symbol = SnapshotSymbol(TEXT("CHANNEL_"), Fields[1]);
-			if (!TestFalse(FString::Printf(TEXT("unique channel symbol %d"), Index), CollisionSymbols.Contains(Symbol)))
+			if (!TestFalse(FString::Printf(TEXT("unique channel name %d"), Index), ChannelNames.Contains(Fields[1])))
 			{
 				return false;
 			}
-			CollisionSymbols.Add(Symbol);
 			ChannelNames.Add(Fields[1]);
 		}
 		else if (Fields[0] == TEXT("profile"))
@@ -337,14 +399,11 @@ bool FRsContentSnapshotCatalogExportTest::RunTest(const FString& Parameters)
 			{
 				return false;
 			}
-			const FString Symbol = SnapshotSymbol(TEXT("PROFILE_"), Fields[1]);
-			if (!TestFalse(FString::Printf(TEXT("unique profile name %d"), Index), ProfileNames.Contains(Fields[1]))
-				|| !TestFalse(FString::Printf(TEXT("unique profile symbol %d"), Index), CollisionSymbols.Contains(Symbol)))
+			if (!TestFalse(FString::Printf(TEXT("unique profile name %d"), Index), ProfileNames.Contains(Fields[1])))
 			{
 				return false;
 			}
 			ProfileNames.Add(Fields[1]);
-			CollisionSymbols.Add(Symbol);
 		}
 		else
 		{

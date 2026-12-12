@@ -1,438 +1,454 @@
 #include "Diagnostics/RsBenchmark.h"
 #include "Diagnostics/RsBenchmarkNativeActor.h"
+#include "Diagnostics/RsBenchmarkWorkloads.h"
 
+#include "Editor.h"
+#include "Engine/Blueprint.h"
+#include "Engine/World.h"
+#include "HAL/FileManager.h"
+#include "HAL/PlatformProcess.h"
+#include "Misc/App.h"
 #include "Misc/AutomationTest.h"
-
+#include "Misc/CommandLine.h"
+#include "Misc/EngineVersion.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Parse.h"
+#include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
+#include "RsPaths.h"
 #include "Rureal.h"
 #include "RurealEditor.h"
 #include "Runtime/RsRuntimeHost.h"
 #include "Types/RsClass.h"
+#include "UObject/StrongObjectPtr.h"
+#include "UObject/UObjectIterator.h"
 
-#include "Editor.h"
-#include "Engine/World.h"
-#include "GameFramework/Actor.h"
-#include "HAL/FileManager.h"
-#include "HAL/PlatformTime.h"
-#include "Misc/EngineVersion.h"
-#include "Misc/FileHelper.h"
-#include "Misc/Paths.h"
-#include "UObject/Class.h"
-#include "UObject/UnrealType.h"
-#include "UObject/UObjectGlobals.h"
-
-namespace
+namespace Rureal::Benchmark
 {
-	constexpr int32 BenchmarkIterations = 1000;
-	constexpr int32 BenchmarkWarmup = 200;
-	constexpr int32 BenchmarkSamples = 11;
-	constexpr int32 BenchmarkInput = 7;
-	constexpr int32 BenchmarkOutMarker = 0x5A5A;
-	constexpr const TCHAR* BenchmarkStringInputs[] = {
-		TEXT("rureal-fstring-ascii"),
-		TEXT("rureal-fstring-\u6587\U0001F680"),
-	};
-	constexpr const TCHAR* SharpUnavailable = TEXT("no equivalent UnrealSharp benchmark fixture supplied");
-	constexpr const TCHAR* BlueprintUnavailable = TEXT("no equivalent Blueprint benchmark fixture supplied");
-
-	enum class EBenchmarkWorkload : uint8
+	namespace
 	{
-		Noop,
-		Int32Identity,
-		Int32Ref,
-		Int32Out,
-	};
+		constexpr const TCHAR* Header = TEXT("identity\tworkload\timplementation\tphase\tsamples\titerations\tp50_ns\tp95_ns\tallocs_per_call\tbytes_copied_per_call\tstatus\treason");
+		constexpr const TCHAR* SharpUnavailable = TEXT("no equivalent UnrealSharp benchmark fixture supplied");
+		constexpr const TCHAR* BlueprintUnavailable = TEXT("no equivalent Blueprint benchmark fixture supplied");
+		constexpr const TCHAR* FastPathUnavailable = TEXT("no matched and independently observable Rureal fast path");
 
-	struct FSampleStats
-	{
-		double P50 = -1.0;
-		double P95 = -1.0;
-		bool bValid = false;
-	};
-
-	struct FBenchmarkResult
-	{
-		FSampleStats Stats;
-		const TCHAR* UnavailableReason = nullptr;
-	};
-
-	struct FScopedFunctionParams
-	{
-		explicit FScopedFunctionParams(UFunction* Function)
+		struct FScenario
 		{
-			if (Function->ParmsSize > 0)
-			{
-				// Only validated, trivial int32 parameters use this buffer. Do not initialize
-				// a whole UFunction struct, which can include locals beyond ParmsSize.
-				const int32 Alignment = FMath::Max<int32>(1, Function->GetMinAlignment());
-				Data = static_cast<uint8*>(FMemory::Malloc(Function->ParmsSize, Alignment));
-				FMemory::Memzero(Data, Function->ParmsSize);
-			}
-		}
-
-		~FScopedFunctionParams()
-		{
-			FMemory::Free(Data);
-		}
-
-		FScopedFunctionParams(const FScopedFunctionParams&) = delete;
-		FScopedFunctionParams& operator=(const FScopedFunctionParams&) = delete;
-		uint8* Data = nullptr;
-	};
-
-	// Only the two validated parameter slots live in each frame, not any UFunction locals.
-	struct FScopedStringFunctionParams
-	{
-		FScopedStringFunctionParams(UFunction* Function, const FStrProperty& Value, const FStrProperty& Return)
-			: ValueProperty(Value), ReturnProperty(Return)
-		{
-			const int32 Alignment = FMath::Max<int32>(alignof(FString), Function->GetMinAlignment());
-			FrameStride = Align(int32(Function->ParmsSize), Alignment);
-			const SIZE_T Size = SIZE_T(FrameStride) * BenchmarkIterations;
-			Data = static_cast<uint8*>(FMemory::Malloc(Size, Alignment));
-			FMemory::Memzero(Data, Size);
-			for (int32 Index = 0; Index < BenchmarkIterations; ++Index)
-			{
-				ValueProperty.InitializeValue_InContainer(GetFrame(Index));
-				ReturnProperty.InitializeValue_InContainer(GetFrame(Index));
-			}
-		}
-
-		~FScopedStringFunctionParams()
-		{
-			for (int32 Index = 0; Index < BenchmarkIterations; ++Index)
-			{
-				ReturnProperty.DestroyValue_InContainer(GetFrame(Index));
-				ValueProperty.DestroyValue_InContainer(GetFrame(Index));
-			}
-			FMemory::Free(Data);
-		}
-
-		FScopedStringFunctionParams(const FScopedStringFunctionParams&) = delete;
-		FScopedStringFunctionParams& operator=(const FScopedStringFunctionParams&) = delete;
-
-		uint8* GetFrame(int32 Index) const
-		{
-			return Data + SIZE_T(Index) * FrameStride;
-		}
-
-	private:
-		const FStrProperty& ValueProperty;
-		const FStrProperty& ReturnProperty;
-		int32 FrameStride = 0;
-		uint8* Data = nullptr;
-	};
-
-	constexpr int32 PercentileIndex(int32 Count, int32 Percent)
-	{
-		return (Count * Percent + 99) / 100 - 1;
-	}
-
-	static_assert(PercentileIndex(1, 95) == 0);
-	static_assert(PercentileIndex(11, 50) == 5 && PercentileIndex(11, 95) == 10);
-
-	FSampleStats MakeStats(const TArray<double>& Samples)
-	{
-		if (Samples.IsEmpty())
-		{
-			return {};
-		}
-
-		TArray<double> Sorted = Samples;
-		Sorted.Sort();
-		return {
-			Sorted[PercentileIndex(Sorted.Num(), 50)],
-			Sorted[PercentileIndex(Sorted.Num(), 95)],
-			true,
+			EWorkload Workload;
+			FName FunctionName;
+			const TCHAR* Key;
+			const TCHAR* Title;
+			bool bLegacyRust;
+			bool bBlueprint;
 		};
-	}
 
-	bool IsScalarIntParam(const FIntProperty* Property, const UFunction* Function)
-	{
-		return Property != nullptr && Property->ArrayDim == 1
-			&& Property->GetOffset_ForUFunction() >= 0
-			&& Property->GetOffset_ForUFunction() % alignof(int32) == 0
-			&& Property->GetOffset_ForUFunction() <= int32(Function->ParmsSize) - int32(sizeof(int32));
-	}
-
-	FBenchmarkResult MeasureDispatch(
-		UClass* FixtureClass,
-		AActor* Actor,
-		FName FunctionName,
-		EBenchmarkWorkload Workload)
-	{
-		if (FixtureClass == nullptr)
+		TConstArrayView<FScenario> Scenarios()
 		{
-			return {{}, TEXT("fixture class unavailable")};
-		}
-		if (Actor == nullptr)
-		{
-			return {{}, TEXT("fixture actor could not be spawned")};
-		}
-
-		UFunction* Function = FixtureClass->FindFunctionByName(FunctionName, EIncludeSuperFlag::ExcludeSuper);
-		if (Function == nullptr)
-		{
-			return {{}, TEXT("fixture function not declared on the class")};
+			// 有可观测结果的探针先于无参对照，确保同一个 Actor 上确实能够执行脚本。
+			static const FScenario Cases[] = {
+				{EWorkload::Int32Identity, GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BenchmarkValue),
+					TEXT("i32_identity"), TEXT("arg+return"), true, true},
+				{EWorkload::Noop, GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BenchmarkNoop),
+					TEXT("noop"), TEXT("no-op"), true, true},
+				{EWorkload::Int32Ref, GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BumpI32),
+					TEXT("i32_ref"), TEXT("int32 ref"), true, false},
+				{EWorkload::Int32Out, GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, WriteOutI32),
+					TEXT("i32_out"), TEXT("int32 out"), true, true},
+				{EWorkload::StringIdentity, GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BenchmarkString),
+					TEXT("fstring_identity"), TEXT("FString identity"), true, false},
+				{EWorkload::StringOut, GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BenchmarkStringOut),
+					TEXT("fstring_out"), TEXT("FString out"), false, true},
+				{EWorkload::Mixed, GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BenchmarkMixed),
+					TEXT("i32_mixed"), TEXT("int32 in+ref+out+return"), false, false},
+				{EWorkload::Matrix, GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BenchmarkMatrix),
+					TEXT("matrix_identity"), TEXT("FMatrix identity"), false, false},
+				{EWorkload::Strings, GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BenchmarkStrings),
+					TEXT("string_array_ref"), TEXT("FString array reverse"), false, false},
+				{EWorkload::Batch, GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BenchmarkBatch),
+					TEXT("batch_i32_ref_64"), TEXT("int32 batch x64"), false, false},
+			};
+			return MakeArrayView(Cases);
 		}
 
-		const FIntProperty* Value = nullptr;
-		const FIntProperty* Return = nullptr;
-		if (Workload == EBenchmarkWorkload::Noop)
+		struct FFixture
 		{
-			if (Function->NumParms != 0 || Function->ParmsSize != 0)
+			EImplementation Kind;
+			const TCHAR* Key;
+			const TCHAR* Title;
+			const TCHAR* Thunk;
+			UClass* Class;
+			const TCHAR* Unavailable;
+			AActor* Actor = nullptr;
+			bool bIdentityObserved = false;
+		};
+
+		/** 不依赖 UnrealSharp 模块，也不加载任意资产。只接受已注册的、名称唯一的 UCSClass。 */
+		UClass* FindSharpClass(const TCHAR*& Unavailable)
+		{
+			UClass* Found = nullptr;
+			for (TObjectIterator<UClass> It; It; ++It)
 			{
-				return {{}, TEXT("expected void()")};
-			}
-		}
-		else
-		{
-			Value = FindFProperty<FIntProperty>(Function, TEXT("Value"));
-			if (!IsScalarIntParam(Value, Function) || !Value->HasAnyPropertyFlags(CPF_Parm)
-				|| Value->HasAnyPropertyFlags(CPF_ConstParm | CPF_ReturnParm))
-			{
-				return {{}, TEXT("expected a scalar int32 Value parameter")};
-			}
-
-			if (Workload == EBenchmarkWorkload::Int32Identity)
-			{
-				Return = CastField<FIntProperty>(Function->GetReturnProperty());
-				if (Function->NumParms != 2 || !IsScalarIntParam(Return, Function)
-					|| Value->HasAnyPropertyFlags(CPF_OutParm | CPF_ReferenceParm)
-					|| !Return->HasAllPropertyFlags(CPF_Parm | CPF_OutParm | CPF_ReturnParm)
-					|| Return->HasAnyPropertyFlags(CPF_ConstParm | CPF_ReferenceParm)
-					|| Return->GetOffset_ForUFunction() == Value->GetOffset_ForUFunction())
+				if ((It->GetFName() != TEXT("RurealSharpBenchmarkActor_C")
+					&& It->GetFName() != TEXT("RurealBenchmarks_RurealSharpBenchmarkActor_C"))
+					|| It->GetClass()->GetPathName() != TEXT("/Script/UnrealSharpCore.CSClass"))
 				{
-					return {{}, TEXT("expected int32(int32 Value) by value")};
+					continue;
+				}
+				if (Found)
+				{
+					Unavailable = TEXT("ambiguous UnrealSharp benchmark fixture classes");
+					return nullptr;
+				}
+				Found = *It;
+			}
+			return Found;
+		}
+
+		const TCHAR* Architecture()
+		{
+#if defined(_M_ARM64EC)
+			return TEXT("arm64ec");
+#elif defined(_M_ARM64) || defined(__aarch64__)
+			return TEXT("arm64");
+#elif defined(_M_X64) || defined(__x86_64__)
+			return TEXT("x86_64");
+#elif defined(_M_IX86) || defined(__i386__)
+			return TEXT("x86");
+#else
+			return nullptr;
+#endif
+		}
+
+		/** suite=2 用分号分隔字段；拒绝不可区分的占位名，不能清洗后合并两个目标。 */
+		bool IsIdentityPart(const FString& Value)
+		{
+			if (Value.IsEmpty() || Value.TrimStartAndEnd() != Value || Value.Contains(TEXT(";")))
+			{
+				return false;
+			}
+			for (const TCHAR* Placeholder : {TEXT("-"), TEXT("?"), TEXT("n/a"), TEXT("na"), TEXT("none"),
+				TEXT("null"), TEXT("unknown"), TEXT("notrun"), TEXT("nan"), TEXT("absent")})
+			{
+				if (Value.Equals(Placeholder, ESearchCase::IgnoreCase))
+				{
+					return false;
 				}
 			}
-			else
+			for (TCHAR Ch : Value)
 			{
-				const bool bRef = Workload == EBenchmarkWorkload::Int32Ref;
-				if (Function->NumParms != 1 || Function->GetReturnProperty() != nullptr
-					|| !Value->HasAnyPropertyFlags(CPF_OutParm)
-					|| Value->HasAnyPropertyFlags(CPF_ReferenceParm) != bRef)
-				{
-					return {{}, bRef ? TEXT("expected void(int32& Value) in/out")
-						: TEXT("expected void(int32& Value) pure out")};
-				}
-			}
-		}
-
-		FScopedFunctionParams Params(Function);
-		const auto SeedParams = [&](int32 Seed)
-		{
-			if (Value != nullptr)
-			{
-				Value->SetPropertyValue_InContainer(Params.Data, Seed);
-			}
-			if (Return != nullptr)
-			{
-				Return->SetPropertyValue_InContainer(Params.Data, ~Seed);
-			}
-		};
-		const auto CheckResult = [&](int32 Seed, int32 Calls)
-		{
-			switch (Workload)
-			{
-			case EBenchmarkWorkload::Int32Identity:
-				return Return->GetPropertyValue_InContainer(Params.Data) == Seed;
-			case EBenchmarkWorkload::Int32Ref:
-				return Value->GetPropertyValue_InContainer(Params.Data) == Seed + Calls;
-			case EBenchmarkWorkload::Int32Out:
-				return Value->GetPropertyValue_InContainer(Params.Data) == BenchmarkOutMarker;
-			case EBenchmarkWorkload::Noop:
-				return true;
-			}
-			return false;
-		};
-
-		if (Value != nullptr)
-		{
-			for (int32 Probe : { -13, BenchmarkInput })
-			{
-				SeedParams(Probe);
-				Actor->ProcessEvent(Function, Params.Data);
-				if (!CheckResult(Probe, 1))
-				{
-					return {{}, TEXT("result check failed before warmup")};
-				}
-			}
-		}
-
-		SeedParams(BenchmarkInput);
-		for (int32 Index = 0; Index < BenchmarkWarmup; ++Index)
-		{
-			Actor->ProcessEvent(Function, Params.Data);
-		}
-		if (!CheckResult(BenchmarkInput, BenchmarkWarmup))
-		{
-			return {{}, TEXT("warmup result check failed")};
-		}
-
-		TArray<double> Samples;
-		Samples.Reserve(BenchmarkSamples);
-		for (int32 Sample = 0; Sample < BenchmarkSamples; ++Sample)
-		{
-			// The ref value carries across calls, but not across samples. The pure-out
-			// slot starts each sample at a sentinel so stale output cannot pass.
-			SeedParams(BenchmarkInput);
-			const double Start = FPlatformTime::Seconds();
-			for (int32 Index = 0; Index < BenchmarkIterations; ++Index)
-			{
-				Actor->ProcessEvent(Function, Params.Data);
-			}
-			const double Elapsed = FPlatformTime::Seconds() - Start;
-			if (!CheckResult(BenchmarkInput, BenchmarkIterations))
-			{
-				return {{}, TEXT("timed sample result check failed")};
-			}
-			Samples.Add(Elapsed * 1.0e9 / BenchmarkIterations);
-		}
-		return {MakeStats(Samples)};
-	}
-
-	bool IsScalarStringParam(const FStrProperty* Property, const UFunction* Function)
-	{
-		return Property != nullptr && Property->ArrayDim == 1
-			&& Property->GetOffset_ForUFunction() >= 0
-			&& Property->GetOffset_ForUFunction() % alignof(FString) == 0
-			&& Property->GetOffset_ForUFunction() <= int32(Function->ParmsSize) - int32(sizeof(FString));
-	}
-
-	FBenchmarkResult MeasureStringDispatch(UClass* FixtureClass, AActor* Actor, FName FunctionName)
-	{
-		if (FixtureClass == nullptr)
-		{
-			return {{}, TEXT("fixture class unavailable")};
-		}
-		if (Actor == nullptr)
-		{
-			return {{}, TEXT("fixture actor could not be spawned")};
-		}
-
-		UFunction* Function = FixtureClass->FindFunctionByName(FunctionName, EIncludeSuperFlag::ExcludeSuper);
-		if (Function == nullptr)
-		{
-			return {{}, TEXT("fixture function not declared on the class")};
-		}
-
-		const FStrProperty* Value = FindFProperty<FStrProperty>(Function, TEXT("Value"));
-		const FStrProperty* Return = CastField<FStrProperty>(Function->GetReturnProperty());
-		if (!Function->HasAnyFunctionFlags(FUNC_Native) || Function->HasAnyFunctionFlags(FUNC_Static | FUNC_Net)
-			|| Function->NumParms != 2 || !IsScalarStringParam(Value, Function) || !IsScalarStringParam(Return, Function)
-			|| !Value->HasAnyPropertyFlags(CPF_Parm)
-			|| Value->HasAnyPropertyFlags(CPF_ConstParm | CPF_OutParm | CPF_ReferenceParm | CPF_ReturnParm)
-			|| !Return->HasAllPropertyFlags(CPF_Parm | CPF_OutParm | CPF_ReturnParm)
-			|| Return->HasAnyPropertyFlags(CPF_ConstParm | CPF_ReferenceParm)
-			|| FMath::Abs(Value->GetOffset_ForUFunction() - Return->GetOffset_ForUFunction()) < int32(sizeof(FString)))
-		{
-			return {{}, TEXT("expected an instance thunk for FString(FString Value) by value")};
-		}
-
-		FScopedStringFunctionParams Params(Function, *Value, *Return);
-		const FString Inputs[] = { BenchmarkStringInputs[0], BenchmarkStringInputs[1] };
-		const FString Sentinel(TEXT("untouched-return"));
-		const auto SeedFrames = [&](int32 Count)
-		{
-			for (int32 Index = 0; Index < Count; ++Index)
-			{
-				uint8* Frame = Params.GetFrame(Index);
-				*Value->ContainerPtrToValuePtr<FString>(Frame) = Inputs[Index % UE_ARRAY_COUNT(Inputs)];
-				*Return->ContainerPtrToValuePtr<FString>(Frame) = Sentinel;
-			}
-		};
-		const auto Dispatch = [&](int32 Count)
-		{
-			for (int32 Index = 0; Index < Count; ++Index)
-			{
-				Actor->ProcessEvent(Function, Params.GetFrame(Index));
-			}
-		};
-		const auto CheckFrames = [&](int32 Count)
-		{
-			for (int32 Index = 0; Index < Count; ++Index)
-			{
-				const uint8* Frame = Params.GetFrame(Index);
-				const FString& Expected = Inputs[Index % UE_ARRAY_COUNT(Inputs)];
-				if (!Value->ContainerPtrToValuePtr<FString>(Frame)->Equals(Expected, ESearchCase::CaseSensitive)
-					|| !Return->ContainerPtrToValuePtr<FString>(Frame)->Equals(Expected, ESearchCase::CaseSensitive))
+				if (Ch < 0x20 || (Ch >= 0x7f && Ch <= 0x9f) || Ch == 0x2028 || Ch == 0x2029 || Ch == 0xfeff)
 				{
 					return false;
 				}
 			}
 			return true;
+		}
+
+		FString MakeIdentity(const TCHAR* RustFixture)
+		{
+			const FString Machine = FPlatformProcess::ComputerName();
+			const FString Engine = FEngineVersion::Current().ToString();
+			const FString Platform = FPlatformProcess::GetBinariesSubdirectory();
+			const FString Configuration = RsPaths::GetRuntimeConfigurationName();
+			const FString TargetType = RsPaths::GetRuntimeTargetTypeName();
+			const FString Project = FApp::GetProjectName();
+			if (!Architecture() || !IsIdentityPart(Machine) || !IsIdentityPart(Engine) || !IsIdentityPart(Platform)
+				|| !IsIdentityPart(Configuration) || !IsIdentityPart(TargetType) || !IsIdentityPart(Project))
+			{
+				return {};
+			}
+			return FString::Printf(
+				TEXT("machine=%s;ue=%s;platform=%s;arch=%s;configuration=%s;target=%s;project=%s;rust=%s;suite=2"),
+				*Machine, *Engine, *Platform, Architecture(), *Configuration, *TargetType, *Project, RustFixture);
+		}
+
+		/** TSV 使用字面小数点。不能将无法表示的正耗时舍入成一次零耗时测量。 */
+		FString FormatNanoseconds(double Value)
+		{
+			if (!FMath::IsFinite(Value) || Value <= 0 || Value >= 1.0e15)
+			{
+				return {};
+			}
+			const int64 Picoseconds = FMath::RoundToInt64(Value * 1000.0);
+			if (Picoseconds <= 0 || Picoseconds >= 1'000'000'000'000'000'000LL)
+			{
+				return {};
+			}
+			return LexToString(Picoseconds / 1000) + FString::Printf(TEXT(".%03d"), int32(Picoseconds % 1000));
+		}
+
+		constexpr int32 PercentileIndex(int32 Count, int32 Percent)
+		{
+			return (Count * Percent + 99) / 100 - 1;
+		}
+
+		static_assert(PercentileIndex(1, 95) == 0);
+		static_assert(PercentileIndex(11, 50) == 5 && PercentileIndex(11, 95) == 10);
+
+		struct FReport
+		{
+			explicit FReport(const FString& InIdentity) : Identity(InIdentity)
+			{
+				Tsv = FString(Header) + TEXT("\n");
+				Markdown = TEXT("# Rureal Script Stack Benchmark\n\n");
+				Markdown += FString::Printf(TEXT("- Engine: %s\n- Identity: `%s`\n"), *FEngineVersion::Current().ToString(), *Identity);
+				Markdown += FString::Printf(TEXT("- Samples: %d × %d iterations (warmup %d)\n"), SampleCount, Iterations, Warmup);
+				Markdown += TEXT("- Hot: warm `ProcessEvent` including thunk/VM and body. Nearest-rank P50/P95 and range of sample means, ns/call. Actor spawn, layout, frame setup, probes and checks excluded.\n");
+				Markdown += FString::Printf(TEXT("- `BenchmarkNoop()` is empty; `BenchmarkValue(%d)` returns its input. `BumpI32` carries the incremented reference across calls starting at %d per sample; `WriteOutI32` writes 0x%04X to a fresh pure out slot.\n"), Input, Input, uint32(OutMarker));
+				Markdown += FString::Printf(TEXT("- `BenchmarkString` (return) and `BenchmarkStringOut` (pure out) echo alternating by-value `%s` and `%s`; `BenchmarkStrings` reverses both with an empty middle element in one array ref.\n"), StringInputs[0], StringInputs[1]);
+				Markdown += TEXT("- `BenchmarkMixed`: XOR input into ref, complement into out, XOR input with out for return. `BenchmarkMatrix`: identity on 16 distinct doubles.\n");
+				Markdown += FString::Printf(TEXT("- `BenchmarkBatch`: increment all %d int32 elements in one array ref. One iteration is one whole batch, not one element.\n"), BatchSize);
+				Markdown += TEXT("- Cold: first function lookup and fresh checked slot layout per case in this run (1 × 1). Already loaded classes; not a cache flush, process startup, JIT or first-call timing.\n");
+				Markdown += TEXT("- Allocation and copy counters are not instrumented (blank TSV cells, not zero). Build/package cost and matching toolchain optimization profiles require separate evidence. N/A is not a pass.\n\n");
+				Markdown += TEXT("## Hot dispatch\n\n| Scenario | P50 ns/op | P95 ns/op | Note |\n|---|---:|---:|---|\n");
+				Cold = TEXT("\n## Cold layout resolution\n\n| Scenario | P50 ns/op | P95 ns/op | Note |\n|---|---:|---:|---|\n");
+			}
+
+			bool Add(const FScenario& Scenario, const FFixture& Fixture, const FResult& Result, bool bCold)
+			{
+				const bool bGeneratedString = Fixture.Kind == EImplementation::Rust && Scenario.Workload == EWorkload::StringIdentity;
+				const FString Title = FString::Printf(TEXT("%s %s"), bGeneratedString ? TEXT("Generated Rust") : Fixture.Title, Scenario.Title);
+				FString& Table = bCold ? Cold : Markdown;
+				Tsv += FString::Printf(TEXT("%s\t%s\t%s\t%s\t"), *Identity, Scenario.Key, Fixture.Key, bCold ? TEXT("cold") : TEXT("hot"));
+				const TCHAR* Reason = Result.Reason;
+				if (!Reason && Result.HotSamples.Num() != SampleCount)
+				{
+					Reason = TEXT("incomplete samples");
+				}
+				FString P50, P95;
+				if (!Reason)
+				{
+					P50 = FormatNanoseconds(bCold ? Result.ResolutionNs : Result.HotSamples[PercentileIndex(SampleCount, 50)]);
+					P95 = bCold ? P50 : FormatNanoseconds(Result.HotSamples[PercentileIndex(SampleCount, 95)]);
+					if (P50.IsEmpty() || P95.IsEmpty())
+					{
+						Reason = TEXT("duration outside positive fixed-point timer range");
+					}
+				}
+				if (Reason)
+				{
+					Table += FString::Printf(TEXT("| %s | N/A | N/A | %s |\n"), *Title, Reason);
+					Tsv += FString::Printf(TEXT("\t\t\t\t\t\tNotRun\t%s\n"), Reason);
+					return false;
+				}
+				const FString Note = bCold ? Scenario.FunctionName.ToString() : FString::Printf(TEXT("%s; range %.2f–%.2f"),
+					Fixture.Thunk, Result.HotSamples[0], Result.HotSamples.Last());
+				Table += FString::Printf(TEXT("| %s | %s | %s | %s |\n"), *Title, *P50, *P95, *Note);
+				Tsv += FString::Printf(TEXT("%d\t%d\t%s\t%s\t\t\tMeasured\t\n"),
+					bCold ? 1 : SampleCount, bCold ? 1 : Iterations, *P50, *P95);
+				return true;
+			}
+
+			FString Identity;
+			FString Markdown;
+			FString Cold;
+			FString Tsv;
 		};
 
-		constexpr int32 ProbeCount = UE_ARRAY_COUNT(BenchmarkStringInputs);
-		SeedFrames(ProbeCount);
-		Dispatch(ProbeCount);
-		if (!CheckFrames(ProbeCount))
+		FString ReportPath(const TCHAR* Filename)
 		{
-			return {{}, TEXT("FString input or return check failed before warmup")};
+			return FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Rureal"), Filename);
 		}
 
-		SeedFrames(BenchmarkWarmup);
-		Dispatch(BenchmarkWarmup);
-		if (!CheckFrames(BenchmarkWarmup))
+		bool Publish(const FString& Path, const FString& Contents)
 		{
-			return {{}, TEXT("FString input or return check failed after warmup")};
-		}
-
-		TArray<double> Samples;
-		Samples.Reserve(BenchmarkSamples);
-		for (int32 Sample = 0; Sample < BenchmarkSamples; ++Sample)
-		{
-			// Separate sentinel-seeded frames let the untimed check catch any individual missed write.
-			SeedFrames(BenchmarkIterations);
-			const double Start = FPlatformTime::Seconds();
-			Dispatch(BenchmarkIterations);
-			const double Elapsed = FPlatformTime::Seconds() - Start;
-			if (!CheckFrames(BenchmarkIterations))
+			IFileManager& Files = IFileManager::Get();
+			const FString Temp = Path + TEXT(".") + FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT(".tmp");
+			if (!FFileHelper::SaveStringToFile(Contents, *Temp, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)
+				|| !Files.Move(*Path, *Temp, false))
 			{
-				return {{}, TEXT("FString input or return check failed after timed sample")};
+				Files.Delete(*Temp, false, true);
+				return false;
 			}
-			Samples.Add(Elapsed * 1.0e9 / BenchmarkIterations);
+			UE_LOG(LogRurealEditor, Log, TEXT("Stack benchmark: wrote %s"), *Path);
+			return true;
 		}
-		return {MakeStats(Samples)};
-	}
 
-	FString FormatRow(const TCHAR* Name, const FBenchmarkResult& Result, const TCHAR* Note)
-	{
-		if (!Result.Stats.bValid)
+		FResult MeasureFixture(FFixture& Fixture, const FScenario& Scenario)
 		{
-			return FString::Printf(TEXT("| %s | N/A | N/A | %s |\n"), Name, Result.UnavailableReason);
+			if (Fixture.Unavailable)
+			{
+				return FResult::NotRun(Fixture.Unavailable);
+			}
+			if (Fixture.Kind == EImplementation::Blueprint && !Scenario.bBlueprint)
+			{
+				return FResult::NotRun(BlueprintUnavailable);
+			}
+			if (Scenario.Workload == EWorkload::Noop && !Fixture.bIdentityObserved)
+			{
+				return FResult::NotRun(TEXT("no observable identity dispatch on this actor"));
+			}
+			FResult Result = Measure(Fixture.Actor, Fixture.Kind, Scenario.Workload, Scenario.FunctionName);
+			if (Scenario.Workload == EWorkload::Int32Identity)
+			{
+				Fixture.bIdentityObserved = !Result.Reason;
+			}
+			return Result;
 		}
-		return FString::Printf(
-			TEXT("| %s | %.2f | %.2f | %s |\n"),
-			Name,
-			Result.Stats.P50,
-			Result.Stats.P95,
-			Note);
+
+		/** 控制台与自动化共用一次采集。调用失败时不能让上一次的 TSV 冒充新结果。 */
+		bool Run(FAutomationTestBase* Test)
+		{
+			static bool bRunning = false;
+			if (!IsInGameThread() || bRunning)
+			{
+				UE_LOG(LogRurealEditor, Error, TEXT("Stack benchmark requires exclusive execution on the game thread."));
+				return false;
+			}
+			TGuardValue<bool> Running(bRunning, true);
+			const FString TsvPath = ReportPath(TEXT("Benchmark.tsv"));
+			const FString MarkdownPath = ReportPath(TEXT("Benchmark.md"));
+			IFileManager& Files = IFileManager::Get();
+			Files.MakeDirectory(*FPaths::GetPath(TsvPath), true);
+			if (!Files.DirectoryExists(*FPaths::GetPath(TsvPath)) || !Files.Delete(*TsvPath, false) || !Files.Delete(*MarkdownPath, false))
+			{
+				UE_LOG(LogRurealEditor, Error, TEXT("Stack benchmark: cannot prepare output directory or retire previous reports."));
+				return false;
+			}
+
+			UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+			if (!IsValid(World))
+			{
+				UE_LOG(LogRurealEditor, Error, TEXT("Stack benchmark: editor world unavailable."));
+				return false;
+			}
+			// 编辑器世界默认阻止 Actor 脚本执行，离开作用域即还原。先编译蓝图，再解析所有类。
+			TGuardValue<bool> AllowScriptExecution(GAllowActorScriptExecutionInEditor, true);
+			TStrongObjectPtr<UBlueprint> Blueprint(CreateBlueprintFixture());
+			FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
+			// 身份记录本轮选定的目标，成功注册和实际执行另由各行状态证明。
+			const bool bRequireDedicatedRust = FParse::Param(FCommandLine::Get(), TEXT("RurealBenchmarkRequireRust"));
+			const TCHAR* RustFixture = TEXT("ARurealBenchmarkActor");
+			URsClass* Rust = Host.FindScriptClass(RustFixture);
+			const bool bDedicatedRust = Rust != nullptr;
+			if (!Rust && !bRequireDedicatedRust)
+			{
+				Rust = Host.FindScriptClass(TEXT("ATestRustActor"));
+				if (Rust)
+				{
+					RustFixture = TEXT("ATestRustActor");
+				}
+			}
+			const TCHAR* SharpError = nullptr;
+			UClass* Sharp = FindSharpClass(SharpError);
+			const bool bRequireSharp = Sharp || SharpError
+				|| FParse::Param(FCommandLine::Get(), TEXT("RurealBenchmarkRequireSharp"));
+			if (!Sharp && !SharpError)
+			{
+				SharpError = SharpUnavailable;
+			}
+			if (Test && !bDedicatedRust)
+			{
+				if (bRequireDedicatedRust)
+				{
+					Test->AddError(TEXT("Required ARurealBenchmarkActor is not registered."));
+				}
+				else
+				{
+					Test->AddInfo(TEXT("Dedicated Rust fixture absent; only the legacy Rust workloads are required."));
+				}
+			}
+			const FString Identity = MakeIdentity(RustFixture);
+			if (Identity.IsEmpty())
+			{
+				UE_LOG(LogRurealEditor, Error, TEXT("Stack benchmark: incomplete or invalid machine/build identity."));
+				return false;
+			}
+			FReport Report(Identity);
+			FFixture Fixtures[] = {
+				{EImplementation::Native, TEXT("Native"), TEXT("Native C++"), TEXT("native UFUNCTION thunk"),
+					ARsBenchmarkNativeActor::StaticClass(), nullptr},
+				{EImplementation::Rust, TEXT("Rust"), TEXT("Rust"), TEXT("generated Rureal Rust thunk"),
+					Rust, Rust ? nullptr : TEXT("selected ARurealBenchmarkActor fixture not registered")},
+				{EImplementation::UnrealSharp, TEXT("UnrealSharp"), TEXT("UnrealSharp"), TEXT("UnrealSharp managed thunk"),
+					Sharp, SharpError},
+				{EImplementation::Blueprint, TEXT("Blueprint"), TEXT("Blueprint"), TEXT("K2 bytecode"),
+					Blueprint.Get() ? Blueprint->GeneratedClass.Get() : nullptr, Blueprint.Get() ? nullptr : TEXT("K2 fixture construction or compile failed")},
+				{EImplementation::FastPath, TEXT("RustFastPath"), TEXT("Rust fast path"), nullptr, nullptr, FastPathUnavailable},
+			};
+			ON_SCOPE_EXIT
+			{
+				for (const FFixture& Fixture : Fixtures)
+				{
+					if (IsValid(Fixture.Actor))
+					{
+						Fixture.Actor->Destroy();
+					}
+				}
+			};
+			FActorSpawnParameters Spawn;
+			Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+			Spawn.ObjectFlags = RF_Transient;
+			Spawn.bTemporaryEditorActor = true;
+			for (FFixture& Fixture : Fixtures)
+			{
+				if (!Fixture.Unavailable)
+				{
+					if (!IsValid(Fixture.Class) || !Fixture.Class->IsChildOf(AActor::StaticClass())
+						|| Fixture.Class->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists))
+					{
+						Fixture.Unavailable = TEXT("fixture is not a current concrete actor class");
+						continue;
+					}
+					Fixture.Actor = World->SpawnActor<AActor>(Fixture.Class, FTransform::Identity, Spawn);
+					if (!IsValid(Fixture.Actor) || Fixture.Actor->GetClass() != Fixture.Class)
+					{
+						Fixture.Unavailable = TEXT("fixture actor could not be spawned on the exact class");
+					}
+				}
+			}
+
+			for (const FScenario& Scenario : Scenarios())
+			{
+				TMap<EImplementation, FResult> Results;
+				for (FFixture& Fixture : Fixtures)
+				{
+					Results.Add(Fixture.Kind, MeasureFixture(Fixture, Scenario));
+				}
+				// 保留既有字符串配对门槛，且任何对端都不以缺失的原生对照申报可比数据。
+				FResult& Native = Results.FindChecked(EImplementation::Native);
+				if (Scenario.Workload == EWorkload::StringIdentity && !Native.Reason && Results.FindChecked(EImplementation::Rust).Reason)
+				{
+					Native = FResult::NotRun(TEXT("matched generated Rust FString result unavailable"));
+				}
+				for (const FFixture& Fixture : Fixtures)
+				{
+					FResult& Result = Results.FindChecked(Fixture.Kind);
+					if (Native.Reason && !Result.Reason)
+					{
+						Result = FResult::NotRun(TEXT("matched native C++ result unavailable"));
+					}
+					const bool bColdMeasured = Report.Add(Scenario, Fixture, Result, true);
+					const bool bHotMeasured = Report.Add(Scenario, Fixture, Result, false);
+					const bool bRequired = Fixture.Kind == EImplementation::Native
+						|| (Fixture.Kind == EImplementation::Rust && (bDedicatedRust || Scenario.bLegacyRust))
+						|| (Fixture.Kind == EImplementation::Blueprint && Scenario.bBlueprint)
+						|| (Fixture.Kind == EImplementation::UnrealSharp && bRequireSharp);
+					if (Test && bRequired)
+					{
+						Test->TestTrue(FString::Printf(TEXT("%s %s cold/hot measured: %s"), Fixture.Key, Scenario.Key,
+							Result.Reason ? Result.Reason : TEXT("see Benchmark.tsv")), bColdMeasured && bHotMeasured);
+					}
+				}
+			}
+			Report.Markdown += Report.Cold;
+			if (!Publish(MarkdownPath, Report.Markdown) || !Publish(TsvPath, Report.Tsv))
+			{
+				UE_LOG(LogRurealEditor, Error, TEXT("Stack benchmark: report publication failed."));
+				return false;
+			}
+			if (Test)
+			{
+				FString Markdown, Tsv;
+				Test->TestTrue(TEXT("Markdown contains this run's complete tables"),
+					FFileHelper::LoadFileToString(Markdown, *MarkdownPath) && Markdown == Report.Markdown);
+				Test->TestTrue(TEXT("TSV contains this run's complete matrix"),
+					FFileHelper::LoadFileToString(Tsv, *TsvPath) && Tsv == Report.Tsv);
+				Test->AddInfo(TEXT("Optional NotRun rows are not coverage. See Benchmark.tsv; this checks dispatch, not the performance budget."));
+			}
+			return true;
+		}
 	}
-}
-
-void ARsBenchmarkNativeActor::BenchmarkNoop()
-{
-}
-
-int32 ARsBenchmarkNativeActor::BenchmarkValue(int32 Value)
-{
-	return Value;
-}
-
-void ARsBenchmarkNativeActor::BumpI32(int32& Value)
-{
-	++Value;
-}
-
-void ARsBenchmarkNativeActor::WriteOutI32(int32& Value)
-{
-	Value = BenchmarkOutMarker;
-}
-
-FString ARsBenchmarkNativeActor::BenchmarkString(FString Value)
-{
-	return Value;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
@@ -443,151 +459,54 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FRsBenchmarkAutomationTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	const FString ReportPath = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Rureal"), TEXT("Benchmark.md"));
-	IFileManager::Get().Delete(*ReportPath, false, true, true);
-	RurealRunStackBenchmark();
-	const bool bWritten = TestTrue(TEXT("benchmark report is written"), FPaths::FileExists(ReportPath));
-	if (bWritten)
+	using namespace Rureal::Benchmark;
+	if (!TestTrue(TEXT("current reports published"), Rureal::Benchmark::Run(this)))
 	{
-		FString Report;
-		if (TestTrue(TEXT("benchmark report is readable"), FFileHelper::LoadFileToString(Report, *ReportPath)))
+		return false;
+	}
+	FString Tsv;
+	if (!TestTrue(TEXT("read structured benchmark"), FFileHelper::LoadFileToString(Tsv, *ReportPath(TEXT("Benchmark.tsv")))))
+	{
+		return false;
+	}
+	TArray<FString> Lines;
+	Tsv.ParseIntoArrayLines(Lines);
+	if (!TestEqual(TEXT("two phases for each scenario and implementation"), Lines.Num(), 1 + 2 * 5 * Scenarios().Num()))
+	{
+		return false;
+	}
+	TestEqual(TEXT("M6-02 header"), Lines[0], FString(Header));
+	TSet<FString> Keys;
+	for (int32 Index = 1; Index < Lines.Num(); ++Index)
+	{
+		TArray<FString> Fields;
+		Lines[Index].ParseIntoArray(Fields, TEXT("\t"), false);
+		if (!TestEqual(TEXT("TSV column count including empty fields"), Fields.Num(), 12))
 		{
-			for (const TCHAR* Name : { TEXT("Native C++ no-op"), TEXT("Rust no-op"),
-				TEXT("Native C++ arg+return"), TEXT("Rust arg+return"),
-				TEXT("Native C++ int32 ref"), TEXT("Rust int32 ref"),
-				TEXT("Native C++ int32 out"), TEXT("Rust int32 out"),
-				TEXT("Native C++ FString identity"), TEXT("Generated Rust FString identity") })
-			{
-				TestTrue(FString::Printf(TEXT("report contains %s"), Name),
-					Report.Contains(FString::Printf(TEXT("| %s | "), Name)));
-				TestFalse(FString::Printf(TEXT("%s has timings"), Name),
-					Report.Contains(FString::Printf(TEXT("| %s | N/A |"), Name)));
-			}
-			TestTrue(TEXT("UnrealSharp no-op is explicitly unavailable"), Report.Contains(
-				TEXT("| UnrealSharp no-op | N/A | N/A | no equivalent UnrealSharp benchmark fixture supplied |")));
-			TestTrue(TEXT("UnrealSharp identity is explicitly unavailable"), Report.Contains(
-				TEXT("| UnrealSharp arg+return | N/A | N/A | no equivalent UnrealSharp benchmark fixture supplied |")));
-			TestTrue(TEXT("Blueprint no-op is explicitly unavailable"), Report.Contains(
-				TEXT("| Blueprint no-op | N/A | N/A | no equivalent Blueprint benchmark fixture supplied |")));
-			TestTrue(TEXT("Blueprint identity is explicitly unavailable"), Report.Contains(
-				TEXT("| Blueprint arg+return | N/A | N/A | no equivalent Blueprint benchmark fixture supplied |")));
+			return false;
+		}
+		const FString Key = Fields[1] + TEXT("/") + Fields[2] + TEXT("/") + Fields[3];
+		TestFalse(TEXT("unique case and phase"), Keys.Contains(Key));
+		Keys.Add(Key);
+		const bool bCold = Fields[3] == TEXT("cold");
+		TestTrue(Key, !Fields[0].IsEmpty() && (bCold || Fields[3] == TEXT("hot")) && Fields[8].IsEmpty() && Fields[9].IsEmpty());
+		if (Fields[10] == TEXT("NotRun"))
+		{
+			TestTrue(Key, Fields[4].IsEmpty() && Fields[5].IsEmpty() && Fields[6].IsEmpty() && Fields[7].IsEmpty() && !Fields[11].IsEmpty());
+		}
+		else
+		{
+			const double P50 = FCString::Atod(*Fields[6]);
+			const double P95 = FCString::Atod(*Fields[7]);
+			TestTrue(Key, Fields[10] == TEXT("Measured") && Fields[11].IsEmpty()
+				&& Fields[4] == FString::FromInt(bCold ? 1 : SampleCount) && Fields[5] == FString::FromInt(bCold ? 1 : Iterations)
+				&& P50 > 0 && P95 >= P50 && FMath::IsFinite(P95) && (!bCold || P50 == P95));
 		}
 	}
-	return true;
+	return !HasAnyErrors();
 }
 
 void RurealRunStackBenchmark()
 {
-	if (GEditor == nullptr)
-	{
-		UE_LOG(LogRurealEditor, Error, TEXT("Stack benchmark: GEditor unavailable."));
-		return;
-	}
-
-	UWorld* World = GEditor->GetEditorWorldContext().World();
-	if (World == nullptr)
-	{
-		UE_LOG(LogRurealEditor, Error, TEXT("Stack benchmark: editor world unavailable."));
-		return;
-	}
-
-	// 编辑器世界默认阻止 Actor 脚本执行；基准必须显式放行才能走真实 thunk。
-	TGuardValue<bool> AllowScriptExecution(GAllowActorScriptExecutionInEditor, true);
-
-	FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
-	UE_LOG(LogRurealEditor, Display, TEXT("Stack benchmark: starting."));
-	FActorSpawnParameters SpawnParameters;
-	SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-	SpawnParameters.ObjectFlags = RF_Transient;
-
-	UClass* NativeClass = ARsBenchmarkNativeActor::StaticClass();
-	AActor* NativeActor = World->SpawnActor<AActor>(NativeClass, FTransform::Identity, SpawnParameters);
-
-	URsClass* RustClass = Host.FindScriptClass(TEXT("ATestRustActor"));
-	AActor* RustActor = RustClass != nullptr
-		? World->SpawnActor<AActor>(RustClass, FTransform::Identity, SpawnParameters)
-		: nullptr;
-
-	const FName NoopName = GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BenchmarkNoop);
-	const FName ValueName = GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BenchmarkValue);
-	const FBenchmarkResult NativeNoop = MeasureDispatch(NativeClass, NativeActor, NoopName, EBenchmarkWorkload::Noop);
-	const FBenchmarkResult RustNoop = MeasureDispatch(RustClass, RustActor, NoopName, EBenchmarkWorkload::Noop);
-	const FBenchmarkResult NativeValue = MeasureDispatch(NativeClass, NativeActor, ValueName, EBenchmarkWorkload::Int32Identity);
-	const FBenchmarkResult RustValue = MeasureDispatch(RustClass, RustActor, ValueName, EBenchmarkWorkload::Int32Identity);
-	const FName RefName = GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BumpI32);
-	const FName OutName = GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, WriteOutI32);
-	const FBenchmarkResult NativeRef = MeasureDispatch(NativeClass, NativeActor, RefName, EBenchmarkWorkload::Int32Ref);
-	const FBenchmarkResult RustRef = MeasureDispatch(RustClass, RustActor, RefName, EBenchmarkWorkload::Int32Ref);
-	const FBenchmarkResult NativeOut = MeasureDispatch(NativeClass, NativeActor, OutName, EBenchmarkWorkload::Int32Out);
-	const FBenchmarkResult RustOut = MeasureDispatch(RustClass, RustActor, OutName, EBenchmarkWorkload::Int32Out);
-
-	const FName StringName = GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BenchmarkString);
-	FBenchmarkResult NativeString = MeasureStringDispatch(NativeClass, NativeActor, StringName);
-	FBenchmarkResult RustString = MeasureStringDispatch(RustClass, RustActor, StringName);
-	if (NativeString.Stats.bValid && !RustString.Stats.bValid)
-	{
-		NativeString = {{}, TEXT("matched generated Rust FString result unavailable")};
-	}
-	else if (RustString.Stats.bValid && !NativeString.Stats.bValid)
-	{
-		RustString = {{}, TEXT("matched native C++ FString result unavailable")};
-	}
-
-	FString Report;
-	Report += TEXT("# Rureal Script Stack Benchmark\n\n");
-	Report += FString::Printf(TEXT("- Engine: %s\n"), *FEngineVersion::Current().ToString());
-	Report += FString::Printf(
-		TEXT("- Samples: %d × %d iterations (warmup %d)\n"),
-		BenchmarkSamples,
-		BenchmarkIterations,
-		BenchmarkWarmup);
-	Report += TEXT("- Metric: warm `ProcessEvent` calls, including thunk and callable body. P50/P95 are nearest-rank percentiles of sample means, in ns/call.\n");
-	Report += FString::Printf(TEXT("- Workloads: `void BenchmarkNoop()` and `int32 BenchmarkValue(int32 Value)` returning `Value` (timed input: %d).\n"), BenchmarkInput);
-	Report += TEXT("- `BumpI32` increments a mutable int32 reference, reusing the updated value on the next call.\n");
-	Report += FString::Printf(TEXT("- `WriteOutI32` writes `0x%04X` to a pure int32 out parameter. Both ref and out slots start each sample at %d.\n"),
-		static_cast<uint32>(BenchmarkOutMarker), BenchmarkInput);
-	Report += FString::Printf(TEXT("- `FString BenchmarkString(FString Value)` returns its by-value input unchanged. Warm reverse `ProcessEvent` calls alternate the nonempty inputs `%s` and `%s`, each in its own preseeded frame. Every input and return is checked outside timing.\n"),
-		BenchmarkStringInputs[0], BenchmarkStringInputs[1]);
-	Report += TEXT("- Class and function lookup, spawn, parameter setup, and result checks are outside the timed loops. Cold resolution is not measured. No separate Rureal fast-path comparison is configured.\n\n");
-	Report += TEXT("| Scenario | P50 ns/op | P95 ns/op | Note |\n|---|---:|---:|---|\n");
-	Report += FormatRow(TEXT("Native C++ no-op"), NativeNoop, TEXT("native UFUNCTION thunk"));
-	Report += FormatRow(TEXT("Rust no-op"), RustNoop, TEXT("Rureal Rust thunk"));
-	Report += FormatRow(TEXT("UnrealSharp no-op"), {{}, SharpUnavailable}, nullptr);
-	Report += FormatRow(TEXT("Blueprint no-op"), {{}, BlueprintUnavailable}, nullptr);
-	Report += FormatRow(TEXT("Native C++ arg+return"), NativeValue, TEXT("native UFUNCTION thunk"));
-	Report += FormatRow(TEXT("Rust arg+return"), RustValue, TEXT("Rureal Rust thunk"));
-	Report += FormatRow(TEXT("UnrealSharp arg+return"), {{}, SharpUnavailable}, nullptr);
-	Report += FormatRow(TEXT("Blueprint arg+return"), {{}, BlueprintUnavailable}, nullptr);
-	Report += FormatRow(TEXT("Native C++ int32 ref"), NativeRef, TEXT("native UFUNCTION thunk"));
-	Report += FormatRow(TEXT("Rust int32 ref"), RustRef, TEXT("Rureal Rust thunk"));
-	Report += FormatRow(TEXT("UnrealSharp int32 ref"), {{}, SharpUnavailable}, nullptr);
-	Report += FormatRow(TEXT("Blueprint int32 ref"), {{}, BlueprintUnavailable}, nullptr);
-	Report += FormatRow(TEXT("Native C++ int32 out"), NativeOut, TEXT("native UFUNCTION thunk"));
-	Report += FormatRow(TEXT("Rust int32 out"), RustOut, TEXT("Rureal Rust thunk"));
-	Report += FormatRow(TEXT("UnrealSharp int32 out"), {{}, SharpUnavailable}, nullptr);
-	Report += FormatRow(TEXT("Blueprint int32 out"), {{}, BlueprintUnavailable}, nullptr);
-	Report += FormatRow(TEXT("Native C++ FString identity"), NativeString, TEXT("native UFUNCTION thunk; by-value input and return"));
-	Report += FormatRow(TEXT("Generated Rust FString identity"), RustString, TEXT("generated Rureal Rust thunk; includes FString/String marshaling"));
-	Report += FormatRow(TEXT("UnrealSharp FString identity"), {{}, SharpUnavailable}, nullptr);
-	Report += FormatRow(TEXT("Blueprint FString identity"), {{}, BlueprintUnavailable}, nullptr);
-
-	const FString ReportDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Rureal"));
-	const FString ReportPath = FPaths::Combine(ReportDir, TEXT("Benchmark.md"));
-	IFileManager::Get().MakeDirectory(*ReportDir, true);
-	if (FFileHelper::SaveStringToFile(Report, *ReportPath))
-	{
-		UE_LOG(LogRurealEditor, Log, TEXT("Stack benchmark: wrote %s"), *ReportPath);
-	}
-	else
-	{
-		UE_LOG(LogRurealEditor, Error, TEXT("Stack benchmark: failed to write %s"), *ReportPath);
-	}
-
-	for (AActor* Actor : { NativeActor, RustActor })
-	{
-		if (Actor != nullptr)
-		{
-			Actor->Destroy();
-		}
-	}
+	Rureal::Benchmark::Run(nullptr);
 }

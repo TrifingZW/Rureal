@@ -2,5 +2,5 @@
 
 #include "CoreMinimal.h"
 
-/** 测量 Rust、C# 与蓝图脚本分发耗时，并提供原生基线。 */
+/** 在编辑器游戏线程比较相同 ProcessEvent 负载，将 Markdown 与 TSV 写入 Saved/Rureal。 */
 void RurealRunStackBenchmark();

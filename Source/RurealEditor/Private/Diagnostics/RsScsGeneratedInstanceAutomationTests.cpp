@@ -4,6 +4,7 @@
 
 #include "Components/SceneComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Diagnostics/RsScsFixture.h"
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
 #include "Engine/Engine.h"
@@ -14,6 +15,7 @@
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/SpringArmComponent.h"
+#include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "Misc/ScopeExit.h"
 #include "Runtime/RsRuntimeHost.h"
@@ -58,7 +60,12 @@ bool FRsScsGeneratedInstanceAutomationTest::RunTest(const FString& Parameters)
 	(void)Parameters;
 
 	URsClass* ParentClass = FRurealModule::Get().GetRuntimeHost().FindScriptClass(FName(TEXT("ATestRustActor")));
-	if (!TestNotNull(TEXT("Rust actor fixture is registered"), ParentClass))
+	if (ParentClass == nullptr)
+	{
+		AddInfo(TEXT("ATestRustActor is not staged; using an in-process V2 descriptor, not packaged Rust evidence."));
+		ParentClass = Rureal::ScsEditorFixture::RegisterParent(*this, true);
+	}
+	if (!TestNotNull(TEXT("Script actor fixture is registered"), ParentClass))
 	{
 		return false;
 	}
@@ -71,6 +78,8 @@ bool FRsScsGeneratedInstanceAutomationTest::RunTest(const FString& Parameters)
 		return false;
 	}
 	const bool bParentCastsShadow = ParentTemplate->CastShadow;
+	const int32 ParentPriority = ParentTemplate->TranslucencySortPriority;
+	const int32 OverridePriority = ParentPriority == 317 ? 318 : 317;
 
 	UEngine* Engine = GEngine;
 	if (!TestNotNull(TEXT("Engine is available for the isolated world context"), Engine))
@@ -110,7 +119,7 @@ bool FRsScsGeneratedInstanceAutomationTest::RunTest(const FString& Parameters)
 
 	auto CompileChild = [this, &Blueprint]() -> UBlueprintGeneratedClass*
 	{
-		FKismetEditorUtilities::CompileBlueprint(Blueprint.Get());
+		FKismetEditorUtilities::CompileBlueprint(Blueprint.Get(), EBlueprintCompileOptions::SkipSave | EBlueprintCompileOptions::SkipGarbageCollection);
 		if (!TestTrue(TEXT("Blueprint child compiles without errors"), Blueprint->Status != BS_Error))
 		{
 			return nullptr;
@@ -205,6 +214,7 @@ bool FRsScsGeneratedInstanceAutomationTest::RunTest(const FString& Parameters)
 		return false;
 	}
 	MeshOverride->SetCastShadow(!bParentCastsShadow);
+	MeshOverride->SetTranslucentSortPriority(OverridePriority);
 	CastChecked<USpringArmComponent>(ArmNode->ComponentTemplate)->TargetArmLength = EditedArmLength;
 
 	// Add a reflected component to change the class layout and exercise actor replacement on compile.
@@ -217,6 +227,47 @@ bool FRsScsGeneratedInstanceAutomationTest::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
+	// Resolve the record again after compile. A stale pointer to the pre-compile override
+	// is not evidence that the generated class selected it, or that it has a cookable delta.
+	UInheritableComponentHandler* CurrentHandler = GeneratedClass->GetInheritableComponentHandler(false);
+	const FComponentKey Key(MeshNode);
+	UStaticMeshComponent* CurrentOverride = CurrentHandler != nullptr
+		? Cast<UStaticMeshComponent>(CurrentHandler->GetOverridenComponentTemplate(Key)) : nullptr;
+	if (!TestTrue(TEXT("The child selects exactly its keyed value override"), IsValid(CurrentOverride)
+		&& CurrentOverride != ParentTemplate && CurrentOverride->GetOuter() == GeneratedClass
+		&& CurrentOverride == MeshNode->GetActualComponentTemplate(GeneratedClass)
+		&& CurrentHandler->FindKey(CurrentOverride).Match(Key) && bool(CurrentOverride->CastShadow) != bParentCastsShadow))
+	{
+		return false;
+	}
+	FBlueprintCookedComponentInstancingData Delta;
+	FBlueprintEditorUtils::BuildComponentInstancingData(CurrentOverride, Delta, /*bUseTemplateArchetype=*/true);
+	if (!TestTrue(TEXT("The inherited override has a non-editor CastShadow value delta"), Delta.bHasValidCookedData
+		&& Delta.ChangedPropertyList.ContainsByPredicate([](const FBlueprintComponentChangedPropertyInfo& Entry)
+		{
+			return Entry.PropertyName == TEXT("CastShadow") && Entry.ArrayIndex == 0;
+		})))
+	{
+		return false;
+	}
+	// Use a separate data object for the cook-default (CDO) comparison. Never write an
+	// editor-built cache into a live Blueprint record or pretend this is a packaged run.
+	FBlueprintCookedComponentInstancingData Data;
+	FBlueprintEditorUtils::BuildComponentInstancingData(CurrentOverride, Data);
+	if (TestTrue(TEXT("Cook-default gathering includes a changed runtime value"), Data.bHasValidCookedData
+		&& Data.ChangedPropertyList.ContainsByPredicate([](const FBlueprintComponentChangedPropertyInfo& Entry)
+		{
+			return Entry.PropertyName == TEXT("TranslucencySortPriority") && Entry.ArrayIndex == 0;
+		})))
+	{
+		Data.BuildCachedPropertyDataFromTemplate(CurrentOverride);
+		AActor* Receiver = SpawnScsActor(*World, AActor::StaticClass());
+		UStaticMeshComponent* Restored = Receiver != nullptr && !Data.GetCachedPropertyData().IsEmpty()
+			? Cast<UStaticMeshComponent>(Receiver->CreateComponentFromTemplateData(&Data)) : nullptr;
+		TestTrue(TEXT("The instancing stream restores the changed value on a separate actor"),
+			IsValid(Restored) && Restored->GetOwner() == Receiver && Restored->GetClass() == CurrentOverride->GetClass()
+			&& bool(Restored->CastShadow) != bParentCastsShadow && Restored->TranslucencySortPriority == OverridePriority);
+	}
 	AActor* ReinstancedChild = FindObjectFast<AActor>(World->PersistentLevel, LiveChildName);
 	if (TestTrue(TEXT("Live child remains in the world after compile"), IsValid(ReinstancedChild)))
 	{
@@ -228,6 +279,10 @@ bool FRsScsGeneratedInstanceAutomationTest::RunTest(const FString& Parameters)
 		TestNotNull(TEXT("Edited Blueprint child spawns"), FreshChild))
 	{
 		CheckChild(*FreshChild, TEXT("Fresh Blueprint child"), true, true);
+		const auto* FreshMesh = ReadScsComponent<UStaticMeshComponent>(*FreshChild, MeshName);
+		TestTrue(TEXT("The fresh child observes the gathered runtime override, not the parent default"),
+			FreshMesh && FreshMesh->TranslucencySortPriority == OverridePriority && ParentTemplate->TranslucencySortPriority == ParentPriority);
+		TestEqual(TEXT("No duplicated SCS nodes after recompilation"), Rureal::ScsEditorFixture::CountScs(*FreshChild), 3);
 	}
 	if (AActor* FreshParent = SpawnScsActor(*World, ParentClass);
 		TestNotNull(TEXT("Rust parent still spawns after child edit"), FreshParent))

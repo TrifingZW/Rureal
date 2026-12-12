@@ -27,6 +27,9 @@
 #include "UObject/StructOnScope.h"
 #include "UObject/UnrealType.h"
 
+namespace RurealK2StructRefOutTest
+{
+
 namespace
 {
 	URsClass* FixtureScriptClass(FAutomationTestBase& Test)
@@ -483,4 +486,5 @@ bool FRsK2StructRefOutReturnAutomationTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+} // namespace RurealK2StructRefOutTest
 #endif

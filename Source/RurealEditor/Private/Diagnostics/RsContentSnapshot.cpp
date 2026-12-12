@@ -1,7 +1,9 @@
 #include "RsContentSnapshot.h"
 
+#include "Containers/Map.h"
 #include "Containers/StringConv.h"
 #include "HAL/FileManager.h"
+#include "Misc/Char.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Guid.h"
 #include "Misc/Paths.h"
@@ -28,6 +30,47 @@ namespace RurealContentSnapshot
 	{
 		return FPaths::ConvertRelativePathToFull(
 			FPaths::Combine(FPaths::ProjectIntermediateDir(), TEXT("Rureal/Content"), FileName));
+	}
+
+	bool PublishCatalog(const FString& Output, const TCHAR* Header, TArray<FString>& Rows)
+	{
+		TMap<FString, FString> Symbols;
+		Symbols.Reserve(Rows.Num());
+		for (const FString& Row : Rows)
+		{
+			FString Kind, Name;
+			if (!Row.Split(TEXT("\t"), &Kind, &Name)
+				|| (Kind != TEXT("tag") && Kind != TEXT("channel") && Kind != TEXT("profile")))
+			{
+				UE_LOG(LogRurealContentSnapshot, Error, TEXT("Invalid catalog row: %s"), *Row);
+				return false;
+			}
+			int32 End = INDEX_NONE;
+			if (Name.FindChar(TEXT('\t'), End))
+			{
+				Name.LeftInline(End);
+			}
+
+			// Match xtask::content::symbol: one underscore per Unicode scalar, not UTF-16 unit.
+			FString Symbol = Kind.ToUpper() + TEXT("_");
+			const FTCHARToUTF8 Utf8(*Name);
+			for (int32 Index = 0; Index < Utf8.Length(); ++Index)
+			{
+				const uint8 Byte = static_cast<uint8>(Utf8.Get()[Index]);
+				if ((Byte & 0xc0) != 0x80)
+				{
+					Symbol.AppendChar(Byte < 128 && FChar::IsAlnum(Byte) ? FChar::ToUpper(Byte) : TEXT('_'));
+				}
+			}
+			if (const FString* Other = Symbols.Find(Symbol))
+			{
+				UE_LOG(LogRurealContentSnapshot, Error, TEXT("Catalog conflict at Rust constant %s: '%s' and '%s'"),
+					*Symbol, **Other, *Name);
+				return false;
+			}
+			Symbols.Add(MoveTemp(Symbol), MoveTemp(Name));
+		}
+		return Publish(Output, Header, Rows);
 	}
 
 	bool Publish(const FString& Output, const TCHAR* Header, TArray<FString>& Rows)

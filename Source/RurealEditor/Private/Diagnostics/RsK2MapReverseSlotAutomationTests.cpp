@@ -26,6 +26,9 @@
 #include "UObject/StructOnScope.h"
 #include "UObject/UnrealType.h"
 
+namespace RurealK2MapReverseSlotTest
+{
+
 namespace
 {
 	URsClass* FixtureScriptClass(FAutomationTestBase& Test)
@@ -426,4 +429,5 @@ bool FRsK2MapReverseSlotAutomationTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+} // namespace RurealK2MapReverseSlotTest
 #endif

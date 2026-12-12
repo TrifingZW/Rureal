@@ -24,10 +24,15 @@ namespace
 
 namespace RurealContentSnapshot
 {
-	bool ExportCollision()
+	bool CollectCollision(TArray<FString>& Rows)
 	{
+		Rows.Reset();
 		const UCollisionProfile* Settings = UCollisionProfile::Get();
-		TArray<FString> Rows;
+		if (!Settings)
+		{
+			UE_LOG(LogRurealContentSnapshot, Error, TEXT("Collision settings are unavailable."));
+			return false;
+		}
 		for (int32 Index = 0; Index < ECC_MAX; ++Index)
 		{
 			const ECollisionChannel Channel = static_cast<ECollisionChannel>(Index);
@@ -64,7 +69,13 @@ namespace RurealContentSnapshot
 			Rows.Add(FString::Printf(TEXT("profile\t%s"), *Name));
 		}
 
-		return Publish(GetSnapshotPath(TEXT("Collision.tsv")), TEXT("rureal-collision\t1"), Rows);
+		return true;
+	}
+
+	bool ExportCollision(const FString& Output)
+	{
+		TArray<FString> Rows;
+		return CollectCollision(Rows) && PublishCatalog(Output, TEXT("rureal-collision\t1"), Rows);
 	}
 }
 

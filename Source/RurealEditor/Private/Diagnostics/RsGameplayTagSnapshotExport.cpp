@@ -26,13 +26,13 @@ namespace
 
 namespace RurealContentSnapshot
 {
-	bool ExportGameplayTags()
+	bool CollectGameplayTags(TArray<FString>& Rows)
 	{
+		Rows.Reset();
 		UGameplayTagsManager& Manager = UGameplayTagsManager::Get();
 		FGameplayTagContainer Tags;
 		// Implicit parents are registered and can be used for hierarchical matches.
 		Manager.RequestAllGameplayTags(Tags, /*OnlyIncludeDictionaryTags=*/false);
-		TArray<FString> Rows;
 		Rows.Reserve(Tags.Num());
 		for (const FGameplayTag& Tag : Tags)
 		{
@@ -44,7 +44,13 @@ namespace RurealContentSnapshot
 			}
 			Rows.Add(FString::Printf(TEXT("tag\t%s"), *Name));
 		}
-		return Publish(GetSnapshotPath(TEXT("GameplayTags.tsv")), TEXT("rureal-gameplay-tags\t1"), Rows);
+		return true;
+	}
+
+	bool ExportGameplayTags(const FString& Output)
+	{
+		TArray<FString> Rows;
+		return CollectGameplayTags(Rows) && PublishCatalog(Output, TEXT("rureal-gameplay-tags\t1"), Rows);
 	}
 }
 
