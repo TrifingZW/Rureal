@@ -5,6 +5,8 @@
 #include "Kismet/BlueprintAsyncActionBase.h"
 #include "RurealAsyncActions.generated.h"
 
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FRurealAsyncFinished, int32, Value);
+
 /** 供 Rust 脚本类派生的 Blueprint 异步动作基类。 */
 UCLASS(Blueprintable, BlueprintType, Abstract)
 class RUREAL_API URurealAsyncActionBase : public UBlueprintAsyncActionBase
@@ -13,6 +15,9 @@ class RUREAL_API URurealAsyncActionBase : public UBlueprintAsyncActionBase
 
 public:
 	virtual void Activate() override;
+
+	UPROPERTY(BlueprintAssignable)
+	FRurealAsyncFinished OnFinished;
 
 protected:
 	UFUNCTION(BlueprintImplementableEvent, meta = (ScriptName = "ReceiveActivate"))

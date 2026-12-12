@@ -81,11 +81,6 @@ namespace
 		{
 			return nullptr;
 		}
-		FRsScriptPropertyDescriptor Finished = {};
-		Finished.Name = "OnFinished";
-		Finished.Kind = static_cast<uint32>(EScriptTypeKind::Delegate);
-		Finished.Flags = static_cast<uint32>(EScriptPropertyFlags::BlueprintAssignable);
-		Finished.TypePath = SignatureName.Get();
 		FRsScriptParamDescriptor Params[2] = {};
 		Params[0].Name = "ContextObject";
 		Params[0].Kind = static_cast<uint32>(EScriptTypeKind::Object);
@@ -114,8 +109,6 @@ namespace
 		Descriptor.BaseClassPath = BasePath.Get();
 		Descriptor.Functions = Functions;
 		Descriptor.FunctionCount = UE_ARRAY_COUNT(Functions);
-		Descriptor.Properties = &Finished;
-		Descriptor.PropertyCount = 1;
 		if (!Host.RegisterScriptClass(&Descriptor))
 		{
 			return nullptr;
@@ -136,21 +129,11 @@ namespace
 		auto* Action = ActionCreator.CreateNode();
 		URsK2NodeAsyncAction::ConfigureNode(Action, false, MakeWeakObjectPtr(Factory));
 		ActionCreator.Finalize();
-		FGraphNodeCreator<UK2Node_CustomEvent> FinishedCreator(Graph);
-		auto* Finished = FinishedCreator.CreateNode();
-		Finished->CustomFunctionName = FName(*(Name.ToString() + TEXT("Finished")));
-		Finished->bOverrideFunction = false;
-		Finished->bInternalEvent = false;
-		FinishedCreator.Finalize();
 		auto* Context = Action->FindPin(TEXT("ContextObject"), EGPD_Input);
 		auto* Then = Entry->FindPin(UEdGraphSchema_K2::PN_Then, EGPD_Output);
 		auto* Execute = Action->FindPin(UEdGraphSchema_K2::PN_Execute, EGPD_Input);
-		auto* FinishedPin = Action->FindPin(TEXT("OnFinished"));
-		auto* FinishedEventPin = Finished->FindPin(UK2Node_CustomEvent::DelegateOutputName);
 		const auto* Schema = Graph.GetSchema();
-		if (!Context || !Then || !Execute || !FinishedPin || !FinishedEventPin || !Schema
-			|| !Schema->TryCreateConnection(Then, Execute)
-			|| !Schema->TryCreateConnection(FinishedPin, FinishedEventPin))
+		if (!Context || !Then || !Execute || !Schema || !Schema->TryCreateConnection(Then, Execute))
 		{
 			return false;
 		}
