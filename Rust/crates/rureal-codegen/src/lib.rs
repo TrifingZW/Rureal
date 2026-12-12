@@ -7,6 +7,7 @@ mod model;
 mod names;
 mod parse;
 mod render;
+mod typed_thunk;
 
 pub use generator::{check_snapshot_version, generate};
-pub use model::{GenerateReport, IR_VERSION, SCHEMA_VERSION};
+pub use model::{GenerateReport, IR_VERSION, SCHEMA_VERSION, TypedThunkAdapter};

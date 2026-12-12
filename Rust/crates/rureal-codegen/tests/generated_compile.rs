@@ -1010,7 +1010,7 @@ fn extended_schema_generated_module_compiles() {
                         "name": "NativeRpc",
                         "kind": "rpc",
                         "callspace": "server",
-                        "flags": 2098176,
+                        "flags": 2098240,
                         "params": [{"name": "Value", "type": {"kind": "int32"}, "direction": "in"}]
                     },
                     {

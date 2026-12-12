@@ -16,7 +16,7 @@ use std::{
 };
 use syn::{
     Attribute, Expr, ExprLit, Fields, FnArg, GenericArgument, Ident, Lit, Meta, Pat, PathArguments,
-    ReturnType, Signature, Token, Type,
+    ReceiverKind, ReturnType, Safety, Signature, Token, Type,
     ext::IdentExt,
     parse::{Parse, ParseStream},
     punctuated::Punctuated,
@@ -214,17 +214,21 @@ pub fn type_identity(
     Ok((name, path))
 }
 
+/// Only this native actor implements both the initial and per-update condition hooks.
+pub const REPLICATION_ACTOR_PATH: &str = "/Script/Rureal.RsReplicationActor";
+
 /// Checks a generated class before lowering its properties or resolving engine references.
 pub fn class_declaration<'a>(
     item: &'a syn::ItemStruct,
     name: Option<&syn::LitStr>,
+    base: Option<&syn::LitStr>,
     custom_replication: bool,
     attribute_span: Span,
 ) -> syn::Result<(String, &'a syn::FieldsNamed)> {
-    if custom_replication {
+    if custom_replication && !base.is_some_and(|base| base.value() == REPLICATION_ACTOR_PATH) {
         return Err(syn::Error::new(
-            attribute_span,
-            "custom_replication is not supported on generated classes; use engine replication conditions",
+            base.map_or(attribute_span, Spanned::span),
+            format!("custom_replication requires base = \"{REPLICATION_ACTOR_PATH}\""),
         ));
     }
     let span = name.map_or_else(|| item.ident.span(), |text| text.span());
@@ -260,7 +264,7 @@ pub enum PropertyOwner {
 
 /// Checks the fields consumed by `#[uclass]` or `#[ustruct]` without resolving types.
 pub fn properties(fields: &Fields, owner: PropertyOwner) -> syn::Result<()> {
-    properties_with_delegates(fields, owner, &[], &[])
+    properties_with_delegates(fields, owner, &[], &[], false)
 }
 
 /// Checks class fields together with the property descriptors generated from
@@ -274,8 +278,9 @@ pub fn class_properties(
     owner: PropertyOwner,
     delegates: &[DelegateSpec],
     single_delegates: &[DelegateSpec],
+    custom_replication: bool,
 ) -> syn::Result<()> {
-    properties_with_delegates(fields, owner, delegates, single_delegates)
+    properties_with_delegates(fields, owner, delegates, single_delegates, custom_replication)
 }
 
 fn properties_with_delegates(
@@ -283,7 +288,9 @@ fn properties_with_delegates(
     owner: PropertyOwner,
     delegates: &[DelegateSpec],
     single_delegates: &[DelegateSpec],
+    custom_replication: bool,
 ) -> syn::Result<()> {
+    let mut custom_count = 0u32;
     let mut names = MemberNames::default();
     let mut property_types = Vec::new();
     for field in fields {
@@ -305,6 +312,32 @@ fn properties_with_delegates(
         };
         names.insert(&name, "field", span)?;
 
+        // Bit n addresses the nth Custom descriptor, not the nth field or UE RepIndex.
+        if options.lifetime_condition.as_deref().is_some_and(|condition| {
+            condition.eq_ignore_ascii_case("Custom")
+                || condition.eq_ignore_ascii_case("COND_Custom")
+        }) {
+            if owner != PropertyOwner::Class || !custom_replication {
+                return Err(syn::Error::new(
+                    attribute.span(),
+                    "Custom lifetime requires #[uclass(custom_replication)] on the replication actor",
+                ));
+            }
+            if options.flags & crate::SCRIPT_PROPERTY_REPLICATED == 0 {
+                return Err(syn::Error::new(
+                    attribute.span(),
+                    "Custom lifetime requires replicated",
+                ));
+            }
+            custom_count += 1;
+            if custom_count > u32::BITS {
+                return Err(syn::Error::new(
+                    attribute.span(),
+                    "at most 32 Custom properties per class",
+                ));
+            }
+        }
+
         // Only class descriptors translate the named setter option into metadata.
         let writes_storage = options.flags & SCRIPT_PROPERTY_BLUEPRINT_READ_ONLY == 0
             && (owner == PropertyOwner::Struct || options.setter.is_none())
@@ -315,6 +348,13 @@ fn properties_with_delegates(
                 Some(TypeKind::Array | TypeKind::Set | TypeKind::Map | TypeKind::Optional)
             );
         property_types.push((&field.ty, writes_storage && uses_replacement));
+    }
+
+    if custom_replication && custom_count == 0 {
+        return Err(syn::Error::new(
+            fields.span(),
+            "custom_replication requires at least one replicated Custom property",
+        ));
     }
 
     // Delegate entries become property descriptors in the same class scope.
@@ -843,10 +883,17 @@ impl PropertyOptions {
                             )?);
                         }
                         "lifetime" | "lifetime_condition" => {
-                            options.lifetime_condition = Some(property_string(
+                            let condition = property_string(
                                 value,
                                 "lifetime condition must be a string literal",
-                            )?);
+                            )?;
+                            if condition.contains('\0') {
+                                return Err(syn::Error::new(
+                                    value.span(),
+                                    "lifetime condition contains NUL",
+                                ));
+                            }
+                            options.lifetime_condition = Some(condition);
                         }
                         "getter" => {
                             options.getter =
@@ -1448,8 +1495,14 @@ impl Parse for FunctionOptions {
             match meta {
                 Meta::Path(path) => match args.call.parse_function_flag(&path)? {
                     FunctionFlag::CallMode => {}
-                    FunctionFlag::Pure => args.pure = true,
-                    FunctionFlag::Reliable => args.reliable = true,
+                    FunctionFlag::Pure => {
+                        args.pure = true;
+                        args.call.pure = true;
+                    }
+                    FunctionFlag::Reliable => {
+                        args.reliable = true;
+                        args.call.reliable = true;
+                    }
                     FunctionFlag::Internal => args.internal = true,
                     FunctionFlag::Exec => args.exec = true,
                     FunctionFlag::AuthorityOnly => args.authority_only = true,
@@ -1564,6 +1617,8 @@ pub struct CallOptions {
     pub client: bool,
     pub multicast: bool,
     pub with_validation: bool,
+    pub reliable: bool,
+    pub pure: bool,
 }
 
 impl CallOptions {
@@ -1614,6 +1669,8 @@ impl CallOptions {
         self.client |= extra.client;
         self.multicast |= extra.multicast;
         self.with_validation |= extra.with_validation;
+        self.reliable |= extra.reliable;
+        self.pure |= extra.pure;
     }
 
     pub fn is_validation_method(self, sig: &Signature) -> bool {
@@ -1632,8 +1689,87 @@ impl CallOptions {
         if self.with_validation && rpc_modes == 0 {
             return fail("#[ufunction(with_validation)] requires an RPC mode");
         }
+        if self.reliable && rpc_modes == 0 {
+            return fail("#[ufunction(reliable)] requires an RPC mode");
+        }
+        if rpc_modes == 0 {
+            return Ok(());
+        }
+        if self.event || self.implementable || self.pure {
+            return fail("network RPCs cannot be events or pure functions");
+        }
+        if sig.asyncness.is_some()
+            || matches!(sig.safety, Safety::Unsafe(_))
+            || sig.variadic.is_some()
+            || !sig.generics.params.is_empty()
+            || !sig
+                .receiver()
+                .is_some_and(|receiver| matches!(receiver.kind, ReceiverKind::Reference(..)))
+        {
+            return fail(
+                "network RPCs require a safe, synchronous, non-generic &self or &mut self method",
+            );
+        }
+        if let ReturnType::Type(_, ty) = &sig.output
+            && !matches!(&**ty, Type::Tuple(tuple) if tuple.elems.is_empty())
+        {
+            return Err(syn::Error::new(ty.span(), "network RPCs cannot publish return values"));
+        }
+        for input in &sig.inputs {
+            let FnArg::Typed(arg) = input else {
+                continue;
+            };
+            if arg.attrs.iter().any(|attr| attribute_is(attr, "out"))
+                || matches!(&*arg.ty, Type::Reference(reference) if reference.mutability.is_some())
+            {
+                return Err(syn::Error::new(
+                    arg.span(),
+                    "network RPCs accept inputs only; mutable or out parameters are not supported",
+                ));
+            }
+            if matches!(&*arg.ty, Type::Reference(reference)
+                if matches!(&*reference.elem, Type::Path(path) if path.path.is_ident("Self")))
+            {
+                return Err(syn::Error::new(arg.ty.span(), RPC_INPUT_ERROR));
+            }
+            // A top-level shared borrow is copied into the frame. Array elements
+            // must themselves be owned, even for a borrowed RsArray<T>.
+            let ty = match &*arg.ty {
+                Type::Reference(reference) => &*reference.elem,
+                ty => ty,
+            };
+            let Type::Path(path) = ty else {
+                return Err(syn::Error::new(ty.span(), RPC_INPUT_ERROR));
+            };
+            // Named types may be enum overrides, resolved during macro lowering.
+            if let Some(kind) = rust_kind(ty) {
+                let element = path.path.segments.last().and_then(|segment| {
+                    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+                        return None;
+                    };
+                    let GenericArgument::Type(element @ Type::Path(_)) = args.args.first()? else {
+                        return None;
+                    };
+                    rust_kind(element)
+                });
+                if !rpc_input_supported(kind, element) {
+                    return Err(syn::Error::new(arg.ty.span(), RPC_INPUT_ERROR));
+                }
+            }
+        }
         Ok(())
     }
+}
+
+/// A reverse thunk alone is not a safe encoder for an owned outgoing UE frame.
+pub const RPC_INPUT_ERROR: &str = "unsupported network RPC input; use a scalar, string/name, enum, checked object/class/interface or flat scalar RsArray";
+
+pub fn rpc_input_supported(kind: TypeKind, element: Option<TypeKind>) -> bool {
+    kind.is_detachable_frame_leaf()
+        || kind.is_forward_frame_reference()
+        || kind.is_forward_frame_enum()
+        || (kind == TypeKind::Array
+            && element.is_some_and(TypeKind::is_forward_frame_container_element))
 }
 
 /// 将 Rust 风格的小写选项名映射为 UE 元数据键。
@@ -2091,6 +2227,7 @@ mod tests {
             PropertyOwner::Class,
             &options.delegates,
             &options.single_delegates,
+            options.custom_replication,
         )
         .unwrap_err();
         assert!(error.to_string().contains("duplicate reflected delegate name 'Value'"));

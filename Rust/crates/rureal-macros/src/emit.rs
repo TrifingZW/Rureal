@@ -179,6 +179,142 @@ pub(crate) struct FunctionOptions<'a> {
     pub(crate) validate_method: Option<&'a syn::ImplItemFn>,
 }
 
+/// Build the send side from the *same* lowered inputs as the receiver descriptor.
+/// A generated argument name cannot shadow the frame, layout or target binding.
+#[derive(Default)]
+struct RpcWrapper {
+    inputs: Vec<TokenStream2>,
+    names: Vec<String>,
+    directions: Vec<u8>,
+    containers: Vec<TokenStream2>,
+    writes: Vec<TokenStream2>,
+}
+
+impl RpcWrapper {
+    fn input(&mut self, name: &str, ty: &Type, info: &TypeInfo) -> syn::Result<()> {
+        let unsupported = || syn::Error::new(ty.span(), rureal_sys::syntax::RPC_INPUT_ERROR);
+        let inner_kind = info.inner.as_ref().map(|inner| inner.kind);
+        if info.is_mutable_reference
+            || info.inner.as_ref().is_some_and(|inner| inner.is_reference)
+            || !rureal_sys::syntax::rpc_input_supported(info.kind, inner_kind)
+        {
+            return Err(unsupported());
+        }
+        let index = self.inputs.len();
+        let input = format_ident!("__rureal_input_{}", index);
+        self.inputs.push(quote! { #input: #ty });
+        self.names.push(name.to_owned());
+        // SCRIPT_PARAM_CONST becomes CPF_ConstParm alone, not CPF_ReferenceParm.
+        self.directions.push(rureal_sys::ue_param_direction(false, false, info.is_reference));
+        let by_value = if info.is_reference {
+            quote! { *#input }
+        } else {
+            quote! { #input }
+        };
+        let borrowed = if info.is_reference {
+            quote! { #input }
+        } else {
+            quote! { &#input }
+        };
+        let offset = quote! { __layout.offset(#index) };
+        let write = match info.kind {
+            ValueKind::Int8 => quote! { __call.write_i8(#offset, #by_value) },
+            ValueKind::Int16 => quote! { __call.write_i16(#offset, #by_value) },
+            ValueKind::Int32 => quote! { __call.write_i32(#offset, #by_value) },
+            ValueKind::Int64 => quote! { __call.write_i64(#offset, #by_value) },
+            ValueKind::UInt8 => quote! { __call.write_u8(#offset, #by_value) },
+            ValueKind::UInt16 => quote! { __call.write_u16(#offset, #by_value) },
+            ValueKind::UInt32 => quote! { __call.write_u32(#offset, #by_value) },
+            ValueKind::UInt64 => quote! { __call.write_u64(#offset, #by_value) },
+            ValueKind::Bool => quote! { __call.write_bool(#offset, #by_value) },
+            ValueKind::Float => quote! { __call.write_f32(#offset, #by_value) },
+            ValueKind::Double => quote! { __call.write_f64(#offset, #by_value) },
+            ValueKind::String => quote! { __call.set_string(#offset, #borrowed) },
+            ValueKind::Name => quote! { __call.set_name(#offset, #input.as_str()) },
+            ValueKind::Utf8String => quote! { __call.set_utf8_string(#offset, #input.as_str()) },
+            // Script enum properties use an FIntProperty, even for engine enum paths.
+            ValueKind::Enum => quote! {
+                <i32 as ::core::convert::TryFrom<i64>>::try_from(
+                    ::rureal::core::value::ScriptEnum::as_i64(#borrowed)
+                ).is_ok_and(|raw| __call.write_i32(#offset, raw))
+            },
+            ValueKind::Object | ValueKind::Class | ValueKind::Interface => {
+                let path = info.type_path.as_deref().ok_or_else(unsupported)?;
+                let is_class = info.kind == ValueKind::Class;
+                let checked = if info.kind == ValueKind::Interface {
+                    quote! { __call.write_interface_checked(#offset, object, #path) }
+                } else {
+                    quote! { __call.write_object_checked(#offset, object, #path, #is_class) }
+                };
+                quote! {{
+                    let id = #input.id();
+                    let object = ::rureal::core::ObjectPtr::from_id(id);
+                    (id == 0 || (!object.is_null() && object.is_valid())) && #checked
+                }}
+            }
+            ValueKind::Array => {
+                let inner = inner_kind.ok_or_else(unsupported)?;
+                let kind = kind_const(inner);
+                let slot = index as i32;
+                self.containers.push(quote! {
+                    (#slot, (::rureal::sys::SCRIPT_TYPE_ARRAY, #kind, 0))
+                });
+                let element = match inner {
+                    ValueKind::String | ValueKind::Name | ValueKind::Utf8String => quote! {
+                        __call.set_param_array_string(#index, entry as i32, item.as_str())
+                    },
+                    ValueKind::Float | ValueKind::Double => quote! {
+                        __call.set_param_array_number(#index, entry as i32, #kind, *item as f64)
+                    },
+                    _ => quote! {
+                        __call.set_param_array_bits(#index, entry as i32, #kind, *item as u64)
+                    },
+                };
+                quote! {{
+                    let ::core::result::Result::Ok(count) = <i32 as ::core::convert::TryFrom<usize>>::try_from(#input.len())
+                    else { return false; };
+                    __call.resize_param_array(#index, count)
+                        && #input.iter().enumerate().all(|(entry, item)| #element)
+                }}
+            }
+            _ => return Err(unsupported()),
+        };
+        self.writes.push(write);
+        Ok(())
+    }
+
+    fn emit(self, self_ty: &Type, method: &syn::ImplItemFn, ue_name: &str) -> TokenStream2 {
+        let Self {
+            inputs,
+            names,
+            directions,
+            containers,
+            writes,
+        } = self;
+        let wrapper = format_ident!("rpc_{}", method.sig.ident);
+        let vis = &method.vis;
+        let doc = format!(
+            "通过 UE callspace 发送 `{ue_name}`；返回宿主分派结果，不表示远端已接收或校验通过。不要在持有目标 Rust 借用时发起可能本地执行的 RPC。"
+        );
+        quote! {
+            impl #self_ty {
+                #[doc = #doc]
+                #[must_use]
+                #vis fn #wrapper(__target: &::rureal::core::UObj<Self>, #(#inputs),*) -> bool {
+                    ::rureal::core::script::invoke_declared_rpc(
+                        __target, #ue_name, &[#(#names),*], &[#(#directions),*],
+                        &[#(#containers),*],
+                        |__call, __layout| {
+                            #(if !(#writes) { return false; })*
+                            true
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn build_function(
     self_ty: &Type,
     method: &syn::ImplItemFn,
@@ -194,6 +330,10 @@ pub(crate) fn build_function(
     let mut param_writes = Vec::new();
     let mut call_arguments = Vec::new();
     let mut validate_arguments = Vec::new();
+    let rpc_flags = rureal_sys::SCRIPT_FUNCTION_SERVER
+        | rureal_sys::SCRIPT_FUNCTION_CLIENT
+        | rureal_sys::SCRIPT_FUNCTION_NET_MULTICAST;
+    let mut rpc = (flags & rpc_flags != 0).then(RpcWrapper::default);
 
     let mut param_index = 0usize;
     let mut type_declarations = Vec::new();
@@ -232,6 +372,9 @@ pub(crate) fn build_function(
         }
 
         let param_name = pascal_case(&pattern.ident);
+        if let Some(wrapper) = &mut rpc {
+            wrapper.input(&param_name, &pat_type.ty, &info)?;
+        }
         let descriptor_name = c_lit(&param_name);
         let kind = kind_const(info.kind);
         let type_path = descriptor_type_path(&info);
@@ -440,7 +583,9 @@ pub(crate) fn build_function(
         quote! { let result = #call; }
     };
 
+    let wrapper = rpc.map(|rpc| rpc.emit(self_ty, method, ue_name));
     Ok(quote! {
+        #wrapper
             const _: () = {
                 #(#type_declarations)*
                 #validate_tokens
@@ -1183,6 +1328,52 @@ mod tests {
                 validate_method: None,
             },
         )
+    }
+
+    #[test]
+    fn rpc_sender_uses_the_renamed_function_and_never_the_receiver_or_validator() {
+        let method: syn::ImplItemFn = syn::parse_quote! {
+            pub fn accept(&mut self, round_code: i32, text: &str, values: &RsArray<u64>) {}
+        };
+        let tokens = build_function(
+            &syn::parse_quote!(AProbe),
+            &method,
+            "RemoteAck",
+            rureal_sys::SCRIPT_FUNCTION_SERVER | rureal_sys::SCRIPT_FUNCTION_RELIABLE,
+            None,
+            FunctionOptions {
+                metadata: &Metadata::default(),
+                defaults: &[],
+                return_class: None,
+                validate_method: None,
+            },
+        )
+        .unwrap();
+        let file: syn::File = syn::parse2(tokens).unwrap();
+        let syn::Item::Impl(sender) = &file.items[0] else {
+            panic!("missing rpc impl")
+        };
+        let syn::ImplItem::Fn(wrapper) = &sender.items[0] else {
+            panic!("missing rpc wrapper")
+        };
+        assert_eq!(wrapper.sig.ident, "rpc_accept");
+        assert!(wrapper.sig.receiver().is_none());
+        let body = wrapper.block.to_token_stream().to_string();
+        for expected in [
+            "invoke_declared_rpc",
+            "RemoteAck",
+            "RoundCode",
+            "write_i32",
+            "set_string",
+            "set_param_array_bits",
+        ] {
+            assert!(body.contains(expected), "{body}");
+        }
+        for forbidden in
+            ["accept", "validate_", "invoke_instance", "invoke_event", "instance :: with"]
+        {
+            assert!(!body.contains(forbidden), "{body}");
+        }
     }
 
     #[test]

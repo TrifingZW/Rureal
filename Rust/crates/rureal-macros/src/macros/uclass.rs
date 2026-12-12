@@ -32,6 +32,7 @@ fn emit_class(mut input: ItemStruct, args: UClassArgs) -> syn::Result<TokenStrea
     let (class_name, named_fields) = syntax::class_declaration(
         &input,
         args.name.as_ref(),
+        args.base.as_ref(),
         args.custom_replication,
         Span::call_site(),
     )?;
@@ -46,6 +47,7 @@ fn emit_class(mut input: ItemStruct, args: UClassArgs) -> syn::Result<TokenStrea
         PropertyOwner::Class,
         &args.delegates,
         &args.single_delegates,
+        args.custom_replication,
     )?;
     let mut properties = Vec::new();
     let fields = &named_fields.named;
@@ -82,8 +84,23 @@ fn emit_class(mut input: ItemStruct, args: UClassArgs) -> syn::Result<TokenStrea
         None => quote! { ::core::ptr::null() },
     };
 
-    let custom_replication_tokens = quote! {};
-    let custom_replication_binding = quote! { ::core::option::Option::None };
+    // A separate, non-reflected method must have exactly fn(&Self) -> u32. A missing
+    // hook is a compile error, not an always-active Custom field on the network.
+    let (custom_replication_tokens, custom_replication_binding) = if args.custom_replication {
+        (
+            quote! {
+                unsafe extern "C" fn __rureal_custom_replication(object_id: u64) -> u32 {
+                    ::rureal::core::script::custom_replication_mask::<#struct_name>(
+                        object_id,
+                        #struct_name::custom_replication_state,
+                    )
+                }
+            },
+            quote! { ::core::option::Option::Some(__rureal_custom_replication) },
+        )
+    } else {
+        (quote! {}, quote! { ::core::option::Option::None })
+    };
 
     let delegate_entry = |delegate: &crate::args::DelegateSpec, kind: TokenStream2| {
         let name = c_lit(&pascal_case(&delegate.ident));
@@ -312,6 +329,13 @@ fn emit_class(mut input: ItemStruct, args: UClassArgs) -> syn::Result<TokenStrea
                 #(#component_entries),*
             ];
 
+            // script_class_shard! 为这对原始回调建立同一静态声明作用域。不能让仅按
+            // 对象 id 操作的旧 core 配合新 sys 发布分层能力，也不能在这里二次包装。
+            const _: () = assert!(
+                ::rureal::core::registry::DECLARED_INSTANCE_STATE
+                    == ::rureal::sys::SCRIPT_CLASS_FEATURE_DECLARED_INSTANCE_STATE
+            );
+
             unsafe extern "C" fn __rureal_create_instance(object_id: u64) {
                 let _ = ::rureal::core::guard_invoke(|| {
                     ::rureal::core::instance::insert::<#struct_name>(
@@ -352,11 +376,13 @@ fn emit_class(mut input: ItemStruct, args: UClassArgs) -> syn::Result<TokenStrea
                         as *const ::core::ffi::c_char,
                     module_version: concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr()
                         as *const ::core::ffi::c_char,
-                    feature_flags: ::rureal::sys::SCRIPT_CLASS_FEATURE_MODULE_INFO,
+                    feature_flags: ::rureal::sys::SCRIPT_CLASS_FEATURE_MODULE_INFO
+                        | ::rureal::sys::SCRIPT_CLASS_FEATURE_DECLARED_INSTANCE_STATE,
                 };
 
             impl ::rureal::core::script::ScriptClass for #struct_name {
                 const NAME: &'static str = #class_name_lit;
+                const CLASS_PATH: &'static str = concat!("/Script/RurealGenerated.", #class_name_lit, "_C");
 
                 fn create(object_id: u64) -> Self {
                     #[allow(unused_mut)]
@@ -396,6 +422,57 @@ fn emit_class(mut input: ItemStruct, args: UClassArgs) -> syn::Result<TokenStrea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_classes_explicitly_opt_into_declaring_state_even_for_native_bases() {
+        for base in ["/Script/CoreUObject.Object", "/Script/RurealGenerated.UParent_C"] {
+            let tokens = emit_class(
+                syn::parse_quote!(
+                    struct UFixture {
+                        value: i32,
+                    }
+                ),
+                syn::parse_quote!(base = #base),
+            )
+            .unwrap()
+            .to_string();
+            let (_, flags) = tokens.split_once("feature_flags :").unwrap();
+            assert!(flags.starts_with(
+                " :: rureal :: sys :: SCRIPT_CLASS_FEATURE_MODULE_INFO | :: rureal :: sys :: SCRIPT_CLASS_FEATURE_DECLARED_INSTANCE_STATE"
+            ));
+            assert!(tokens.contains("Some (__rureal_create_instance)"));
+            assert!(tokens.contains("Some (__rureal_destroy_instance)"));
+            assert!(tokens.contains("script_class_shard ! (__RUREAL_DESCRIPTOR)"));
+        }
+    }
+
+    #[test]
+    fn custom_replication_is_only_emitted_for_the_explicit_instance_adapter() {
+        let item: ItemStruct = syn::parse_quote! {
+            struct AProbe { #[uproperty(replicated, lifetime = "Custom")] value: i32 }
+        };
+        for (args, expected) in [
+            ("custom_replication", "requires base"),
+            ("base = \"/Script/Rureal.RsReplicationActor\"", "requires #[uclass"),
+        ] {
+            let error = emit_class(item.clone(), syn::parse_str(args).unwrap()).unwrap_err();
+            assert!(error.to_string().contains(expected));
+        }
+        let tokens = emit_class(
+            item,
+            syn::parse_quote! {
+                base = "/Script/Rureal.RsReplicationActor", custom_replication
+            },
+        )
+        .unwrap()
+        .to_string();
+        assert!(tokens.contains("custom_replication_mask"));
+        assert!(tokens.contains("AProbe :: custom_replication_state"));
+        assert!(tokens.contains("Some (__rureal_custom_replication)"));
+        assert!(
+            tokens.contains("| :: rureal :: sys :: SCRIPT_CLASS_FEATURE_DECLARED_INSTANCE_STATE")
+        );
+    }
 
     #[test]
     fn wide_class_properties_only_emit_implicit_zero_defaults() {

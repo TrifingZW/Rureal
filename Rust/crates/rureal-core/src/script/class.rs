@@ -16,10 +16,22 @@ pub use crate::value::Path;
 
 /// 脚本类的类型擦除创建与同步契约。
 ///
-/// 生成的代码实现创建与同步方法；脚本 crate 只需为 Rust 结构体实现 [`Default`]。
+/// 生成的代码实现创建与同步方法；脚本 crate 为 Rust 结构体实现 [`Default`]。
+///
+/// `#[ufunction(client)] fn notify(&self, value: i32)` 等网络声明另生成同可见性的
+/// `Self::rpc_notify(&UObj<Self>, value) -> bool`。原方法是接收实现，不负责发送。
+/// 发送可能同步回调本地接收实现，调用时不要持有同一实例的借用。
+///
+/// `#[uclass(base = "/Script/Rureal.RsReplicationActor", custom_replication)]` 需要在
+/// 普通 impl 中定义 `fn custom_replication_state(&self) -> u32`。第 0 位对应第一个
+/// `#[uproperty(replicated, lifetime = "Custom")]`，只计 Custom 字段，至多 32 个。
+/// 条件按实例而不是按连接查询，查询必须无副作用。
 pub trait ScriptClass: Default + 'static {
     /// 导出到宿主的 UClass 名称。
     const NAME: &'static str;
+
+    /// `#[uclass]` 生成的完整 UE 类路径。手写分片可覆盖短名回退以消除歧义。
+    const CLASS_PATH: &'static str = Self::NAME;
 
     /// 为新构造的对象创建 Rust 部分。
     fn create(_object_id: u64) -> Self {
@@ -45,6 +57,70 @@ pub trait ScriptClass: Default + 'static {
         self.sync_to_host(object_id);
         true
     }
+}
+
+/// 由生成的条件回调调用；只读取实例，不回写属性，也不在失败时沿用旧掩码。
+#[doc(hidden)]
+pub fn custom_replication_mask<T: ScriptClass>(object_id: u64, query: fn(&T) -> u32) -> u32 {
+    if object_id == 0 {
+        return 0;
+    }
+    let _guard = crate::CallGuard::enter();
+    crate::guard_invoke(|| {
+        crate::instance::with::<T, _>(object_id, |value| {
+            if value.try_sync_from_host(object_id) {
+                query(value)
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
+    })
+    .unwrap_or(0)
+}
+
+/// Shared send path for generated `T::rpc_method(&target, inputs...)` wrappers.
+/// No script borrow crosses dispatch: local callspace (including multicast) may reenter
+/// the receiver thunk. `true` means host dispatch, not remote delivery or validation.
+#[doc(hidden)]
+pub fn invoke_declared_rpc<T: ScriptClass>(
+    target: &crate::UObj<T>,
+    function: &'static str,
+    names: &[&str],
+    directions: &[u8],
+    containers: &[(i32, (u32, u32, u32))],
+    encode: impl FnOnce(&mut crate::CallBuffer, &crate::FunctionLayout) -> bool,
+) -> bool {
+    if target.id() == 0
+        || !crate::ObjectPtr::is_game_thread()
+        || directions
+            .iter()
+            .any(|&dir| !matches!(dir, sys::PARAM_DIRECTION_IN | sys::PARAM_DIRECTION_CONST_REF))
+    {
+        return false;
+    }
+    let _guard = crate::CallGuard::enter();
+    let Some(layout) =
+        crate::FunctionLayout::resolve_with_directions(T::CLASS_PATH, function, names, directions)
+    else {
+        return false;
+    };
+    if layout.return_offset() != -1 {
+        return false;
+    }
+    let Some(mut call) = crate::CallBuffer::new_with_containers(&layout, containers) else {
+        return false;
+    };
+    if !encode(&mut call, &layout) {
+        return false;
+    }
+    // Resolve after encoding: no stale raw context survives an encoder/host call.
+    let context = target.object();
+    !context.is_null()
+        && context.is_valid()
+        && context.is_a(T::CLASS_PATH)
+        && !crate::object_is_template(context)
+        && call.invoke_rpc(context, &layout)
 }
 
 pub(crate) enum ClassDescriptor {

@@ -88,8 +88,8 @@ pub(crate) fn expand_ufunction(attributes: TokenStream, item: TokenStream) -> To
         if method.sig.receiver().is_none() {
             flags |= STATIC_FUNCTION_FLAG;
         }
-        if args.pure {
-            flags |= 8;
+        if options.pure {
+            flags |= rureal_sys::SCRIPT_FUNCTION_BLUEPRINT_PURE;
         }
         if options.event {
             flags |= 2 | 16;
@@ -98,16 +98,16 @@ pub(crate) fn expand_ufunction(attributes: TokenStream, item: TokenStream) -> To
             flags |= 65536;
         }
         if options.server {
-            flags |= 32;
+            flags |= rureal_sys::SCRIPT_FUNCTION_SERVER;
         }
         if options.client {
-            flags |= 64;
+            flags |= rureal_sys::SCRIPT_FUNCTION_CLIENT;
         }
         if options.multicast {
-            flags |= 128;
+            flags |= rureal_sys::SCRIPT_FUNCTION_NET_MULTICAST;
         }
-        if args.reliable {
-            flags |= 256;
+        if options.reliable {
+            flags |= rureal_sys::SCRIPT_FUNCTION_RELIABLE;
         }
         if args.internal {
             flags |= 512;
@@ -125,7 +125,7 @@ pub(crate) fn expand_ufunction(attributes: TokenStream, item: TokenStream) -> To
             flags |= 8192;
         }
         if options.with_validation {
-            flags |= 16384;
+            flags |= rureal_sys::SCRIPT_FUNCTION_WITH_VALIDATION;
         }
 
         let validate_method = if options.with_validation {

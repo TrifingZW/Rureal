@@ -2,6 +2,11 @@
 //!
 //! 这些包装器是针对反射接口手写的；代码生成阶段会从 UHT 反射 JSON
 //! 生成相同的调用。
+//!
+//! **M6-03 实验，默认关闭。** 在进程启动前设置 `RUREAL_FRAME_REUSE=1`
+//! 启用有界布局缓存和调用局部的编组优化；支持该实验的 UE 宿主独立读取同一
+//! 开关。两端都只使用现有 V1 绑定。用 [`frame_reuse_stats`] 观察 Rust 命中，
+//! UE 计划与帧的实际命中需在宿主侧另取快照。
 
 use core::any::TypeId;
 use core::ffi::{c_char, c_void};
@@ -18,6 +23,15 @@ use crate::binds::{
     self, OwnedCallFrameLive, OwnedCallFrameSlotWidth, OwnedSlotKind, ReflectionBinds,
 };
 use rureal_sys as sys;
+
+#[cfg(test)]
+mod frame_tests;
+mod marshal;
+mod reuse;
+#[cfg(test)]
+mod reuse_tests;
+
+pub use reuse::{FrameReuseStats, frame_reuse_stats};
 
 /// [`FunctionLayout`] 记录的最大命名参数数量。
 const MAX_PARAMS: usize = 64;
@@ -274,9 +288,10 @@ fn copy_utf8(read: impl Fn(*mut c_char, i32) -> i32) -> Option<String> {
         return None;
     }
 
-    let mut buffer = vec![0u8; needed as usize + 1];
-    let written = read(buffer.as_mut_ptr() as *mut c_char, buffer.len() as i32);
-    if written < 0 {
+    let capacity = needed.checked_add(1)?;
+    let mut buffer = vec![0u8; capacity as usize];
+    let written = read(buffer.as_mut_ptr().cast(), capacity);
+    if !(0..capacity).contains(&written) {
         return None;
     }
 
@@ -286,10 +301,10 @@ fn copy_utf8(read: impl Fn(*mut c_char, i32) -> i32) -> Option<String> {
 
 /// 由对象路径解析类。
 pub(crate) fn find_class(reflection: &ReflectionBinds, class_path: &str) -> Option<*mut c_void> {
-    let path = CString::new(class_path).ok()?;
-
-    // SAFETY: 路径以 NUL 结尾，且在本次调用期间保持有效。
-    let class = unsafe { (reflection.find_class)(path.as_ptr()) };
+    let class = marshal::with_utf8(class_path, |path| {
+        // SAFETY: 路径以 NUL 结尾，且在本次调用期间保持有效。
+        unsafe { (reflection.find_class)(path.as_ptr()) }
+    })?;
     (!class.is_null()).then_some(class)
 }
 
@@ -305,8 +320,8 @@ pub struct FunctionLayout {
     function_name: &'static str,
 }
 
-// 布局缓存在静态量中，且仅在游戏线程上使用；其中的指针是进程生命周期内
-// 由引擎持有的不透明句柄。每个条目绑定宿主反射世代。
+// SAFETY: 缓存仅复制不透明句柄，不延长 UE 对象寿命。解引用由宿主在游戏线程
+// 完成；使用前必须检查反射世代。不要把锁或对缓存项的引用带入宿主调用。
 unsafe impl Send for FunctionLayout {}
 unsafe impl Sync for FunctionLayout {}
 
@@ -328,9 +343,13 @@ fn layout_key(class: &str, function: &str, names: &[&str], directions: &[u8]) ->
 }
 
 fn host_reflection_generation(reflection: &ReflectionBinds) -> Option<u64> {
-    // The host generation counter is scoped to the game thread.
-    unsafe { (reflection.is_game_thread)() }
-        .then(|| unsafe { (reflection.get_reflection_generation)() })
+    // The host generation counter is game-thread-only. Shutdown bars further
+    // lookups, but Drop must still hand back any token already issued.
+    if crate::shutdown_requested() || !unsafe { (reflection.is_game_thread)() } {
+        return None;
+    }
+    // SAFETY: The host reserves zero and invalidates its frame registry on every bump.
+    NonZeroU64::new(unsafe { (reflection.get_reflection_generation)() }).map(NonZeroU64::get)
 }
 
 /// 读取当前宿主反射世代；仅在游戏线程且反射绑定可用时返回。
@@ -339,7 +358,7 @@ fn host_reflection_generation(reflection: &ReflectionBinds) -> Option<u64> {
 /// 返回值之前再次读取。两次不一致说明调用期间发生了 reinstance、蓝图
 /// 重编译、GC 或模块生命周期变化，此时不得把 Rust 结果写入已失效的帧。
 ///
-/// `None` 表示当前线程不是游戏线程或宿主缺少绑定；此时跳板保持原有
+/// `None` 表示模块已关闭、错线程、无有效世代或缺少绑定；此时跳板保持原有
 /// 失败路径，由各写入辅助函数自行拒绝。
 #[must_use]
 pub fn reflection_generation() -> Option<u64> {
@@ -366,6 +385,9 @@ fn validate_param_directions(
     if expected.is_empty() {
         return true;
     }
+    if names.len() != expected.len() {
+        return false;
+    }
     let Some(get_flags) = get_flags else {
         crate::log_error(
             "engine: Bind_UReflection.GetParamFlags unavailable for direction-checked layout",
@@ -373,11 +395,12 @@ fn validate_param_directions(
         return false;
     };
     for (name, expected) in names.iter().zip(expected) {
-        let Ok(name) = CString::new(*name) else {
+        let Some(flags) = marshal::with_utf8(name, |name| {
+            // SAFETY: 函数与名称由当前布局解析持有；宿主在游戏线程读取反射标志。
+            unsafe { get_flags(function, name.as_ptr()) }
+        }) else {
             return false;
         };
-        // SAFETY: 函数与名称由当前布局解析持有；宿主在游戏线程读取反射标志。
-        let flags = unsafe { get_flags(function, name.as_ptr()) };
         if direction_from_flags(flags) != Some(*expected) {
             crate::log_error(&format!(
                 "engine: parameter '{name:?}' direction mismatch (flags {flags:#x}, expected {expected})"
@@ -452,18 +475,31 @@ impl FunctionLayout {
     ) -> Option<Self> {
         let reflection = binds::reflection()?;
         let generation = host_reflection_generation(reflection)?;
-        let key = layout_key(class_path, function_name, param_names, directions);
-
-        if let Some(cache) = layout_cache().lock().ok()
-            && let Some(layout) = cache.get(&key)
-            && layout.generation == generation
-        {
-            return Some(*layout);
+        let query = reuse::Query::new(
+            reflection,
+            generation,
+            (class_path, function_name),
+            param_names,
+            directions,
+        );
+        let legacy_key = (!reuse::enabled())
+            .then(|| layout_key(class_path, function_name, param_names, directions));
+        let cached = match &legacy_key {
+            Some(key) => layout_cache().lock().ok().and_then(|cache| cache.get(key).copied()),
+            None => query.lookup(),
+        };
+        if let Some(layout) = cached.filter(|layout| layout.generation == generation) {
+            return Some(layout);
         }
 
-        let Some(layout) =
-            Self::resolve_uncached(reflection, class_path, function_name, param_names, directions)
-        else {
+        let Some(layout) = Self::resolve_uncached(
+            reflection,
+            generation,
+            class_path,
+            function_name,
+            param_names,
+            directions,
+        ) else {
             crate::log_error(&format!(
                 "engine: rejected {class_path}.{function_name} with parameters {param_names:?} and directions {directions:?}"
             ));
@@ -477,34 +513,50 @@ impl FunctionLayout {
             );
             return None;
         };
-        if let Ok(mut cache) = layout_cache().lock() {
-            cache.insert(key, layout);
+        if let Some(key) = legacy_key {
+            if let Ok(mut cache) = layout_cache().lock() {
+                cache.insert(key, layout);
+            }
+        } else {
+            query.insert(layout);
         }
         Some(layout)
     }
 
     fn resolve_uncached(
         reflection: &ReflectionBinds,
+        generation: u64,
         class_path: &'static str,
         function_name: &'static str,
         param_names: &[&str],
         directions: &[u8],
     ) -> Option<Self> {
         let class = find_class(reflection, class_path)?;
-        let function_c = CString::new(function_name).ok()?;
-
-        // SAFETY: 类有效，且名称在调用期间以 NUL 结尾。
-        let function = unsafe { (reflection.find_function)(class, function_c.as_ptr()) };
-        if function.is_null() {
+        // Loading the class can reenter Rust or replace reflection. Do not use
+        // or cache a handle resolved across that boundary, even on a cold miss.
+        if host_reflection_generation(reflection)? != generation {
+            return None;
+        }
+        let function = marshal::with_utf8(function_name, |name| {
+            // SAFETY: 类有效，且名称在调用期间以 NUL 结尾。
+            unsafe { (reflection.find_function)(class, name.as_ptr()) }
+        })?;
+        if function.is_null() || host_reflection_generation(reflection)? != generation {
             return None;
         }
 
-        // SAFETY: `class` and `function` were resolved by the host and are alive for
-        // the lifetime of the module.
+        // SAFETY: Both handles were resolved in the current generation.
         let layout = unsafe {
             Self::for_function_named(class, function, param_names, class_path, function_name)
         }?;
-        if !validate_param_directions(reflection.get_param_flags, function, param_names, directions)
+        if layout.generation != generation
+            || !validate_param_directions(
+                reflection.get_param_flags,
+                function,
+                param_names,
+                directions,
+            )
+            || host_reflection_generation(reflection)? != generation
         {
             return None;
         }
@@ -542,6 +594,9 @@ impl FunctionLayout {
 
         // SAFETY: The caller supplies a live UFunction, and we are on the game thread.
         let (shape, offsets) = unsafe { describe_frame(function, Some(param_names)) }?;
+        if host_reflection_generation(reflection)? != generation {
+            return None;
+        }
         Some(Self {
             class,
             function,
@@ -610,26 +665,18 @@ unsafe fn describe_frame(
     if count > MAX_PARAMS {
         return None;
     }
-    let strings = names
-        .unwrap_or_default()
-        .iter()
-        .map(|name| CString::new(*name))
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    let mut pointers = [ptr::null(); MAX_PARAMS];
-    for (pointer, name) in pointers.iter_mut().zip(&strings) {
-        *pointer = name.as_ptr();
-    }
     let mut out = [-1; FRAME_HEADER_WORDS + MAX_PARAMS];
-    // SAFETY: Names and output are live through this call; count bounds the host writes.
-    let status = unsafe {
-        describe(
-            function.cast_const(),
-            pointers.as_ptr(),
-            names.map_or(-1, |_| count as i32),
-            out.as_mut_ptr(),
-        )
-    };
+    let status = marshal::with_names(names.unwrap_or_default(), |pointers| {
+        // SAFETY: Names and output are live through this call; count bounds the host writes.
+        unsafe {
+            describe(
+                function.cast_const(),
+                pointers,
+                names.map_or(-1, |_| count as i32),
+                out.as_mut_ptr(),
+            )
+        }
+    })?;
     if status != 0 {
         crate::log_error(&format!(
             "engine: checked frame query rejected {function:?} (status {status})"
@@ -792,7 +839,7 @@ impl CallBuffer {
         // SAFETY: The caller supplies a live UFunction on the game thread.
         let (shape, offsets) =
             unsafe { describe_frame(function, signature.map(|(names, _, _)| names)) }?;
-        if shape.size != parms_size {
+        if shape.size != parms_size || host_reflection_generation(reflection)? != generation {
             return None;
         }
         if let Some((names, directions, has_return)) = signature
@@ -822,11 +869,17 @@ impl CallBuffer {
         function_name: &'static str,
     ) -> Option<Self> {
         let owned = binds::owned_call_frames()?;
+        let allocation = shape.allocation()?;
+        if reflection_generation()? != generation {
+            return None;
+        }
         let mut id = 0;
         // SAFETY: This function is live in the checked generation on the game thread.
         let params = unsafe { (owned.create)(function, shape.size, shape.alignment, &mut id) };
         let id = NonZeroU64::new(id)?;
-        let Some(params) = ptr::NonNull::new(params.cast::<u8>()) else {
+        let Some(params) = ptr::NonNull::new(params.cast::<u8>())
+            .filter(|address| (address.as_ptr().addr() & (allocation.align() - 1)) == 0)
+        else {
             // SAFETY: A nonzero token belongs to the creating host, even on malformed output.
             unsafe { (owned.release)(id.get()) };
             return None;
@@ -960,11 +1013,11 @@ impl CallBuffer {
             }
             _ => return false,
         };
-        let Ok(path) = CString::new(expected_path) else {
-            return false;
-        };
-        // SAFETY: The host checks the live frame and property metadata; it does not access slot contents.
-        unsafe { matches(self.id.get(), self.base_const(), offset, script_kind, path.as_ptr()) }
+        marshal::with_utf8(expected_path, |path| {
+            // SAFETY: The host checks the live frame and property metadata, not slot contents.
+            unsafe { matches(self.id.get(), self.base_const(), offset, script_kind, path.as_ptr()) }
+        })
+        .unwrap_or(false)
     }
 
     pub(crate) fn read_frame_reference(
@@ -974,15 +1027,16 @@ impl CallBuffer {
         path: &str,
     ) -> Option<ObjectPtr> {
         let read = binds::reflection()?.read_frame_reference?;
-        let path = CString::new(path).ok()?;
         if !self.generation_matches() {
             return None;
         }
         let mut id = 0;
-        // SAFETY: The host validates the token, address, slot and value. The path
-        // and ID destination are valid throughout the call.
-        unsafe { read(self.id.get(), self.base_const(), offset, kind, path.as_ptr(), &mut id) }
-            .then(|| ObjectPtr::from_id(id))
+        let ok = marshal::with_utf8(path, |path| {
+            // SAFETY: The host validates the token, address, slot and value. The path
+            // and ID destination are valid throughout the call.
+            unsafe { read(self.id.get(), self.base_const(), offset, kind, path.as_ptr(), &mut id) }
+        })?;
+        ok.then(|| ObjectPtr::from_id(id))
     }
 
     pub(crate) fn checked_slot(
@@ -1099,12 +1153,13 @@ impl CallBuffer {
             self.log_slot_failure(offset, 0, "frame is stale or struct span is out of range");
             return false;
         }
-        let Ok(path) = CString::new(struct_path) else {
+        let Some(actual) = marshal::with_utf8(struct_path, |path| {
+            // SAFETY: The host checks a live idle frame by ID; Params is only compared.
+            unsafe {
+                width(self.id.get(), self.base_const().cast(), offset, path.as_ptr(), size as i32)
+            }
+        }) else {
             return false;
-        };
-        // SAFETY: The host checks a live idle frame by ID; Params is only compared.
-        let actual = unsafe {
-            width(self.id.get(), self.base_const().cast(), offset, path.as_ptr(), size as i32)
         };
         if actual != size as i32 {
             self.log_slot_failure(offset, actual, "struct slot rejected");
@@ -1269,9 +1324,6 @@ impl CallBuffer {
         else {
             return false;
         };
-        let Ok(path) = CString::new(expected_path) else {
-            return false;
-        };
         let kind = if is_class {
             sys::SCRIPT_TYPE_CLASS
         } else {
@@ -1280,10 +1332,13 @@ impl CallBuffer {
         if !self.generation_matches() {
             return false;
         }
-        // SAFETY: 帧 id、参数地址与偏移由本帧持有；宿主校验槽位、类路径与对象。
-        if !unsafe {
-            validate(self.id.get(), self.base(), offset, kind, path.as_ptr(), object.id())
-        } {
+        let valid = marshal::with_utf8(expected_path, |path| {
+            // SAFETY: 帧 id、参数地址与偏移由本帧持有；宿主校验槽位、类路径与对象。
+            unsafe {
+                validate(self.id.get(), self.base(), offset, kind, path.as_ptr(), object.id())
+            }
+        });
+        if valid != Some(true) {
             return false;
         }
         self.write_object(offset, object)
@@ -1315,14 +1370,14 @@ impl CallBuffer {
         else {
             return false;
         };
-        let Ok(path) = CString::new(expected_path) else {
-            return false;
-        };
         if !self.checked_slot(offset, OwnedSlotKind::Interface, Some(16)) {
             return false;
         }
-        // SAFETY: 帧与接口槽已校验；宿主负责写入对象与接口指针。
-        unsafe { write(self.id.get(), self.base(), offset, object.id(), path.as_ptr()) }
+        marshal::with_utf8(expected_path, |path| {
+            // SAFETY: 帧与接口槽已校验；宿主负责写入对象与接口指针。
+            unsafe { write(self.id.get(), self.base(), offset, object.id(), path.as_ptr()) }
+        })
+        .unwrap_or(false)
     }
 
     fn object_slot_kind(&self, offset: i32) -> Option<OwnedSlotKind> {
@@ -1379,15 +1434,15 @@ impl CallBuffer {
         setter: unsafe extern "C" fn(*mut u8, *const c_char),
         value: &str,
     ) -> bool {
-        let Ok(value) = CString::new(value) else {
-            return false;
-        };
-        if !self.checked_slot(offset, kind, None) || !self.is_current() {
-            return false;
-        }
-        // SAFETY: The host confirmed an initialized slot of the setter's exact kind.
-        unsafe { setter(self.base().add(offset as usize), value.as_ptr()) };
-        true
+        marshal::with_utf8(value, |value| {
+            if !self.checked_slot(offset, kind, None) || !self.is_current() {
+                return false;
+            }
+            // SAFETY: The host confirmed an initialized slot of the setter's exact kind.
+            unsafe { setter(self.base().add(offset as usize), value.as_ptr()) };
+            self.is_current()
+        })
+        .unwrap_or(false)
     }
 
     /// 读取 FUtf8String 参数槽。
@@ -1559,23 +1614,11 @@ impl CallBuffer {
 
         // SAFETY: The host confirmed an initialized slot of the reader's exact kind.
         let slot = unsafe { self.base_const().add(offset as usize) };
-        let needed = unsafe { reader(slot, ptr::null_mut(), 0) };
-        if needed < 0 {
-            return None;
-        }
-        let capacity = needed.checked_add(1)?;
-        let mut buffer = vec![0u8; capacity as usize];
-        if !self.is_current() {
-            return None;
-        }
-        // SAFETY: The same frame is still live and the buffer includes the terminator.
-        let written = unsafe { reader(slot, buffer.as_mut_ptr().cast::<c_char>(), capacity) };
-        if !(0..capacity).contains(&written) || !self.is_current() {
-            return None;
-        }
-
-        buffer.truncate(written as usize);
-        String::from_utf8(buffer).ok()
+        marshal::read_utf8(
+            || self.is_current(),
+            // SAFETY: The slot stays live between reads; capacity includes the terminator.
+            |out, capacity| unsafe { reader(slot, out, capacity) },
+        )
     }
 
     /// 为容器参数访问解析宿主绑定、参数缓冲区与函数。
@@ -1679,32 +1722,13 @@ impl CallBuffer {
         entry: i32,
         reader: unsafe extern "C" fn(*mut u8, *mut c_void, i32, i32, *mut c_char, i32) -> i32,
     ) -> Option<String> {
+        let index = i32::try_from(index).ok()?;
         let (_, params, function) = self.param_call()?;
-        let needed = unsafe { reader(params, function, index as i32, entry, ptr::null_mut(), 0) };
-        if needed < 0 {
-            return None;
-        }
-        let capacity = needed.checked_add(1)?;
-        let mut buffer = vec![0u8; capacity as usize];
-        if !self.is_current() {
-            return None;
-        }
-        let written = unsafe {
-            reader(
-                params,
-                function,
-                index as i32,
-                entry,
-                buffer.as_mut_ptr() as *mut c_char,
-                buffer.len() as i32,
-            )
-        };
-        if written < 0 || !self.is_current() {
-            return None;
-        }
-
-        buffer.truncate(written as usize);
-        String::from_utf8(buffer).ok()
+        marshal::read_utf8(
+            || self.is_current(),
+            // SAFETY: Each call resolves the element anew; no element address escapes.
+            |out, capacity| unsafe { reader(params, function, index, entry, out, capacity) },
+        )
     }
 
     /// 读取数组元素字符串。
@@ -1715,22 +1739,52 @@ impl CallBuffer {
 
     /// 写入数组元素字符串。
     pub fn set_param_array_string(&mut self, index: usize, entry: i32, value: &str) -> bool {
-        let Ok(value) = CString::new(value) else {
+        let Ok(index) = i32::try_from(index) else {
             return false;
         };
+        marshal::with_utf8(value, |value| self.write_array_string(index, entry, value))
+            .unwrap_or(false)
+    }
+
+    fn write_array_string(&mut self, index: i32, entry: i32, value: &std::ffi::CStr) -> bool {
         let Some((reflection, params, function)) = self.param_call() else {
             return false;
         };
-        // SAFETY: 宿主把 UTF-8 值拷贝到元素中。
-        unsafe {
-            (reflection.set_param_array_string)(
-                params,
-                function,
-                index as i32,
-                entry,
-                value.as_ptr(),
-            )
+        // SAFETY: 宿主按当前数组布局把 UTF-8 值拷贝到元素中。
+        let ok = unsafe {
+            (reflection.set_param_array_string)(params, function, index, entry, value.as_ptr())
+        };
+        ok && self.is_current()
+    }
+
+    /// 用一批 Rust 字符串填充 `TArray<FString>` 入参。包括空数组也核对元素种类。
+    ///
+    /// 先排除嵌入 NUL，再由 UE 一次调整长度、逐项赋值。失败不回滚已写的元素，
+    /// 调用方必须放弃本帧，不得派发。这里不借出 UE 数组内存，也不缓存元素地址。
+    #[must_use]
+    pub fn set_param_string_array(&mut self, index: usize, values: &[String]) -> bool {
+        let (Ok(slot), Ok(count)) = (i32::try_from(index), i32::try_from(values.len())) else {
+            return false;
+        };
+        if values.iter().any(|s| s.as_bytes().contains(&0))
+            || !self.container_matches(slot, (sys::SCRIPT_TYPE_ARRAY, sys::SCRIPT_TYPE_STRING, 0))
+            || !self.resize_param_array(index, count)
+            || !self.is_current()
+        {
+            return false;
         }
+        if !reuse::enabled() {
+            return values
+                .iter()
+                .enumerate()
+                .all(|(entry, value)| self.set_param_array_string(index, entry as i32, value));
+        }
+        let mut scratch = marshal::Utf8Scratch::default();
+        values.iter().enumerate().all(|(entry, value)| {
+            scratch
+                .encode(value)
+                .is_some_and(|text| self.write_array_string(slot, entry as i32, text))
+        })
     }
 
     /// 读取数组元素对象 id。
@@ -1998,32 +2052,13 @@ impl CallBuffer {
     pub fn return_array_string(&self, layout: &FunctionLayout, entry: i32) -> Option<String> {
         let (address, function) = self.return_call(layout)?;
         let reflection = binds::reflection()?;
-        let needed = unsafe {
-            (reflection.get_return_array_string)(address, function, entry, ptr::null_mut(), 0)
-        };
-        if needed < 0 {
-            return None;
-        }
-        let capacity = needed.checked_add(1)?;
-        let mut buffer = vec![0u8; capacity as usize];
-        if !self.is_current() {
-            return None;
-        }
-        let written = unsafe {
-            (reflection.get_return_array_string)(
-                address,
-                function,
-                entry,
-                buffer.as_mut_ptr() as *mut c_char,
-                buffer.len() as i32,
-            )
-        };
-        if written < 0 || !self.is_current() {
-            return None;
-        }
-
-        buffer.truncate(written as usize);
-        String::from_utf8(buffer).ok()
+        marshal::read_utf8(
+            || self.is_current(),
+            // SAFETY: The checked return address belongs to this live frame.
+            |out, capacity| unsafe {
+                (reflection.get_return_array_string)(address, function, entry, out, capacity)
+            },
+        )
     }
 
     /// 读取数组返回值元素对象 id。
@@ -2095,33 +2130,13 @@ impl CallBuffer {
     ) -> Option<String> {
         let (address, function) = self.return_call(layout)?;
         let reflection = binds::reflection()?;
-        let needed = unsafe {
-            (reflection.get_return_map_string)(address, function, entry, ptr::null_mut(), 0, key)
-        };
-        if needed < 0 {
-            return None;
-        }
-        let capacity = needed.checked_add(1)?;
-        let mut buffer = vec![0u8; capacity as usize];
-        if !self.is_current() {
-            return None;
-        }
-        let written = unsafe {
-            (reflection.get_return_map_string)(
-                address,
-                function,
-                entry,
-                buffer.as_mut_ptr() as *mut c_char,
-                buffer.len() as i32,
-                key,
-            )
-        };
-        if written < 0 || !self.is_current() {
-            return None;
-        }
-
-        buffer.truncate(written as usize);
-        String::from_utf8(buffer).ok()
+        marshal::read_utf8(
+            || self.is_current(),
+            // SAFETY: The host resolves the current sparse entry and copies the key or value.
+            |out, capacity| unsafe {
+                (reflection.get_return_map_string)(address, function, entry, out, capacity, key)
+            },
+        )
     }
 
     /// 读取映射返回值键/值对象 id。
@@ -2176,32 +2191,13 @@ impl CallBuffer {
     pub fn return_set_element_string(&self, layout: &FunctionLayout, entry: i32) -> Option<String> {
         let (address, function) = self.return_call(layout)?;
         let reflection = binds::reflection()?;
-        let needed = unsafe {
-            (reflection.get_return_set_element_string)(address, function, entry, ptr::null_mut(), 0)
-        };
-        if needed < 0 {
-            return None;
-        }
-        let capacity = needed.checked_add(1)?;
-        let mut buffer = vec![0u8; capacity as usize];
-        if !self.is_current() {
-            return None;
-        }
-        let written = unsafe {
-            (reflection.get_return_set_element_string)(
-                address,
-                function,
-                entry,
-                buffer.as_mut_ptr() as *mut c_char,
-                buffer.len() as i32,
-            )
-        };
-        if written < 0 || !self.is_current() {
-            return None;
-        }
-
-        buffer.truncate(written as usize);
-        String::from_utf8(buffer).ok()
+        marshal::read_utf8(
+            || self.is_current(),
+            // SAFETY: The host resolves the current sparse entry, never a borrowed element.
+            |out, capacity| unsafe {
+                (reflection.get_return_set_element_string)(address, function, entry, out, capacity)
+            },
+        )
     }
 
     /// 读取集合返回值元素对象 id。

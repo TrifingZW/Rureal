@@ -1,0 +1,15 @@
+[package]
+name = "rureal_replication_fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+rureal = { path = "../crates/rureal" }
+
+# Standalone, never staged through the plugin or gameplay workspace.
+[workspace]

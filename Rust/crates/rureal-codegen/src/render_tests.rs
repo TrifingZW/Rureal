@@ -42,6 +42,7 @@ fn param(name: &str, ty: TypeRef, direction: ParamDirection) -> ParamDef {
         rust_name: None,
         ty,
         direction,
+        uht_out: direction.reads_output(),
         default: None,
         metadata: BTreeMap::new(),
     }
@@ -1511,7 +1512,7 @@ fn function_entry_kinds_are_preserved_and_unsupported_entries_isolated() {
         function("LocalRpc", FunctionKind::Rpc, Vec::new()),
         FunctionDef {
             callspace: CallSpace::Server,
-            flags: 0x0000_0400 | 0x0020_0000,
+            flags: FUNC_NATIVE | FUNC_NET | 0x0020_0000,
             ..function("NativeRpc", FunctionKind::Rpc, Vec::new())
         },
         function("StaticProbe", FunctionKind::Static, Vec::new()),
@@ -1561,7 +1562,8 @@ fn function_entry_kinds_are_preserved_and_unsupported_entries_isolated() {
             .starts_with(R_BLUEPRINT_EVENT)
     );
     let mut rpc_with_return = FunctionDef {
-        flags: 0x0000_0400 | 0x0020_0000,
+        flags: FUNC_NATIVE | FUNC_NET | 0x0020_0000,
+        callspace: CallSpace::Server,
         ..function("RpcReturn", FunctionKind::Rpc, Vec::new())
     };
     rpc_with_return.output = Some(TypeRef::Int32);

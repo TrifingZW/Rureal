@@ -10,6 +10,14 @@ pub const SCRIPT_ABI_VERSION: i32 = 24;
 /// 脚本类描述符可选特性位。
 pub const SCRIPT_CLASS_FEATURE_MODULE_INFO: u64 = 1 << 0;
 
+/// 对应宿主 `ScriptClassFeatures::DeclaredInstanceState`。同一 UObject id 上，
+/// 每个声明类独立持有其 Rust 值，方法只借用声明类型的状态。创建失败通过现有
+/// `RESULT_PANIC` 通道上报；销毁只撤销本声明，重复调用及失败构造后的清理均安全。
+///
+/// 继承链各层必须显式置位并提供成对生命周期回调。未置位的旧描述符仍可独立
+/// 使用，不能仅凭回调非空、模块信息或 ABI 版本推断其支持分层状态。
+pub const SCRIPT_CLASS_FEATURE_DECLARED_INSTANCE_STATE: u64 = 1 << 1;
+
 /// 通用描述符扩展作用域。
 pub const SCRIPT_EXTENSION_SCOPE_MODULE: u32 = 1;
 pub const SCRIPT_EXTENSION_SCOPE_CLASS: u32 = 2;

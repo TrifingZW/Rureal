@@ -103,6 +103,8 @@ pub fn generate(reflection_dir: &Path, output_file: &Path) -> Result<GenerateRep
         structs: stats.structs,
         enums: stats.enums,
         functions: stats.functions,
+        typed_thunk_adapters: stats.typed_thunk_adapters,
+        rpc_exclusions: stats.rpc_exclusions,
         changed,
     })
 }

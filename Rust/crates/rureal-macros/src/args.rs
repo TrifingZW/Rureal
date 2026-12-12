@@ -42,9 +42,7 @@ impl Parse for UClassArgs {
 
 #[derive(Clone, Default)]
 pub(crate) struct FunctionArgs {
-    pub(crate) pure: bool,
     pub(crate) call: rureal_sys::syntax::CallOptions,
-    pub(crate) reliable: bool,
     pub(crate) internal: bool,
     pub(crate) exec: bool,
     pub(crate) authority_only: bool,
@@ -60,9 +58,7 @@ pub(crate) struct FunctionArgs {
 impl FunctionArgs {
     /// 将块级选项与单个方法上的 `#[ufunction(...)]` 选项合并。
     pub(crate) fn merged(mut self, extra: &Self) -> Self {
-        self.pure |= extra.pure;
         self.call.merge(extra.call);
-        self.reliable |= extra.reliable;
         self.internal |= extra.internal;
         self.exec |= extra.exec;
         self.authority_only |= extra.authority_only;
@@ -92,9 +88,7 @@ impl Parse for FunctionArgs {
             metadata.push(&key, value);
         }
         Ok(Self {
-            pure: options.pure,
             call: options.call,
-            reliable: options.reliable,
             internal: options.internal,
             exec: options.exec,
             authority_only: options.authority_only,

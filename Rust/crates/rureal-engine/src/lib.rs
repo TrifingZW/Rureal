@@ -17,6 +17,7 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 }
 
+pub mod fastpath;
 pub mod hit_result;
 pub mod input;
 pub mod math;

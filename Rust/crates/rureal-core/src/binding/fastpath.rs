@@ -1,67 +1,439 @@
-//! 高频引擎读取函数的直接绑定。
+//! 显式、可选的 Actor 值读取；不参与生成函数的选择。
 //!
-//! 这些绑定是可选的；宿主未提供时返回 `None`；调用方可选择独立的反射 API。
+//! 新代码使用 [`read_actor`] 并保留对象 ID 的序列号。默认只走宿主的通用原生实例帧。
+//! 只有缺少直绑或宿主明确报告**尚未派发**时才允许等价回退；失败、代际变化和未知
+//! 返回码一律终止。反射入口也必须具备同一套签名和接收者检查，不能退回裸指针 ABI。
 
-use std::sync::OnceLock;
+use core::cell::Cell;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use crate::binding::binds::{KeyedBinding, keyed::Bind_URurealFastPath};
-use crate::binding::engine::ObjectPtr;
+use crate::binding::binds::keyed::Bind_URurealFastPath as ffi;
+use crate::binding::engine::{ObjectPtr, reflection_generation};
 
-type ActorVectorFn = Bind_URurealFastPath::GetActorLocationFn;
+type Reader = ffi::GetActorLocationFn;
 
-fn resolve(binding: KeyedBinding<ActorVectorFn>, name: &str) -> Option<ActorVectorFn> {
-    let result = binding.resolve_optional();
-    if result.is_none() {
-        crate::log_warn(&format!("fastpath binding missing: Bind_URurealFastPath.{name}"));
-    }
-    result
+/// 闭集：仅允许 AActor 声明的零入参、单值返回、非事件、非 RPC 的 const 读取。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActorGetter {
+    /// `K2_GetActorLocation`，返回 `(x, y, z)`。
+    Location,
+    /// `K2_GetActorRotation`，返回 `(pitch, yaw, roll)`，单位为度。
+    Rotation,
+    /// `GetActorScale3D`，返回 `(x, y, z)`。
+    Scale3D,
+    /// `GetVelocity`，子类的虚派发保留给通用帧。
+    Velocity,
 }
 
-fn invoke(function: Option<ActorVectorFn>, object: ObjectPtr) -> Option<(f64, f64, f64)> {
-    let function = function?;
-    let (mut x, mut y, mut z) = (0.0, 0.0, 0.0);
-    // SAFETY: 宿主返回的对象指针在调用期间有效；输出指针指向本地变量。
-    if unsafe { function(object.raw(), &mut x, &mut y, &mut z) } {
-        Some((x, y, z))
-    } else {
-        None
+/// 逐次选择；不会改变其他线程、调用或模块的策略。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Mode {
+    /// 不解析、不尝试直绑。
+    #[default]
+    Reflected,
+    /// 显式尝试直绑，不具备能力时允许同语义回退。
+    PreferDirect,
+    /// 只允许直绑；可用于排除未命中样本。
+    DirectOnly,
+}
+
+/// 本次读取实际走的路径，而非请求的策略。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Route {
+    Direct,
+    Reflected,
+    /// 未提供确切版本的直绑键。
+    FallbackMissing,
+    /// 接收者不适用直绑，宿主保证未调用目标。
+    FallbackInapplicable,
+}
+
+/// 成功读取的值与来源；不以默认值表示失败。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Read<T> {
+    pub value: T,
+    pub route: Route,
+}
+
+impl<T> Read<T> {
+    /// 在不丢失路径证据的情况下转换为引擎值类型。
+    pub fn map<U>(self, convert: impl FnOnce(T) -> U) -> Read<U> {
+        Read {
+            value: convert(self.value),
+            route: self.route,
+        }
     }
 }
 
-/// 直接读取 Actor 位置；绑定缺失或失败时返回 `None`。
+/// `Rejected` 也可能发生在宿主已执行目标、但不能安全发布结果之后，禁止重试。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadError {
+    /// 宿主未就绪、已关闭、非游戏线程或不存在有效反射代际。
+    Unavailable,
+    /// 空 ID、旧式无序列号 ID 或无效索引编码。
+    InvalidId,
+    /// 解析或调用期间代际发生变化；丢弃暂存值。
+    StaleGeneration,
+    MissingBinding(Route),
+    Inapplicable,
+    Rejected(Route),
+}
+
+/// 当前 Rust 模块内的累积计数；不清零，比较同一负载前后的差值。
+/// `hits + misses` 是通过入口预检后的直绑请求数，包含宿主计数看不到的缺键；
+/// `reflected`、`fallbacks` 只计成功，二者互斥。各字段独立采样。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Stats {
+    pub hits: u64,
+    pub misses: u64,
+    pub reflected: u64,
+    pub fallbacks: u64,
+}
+
+static HITS: AtomicU64 = AtomicU64::new(0);
+static MISSES: AtomicU64 = AtomicU64::new(0);
+static REFLECTED: AtomicU64 = AtomicU64::new(0);
+static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// 读取当前模块统计；单次判断优先使用 [`Read::route`]。
+#[must_use]
+pub fn stats() -> Stats {
+    Stats {
+        hits: HITS.load(Relaxed),
+        misses: MISSES.load(Relaxed),
+        reflected: REFLECTED.load(Relaxed),
+        fallbacks: FALLBACKS.load(Relaxed),
+    }
+}
+
+fn generation() -> Option<u64> {
+    if crate::shutdown_requested() {
+        return None;
+    }
+    // 宿主只允许在游戏线程读取代际；先过此门，再解析任何快路键。
+    reflection_generation().filter(|&value| value != 0)
+}
+
+impl ActorGetter {
+    fn resolve(self, direct: bool, expected: u64) -> Option<Reader> {
+        // 每个具名键独占缓存；不持锁跨越宿主查找，不永久缓存缺失，也不缓存 UObject。
+        macro_rules! reader {
+            ($key:ident) => {{
+                thread_local! {
+                    static CACHE: Cell<Option<(u64, Reader)>> = const { Cell::new(None) };
+                }
+                if let Some((stamp, function)) = CACHE.get()
+                    && stamp == expected
+                {
+                    return Some(function);
+                }
+                let function = ffi::$key.resolve_optional()?;
+                CACHE.set(Some((expected, function)));
+                Some(function)
+            }};
+        }
+        match (self, direct) {
+            (Self::Location, true) => reader!(GetActorLocation),
+            (Self::Rotation, true) => reader!(GetActorRotation),
+            (Self::Scale3D, true) => reader!(GetActorScale3D),
+            (Self::Velocity, true) => reader!(GetVelocity),
+            (Self::Location, false) => reader!(ReflectActorLocation),
+            (Self::Rotation, false) => reader!(ReflectActorRotation),
+            (Self::Scale3D, false) => reader!(ReflectActorScale3D),
+            (Self::Velocity, false) => reader!(ReflectVelocity),
+        }
+    }
+}
+
+fn read_with(
+    id: u64,
+    expected: u64,
+    mode: Mode,
+    mut resolve: impl FnMut(bool) -> Option<Reader>,
+) -> Result<Read<(f64, f64, f64)>, ReadError> {
+    if id >> 32 == 0 || id as i32 <= 0 {
+        return Err(ReadError::InvalidId);
+    }
+    let mut invoke = |route: Route| {
+        if generation() != Some(expected) {
+            return Err(ReadError::StaleGeneration);
+        }
+        let reader = resolve(route == Route::Direct);
+        if generation() != Some(expected) {
+            return Err(ReadError::StaleGeneration);
+        }
+        let reader = reader.ok_or(ReadError::MissingBinding(route))?;
+        let (mut x, mut y, mut z) = (0.0, 0.0, 0.0);
+        // SAFETY: 只解析共享表中对应的 c64 签名。宿主校验 ID、代际与完整反射签名；
+        // 三个可写、互不别名的本地变量活到同步调用结束，宿主不保留其地址。
+        let status = unsafe { reader(id, expected, &mut x, &mut y, &mut z) };
+        if generation() != Some(expected) {
+            return Err(ReadError::StaleGeneration);
+        }
+        match status {
+            1 => Ok(Read {
+                value: (x, y, z),
+                route,
+            }),
+            0 if route == Route::Direct => Err(ReadError::Inapplicable),
+            _ => Err(ReadError::Rejected(route)),
+        }
+    };
+
+    if mode == Mode::Reflected {
+        let value = invoke(Route::Reflected)?;
+        REFLECTED.fetch_add(1, Relaxed);
+        return Ok(value);
+    }
+    let miss = match invoke(Route::Direct) {
+        Ok(value) => {
+            HITS.fetch_add(1, Relaxed);
+            return Ok(value);
+        }
+        Err(error) => error,
+    };
+    MISSES.fetch_add(1, Relaxed);
+    let route = match (mode, miss) {
+        (Mode::PreferDirect, ReadError::MissingBinding(Route::Direct)) => Route::FallbackMissing,
+        (Mode::PreferDirect, ReadError::Inapplicable) => Route::FallbackInapplicable,
+        _ => return Err(miss),
+    };
+    let value = invoke(route)?;
+    FALLBACKS.fetch_add(1, Relaxed);
+    Ok(value)
+}
+
+/// 按带序列号的宿主对象 ID 读取（例如 `actor.id()`）；不需要先还原裸指针。
+/// 返回三个 double，顺序见 [`ActorGetter`]。两条路径都不支持模板、过期或非 Actor 对象。
+pub fn read_actor(
+    id: u64,
+    getter: ActorGetter,
+    mode: Mode,
+) -> Result<Read<(f64, f64, f64)>, ReadError> {
+    let expected = generation().ok_or(ReadError::Unavailable)?;
+    read_with(id, expected, mode, |direct| getter.resolve(direct, expected))
+}
+
+// 旧入口仅按当前地址匹配；ObjectPtr 不携带序列号，无法识别调用前已复用的地址。
+// 不得调用 object.id()/is_valid()：安全 Rust 可以用任意地址构造 ObjectPtr。
+fn direct(object: ObjectPtr, getter: ActorGetter) -> Option<(f64, f64, f64)> {
+    if object.is_null() {
+        return None;
+    }
+    let expected = generation()?;
+    let identify = ffi::ActorIdForAddress.resolve_optional()?;
+    if generation() != Some(expected) {
+        return None;
+    }
+    // SAFETY: 此键只比较地址，不解引用传入值，也不保留该地址。
+    let id = unsafe { identify(object.raw().cast_const(), expected) };
+    read_with(id, expected, Mode::DirectOnly, |direct| getter.resolve(direct, expected))
+        .ok()
+        .map(|read| read.value)
+}
+
+/// 显式直读当前位置。兼容入口按地址枚举存活 Actor，不能检测此前的地址复用；
+/// 高频或跨帧调用请使用持有原始对象 ID 的 [`read_actor`]。
 pub fn actor_location(object: ObjectPtr) -> Option<(f64, f64, f64)> {
-    static FUNCTION: OnceLock<Option<ActorVectorFn>> = OnceLock::new();
-    invoke(
-        *FUNCTION
-            .get_or_init(|| resolve(Bind_URurealFastPath::GetActorLocation, "GetActorLocation")),
-        object,
-    )
+    direct(object, ActorGetter::Location)
 }
 
-/// 直接读取 Actor 旋转；返回 `(pitch, yaw, roll)`。
+/// 显式直读 `(pitch, yaw, roll)`；地址与生命周期限制同 [`actor_location`]。
 pub fn actor_rotation(object: ObjectPtr) -> Option<(f64, f64, f64)> {
-    static FUNCTION: OnceLock<Option<ActorVectorFn>> = OnceLock::new();
-    invoke(
-        *FUNCTION
-            .get_or_init(|| resolve(Bind_URurealFastPath::GetActorRotation, "GetActorRotation")),
-        object,
-    )
+    direct(object, ActorGetter::Rotation)
 }
 
-/// 直接读取 Actor 缩放。
+/// 显式直读缩放；地址与生命周期限制同 [`actor_location`]。
 pub fn actor_scale3d(object: ObjectPtr) -> Option<(f64, f64, f64)> {
-    static FUNCTION: OnceLock<Option<ActorVectorFn>> = OnceLock::new();
-    invoke(
-        *FUNCTION.get_or_init(|| resolve(Bind_URurealFastPath::GetActorScale3D, "GetActorScale3D")),
-        object,
-    )
+    direct(object, ActorGetter::Scale3D)
 }
 
-/// 直接读取 Actor 速度。
+/// 显式直读速度；子类不适用时返回 `None`，可用 [`read_actor`] 显式允许回退。
 pub fn actor_velocity(object: ObjectPtr) -> Option<(f64, f64, f64)> {
-    static FUNCTION: OnceLock<Option<ActorVectorFn>> = OnceLock::new();
-    invoke(
-        *FUNCTION.get_or_init(|| resolve(Bind_URurealFastPath::GetVelocity, "GetVelocity")),
-        object,
-    )
+    direct(object, ActorGetter::Velocity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binding::binds::{ReflectionBinds, delegate_test_support::with_reflection};
+    use std::sync::LazyLock;
+
+    const ID: u64 = (19 << 32) | 7;
+    const STAMP: u64 = 41;
+    const VALUE: (f64, f64, f64) = (23.5, -7.25, 81.125);
+
+    thread_local! {
+        static STAMP_NOW: Cell<u64> = const { Cell::new(STAMP) };
+    }
+
+    unsafe extern "C" fn game_thread() -> bool {
+        true
+    }
+
+    unsafe extern "C" fn current() -> u64 {
+        STAMP_NOW.get()
+    }
+
+    static HOST: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+        let mut reflection = ReflectionBinds::unused_for_test();
+        reflection.is_game_thread = game_thread;
+        reflection.get_reflection_generation = current;
+        reflection
+    });
+
+    unsafe extern "C" fn success(
+        id: u64,
+        stamp: u64,
+        x: *mut f64,
+        y: *mut f64,
+        z: *mut f64,
+    ) -> i32 {
+        if (id, stamp) != (ID, STAMP) {
+            return -1;
+        }
+        // SAFETY: read_with passes three live, distinct local outputs.
+        unsafe { (*x, *y, *z) = VALUE };
+        1
+    }
+
+    unsafe extern "C" fn status<const CODE: i32>(
+        _: u64,
+        _: u64,
+        _: *mut f64,
+        _: *mut f64,
+        _: *mut f64,
+    ) -> i32 {
+        CODE
+    }
+
+    unsafe extern "C" fn invalidate(_: u64, _: u64, _: *mut f64, _: *mut f64, _: *mut f64) -> i32 {
+        STAMP_NOW.set(STAMP + 1);
+        1
+    }
+
+    #[test]
+    fn wrong_thread_and_zero_generation_never_resolve_a_reader() {
+        unsafe extern "C" fn worker() -> bool {
+            false
+        }
+        static WORKER: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+            let mut reflection = ReflectionBinds::unused_for_test();
+            reflection.is_game_thread = worker;
+            reflection
+        });
+        for mode in [Mode::Reflected, Mode::PreferDirect, Mode::DirectOnly] {
+            with_reflection(&WORKER, || {
+                assert_eq!(
+                    read_actor(ID, ActorGetter::Location, mode),
+                    Err(ReadError::Unavailable)
+                );
+            });
+            with_reflection(&HOST, || {
+                STAMP_NOW.set(0);
+                assert_eq!(
+                    read_actor(ID, ActorGetter::Location, mode),
+                    Err(ReadError::Unavailable)
+                );
+                STAMP_NOW.set(STAMP);
+            });
+        }
+    }
+
+    #[test]
+    fn one_fixture_distinguishes_disabled_hit_and_both_pre_dispatch_misses() {
+        with_reflection(&HOST, || {
+            STAMP_NOW.set(STAMP);
+            let cases: [(Mode, Option<Reader>, Route, &[bool]); 4] = [
+                (Mode::default(), Some(success), Route::Reflected, &[false]),
+                (Mode::PreferDirect, Some(success), Route::Direct, &[true]),
+                (Mode::PreferDirect, None, Route::FallbackMissing, &[true, false]),
+                (
+                    Mode::PreferDirect,
+                    Some(status::<0>),
+                    Route::FallbackInapplicable,
+                    &[true, false],
+                ),
+            ];
+            for (mode, direct, route, lookups) in cases {
+                let mut seen = Vec::new();
+                let result = read_with(ID, STAMP, mode, |fast| {
+                    seen.push(fast);
+                    if fast {
+                        direct
+                    } else {
+                        Some(success)
+                    }
+                });
+                assert_eq!(
+                    result,
+                    Ok(Read {
+                        value: VALUE,
+                        route
+                    })
+                );
+                assert_eq!(seen, lookups);
+            }
+        });
+    }
+
+    #[test]
+    fn no_retry_or_publication_after_failure_or_invalidation() {
+        with_reflection(&HOST, || {
+            let cases: [(Reader, ReadError); 3] = [
+                (status::<-1>, ReadError::Rejected(Route::Direct)),
+                (status::<2>, ReadError::Rejected(Route::Direct)),
+                (invalidate, ReadError::StaleGeneration),
+            ];
+            for (reader, error) in cases {
+                STAMP_NOW.set(STAMP);
+                let result = read_with(ID, STAMP, Mode::PreferDirect, |fast| {
+                    assert!(fast, "terminal direct failures must not use a second route");
+                    Some(reader)
+                });
+                assert_eq!(result, Err(error));
+            }
+            STAMP_NOW.set(STAMP);
+            assert_eq!(
+                read_with(ID, STAMP, Mode::PreferDirect, |_| {
+                    STAMP_NOW.set(STAMP + 1);
+                    None
+                }),
+                Err(ReadError::StaleGeneration)
+            );
+            STAMP_NOW.set(STAMP);
+            assert_eq!(
+                read_with(ID, STAMP, Mode::PreferDirect, |fast| {
+                    if fast {
+                        Some(status::<0>)
+                    } else {
+                        Some(invalidate)
+                    }
+                }),
+                Err(ReadError::StaleGeneration)
+            );
+            STAMP_NOW.set(STAMP);
+            assert_eq!(
+                read_with(ID, STAMP, Mode::DirectOnly, |fast| {
+                    assert!(fast);
+                    None
+                }),
+                Err(ReadError::MissingBinding(Route::Direct))
+            );
+            assert_eq!(
+                read_with(ID, STAMP, Mode::PreferDirect, |_| None),
+                Err(ReadError::MissingBinding(Route::FallbackMissing))
+            );
+            assert_eq!(
+                read_with(ID, STAMP, Mode::Reflected, |_| Some(status::<0>)),
+                Err(ReadError::Rejected(Route::Reflected))
+            );
+            for invalid in [0, 7, 1 << 32, u64::MAX] {
+                assert_eq!(
+                    read_with(invalid, STAMP, Mode::PreferDirect, |_| panic!("invalid ID")),
+                    Err(ReadError::InvalidId)
+                );
+            }
+        });
+    }
 }

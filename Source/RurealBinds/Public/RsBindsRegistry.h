@@ -69,12 +69,12 @@ constexpr int32 GetRurealFunctionSize(ReturnType (*)(ArgumentTypes...))
 }
 
 #define DECLARE_RUREAL_BINDER(BinderName) \
-	namespace BinderName { static const FName RurealBinderName(#BinderName); } \
+	namespace BinderName { extern const FName RurealBinderName(#BinderName); } \
 	namespace BinderName
 
 /** 重新打开在另一翻译单元中声明的 binder 命名空间。 */
 #define DECLARE_RUREAL_BINDER_CONTINUATION(BinderName) \
-	namespace BinderName { static const FName RurealBinderName(#BinderName); } \
+	namespace BinderName { extern const FName RurealBinderName; } \
 	namespace BinderName
 
 /** 在 binder 命名空间中注册一个函数，并以旧版扁平表暴露给使用未版本化名字的宿主。 */

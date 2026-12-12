@@ -1,172 +1,212 @@
-//! 按对象存储的类型擦除脚本实例。
+//! 一个 UObject 可以有多个声明类。每个 `#[uclass]` 拥有独立的 Rust 值，
+//! 共享真实的 UE 对象 id，但从不共享可变借用，也不假设 Rust 结构体布局兼容。
 //!
-//! 实例由宿主通过脚本类描述符创建，并一直存活到宿主的删除监听器销毁其
-//! 所属 UObject。访问仅限游戏线程，与宿主的单线程契约一致。
-//!
-//! 每次访问都持有一个 claim。销毁会把条目标记为已死亡，并把内存释放推迟到
-//! 最后一个在途 claim 退出之后，因此重入式对象销毁不会使活跃的 Rust 借用失效。
+//! 与宿主一样只在游戏线程上操作。取出 `Rc` 后再借用值，用户代码和析构均不
+//! 持有注册表的借用；重入删除会立即撤销可见性，最后一个在途访问退出才释放值。
 
-use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::any::{Any, TypeId};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::runtime::storage::{StorageAccessError, report_stale};
+use rureal_sys::RsScriptClassDescriptor;
 
-struct Entry {
-    alive: AtomicBool,
-    claims: AtomicU32,
-    value: Mutex<Box<dyn Any>>,
-}
-
-impl Entry {
-    fn new<T: 'static>(value: T) -> Self {
-        Self {
-            alive: AtomicBool::new(true),
-            claims: AtomicU32::new(0),
-            value: Mutex::new(Box::new(value)),
-        }
-    }
-}
+type Value = Rc<RefCell<dyn Any>>;
 
 struct Slot {
+    /// 只在本 DLL 内比较静态描述符地址。None 留给未使用类分片的独立实例。
+    declaration: Option<usize>,
+    ty: TypeId,
+    value: Value,
+}
+
+#[derive(Clone, Copy)]
+struct Lifecycle {
     object_id: u64,
-    entry: *mut Entry,
+    declaration: usize,
+    creating: bool,
 }
 
-// SAFETY: 注册表由其互斥锁保护。只有在持有 claim 时才会解引用条目，且所有
-// 变更均由游戏线程完成。
-unsafe impl Send for Slot {}
-
-static REGISTRY: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
-
-fn registry() -> MutexGuard<'static, Vec<Slot>> {
-    REGISTRY.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+thread_local! {
+    // 脚本允许持有 !Send 的字段；不能通过全局裸指针把它们送给其它线程。
+    static INSTANCES: RefCell<HashMap<u64, Vec<Slot>>> = RefCell::new(HashMap::new());
+    static LIFECYCLE: Cell<Option<Lifecycle>> = const { Cell::new(None) };
 }
 
-struct ClaimGuard {
-    entry: *mut Entry,
-}
+struct RestoreLifecycle(Option<Lifecycle>);
 
-impl ClaimGuard {
-    fn acquire(entry: *mut Entry) -> Self {
-        // SAFETY: 注册表提供的是存活条目的指针。
-        unsafe { (*entry).claims.fetch_add(1, Ordering::AcqRel) };
-        Self {
-            entry,
-        }
-    }
-}
-
-impl Drop for ClaimGuard {
+impl Drop for RestoreLifecycle {
     fn drop(&mut self) {
-        // SAFETY: 守卫持有对存活内存的一次 claim；最后一个 claim 仅在对象
-        // 已销毁后释放条目。
-        let entry = unsafe { &*self.entry };
-        let previous = entry.claims.fetch_sub(1, Ordering::AcqRel);
-
-        if previous == 1 && !entry.alive.load(Ordering::Acquire) {
-            drop(unsafe { Box::from_raw(self.entry) });
-        }
+        LIFECYCLE.set(self.0);
     }
 }
 
-/// 将条目标记为已死亡，并在没有在途访问时立即释放。
+fn has_declaration(scope: Lifecycle) -> bool {
+    INSTANCES.with_borrow(|instances| {
+        instances.get(&scope.object_id).is_some_and(|slots| {
+            slots.iter().any(|slot| slot.declaration == Some(scope.declaration))
+        })
+    })
+}
+
+/// `script_class_shard!` 为原有的 `void(u64)` 回调设置声明作用域。不同对象的
+/// 嵌套构造/销毁会恢复外层上下文。即便构造在 insert 之前 panic，也不会在回滚时
+/// 误删同一对象上最后创建的父类值。
 ///
-/// # 安全性
-/// `entry` 必须是由 `Box::into_raw` 为某个 `Entry` 返回的指针，
-/// 且不得再从注册表中可达。
-unsafe fn retire(entry: *mut Entry) {
-    if entry.is_null() {
-        return;
-    }
-
-    // SAFETY: 由调用方保证；在 claim 存在期间分配保持有效。
-    let entry_ref = unsafe { &*entry };
-    entry_ref.alive.store(false, Ordering::Release);
-
-    if entry_ref.claims.load(Ordering::Acquire) == 0 {
-        drop(unsafe { Box::from_raw(entry) });
-    }
-}
-
-/// 为 `object_id` 创建或替换实例。
-pub fn insert<T: 'static>(object_id: u64, value: T) {
-    let new_entry = Box::into_raw(Box::new(Entry::new(value)));
-
-    let old_entry = {
-        let mut slots = registry();
-        if let Some(slot) = slots.iter_mut().find(|slot| slot.object_id == object_id) {
-            std::mem::replace(&mut slot.entry, new_entry)
-        } else {
-            slots.push(Slot {
-                object_id,
-                entry: new_entry,
-            });
+/// # Safety
+/// `descriptor` 必须是本库静态类分片的原始描述符，回调必须满足脚本 ABI，
+/// 仅允许宿主在游戏线程、模块仍加载时调用。
+#[doc(hidden)]
+pub unsafe fn run_lifecycle(
+    descriptor: &'static RsScriptClassDescriptor,
+    object_id: u64,
+    creating: bool,
+) {
+    let _call = crate::CallGuard::enter();
+    let _ = crate::guard_invoke(|| {
+        let scope = Lifecycle {
+            object_id,
+            declaration: std::ptr::from_ref(descriptor).addr(),
+            creating,
+        };
+        let installed = has_declaration(scope);
+        if object_id == 0 || (creating && installed) || (!creating && !installed) {
             return;
         }
-    };
-
-    // SAFETY: 被替换的条目已不再从注册表中可达。
-    unsafe { retire(old_entry) };
+        let _restore = RestoreLifecycle(LIFECYCLE.replace(Some(scope)));
+        let callback = if creating {
+            descriptor.create_instance
+        } else {
+            descriptor.destroy_instance
+        };
+        if let Some(callback) = callback {
+            // SAFETY: 原始回调由该分片静态持有；不通过装配后的包装描述符递归。
+            unsafe { callback(object_id) };
+        }
+        if creating && !has_declaration(scope) {
+            // 复用宿主已有的 pending exception 通道。缺失的声明不能被当作构造成功，
+            // 包括 guard_invoke 已在原始回调内捕获了 Default 的 panic 的情况。
+            crate::report_error_structured(
+                rureal_sys::RESULT_PANIC,
+                rureal_sys::ERROR_CATEGORY_PANIC,
+                "script constructor did not install its declaring-class state",
+                "instance::run_lifecycle",
+            );
+        } else if !creating && has_declaration(scope) {
+            // 自定义销毁回调未执行 remove 时仍要撤销本声明，且只撤销一次。
+            remove(object_id);
+        }
+    });
 }
 
-/// 销毁 `object_id` 的实例（如存在）。
-pub fn remove(object_id: u64) {
-    let old_entry = {
-        let mut slots = registry();
-        slots
-            .iter()
-            .position(|slot| slot.object_id == object_id)
-            .map(|index| slots.remove(index).entry)
-    };
-
-    if let Some(entry) = old_entry {
-        // SAFETY: 被移除的条目已不再从注册表中可达。
-        unsafe { retire(entry) };
+/// 安装当前声明的值。手写的独立实例仅可替换同类型的独立值；已发布的声明
+/// 不可被覆盖。类型冲突时不安装，新声明由生命周期包装器报告失败。
+pub fn insert<T: 'static>(object_id: u64, value: T) {
+    if object_id == 0 {
+        return;
     }
-}
-
-/// 在持有 claim 的情况下，对 `object_id` 的类型化实例执行 `f`。
-pub fn with<T: 'static, R>(object_id: u64, f: impl FnOnce(&mut T) -> R) -> Option<R> {
-    let entry = {
-        let slots = registry();
-        slots.iter().find(|slot| slot.object_id == object_id).map(|slot| slot.entry)?
+    let declaration = match LIFECYCLE.get() {
+        Some(scope) if scope.object_id == object_id && scope.creating => Some(scope.declaration),
+        Some(_) => return,
+        None => None,
     };
-
-    let _claim = ClaimGuard::acquire(entry);
-
-    // SAFETY: 该 claim 使条目分配在当前作用域内保持有效。
-    if !unsafe { (*entry).alive.load(Ordering::Acquire) } {
-        report_stale(object_id, StorageAccessError::Released);
-        return None;
-    }
-
-    // SAFETY: 由上述 claim 保证。
-    let mut value = match unsafe { (*entry).value.try_lock() } {
-        Ok(held) => held,
-        Err(TryLockError::WouldBlock) => {
-            crate::log_error(&format!(
-                "script instance {object_id} re-entered while already borrowed; nested call was rejected"
-            ));
-            report_stale(object_id, StorageAccessError::Reentrant);
+    let ty = TypeId::of::<T>();
+    let value: Value = Rc::new(RefCell::new(value));
+    // 仅在成功时移交一份引用。替换和拒绝的值都在退出注册表借用后析构。
+    let old = INSTANCES.with_borrow_mut(|instances| {
+        let slots = instances.entry(object_id).or_default();
+        // 不允许手写插入与宿主管理的声明混合，避免缺失的层由外部值冒充。
+        if slots.first().is_some_and(|slot| slot.declaration.is_some() != declaration.is_some()) {
             return None;
         }
-        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-    };
+        if let Some(slot) = slots.iter_mut().find(|slot| {
+            slot.ty == ty || (declaration.is_some() && slot.declaration == declaration)
+        }) {
+            if declaration.is_none() && slot.declaration.is_none() {
+                return Some(std::mem::replace(&mut slot.value, Rc::clone(&value)));
+            }
+            return None;
+        }
+        slots.push(Slot {
+            declaration,
+            ty,
+            value: Rc::clone(&value),
+        });
+        None
+    });
+    drop(old);
+}
 
-    let Some(value) = (**value).downcast_mut::<T>() else {
+/// 销毁回调只撤销自己的声明。作用域外的旧接口只移除手写独立值，不能释放
+/// 仍由 UE 持有的父/子类；重复删除和失败构造后的清理均为空操作。
+pub fn remove(object_id: u64) {
+    let declaration = match LIFECYCLE.get() {
+        Some(scope) if scope.object_id == object_id && !scope.creating => Some(scope.declaration),
+        Some(_) => return,
+        None => None,
+    };
+    if declaration.is_none() {
+        let retired = INSTANCES.with_borrow_mut(|instances| {
+            if instances.get(&object_id)?.first()?.declaration.is_some() {
+                return None;
+            }
+            instances.remove(&object_id)
+        });
+        drop(retired);
+        return;
+    }
+    let retired = INSTANCES.with_borrow_mut(|instances| {
+        let slots = instances.get_mut(&object_id)?;
+        let index = slots.iter().position(|slot| slot.declaration == declaration)?;
+        let removed = slots.swap_remove(index);
+        if slots.is_empty() {
+            instances.remove(&object_id);
+            if instances.is_empty() {
+                // 库卸载不等于游戏线程退出；最后一个对象退出时归还 TLS 表容量。
+                *instances = HashMap::new();
+            }
+        }
+        Some(removed)
+    });
+    drop(retired);
+}
+
+/// 生成的调用/校验跳板传入声明方法的 `Self`。只查找该精确类型，不尝试把
+/// 派生状态转换为父类型；子方法借用期间可调用父方法，但同一层不能重入。
+pub fn with<T: 'static, R>(object_id: u64, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+    let lookup = INSTANCES.with_borrow(|instances| {
+        let slots = instances.get(&object_id)?;
+        Some(
+            slots
+                .iter()
+                .find(|slot| slot.ty == TypeId::of::<T>())
+                .map(|slot| Rc::clone(&slot.value)),
+        )
+    })?;
+    let Some(value) = lookup else {
         report_stale(object_id, StorageAccessError::TypeMismatch);
         return None;
     };
-
-    Some(f(value))
+    let Ok(mut borrowed) = value.try_borrow_mut() else {
+        crate::log_error(&format!(
+            "script instance {object_id} re-entered while already borrowed; nested call was rejected"
+        ));
+        report_stale(object_id, StorageAccessError::Reentrant);
+        return None;
+    };
+    let Some(typed) = borrowed.downcast_mut::<T>() else {
+        report_stale(object_id, StorageAccessError::TypeMismatch);
+        return None;
+    };
+    Some(f(typed))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -233,6 +273,21 @@ mod tests {
 
         assert!(nested_rejected);
         remove(id);
+    }
+
+    #[test]
+    fn independent_types_share_an_id_but_not_a_borrow() {
+        let id = unique_id();
+        insert(id, 7i32);
+        insert(id, String::from("child"));
+        with::<String, _>(id, |child| {
+            assert_eq!(with::<i32, _>(id, |parent| *parent), Some(7));
+            remove(id);
+            assert!(with::<i32, _>(id, |_| ()).is_none());
+            assert_eq!(child.as_str(), "child");
+        })
+        .expect("child was preserved");
+        assert!(with::<String, _>(id, |_| ()).is_none());
     }
 
     #[test]

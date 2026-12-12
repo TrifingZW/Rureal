@@ -18,10 +18,13 @@ use serde_json::json;
 
 // Unreal EFunctionFlags as serialized by the exporter.
 const FUNC_NET: u32 = 0x0000_0040;
+const FUNC_NET_REQUEST: u32 = 0x0000_0100;
 const FUNC_NATIVE: u32 = 0x0000_0400;
+const FUNC_NET_RESPONSE: u32 = 0x0000_1000;
 const FUNC_EVENT: u32 = 0x0000_0800;
 const FUNC_NET_MULTICAST: u32 = 0x0000_4000;
 const FUNC_NET_SERVER: u32 = 0x0020_0000;
+const FUNC_HAS_OUT_PARMS: u32 = 0x0040_0000;
 const FUNC_NET_CLIENT: u32 = 0x0100_0000;
 
 struct ScratchDirectory(PathBuf);
@@ -65,7 +68,7 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
                     "params": [{
                         "name": "Label",
                         "type": {"kind": "string"},
-                        "direction": "const_ref"
+                        "direction": "const_ref", "ref": true, "const": true
                     }]
                 },
                 {
@@ -107,6 +110,14 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
                     "params": [{"name": "Both", "type": {"kind": "int32"}, "direction": "inout"}]
                 },
 
+                // A regular function may label this ConstRef, but UE 5.8 rejects
+                // the explicit OutParm flag on replicated arguments.
+                {
+                    "name": "ConstOutFlag", "flags": native_client,
+                    "params": [{"name": "Payload", "type": {"kind": "string"},
+                        "out": true, "ref": true, "const": true, "direction": "const_ref"}]
+                },
+                {"name": "StaleOutFlag", "flags": native_server | FUNC_HAS_OUT_PARMS, "params": []},
                 // Non-native RPCs: no native callspace entry exists, so even an
                 // input-only signature must be rejected rather than invoked.
                 {
@@ -138,6 +149,23 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
                     "params": [{"name": "Value", "type": {"kind": "int32"}}]
                 },
 
+                // Non-native plus multiple output failures must retain all reasons, even
+                // when direction is only available via the original UHT property flags.
+                {
+                    "name": "NoNativeMixed",
+                    "flags": FUNC_NET | FUNC_NET_CLIENT | FUNC_EVENT,
+                    "params": [
+                        {"name": "OutLabel", "type": {"kind": "string"}, "out": true},
+                        {"name": "Count", "type": {"kind": "int32"}, "out": true, "ref": true}
+                    ],
+                    "return": {"kind": "bool"}
+                },
+                // Service protocols are not Server/Client/Multicast calls, even if a
+                // snapshot also supplies an ordinary RPC target.
+                {"name": "ServiceRequest", "flags": native_server | FUNC_NET_REQUEST, "params": []},
+                {"name": "ServiceResponse", "flags": native_client | FUNC_NET_RESPONSE, "params": []},
+                {"name": "MissingTarget", "flags": FUNC_NET | FUNC_NATIVE, "params": []},
+                {"name": "MissingNet", "flags": FUNC_NATIVE | FUNC_NET_SERVER, "params": []},
                 // The explicit kind alone must not select a local entry either,
                 // with or without the native flag.
                 {
@@ -145,6 +173,7 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
                     "kind": "rpc",
                     "params": [{"name": "Value", "type": {"kind": "int32"}}]
                 },
+                {"name": "KindOnlyNative", "kind": "rpc", "flags": FUNC_NATIVE, "params": []},
                 {
                     "name": "KindOnlyReturn",
                     "kind": "rpc",
@@ -183,6 +212,12 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
             "wrong dispatch or failure handling for {signature}: {body}"
         );
         assert_eq!(body.matches("call.invoke_").count(), 1, "multiple dispatches for {signature}");
+        if invoke.contains("invoke_rpc") {
+            assert!(body.starts_with("()> {"));
+            let guard = body.find("if layout.return_offset() != -1").expect("reject live return");
+            assert!(guard < body.find("CallBuffer::new(").expect("allocate frame"));
+            assert!(!body.contains("call.read_") && !body.contains("call.return_readable("));
+        }
     }
 
     // Only the accepted RPCs use the RPC entry, and no rejected member was
@@ -197,17 +232,50 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
         ("RejectsReturn", "rejects_return"),
         ("RejectsOut", "rejects_out"),
         ("RejectsInOut", "rejects_in_out"),
+        ("ConstOutFlag", "const_out_flag"),
+        ("StaleOutFlag", "stale_out_flag"),
         ("NoNativeInputs", "no_native_inputs"),
         ("NoNativeReturn", "no_native_return"),
         ("NoNativeOut", "no_native_out"),
         ("NoNativeMulticastOut", "no_native_multicast_out"),
         ("NoNativeEventRpc", "no_native_event_rpc"),
+        ("NoNativeMixed", "no_native_mixed"),
+        ("ServiceRequest", "service_request"),
+        ("ServiceResponse", "service_response"),
+        ("MissingTarget", "missing_target"),
+        ("MissingNet", "missing_net"),
+        ("KindOnlyNative", "kind_only_native"),
         ("KindOnlyNoNative", "kind_only_no_native"),
         ("KindOnlyReturn", "kind_only_return"),
     ];
     for (reflected, method) in REJECTED {
         assert!(!source.contains(reflected), "rejected {reflected} leaked into generated bindings");
         assert!(!source.contains(&format!("fn {method}(")), "unexpected wrapper for {reflected}");
+    }
+
+    // The report distinguishes the host constraint from the UE synchronous-output rule.
+    assert_eq!(report.rpc_exclusions.len(), REJECTED.len());
+    let exclusion = |name: &str| {
+        let prefix = format!("/Script/RurealFixture.RpcBoundary::{name}: rpc-callspace:");
+        report.rpc_exclusions.iter().find(|line| line.starts_with(&prefix)).expect("RPC reason")
+    };
+    assert!(exclusion("RejectsReturn").contains("rpc-sync-return"));
+    assert!(exclusion("RejectsOut").contains("rpc-sync-out: Out 'Out'"));
+    assert!(exclusion("RejectsInOut").contains("rpc-sync-inout: InOut 'Both'"));
+    assert!(exclusion("ConstOutFlag").contains("CPF_OutParm on 'Payload'"));
+    assert!(exclusion("StaleOutFlag").contains("FUNC_HasOutParms"));
+    assert!(exclusion("NoNativeInputs").contains("rpc-non-native"));
+    assert!(!exclusion("NoNativeInputs").contains("rpc-sync-"));
+    for reason in
+        ["'client' RPC", "rpc-non-native", "rpc-sync-return", "Out 'OutLabel'", "InOut 'Count'"]
+    {
+        assert!(exclusion("NoNativeMixed").contains(reason));
+    }
+    for name in ["ServiceRequest", "ServiceResponse"] {
+        assert!(exclusion(name).contains("rpc-service"));
+    }
+    for name in ["KindOnlyNative", "MissingNet", "MissingTarget"] {
+        assert!(exclusion(name).contains("rpc-flags"));
     }
 
     // Only the accepted entries acquire layouts.

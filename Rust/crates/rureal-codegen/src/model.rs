@@ -10,6 +10,17 @@ pub const SCHEMA_VERSION: u64 = 2;
 /// UHT 导出与绑定生成之间的 IR 版本。
 pub const IR_VERSION: u64 = 1;
 
+/// 实际发射的具体适配入口。不同具体类型可以覆盖同一个 UE 通配节点。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedThunkAdapter {
+    /// 原通配节点 `/Script/Module.Class::Function`，不是布局查找目标。
+    pub source: String,
+    /// 有具体 UHT 签名的原生函数 `/Script/Module.Class::Function`。
+    pub adapter: String,
+    /// 名称分配完成后的 Rust `Type::method`，可直接用于调用点。
+    pub rust_method: String,
+}
+
 /// 一次生成运行的摘要。
 #[derive(Clone, Debug)]
 pub struct GenerateReport {
@@ -21,8 +32,12 @@ pub struct GenerateReport {
     pub structs: usize,
     /// 解析到的枚举数量。
     pub enums: usize,
-    /// 实际生成的函数数量。
+    /// 实际生成的函数数量（含具体适配入口，不含被隔离的原节点）。
     pub functions: usize,
+    /// `functions` 中的类型安全适配器子集，按实际入口逐项追踪，不重复累计。
+    pub typed_thunk_adapters: Vec<TypedThunkAdapter>,
+    /// 被网络语义隔离的函数及原因；包含完整 UE 身份，不计为可调用入口。
+    pub rpc_exclusions: Vec<String>,
     /// 本次生成是否改写了输出文件。
     pub changed: bool,
 }
@@ -258,6 +273,8 @@ pub(crate) struct ParamDef {
     pub(crate) rust_name: Option<String>,
     pub(crate) ty: TypeRef,
     pub(crate) direction: ParamDirection,
+    /// `ConstRef` 可由多组标志归一化得到；普通 RPC 仍须单独排除 CPF_OutParm。
+    pub(crate) uht_out: bool,
     pub(crate) default: Option<DefaultValue>,
     pub(crate) metadata: BTreeMap<String, String>,
 }
@@ -269,6 +286,7 @@ impl Clone for ParamDef {
             rust_name: self.rust_name.clone(),
             ty: self.ty.clone(),
             direction: self.direction,
+            uht_out: self.uht_out,
             default: self.default.clone(),
             metadata: self.metadata.clone(),
         }
@@ -340,17 +358,22 @@ impl CallSpace {
     }
 }
 
-// EFunctionFlags from Unreal's ObjectMacros.h. FUNC_Native by itself does not
+// EFunctionFlags from UE 5.8's UObject/Script.h. FUNC_Native by itself does not
 // select a different generated entry: ordinary UFUNCTIONs can be native.
 pub(crate) const FUNC_STATIC: u32 = 0x0000_2000;
 pub(crate) const FUNC_NATIVE: u32 = 0x0000_0400;
 pub(crate) const FUNC_EVENT: u32 = 0x0000_0800 | 0x0800_0000;
 pub(crate) const FUNC_DELEGATE: u32 = 0x0001_0000 | 0x0010_0000;
+pub(crate) const FUNC_NET: u32 = 0x0000_0040;
+pub(crate) const FUNC_NET_REQUEST: u32 = 0x0000_0100;
+pub(crate) const FUNC_NET_RESPONSE: u32 = 0x0000_1000;
 pub(crate) const FUNC_NET_MULTICAST: u32 = 0x0000_4000;
 pub(crate) const FUNC_NET_SERVER: u32 = 0x0020_0000;
+pub(crate) const FUNC_HAS_OUT_PARMS: u32 = 0x0040_0000;
 pub(crate) const FUNC_NET_CLIENT: u32 = 0x0100_0000;
+pub(crate) const FUNC_NET_TARGETS: u32 = FUNC_NET_MULTICAST | FUNC_NET_SERVER | FUNC_NET_CLIENT;
 pub(crate) const FUNC_NETWORK: u32 =
-    0x8000_11c0 | FUNC_NET_MULTICAST | FUNC_NET_SERVER | FUNC_NET_CLIENT;
+    0x8000_0080 | FUNC_NET | FUNC_NET_REQUEST | FUNC_NET_RESPONSE | FUNC_NET_TARGETS;
 
 pub(crate) struct FunctionDef {
     pub(crate) name: String,

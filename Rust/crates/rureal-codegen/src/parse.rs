@@ -11,9 +11,9 @@ use serde_json::Value;
 
 use crate::model::{
     CallSpace, ClassDef, DefaultValue, DelegateKind, DelegateSignature, EnumDef, EnumUnderlying,
-    EnumVariant, FUNC_EVENT, FUNC_NET_CLIENT, FUNC_NET_MULTICAST, FUNC_NET_SERVER, FUNC_NETWORK,
-    FUNC_STATIC, FunctionDef, FunctionKind, ParamDef, ParamDirection, PropertyDef, StructDef,
-    StructFieldDef, TypeName, TypeRef,
+    EnumVariant, FUNC_EVENT, FUNC_NET_CLIENT, FUNC_NET_MULTICAST, FUNC_NET_SERVER,
+    FUNC_NET_TARGETS, FUNC_NETWORK, FUNC_STATIC, FunctionDef, FunctionKind, ParamDef,
+    ParamDirection, PropertyDef, StructDef, StructFieldDef, TypeName, TypeRef,
 };
 
 pub(crate) fn collect_inputs(directory: &Path) -> Result<Vec<PathBuf>, String> {
@@ -251,7 +251,7 @@ pub(crate) fn parse_function(value: &Value, source: &str) -> Result<FunctionDef,
         _ => kind,
     };
 
-    let flagged_callspace = match flags & (FUNC_NET_SERVER | FUNC_NET_CLIENT | FUNC_NET_MULTICAST) {
+    let flagged_callspace = match flags & FUNC_NET_TARGETS {
         0 => None,
         FUNC_NET_SERVER => Some(CallSpace::Server),
         FUNC_NET_CLIENT => Some(CallSpace::Client),
@@ -344,6 +344,7 @@ pub(crate) fn parse_param(value: &Value, source: &str) -> Result<ParamDef, Strin
         rust_name: optional_string(value, "rustName", &context)?,
         ty,
         direction,
+        uht_out: out.unwrap_or(false),
         default: value.get("default").map(|item| parse_default(item, &context)).transpose()?,
         metadata: optional_metadata(value, "metadata", &context)?,
     })

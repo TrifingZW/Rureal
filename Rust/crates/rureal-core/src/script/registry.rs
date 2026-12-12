@@ -148,7 +148,14 @@ unsafe impl Sync for DelegateImplShard {}
 unsafe impl Send for ShutdownShard {}
 unsafe impl Sync for ShutdownShard {}
 
-static CLASS_SHARDS: Mutex<Vec<ClassShard>> = Mutex::new(Vec::new());
+#[derive(Clone, Copy)]
+struct ClassRegistration {
+    shard: ClassShard,
+    name: Option<&'static core::ffi::CStr>,
+    base: Option<&'static core::ffi::CStr>,
+}
+
+static CLASS_SHARDS: Mutex<Vec<ClassRegistration>> = Mutex::new(Vec::new());
 static FUNCTION_SHARDS: Mutex<Vec<FunctionShard>> = Mutex::new(Vec::new());
 static ENUM_SHARDS: Mutex<Vec<EnumShard>> = Mutex::new(Vec::new());
 static STRUCT_SHARDS: Mutex<Vec<StructShard>> = Mutex::new(Vec::new());
@@ -160,18 +167,69 @@ static SHUTDOWN_SHARDS: Mutex<Vec<ShutdownShard>> = Mutex::new(Vec::new());
 
 /// 记录一个类分片；由链接段初始化器在 entry 运行前调用。
 pub fn push_class(shard: ClassShard) {
-    match CLASS_SHARDS.lock() {
-        Ok(mut shards) => shards.push(shard),
-        Err(poisoned) => poisoned.into_inner().push(shard),
-    }
+    // 手写旧分片仍按登记顺序交给宿主。安全的 collect_classes 不解引用裸指针。
+    push_named_class(shard, None, None);
 }
 
-/// 按注册顺序返回所有已注册类分片的快照。
+/// 由分片宏传入编译期解析的静态名称，不借用后续组装的函数表。
+#[doc(hidden)]
+pub fn push_named_class(
+    shard: ClassShard,
+    name: Option<&'static core::ffi::CStr>,
+    base: Option<&'static core::ffi::CStr>,
+) {
+    CLASS_SHARDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(ClassRegistration {
+        shard,
+        name,
+        base,
+    });
+}
+
+/// 同库的父类必须先于派生类注册：热重载时引擎已就绪，宿主会立即编译，不能
+/// 依赖链接段顺序。这里仅排序，不解析 UE 类型；循环和缺失依赖交给宿主拒绝，
+/// 不能因拓扑排序失败而静默丢掉未注册的类。
 pub fn collect_classes() -> Vec<ClassShard> {
-    match CLASS_SHARDS.lock() {
-        Ok(shards) => shards.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
+    use std::collections::{BTreeSet, HashMap};
+
+    let shards = CLASS_SHARDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    if shards.len() < 2 {
+        return shards.into_iter().map(|registration| registration.shard).collect();
     }
+    let names: HashMap<_, _> = shards
+        .iter()
+        .enumerate()
+        .filter_map(|(index, registration)| {
+            Some((registration.name?.to_str().ok()?.to_ascii_lowercase(), index))
+        })
+        .collect();
+    let mut children = vec![Vec::new(); shards.len()];
+    let mut ready = BTreeSet::new();
+    for (index, registration) in shards.iter().enumerate() {
+        let base =
+            registration.base.and_then(|name| name.to_str().ok()).map(str::to_ascii_lowercase);
+        let parent = base.as_deref().and_then(|path| {
+            let short = path.strip_prefix("/script/rurealgenerated.").unwrap_or(path);
+            short.strip_suffix("_c").and_then(|stem| names.get(stem)).or_else(|| names.get(short))
+        });
+        if let Some(&parent) = parent {
+            children[parent].push(index);
+        } else {
+            ready.insert(index);
+        }
+    }
+    let mut emitted = vec![false; shards.len()];
+    let mut ordered = Vec::with_capacity(shards.len());
+    while let Some(index) = ready.pop_first() {
+        ordered.push(shards[index].shard);
+        emitted[index] = true;
+        ready.extend(children[index].iter().copied());
+    }
+    for (index, registration) in shards.into_iter().enumerate() {
+        if !emitted[index] {
+            ordered.push(registration.shard);
+        }
+    }
+    ordered
 }
 
 /// 记录一个函数分片；由链接段初始化器在 entry 运行前调用。
@@ -537,17 +595,79 @@ macro_rules! script_function_shard {
     };
 }
 
+/// 与宿主 `ScriptClassFeatures::DeclaredInstanceState` 对应。不能从回调是否非空
+/// 推断该能力：旧分片可能按对象 id 替换或移除整份状态。
+#[doc(hidden)]
+pub const DECLARED_INSTANCE_STATE: u64 = rureal_sys::SCRIPT_CLASS_FEATURE_DECLARED_INSTANCE_STATE;
+
 /// 通过平台链接段注册一个脚本类描述符。
 ///
-/// 用法：`script_class_shard!(DESCRIPTOR_STATIC);`
+/// 用法：`script_class_shard!(DESCRIPTOR_STATIC);`。只有显式声明分层状态且提供
+/// 成对回调的类才使用 `instance::insert` / `instance::remove` 的声明作用域。
+/// 包装器持有原始静态声明的身份，不依赖装配后的描述符地址，不改变回调 ABI。
 #[macro_export]
 macro_rules! script_class_shard {
     ($descriptor:path) => {
         const _: () = {
+            unsafe extern "C" fn __rureal_create_declared(id: u64) {
+                // SAFETY: 宿主遵守静态分片生命周期及游戏线程契约。
+                unsafe { $crate::instance::run_lifecycle(&$descriptor, id, true) };
+            }
+
+            unsafe extern "C" fn __rureal_destroy_declared(id: u64) {
+                // SAFETY: 与创建使用相同的原始静态描述符。
+                unsafe { $crate::instance::run_lifecycle(&$descriptor, id, false) };
+            }
+
+            static __RUREAL_DECLARED: ::core::option::Option<
+                $crate::rureal_sys::RsScriptClassDescriptor,
+            > = {
+                let mut descriptor = $descriptor;
+                if descriptor.feature_flags & $crate::registry::DECLARED_INSTANCE_STATE != 0
+                    && descriptor.create_instance.is_some()
+                    && descriptor.destroy_instance.is_some()
+                {
+                    descriptor.create_instance =
+                        ::core::option::Option::Some(__rureal_create_declared);
+                    descriptor.destroy_instance =
+                        ::core::option::Option::Some(__rureal_destroy_declared);
+                    ::core::option::Option::Some(descriptor)
+                } else {
+                    // 保留旧分片的身份；错误声明也原样交给宿主拒绝，不补齐回调或改写能力位。
+                    ::core::option::Option::None
+                }
+            };
+
+            // 此处的 CStr 必须能在静态初始化期间构成，绝不在排序时读取外部指针。
+            static __RUREAL_NAMES: [::core::option::Option<&'static ::core::ffi::CStr>; 2] = {
+                let descriptor = &$descriptor;
+                let name = descriptor.class_name;
+                let base = descriptor.base_class_path;
+                // SAFETY: 宏生成静态 NUL 结尾字符串；空引用仍由宿主拒绝。
+                unsafe {
+                    [
+                        if name.is_null() {
+                            ::core::option::Option::None
+                        } else {
+                            ::core::option::Option::Some(::core::ffi::CStr::from_ptr(name))
+                        },
+                        if base.is_null() {
+                            ::core::option::Option::None
+                        } else {
+                            ::core::option::Option::Some(::core::ffi::CStr::from_ptr(base))
+                        },
+                    ]
+                }
+            };
+
             extern "C" fn __rureal_register_class_shard() {
-                $crate::registry::push_class($crate::registry::ClassShard {
-                    descriptor: &$descriptor,
-                });
+                $crate::registry::push_named_class(
+                    $crate::registry::ClassShard {
+                        descriptor: __RUREAL_DECLARED.as_ref().unwrap_or(&$descriptor),
+                    },
+                    __RUREAL_NAMES[0],
+                    __RUREAL_NAMES[1],
+                );
             }
 
             #[used]
