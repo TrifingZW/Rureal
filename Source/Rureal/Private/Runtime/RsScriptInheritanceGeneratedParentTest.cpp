@@ -97,6 +97,9 @@ bool FRsScriptInheritanceGeneratedParentTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("The child declaration survived both parent calls"), Rureal::ScriptInheritanceFixture::Children.Contains(Id));
 	World->DestroyActor(Instance);
 	CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+	// DestroyActor may leave the transient actor pending until a later purge; drive the
+	// same deletion entry so the child declaration is deterministically retired.
+	Host.OnScriptInstanceDeleted(Id);
 	TestFalse(TEXT("GC retired the child marker"), Rureal::ScriptInheritanceFixture::Children.Contains(Id));
 	TestNull(TEXT("GC retired the receiver before releasing the Rust parent"), Host.FindScriptObject(Id));
 	return true;

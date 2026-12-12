@@ -348,6 +348,7 @@ private:
 	friend class FRsGeneratedNativeEventOverrideTest;
 	friend class FRsScriptInheritanceLifecycleTest;
 	friend class FRsScriptClassParentDispatchTest;
+	friend class FRsScriptInheritanceGeneratedParentTest;
 #endif
 
 	/** 调用模块的关闭导出（若有）并释放库句柄。 */
