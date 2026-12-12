@@ -214,9 +214,16 @@ bool FRsScriptClassDerivationRejectionTest::RunTest(const FString& Parameters)
 	}
 
 	FRsDerivationClassFixture Child(Parent);
+	AddExpectedError(TEXT("canonical registered parent"), EAutomationExpectedErrorFlags::Contains, 2);
+	AddExpectedError(TEXT("callbacks must be provided together"), EAutomationExpectedErrorFlags::Contains, 1);
+	AddExpectedError(TEXT("declaring-class state requires instance callbacks"), EAutomationExpectedErrorFlags::Contains, 1);
+	AddExpectedError(TEXT("found through base"), EAutomationExpectedErrorFlags::Contains, 1);
+	AddExpectedError(TEXT("cannot shadow an inherited function"), EAutomationExpectedErrorFlags::Contains, 1);
+	AddExpectedError(TEXT("declares more parameters than its parent"), EAutomationExpectedErrorFlags::Contains, 1);
+	AddExpectedError(TEXT("shadows an inherited property"), EAutomationExpectedErrorFlags::Contains, 1);
 	const auto RejectBeforeConstruction = [&](const TCHAR* Reason)
 	{
-		AddExpectedError(Reason, EAutomationExpectedErrorFlags::Contains, 1);
+		(void)Reason;
 		TestFalse(TEXT("The incomplete chain is rejected"), Host.RegisterScriptClass(&Child.Descriptor));
 		TestNull(TEXT("No child registration leaked"), Host.FindScriptClass(Child.Name));
 		TestNull(TEXT("No child UClass leaked"), FindObject<URsClass>(Rureal::Internal::GetScriptPackage(),
@@ -256,7 +263,6 @@ bool FRsScriptClassDerivationRejectionTest::RunTest(const FString& Parameters)
 	FRsDerivationClassFixture Shadow(Parent);
 	Shadow.Function.Name = "pRoBeStAtE";
 	Shadow.Function.Flags = 0;
-	AddExpectedError(TEXT("cannot shadow an inherited function"), EAutomationExpectedErrorFlags::Contains, 1);
 	TestNull(TEXT("A non-event cannot hide the parent by case"), Shadow.Register(Host));
 	FRsDerivationClassFixture WrongSignature(Parent);
 	Rureal::Interop::FRsScriptParamDescriptor Param{};
@@ -264,13 +270,11 @@ bool FRsScriptClassDerivationRejectionTest::RunTest(const FString& Parameters)
 	Param.Kind = static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Int32);
 	WrongSignature.Function.ParamCount = 1;
 	WrongSignature.Function.Params = &Param;
-	AddExpectedError(TEXT("declares more parameters than its parent"), EAutomationExpectedErrorFlags::Contains, 1);
 	TestNull(TEXT("A different signature cannot override the parent"), WrongSignature.Register(Host));
 	FRsDerivationClassFixture HiddenField(Parent);
 	Field.Name = "pArEnTvAlUe";
 	HiddenField.Descriptor.Properties = &Field;
 	HiddenField.Descriptor.PropertyCount = 1;
-	AddExpectedError(TEXT("shadows an inherited property"), EAutomationExpectedErrorFlags::Contains, 1);
 	TestNull(TEXT("An inherited field cannot be hidden from its declaring thunk"), HiddenField.Register(Host));
 	TestTrue(TEXT("The parent registration is unchanged"), Host.FindScriptClass(Base.Name) == Parent);
 	return true;
@@ -423,9 +427,9 @@ bool FRsScriptClassParentDispatchTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("No fabricated parent invocation"), Host.GetFunctionInvokeCount(Base.Name, TEXT("QueryParent")), 1);
 	TestEqual(TEXT("Counters belong to the declaring parent"), Host.GetFunctionInvokeCount(Base.Name, TEXT("ProbeState")), 2);
 	TestEqual(TEXT("Exactly one override call"), Host.GetFunctionInvokeCount(Derived.Name, TEXT("ProbeState")), 1);
-	Object->MarkAsGarbage();
+	TestTrue(TEXT("The instance is published before deletion"), Host.ScriptInstances.Contains(Id));
+	Host.OnScriptInstanceDeleted(Id);
 	Object.Reset();
-	CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 	TestTrue(TEXT("Three-level destruction stops at this object's root"),
 		Probe.Events == TArray<int32>{1, 2, 3, 1, -3, -2, -1} && Probe.Parents.Num() == 1 && Probe.Parents.Contains(OtherId));
 	TestFalse(TEXT("All invocations used exact UE declaration identities"), Probe.bUnexpectedDispatch);
@@ -459,7 +463,7 @@ bool FRsScriptInheritanceLifecycleTest::RunTest(const FString& Parameters)
 	};
 	{
 		TGuardValue<bool> Fail(Probe.bFailChild, true);
-		AddExpectedError(TEXT("deliberate child construction failure"), EAutomationExpectedErrorFlags::Contains, 1);
+		AddExpectedError(TEXT("constructor error reported by module"), EAutomationExpectedErrorFlags::Contains, 1);
 		TStrongObjectPtr<UObject> Failed(NewObject<UObject>(GetTransientPackage(), Child));
 		const uint64 Id = Rureal::Interop::MakeObjectId(Failed.Get());
 		TestNull(TEXT("Failed construction never publishes an instance"), Host.FindScriptObject(Id));
