@@ -1,9 +1,11 @@
 #include "RsKeyedBinding.h"
+#include "RsFrameReuse.h"
 #include "RsScriptAccess.h"
 #include "Runtime/RsObjectId.h"
 
 #include "Rureal.h"
 #include "Containers/Utf8String.h"
+#include "HAL/PlatformMisc.h"
 #include "Internal/RsRuntimeInternal.h"
 #include "Internal/RsRuntimeAccess.h"
 #include "Runtime/RsAsyncTaskTracker.h"
@@ -296,20 +298,21 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 
 	namespace
 	{
+		/** Borrowed fields are local to this lookup, never held by the plan cache. */
 		struct FCallFramePlan
 		{
-			TArray<FProperty*, TInlineAllocator<16>> Parameters;
+			TArray<FProperty*, TInlineAllocator<FrameReuse::MaxSlots>> Parameters;
 			FProperty* Return = nullptr;
 			int32 Size = 0;
 			int32 Alignment = 0;
+			int32 OutCount = 0;
+			bool bHasLocals = false;
+			uint64 Serial = 0;
 		};
 
-		bool BuildCallFramePlan(UFunction* Function, FCallFramePlan& Plan)
+		/** Called only after checking the game thread and the live function. */
+		bool ParseCallFramePlan(UFunction* Function, FCallFramePlan& Plan)
 		{
-			if (!IsInGameThread() || !IsValid(Function))
-			{
-				return false;
-			}
 			Plan.Size = Function->ParmsSize;
 			Plan.Alignment = FMath::Max<int32>(1, Function->GetMinAlignment());
 			if (!FMath::IsPowerOfTwo(Plan.Alignment))
@@ -317,14 +320,12 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 				return false;
 			}
 
-			int32 PreviousEnd = 0;
-			bool bSawLocal = false;
 			for (TFieldIterator<FProperty> It(Function, EFieldIteratorFlags::ExcludeSuper); It; ++It)
 			{
 				FProperty* Property = *It;
 				if (!Property->HasAnyPropertyFlags(CPF_Parm))
 				{
-					bSawLocal = true;
+					Plan.bHasLocals = true;
 					continue;
 				}
 				const int32 Offset = Property->GetOffset_ForInternal();
@@ -333,7 +334,7 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 				// Forward codecs address whole, non-overlapping slots. Property chain order
 				// is not offset order (UHT places the return slot first by offset).
 				const TCHAR* Rejection = nullptr;
-				if (bSawLocal) { Rejection = TEXT("local before parameter"); }
+				if (Plan.bHasLocals) { Rejection = TEXT("local before parameter"); }
 				else if (Property->ArrayDim != 1) { Rejection = TEXT("array dimension"); }
 				else if (Offset < 0) { Rejection = TEXT("negative offset"); }
 				else if (Offset > Plan.Size) { Rejection = TEXT("offset beyond frame"); }
@@ -701,15 +702,19 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 				TUniquePtr<FProperty> Property;
 				int32 Offset;
 			};
-			TArray<FSlot, TInlineAllocator<16>> Slots;
+			TArray<FSlot, TInlineAllocator<FrameReuse::MaxSlots>> Slots;
 			TWeakObjectPtr<UFunction> Function;
+			uint64 Generation = 0;
+			uint64 PlanSerial = 0;
+			int32 Alignment = 0;
 			uint8* Params = nullptr;
 			int32 Size = 0;
 			int32 Initialized = 0;
 			bool bRetired = false;
 			bool bInvoking = false;
 
-			~FOwnedCallFrame()
+			/** A parked frame owns only storage and detached codecs, never initialized values. */
+			void DestroyValues()
 			{
 				while (Initialized > 0)
 				{
@@ -720,9 +725,208 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 					DestroyedOwnedStringSlots += Property.GetClass() == FStrProperty::StaticClass();
 #endif
 				}
+			}
+
+			~FOwnedCallFrame()
+			{
+				DestroyValues();
 				FMemory::Free(Params);
 			}
 		};
+
+		// The registry, reuse state and counters have the same game-thread lifetime.
+		bool bAcceptOwnedCallFrames = false;
+		bool bInvalidatingOwnedCallFrames = false;
+		uint64 FrameInvalidationSerial = 0;
+		FrameReuse::FSnapshot ReuseStats;
+
+		/** No registry, weak object or generation access until this gate succeeds. */
+		int32 OwnedFrameAccessFailure()
+		{
+			if (!IsInGameThread())
+			{
+				return FrameFailure::NotGameThread;
+			}
+			if (!bAcceptOwnedCallFrames)
+			{
+				return FrameFailure::FramesDisabled;
+			}
+			return bInvalidatingOwnedCallFrames || IsGarbageCollecting() || IsIncrementalReachabilityAnalysisPending()
+				? FrameFailure::Invalidating : 0;
+		}
+
+		bool CanAccessOwnedFrames()
+		{
+			return OwnedFrameAccessFailure() == 0;
+		}
+
+		/** Only these detached, built-in codecs can outlive an individual call. In
+		 * particular never keep a struct, object, enum, container or bool mask in a spare. */
+		bool CanParkSlot(const FProperty& Property)
+		{
+			const FFrameScalarCodec Codec = ClassifyFrameScalar(Property);
+			return Codec.Slot != EOwnedSlotKind{} && Property.GetClass() != FBoolProperty::StaticClass()
+				&& Codec.Kind != Rureal::Interop::EScriptTypeKind::Enum
+				&& IsDetachableFrameLeaf(Codec.Kind);
+		}
+
+		/** Value-only proof of the checks made by ParseCallFramePlan. A hit walks
+		 * the current chain once, without repeating the pairwise overlap check.
+		 * The real fields (including nested types) are still used for all codecs. */
+		struct FCheckedFrameSlot
+		{
+			FName Name;
+			FName Type;
+			EPropertyFlags Flags;
+			int32 Offset;
+			int32 Size;
+			int32 Alignment;
+
+			bool Matches(const FProperty& Property) const
+			{
+				return Property.ArrayDim == 1 && Name == Property.GetFName()
+					&& Type == Property.GetClass()->GetFName() && Flags == Property.GetPropertyFlags()
+					&& Offset == Property.GetOffset_ForInternal() && Size == Property.GetSize()
+					&& Alignment == Property.GetMinAlignment();
+			}
+		};
+
+		struct FCachedFramePlan
+		{
+			uint64 Generation = 0;
+			uint64 Serial = 0;
+			int32 Size = 0;
+			int32 FunctionAlignment = 0;
+			int32 Alignment = 0;
+			int32 OutCount = 0;
+			bool bCanPark = true;
+			TArray<FCheckedFrameSlot, TInlineAllocator<FrameReuse::MaxSlots>> Slots;
+			TUniquePtr<FOwnedCallFrame> Spare;
+
+			bool TryResolve(UFunction& Function, FCallFramePlan& Plan) const
+			{
+				if (Generation != Rureal::Script::GetReflectionGeneration() || Size != Function.ParmsSize
+					|| FunctionAlignment != Function.GetMinAlignment() || Slots.Num() != Function.NumParms)
+				{
+					return false;
+				}
+				// Only exact parameter-only chains are cached. No old FField address
+				// is dereferenced, even if the owner was relinked in place.
+				TFieldIterator<FProperty> It(&Function, EFieldIteratorFlags::ExcludeSuper);
+				for (const FCheckedFrameSlot& Slot : Slots)
+				{
+					if (!It || !Slot.Matches(**It) || (bCanPark && !CanParkSlot(**It)))
+					{
+						return false;
+					}
+					Plan.Parameters.Add(*It);
+					if (It->HasAnyPropertyFlags(CPF_ReturnParm))
+					{
+						Plan.Return = *It;
+					}
+					++It;
+				}
+				if (It || Plan.Return != Function.GetReturnProperty())
+				{
+					return false;
+				}
+				Plan.Size = Size;
+				Plan.Alignment = Alignment;
+				Plan.OutCount = OutCount;
+				Plan.Serial = Serial;
+				return true;
+			}
+		};
+
+		// Game-thread only. IDs never repeat, even across reflection generations or Rust reloads.
+		TMap<uint64, TUniquePtr<FOwnedCallFrame>> OwnedCallFrames;
+		TMap<const uint8*, uint64> OwnedCallFrameIds;
+		uint64 LastOwnedCallFrameId = 0;
+		// Constructors and destructors can also reenter the runtime and request unload.
+		int32 ActiveOwnedCallOperations = 0;
+
+		// One spare per exact plan. Saturation falls back to the generic path;
+		// no capacity eviction can invalidate another call's checked-out plan.
+		TMap<TWeakObjectPtr<UFunction>, FCachedFramePlan> CachedFramePlans;
+		uint64 LastFramePlanSerial = 0;
+
+		bool BuildCallFramePlan(UFunction* Function, FCallFramePlan& Plan)
+		{
+			if (!IsInGameThread() || bInvalidatingOwnedCallFrames || IsGarbageCollecting()
+				|| IsIncrementalReachabilityAnalysisPending() || !IsValid(Function))
+			{
+				return false;
+			}
+			if (!ReuseStats.bEnabled || !bAcceptOwnedCallFrames)
+			{
+				return ParseCallFramePlan(Function, Plan);
+			}
+			const TWeakObjectPtr<UFunction> Key(Function);
+			if (const FCachedFramePlan* Cached = CachedFramePlans.Find(Key))
+			{
+				if (Cached->TryResolve(*Function, Plan))
+				{
+					++ReuseStats.PlanHits;
+					return true;
+				}
+				// An in-place relink without a generation bump also invalidates Rust's
+				// cached names/directions. Never silently accept the new shape for an
+				// old caller. Reset can run destructors: do not touch borrowed fields again.
+				Rureal::Script::ResetScriptPropertyCache();
+				return false;
+			}
+			++ReuseStats.PlanBuilds;
+			if (!ParseCallFramePlan(Function, Plan))
+			{
+				return false;
+			}
+			if (Plan.bHasLocals || Plan.Parameters.Num() > FrameReuse::MaxSlots || Plan.Size > FrameReuse::MaxBytes
+				|| Plan.Alignment > FrameReuse::MaxAlignment || CachedFramePlans.Num() >= FrameReuse::MaxPlans
+				|| LastFramePlanSerial == MAX_uint64)
+			{
+				return true;
+			}
+			FCachedFramePlan Cached;
+			Cached.Generation = Rureal::Script::GetReflectionGeneration();
+			Cached.Serial = ++LastFramePlanSerial;
+			Cached.Size = Plan.Size;
+			Cached.Alignment = Plan.Alignment;
+			Cached.FunctionAlignment = Function->GetMinAlignment();
+			for (const FProperty* Property : Plan.Parameters)
+			{
+				Cached.Slots.Add(FCheckedFrameSlot{Property->GetFName(), Property->GetClass()->GetFName(),
+					Property->GetPropertyFlags(), Property->GetOffset_ForInternal(), Property->GetSize(), Property->GetMinAlignment()});
+				Cached.bCanPark &= CanParkSlot(*Property);
+				Cached.OutCount += Property->HasAnyPropertyFlags(CPF_OutParm) ? 1 : 0;
+			}
+			Plan.OutCount = Cached.OutCount;
+			Plan.Serial = Cached.Serial;
+			CachedFramePlans.Add(Key, MoveTemp(Cached));
+			return true;
+		}
+
+		bool IsParkedAddress(const uint8* Params)
+		{
+			for (const auto& Pair : CachedFramePlans)
+			{
+				if (Pair.Value.Spare && Pair.Value.Spare->Params == Params)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		FCachedFramePlan* FindReusablePlan(const TWeakObjectPtr<UFunction>& Function, uint64 Serial)
+		{
+			if (!Serial || !CanAccessOwnedFrames() || !ReuseStats.bEnabled || !Function.IsValid())
+			{
+				return nullptr;
+			}
+			FCachedFramePlan* Cached = CachedFramePlans.Find(Function);
+			return Cached && Cached->Serial == Serial && Cached->bCanPark
+				&& Cached->Generation == Rureal::Script::GetReflectionGeneration() ? Cached : nullptr;
+		}
 
 		FString OwnedFrameFunctionName(const FOwnedCallFrame& Frame)
 		{
@@ -761,6 +965,8 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 				*OwnedFrameSlotType(Frame, Offset), Reason, Frame.Size);
 		}
 
+		// The entry point checks the game thread, acceptance, GC and invalidation
+		// before touching the registry. This part only checks the specific lease.
 		int32 OwnedFrameLivenessReason(const FOwnedCallFrame& Frame, const void* Params)
 		{
 			if (Frame.Params != Params)
@@ -775,32 +981,37 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 			{
 				return FrameFailure::Invoking;
 			}
-			if (!Frame.Function.IsValid())
+			if (Frame.Generation != Rureal::Script::GetReflectionGeneration() || !Frame.Function.IsValid())
 			{
 				return FrameFailure::FunctionStale;
 			}
 			return 0;
 		}
 
-		// Game-thread only. IDs never repeat, even across reflection generations or Rust reloads.
-		TMap<uint64, TUniquePtr<FOwnedCallFrame>> OwnedCallFrames;
-		TMap<const uint8*, uint64> OwnedCallFrameIds;
-		uint64 LastOwnedCallFrameId = 0;
-		int32 ActiveOwnedCallInvocations = 0;
-		bool bAcceptOwnedCallFrames = false;
-		bool bInvalidatingOwnedCallFrames = false;
-
 		void RetireOwnedCallFrame(uint64 Id)
 		{
 			if (TUniquePtr<FOwnedCallFrame>* Entry = OwnedCallFrames.Find(Id))
 			{
 				(*Entry)->bRetired = true;
-				if (!(*Entry)->bInvoking)
+				if ((*Entry)->bInvoking)
 				{
-					// Detach both indices before running any destructor.
-					TUniquePtr<FOwnedCallFrame> Frame = MoveTemp(*Entry);
-					OwnedCallFrameIds.Remove(Frame->Params);
-					OwnedCallFrames.Remove(Id);
+					// Leave both indices intact until the native stack unwinds. A
+					// cancelled invocation is never a source of reusable storage.
+					(*Entry)->PlanSerial = 0;
+					return;
+				}
+
+				TGuardValue<int32> Operation(ActiveOwnedCallOperations, ActiveOwnedCallOperations + 1);
+				TUniquePtr<FOwnedCallFrame> Frame = MoveTemp(*Entry);
+				OwnedCallFrameIds.Remove(Frame->Params);
+				OwnedCallFrames.Remove(Id);
+				// Even detached properties can run code. Resolve the destination
+				// *after* destruction; reentry may have filled or discarded the spare.
+				Frame->DestroyValues();
+				if (FCachedFramePlan* Cached = FindReusablePlan(Frame->Function, Frame->PlanSerial);
+					Cached && !Cached->Spare && Frame->Generation == Cached->Generation)
+				{
+					Cached->Spare = MoveTemp(Frame);
 				}
 			}
 		}
@@ -814,29 +1025,42 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 
 			bool Begin(UFunction* Function, const uint8* Params)
 			{
-				if (!IsInGameThread())
+				if (!IsInGameThread() || Frame != nullptr || bInvalidatingOwnedCallFrames
+					|| IsGarbageCollecting() || IsIncrementalReachabilityAnalysisPending())
 				{
 					return false;
 				}
 				const uint64* FoundId = OwnedCallFrameIds.Find(Params);
 				if (FoundId == nullptr)
 				{
-					return true; // Legacy ABI also accepts caller-owned parameter memory.
+					// The legacy ABI also accepts caller-owned memory, never parked storage.
+					return !ReuseStats.bEnabled || !IsParkedAddress(Params);
 				}
 				FOwnedCallFrame& Entry = *OwnedCallFrames.FindChecked(*FoundId);
-				if (!bAcceptOwnedCallFrames || Entry.bRetired || Entry.bInvoking || !Function
-					|| IsGarbageCollecting() || IsIncrementalReachabilityAnalysisPending() || Entry.Function.Get() != Function)
+				if (!bAcceptOwnedCallFrames || !Function || OwnedFrameLivenessReason(Entry, Params) != 0
+					|| Entry.Function.Get() != Function)
 				{
 					return false;
 				}
 				Id = *FoundId;
 				Frame = &Entry;
 				Frame->bInvoking = true;
-				++ActiveOwnedCallInvocations;
+				++ActiveOwnedCallOperations;
 				return true;
 			}
 
-			bool IsCurrent() const { return Frame == nullptr || !Frame->bRetired; }
+			bool IsCurrent() const
+			{
+				return Frame == nullptr || (!Frame->bRetired && CanAccessOwnedFrames()
+					&& Frame->Generation == Rureal::Script::GetReflectionGeneration() && Frame->Function.IsValid());
+			}
+
+			bool Matches(const FCallFramePlan& Plan) const
+			{
+				return Frame == nullptr || (IsCurrent() && Frame->Size == Plan.Size && Frame->Alignment == Plan.Alignment
+					&& (Frame->PlanSerial == 0 || Frame->PlanSerial == Plan.Serial));
+			}
+
 			bool IsOwned() const { return Frame != nullptr; }
 
 			~FOwnedCallInvocation()
@@ -848,7 +1072,7 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 					{
 						RetireOwnedCallFrame(Id);
 					}
-					--ActiveOwnedCallInvocations;
+					--ActiveOwnedCallOperations;
 				}
 			}
 
@@ -860,12 +1084,15 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 
 	void InvalidateOwnedCallFrames()
 	{
-		check(IsInGameThread());
-		if (bInvalidatingOwnedCallFrames)
+		if (!IsInGameThread() || bInvalidatingOwnedCallFrames)
 		{
 			return;
 		}
 		TGuardValue<bool> Invalidating(bInvalidatingOwnedCallFrames, true);
+		++FrameInvalidationSerial;
+		// GC may already hold its lock. No weak resolution or user destructors
+		// are needed to discard the parked, fully destroyed built-in values.
+		CachedFramePlans.Empty();
 		TArray<uint64, TInlineAllocator<16>> Ids;
 		for (const auto& Pair : OwnedCallFrames)
 		{
@@ -880,21 +1107,58 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 
 	void SetOwnedCallFrameAcceptance(bool bAccept)
 	{
-		check(IsInGameThread());
+		if (!IsInGameThread() || bAccept == bAcceptOwnedCallFrames || bInvalidatingOwnedCallFrames)
+		{
+			return;
+		}
 		bAcceptOwnedCallFrames = bAccept;
+		// Match the Rust module's one-time opt-in. Do not poll the environment on calls.
+		static const bool bOptIn = FPlatformMisc::GetEnvironmentVariable(TEXT("RUREAL_FRAME_REUSE")) == TEXT("1");
+		ReuseStats.bEnabled = bAccept && bOptIn;
+		if (!bAccept)
+		{
+			InvalidateOwnedCallFrames();
+		}
 	}
 
 	bool IsOwnedCallFrameBusy()
 	{
-		check(IsInGameThread());
-		return bInvalidatingOwnedCallFrames || ActiveOwnedCallInvocations != 0;
+		return !IsInGameThread() || bInvalidatingOwnedCallFrames || ActiveOwnedCallOperations != 0;
 	}
 
-	// Borrowed function and NUL-terminated UTF-8 names; caller owns int32[3 + max(Count, 0)].
-	// Count -1 queries the shape only. No output is written on failure.
+	FrameReuse::FSnapshot FrameReuse::Snapshot()
+	{
+		if (!IsInGameThread())
+		{
+			return {};
+		}
+		FSnapshot Result = ReuseStats;
+#if WITH_DEV_AUTOMATION_TESTS
+		Result.DestroyedStrings = DestroyedOwnedStringSlots;
+#endif
+		Result.Plans = CachedFramePlans.Num();
+		for (const auto& Pair : CachedFramePlans)
+		{
+			Result.Parked += Pair.Value.Spare ? 1 : 0;
+		}
+		return Result;
+	}
+
+#if WITH_DEV_AUTOMATION_TESTS
+	bool FrameReuse::SetModeForTest(bool bEnabled)
+	{
+		if (!CanAccessOwnedFrames() || IsOwnedCallFrameBusy() || !OwnedCallFrames.IsEmpty())
+		{
+			return false;
+		}
+		CachedFramePlans.Empty();
+		ReuseStats.bEnabled = bEnabled;
+		return true;
+	}
+#endif
 	FProperty* FindIdleOwnedFrameProperty(uint64 Id, const uint8* Params, int32 Offset)
 	{
-		if (!IsInGameThread() || !bAcceptOwnedCallFrames)
+		if (!CanAccessOwnedFrames())
 		{
 			return nullptr;
 		}
@@ -1094,6 +1358,7 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 		return Object != nullptr && Object->IsA(DeclaredClass);
 	}
 
+	// Count -1 queries only the shape. Leave the complete caller buffer untouched on failure.
 	int32 DescribeCallFrameV1(const void* RawFunction, const ANSICHAR* const* Names, int32 Count, int32* Out)
 	{
 		if (Out == nullptr || Count < -1 || Count > MAX_uint8 || (Count > 0 && Names == nullptr))
@@ -1111,23 +1376,43 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 			{
 				return -3;
 			}
+			// The experimental path can publish directly from the checked chain
+			// after validating every name. Do not partially write on a late mismatch.
 			TArray<int32, TInlineAllocator<16>> Offsets;
+			int32 Named = 0;
 			for (const FProperty* Property : Plan.Parameters)
 			{
 				if (Property == Plan.Return)
 				{
 					continue;
 				}
-				const ANSICHAR* Name = Names[Offsets.Num()];
+				const ANSICHAR* Name = Names[Named++];
 				if (Name == nullptr || Property->GetFName() != FName(UTF8_TO_TCHAR(Name)))
 				{
 					return -3;
 				}
-				Offsets.Add(Property->GetOffset_ForInternal());
+				if (!ReuseStats.bEnabled)
+				{
+					Offsets.Add(Property->GetOffset_ForInternal());
+				}
 			}
-			for (int32 Index = 0; Index < Offsets.Num(); ++Index)
+			if (ReuseStats.bEnabled)
 			{
-				Out[3 + Index] = Offsets[Index];
+				int32 Index = 3;
+				for (const FProperty* Property : Plan.Parameters)
+				{
+					if (Property != Plan.Return)
+					{
+						Out[Index++] = Property->GetOffset_ForInternal();
+					}
+				}
+			}
+			else
+			{
+				for (int32 Index = 0; Index < Offsets.Num(); ++Index)
+				{
+					Out[3 + Index] = Offsets[Index];
+				}
 			}
 		}
 		Out[0] = Plan.Size;
@@ -1145,51 +1430,112 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 			return nullptr;
 		}
 		*OutId = 0;
-		if (!IsInGameThread() || !bAcceptOwnedCallFrames || bInvalidatingOwnedCallFrames
-			|| IsGarbageCollecting() || IsIncrementalReachabilityAnalysisPending() || LastOwnedCallFrameId == MAX_uint64)
+		if (!CanAccessOwnedFrames() || LastOwnedCallFrameId == MAX_uint64)
 		{
 			return nullptr;
 		}
+		TGuardValue<int32> Operation(ActiveOwnedCallOperations, ActiveOwnedCallOperations + 1);
+		const uint64 Generation = Rureal::Script::GetReflectionGeneration();
+		const uint64 Invalidation = FrameInvalidationSerial;
 		UFunction* Function = const_cast<UFunction*>(static_cast<const UFunction*>(RawFunction));
+		if (!IsValid(Function))
+		{
+			return nullptr;
+		}
 		FCallFramePlan Plan;
-		if (!BuildCallFramePlan(Function, Plan) || Size != Plan.Size || Alignment != Plan.Alignment)
+		if (!BuildCallFramePlan(Function, Plan))
+		{
+			return nullptr;
+		}
+		if (Size != Plan.Size || Alignment != Plan.Alignment)
 		{
 			UE_LOG(LogRureal, Verbose,
 				TEXT("Owned call frame rejected for %s: requested size %d/alignment %d, resolved size %d/alignment %d."),
-				Function != nullptr ? *Function->GetPathName() : TEXT("<null>"), Size, Alignment, Plan.Size, Plan.Alignment);
+				*Function->GetPathName(), Size, Alignment, Plan.Size, Plan.Alignment);
 			return nullptr;
 		}
 
-		auto Frame = MakeUnique<FOwnedCallFrame>();
-		Frame->Function = Function;
-		Frame->Size = Plan.Size;
-		for (const FProperty* Property : Plan.Parameters)
+		const TWeakObjectPtr<UFunction> Owner(Function);
+		// Struct initialization may call user code, including GC. Hold the owner
+		// through construction and partial rollback only, never in the cache.
+		TStrongObjectPtr<UFunction> ConstructionPin;
+		const auto CanPublish = [&]()
 		{
-			TUniquePtr<FProperty> Detached = DetachFrameSlotProperty(*Property);
-			if (!Detached)
+			return Invalidation == FrameInvalidationSerial && CanAccessOwnedFrames()
+				&& Generation == Rureal::Script::GetReflectionGeneration() && Owner.Get() == Function
+				&& LastOwnedCallFrameId != MAX_uint64;
+		};
+		// A spare is checked out exclusively before any constructor runs. Reentry
+		// can grow or clear the map, but cannot move the checked-out allocation.
+		TUniquePtr<FOwnedCallFrame> Frame;
+		if (FCachedFramePlan* Cached = FindReusablePlan(Owner, Plan.Serial))
+		{
+			Frame = MoveTemp(Cached->Spare);
+		}
+		const bool bReused = Frame != nullptr;
+		const SIZE_T AllocationSize = FMath::Max(1, Size);
+		if (bReused)
+		{
+			if (!Frame->bRetired || Frame->bInvoking || Frame->Initialized != 0 || Frame->Function != Owner
+				|| Frame->Generation != Generation || Frame->PlanSerial != Plan.Serial
+				|| Frame->Size != Size || Frame->Alignment != Alignment || Frame->Slots.Num() != Plan.Parameters.Num())
 			{
-				UE_LOG(LogRureal, Verbose, TEXT("Owned call frame rejected %s: cannot detach slot %s (%s)."),
-					*Function->GetPathName(), *Property->GetName(), *Property->GetClass()->GetName());
 				return nullptr;
 			}
-			// The backing field of an enum does not provide its offset in the UFunction.
-			Frame->Slots.Add(FOwnedCallFrame::FSlot{MoveTemp(Detached), Property->GetOffset_ForInternal()});
+			Frame->bRetired = false;
 		}
-
-		// Even a zero-parameter frame needs a unique live address.
-		const SIZE_T AllocationSize = FMath::Max(1, Size);
-		Frame->Params = static_cast<uint8*>(FMemory::Malloc(AllocationSize, Alignment));
-		if (!IsCallFrameAddressValid(Plan, Frame->Params))
+		else
+		{
+			Frame = MakeUnique<FOwnedCallFrame>();
+			Frame->Function = Owner;
+			Frame->Generation = Generation;
+			Frame->PlanSerial = Plan.Serial;
+			Frame->Size = Size;
+			Frame->Alignment = Alignment;
+			for (const FProperty* Property : Plan.Parameters)
+			{
+				if (Property->GetClass() == FStructProperty::StaticClass() && !ConstructionPin.IsValid())
+				{
+					ConstructionPin.Reset(Function);
+				}
+				const int32 Offset = Property->GetOffset_ForInternal();
+				TUniquePtr<FProperty> Detached = DetachFrameSlotProperty(*Property);
+				if (!CanPublish())
+				{
+					return nullptr;
+				}
+				if (!Detached)
+				{
+					UE_LOG(LogRureal, Verbose, TEXT("Owned call frame rejected %s: cannot detach slot %s (%s)."),
+						*Function->GetPathName(), *Property->GetName(), *Property->GetClass()->GetName());
+					return nullptr;
+				}
+				// Enum storage does not carry the wrapper's offset in the UFunction.
+				Frame->Slots.Add(FOwnedCallFrame::FSlot{MoveTemp(Detached), Offset});
+			}
+			Frame->Params = static_cast<uint8*>(FMemory::Malloc(AllocationSize, Alignment));
+		}
+		if (!IsCallFrameAddressValid(Plan, Frame->Params) || !CanPublish())
 		{
 			return nullptr;
 		}
+		// Clear padding and the zero-argument sentinel too. Always run the UE
+		// constructors; partial failure unwinds only the initialized prefix.
 		FMemory::Memzero(Frame->Params, AllocationSize);
 		for (const FOwnedCallFrame::FSlot& Slot : Frame->Slots)
 		{
 			Slot.Property->InitializeValue(Frame->Params + Slot.Offset);
 			++Frame->Initialized;
+			if (!CanPublish())
+			{
+				return nullptr;
+			}
 		}
-
+		if (ReuseStats.bEnabled)
+		{
+			ReuseStats.ReusedFrames += bReused ? 1 : 0;
+			ReuseStats.NewFrames += bReused ? 0 : 1;
+		}
 		const uint64 Id = ++LastOwnedCallFrameId;
 		uint8* Params = Frame->Params;
 		OwnedCallFrameIds.Add(Params, Id);
@@ -1210,17 +1556,9 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 	// Identity-only snapshot, including frames with no slots. This does not pin the frame.
 	int32 OwnedCallFrameLiveV1(uint64 Id, const void* Params, const void* RawFunction)
 	{
-		if (!IsInGameThread())
+		if (const int32 Failure = OwnedFrameAccessFailure())
 		{
-			return FrameFailure::NotGameThread;
-		}
-		if (!bAcceptOwnedCallFrames)
-		{
-			return FrameFailure::FramesDisabled;
-		}
-		if (bInvalidatingOwnedCallFrames || IsGarbageCollecting() || IsIncrementalReachabilityAnalysisPending())
-		{
-			return FrameFailure::Invalidating;
+			return Failure;
 		}
 		const TUniquePtr<FOwnedCallFrame>* Entry = OwnedCallFrames.Find(Id);
 		if (Entry == nullptr)
@@ -1237,17 +1575,9 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 
 	int32 OwnedCallFrameSlotWidthV1(uint64 Id, const void* Params, int32 Offset, int32 Kind)
 	{
-		if (!IsInGameThread())
+		if (const int32 Failure = OwnedFrameAccessFailure())
 		{
-			return FrameFailure::NotGameThread;
-		}
-		if (!bAcceptOwnedCallFrames)
-		{
-			return FrameFailure::FramesDisabled;
-		}
-		if (bInvalidatingOwnedCallFrames)
-		{
-			return FrameFailure::Invalidating;
+			return Failure;
 		}
 		if (Offset < 0)
 		{
@@ -1297,7 +1627,7 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 	int32 OwnedCallFrameContainerMatchV1(uint64 Id, const void* Params, int32 Index,
 		int32 Kind, int32 First, int32 Second)
 	{
-		if (!IsInGameThread() || !bAcceptOwnedCallFrames || bInvalidatingOwnedCallFrames || Index < -1)
+		if (!CanAccessOwnedFrames() || Index < -1)
 		{
 			return 0;
 		}
@@ -1348,17 +1678,9 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 
 	int32 OwnedCallFrameStructWidthV1(uint64 Id, const void* Params, int32 Offset, const ANSICHAR* StructPath, int32 Size)
 	{
-		if (!IsInGameThread())
+		if (const int32 Failure = OwnedFrameAccessFailure())
 		{
-			return FrameFailure::NotGameThread;
-		}
-		if (!bAcceptOwnedCallFrames)
-		{
-			return FrameFailure::FramesDisabled;
-		}
-		if (bInvalidatingOwnedCallFrames)
-		{
-			return FrameFailure::Invalidating;
+			return Failure;
 		}
 		if (Offset < 0 || StructPath == nullptr || StructPath[0] == '\0' || Size <= 0)
 		{
@@ -1408,17 +1730,9 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 
 	int32 OwnedCallFrameObjectKindV1(uint64 Id, const void* Params, int32 Offset, int32 RequestedKind)
 	{
-		if (!IsInGameThread())
+		if (const int32 Failure = OwnedFrameAccessFailure())
 		{
-			return FrameFailure::NotGameThread;
-		}
-		if (!bAcceptOwnedCallFrames)
-		{
-			return FrameFailure::FramesDisabled;
-		}
-		if (bInvalidatingOwnedCallFrames)
-		{
-			return FrameFailure::Invalidating;
+			return Failure;
 		}
 		if (Offset < 0)
 		{
@@ -1956,10 +2270,19 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 		return Property != nullptr ? Property->GetOffset_ForInternal() : -1;
 	}
 
+	static bool ResolveLegacyFrame(UFunction* Function, uint8* Params, FCallFramePlan& Plan)
+	{
+		// Do not tie the legacy caller's initialization/destruction pair to a
+		// cache entry or an owned-frame generation. Its own lifetime rules apply.
+		return IsInGameThread() && IsValid(Function) && !OwnedCallFrameIds.Contains(Params)
+			&& (!ReuseStats.bEnabled || !IsParkedAddress(Params))
+			&& ParseCallFramePlan(Function, Plan) && IsCallFrameAddressValid(Plan, Params);
+	}
+
 	void InitializeParams(UFunction* Function, uint8* Params)
 	{
 		FCallFramePlan Plan;
-		if (!BuildCallFramePlan(Function, Plan) || OwnedCallFrameIds.Contains(Params) || !IsCallFrameAddressValid(Plan, Params))
+		if (!ResolveLegacyFrame(Function, Params, Plan))
 		{
 			return;
 		}
@@ -1973,7 +2296,7 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 	void DestroyParams(UFunction* Function, uint8* Params)
 	{
 		FCallFramePlan Plan;
-		if (!BuildCallFramePlan(Function, Plan) || OwnedCallFrameIds.Contains(Params) || !IsCallFrameAddressValid(Plan, Params))
+		if (!ResolveLegacyFrame(Function, Params, Plan))
 		{
 			return;
 		}
@@ -1988,7 +2311,8 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 		const FOwnedCallInvocation& Invocation)
 	{
 		FCallFramePlan Plan;
-		if (!BuildCallFramePlan(Function, Plan) || !IsCallFrameAddressValid(Plan, Params) || !IsValid(Context))
+		if (!BuildCallFramePlan(Function, Plan) || !Invocation.Matches(Plan)
+			|| !IsCallFrameAddressValid(Plan, Params) || !IsValid(Context))
 		{
 			return false;
 		}
@@ -2041,7 +2365,8 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 		NewStack.Code = nullptr;
 		FOutParmRec** LastOut = &NewStack.OutParms;
 		TArray<FOutParmRec, TInlineAllocator<8>> OutParms;
-		OutParms.Reserve(Plan.Parameters.Num());
+		// All linked records must have stable addresses, even beyond the inline capacity.
+		OutParms.Reserve(Plan.Serial != 0 ? Plan.OutCount : Plan.Parameters.Num());
 
 		for (FProperty* Property : Plan.Parameters)
 		{
@@ -2050,6 +2375,11 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 				continue;
 			}
 
+			// A stale count must never reallocate an already linked out-parameter chain.
+			if (Plan.Serial != 0 && OutParms.Num() >= Plan.OutCount)
+			{
+				return false;
+			}
 			FOutParmRec* Out = &OutParms.AddDefaulted_GetRef();
 			Out->PropAddr = Property->ContainerPtrToValuePtr<uint8>(Params);
 			Out->Property = Property;
@@ -2058,6 +2388,10 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 		}
 
 		*LastOut = nullptr;
+		if (Plan.Serial != 0 && (OutParms.Num() != Plan.OutCount || !Invocation.IsCurrent()))
+		{
+			return false;
+		}
 		Function->Invoke(Context, NewStack, ReturnAddress);
 		return Invocation.IsCurrent();
 	}
@@ -2070,8 +2404,10 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 
 	bool InvokeEvent(UObject* Context, UFunction* Function, uint8* Params, uint8* ReturnAddress)
 	{
+		FOwnedCallInvocation Invocation;
 		FCallFramePlan Plan;
-		if (!BuildCallFramePlan(Function, Plan) || !IsCallFrameAddressValid(Plan, Params)
+		if (!Invocation.Begin(Function, Params) || !BuildCallFramePlan(Function, Plan)
+			|| !Invocation.Matches(Plan) || !IsCallFrameAddressValid(Plan, Params)
 			|| !IsValid(Context) || !Context->IsA(Function->GetOuterUClass()))
 		{
 			return false;
@@ -2089,11 +2425,6 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 			return false;
 		}
 
-		FOwnedCallInvocation Invocation;
-		if (!Invocation.Begin(Function, Params))
-		{
-			return false;
-		}
 		TStrongObjectPtr<UObject> ContextPin(Invocation.IsOwned() ? Context : nullptr);
 		TStrongObjectPtr<UFunction> FunctionPin(Invocation.IsOwned() ? Function : nullptr);
 		Context->ProcessEvent(Function, Params);
@@ -2102,28 +2433,33 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 
 	bool InvokeRpc(UObject* Context, UFunction* Function, uint8* Params, uint8* ReturnAddress)
 	{
+		FOwnedCallInvocation Invocation;
 		FCallFramePlan Plan;
-		if (!BuildCallFramePlan(Function, Plan) || !IsCallFrameAddressValid(Plan, Params)
+		if (!Invocation.Begin(Function, Params) || !BuildCallFramePlan(Function, Plan)
+			|| !Invocation.Matches(Plan) || !IsCallFrameAddressValid(Plan, Params)
 			|| !IsValid(Context) || !Context->IsA(Function->GetOuterUClass()))
 		{
 			return false;
 		}
-		// RPC 的返回与出参在远端不可靠；只接受无返回的原生网络函数。
-		if (Plan.Return != nullptr || ReturnAddress != nullptr
-			|| !Function->HasAnyFunctionFlags(FUNC_Net | FUNC_NetServer | FUNC_NetClient | FUNC_NetMulticast)
-			|| !Function->HasAnyFunctionFlags(FUNC_Native)
-			|| Function->HasAnyFunctionFlags(FUNC_Delegate | FUNC_MulticastDelegate))
+		// 与生成器 rpc_entry 一致：普通 RPC 必须有唯一目标，不能把服务请求或响应当作普通发送。
+		const EFunctionFlags Target = Function->FunctionFlags & (FUNC_NetServer | FUNC_NetClient | FUNC_NetMulticast);
+		// 不能只看 FUNC_HasOutParms：动态签名可能漏标，非 const 的 ReferenceParm 本身也表示 InOut。
+		const bool bHasOutput = Plan.Parameters.ContainsByPredicate([](const FProperty* Param)
+		{
+			return Param->HasAnyPropertyFlags(CPF_OutParm | CPF_ReturnParm)
+				|| (Param->HasAnyPropertyFlags(CPF_ReferenceParm) && !Param->HasAnyPropertyFlags(CPF_ConstParm));
+		});
+		if (Plan.Return != nullptr || ReturnAddress != nullptr || bHasOutput
+			|| !Function->HasAllFunctionFlags(FUNC_Net | FUNC_Native)
+			|| (Target != FUNC_NetServer && Target != FUNC_NetClient && Target != FUNC_NetMulticast)
+			|| Function->HasAnyFunctionFlags(FUNC_Static | FUNC_Delegate | FUNC_MulticastDelegate
+				| FUNC_NetRequest | FUNC_NetResponse | FUNC_HasOutParms))
 		{
 			UE_LOG(LogRureal, Warning, TEXT("Rureal RPC call rejected unsupported dispatch for '%s'."), *Function->GetPathName());
 			return false;
 		}
 
 		// The virtual callspace lookup can reenter the host and invalidate reflection.
-		FOwnedCallInvocation Invocation;
-		if (!Invocation.Begin(Function, Params))
-		{
-			return false;
-		}
 		TStrongObjectPtr<UObject> ContextPin(Invocation.IsOwned() ? Context : nullptr);
 		TStrongObjectPtr<UFunction> FunctionPin(Invocation.IsOwned() ? Function : nullptr);
 		const int32 Callspace = Context->GetFunctionCallspace(Function, nullptr);
@@ -2199,6 +2535,15 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 		if (bOwned && (!IsValid(Owner) || !IsValid(SignatureFunction)))
 		{
 			return false;
+		}
+		if (bOwned && ReuseStats.bEnabled)
+		{
+			FCallFramePlan Plan;
+			if (!BuildCallFramePlan(SignatureFunction, Plan) || !Invocation.Matches(Plan)
+				|| !IsCallFrameAddressValid(Plan, Params))
+			{
+				return false;
+			}
 		}
 		TStrongObjectPtr<UObject> OwnerPin(bOwned ? Owner : nullptr);
 		TStrongObjectPtr<UFunction> SignaturePin(bOwned ? SignatureFunction : nullptr);
@@ -2606,7 +2951,10 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 		const int32 Length = Value.Len();
 		if (Out != nullptr && Capacity > Length)
 		{
-			FMemory::Memcpy(Out, Value.GetCharArray().GetData(), Length);
+			if (Length > 0)
+			{
+				FMemory::Memcpy(Out, Value.GetCharArray().GetData(), Length);
+			}
 			Out[Length] = '\0';
 		}
 

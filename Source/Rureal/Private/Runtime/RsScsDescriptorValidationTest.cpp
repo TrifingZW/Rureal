@@ -25,31 +25,36 @@ bool FRsScsDescriptorValidationTest::RunTest(const FString& Parameters)
 		TArray<ANSICHAR> Name;
 		TArray<FRsScriptComponentDescriptor> Components;
 		TArray<FRsScriptPropertyDescriptor> Properties;
-		FRsScriptClassDescriptor Descriptor;
+		FRsScriptClassDescriptor Descriptor{};
 	};
-	// Keep descriptor storage alive even if a regression unexpectedly queues or registers a probe.
-	static TArray<TUniquePtr<FProbe>> Probes;
 	auto Reject = [&](const TCHAR* Case, const TCHAR* Diagnostic, TArray<FRsScriptComponentDescriptor> Components,
 		TArray<FRsScriptPropertyDescriptor> Properties = {}, const ANSICHAR* BasePath = "/Script/Engine.Actor")
 	{
 		const FString Name = FString(TEXT("ARsScsReject")) + FGuid::NewGuid().ToString(EGuidFormats::Digits);
 		const FTCHARToUTF8 Utf8Name(*Name);
-		FProbe& Probe = *Probes.Add_GetRef(MakeUnique<FProbe>());
-		Probe.Name.Append(Utf8Name.Get(), Utf8Name.Length() + 1);
-		Probe.Components = MoveTemp(Components);
-		Probe.Properties = MoveTemp(Properties);
-		FRsScriptClassDescriptor& Descriptor = Probe.Descriptor;
+		// All other strings are literals. Keep the tables alive even on an unexpected queued success.
+		FProbe* Probe = new FProbe();
+		Probe->Name.Append(Utf8Name.Get(), Utf8Name.Length() + 1);
+		Probe->Components = MoveTemp(Components);
+		Probe->Properties = MoveTemp(Properties);
+		FRsScriptClassDescriptor& Descriptor = Probe->Descriptor;
 		Descriptor.AbiVersion = ScriptAbiVersion;
 		Descriptor.Size = sizeof(Descriptor);
-		Descriptor.ClassName = Probe.Name.GetData();
+		Descriptor.ClassName = Probe->Name.GetData();
 		Descriptor.BaseClassPath = BasePath;
-		Descriptor.Components = Probe.Components.GetData();
-		Descriptor.ComponentCount = Probe.Components.Num();
-		Descriptor.Properties = Probe.Properties.GetData();
-		Descriptor.PropertyCount = Probe.Properties.Num();
+		Descriptor.Components = Probe->Components.GetData();
+		Descriptor.ComponentCount = Probe->Components.Num();
+		Descriptor.Properties = Probe->Properties.GetData();
+		Descriptor.PropertyCount = Probe->Properties.Num();
 
 		AddExpectedError(Diagnostic, EAutomationExpectedErrorFlags::Contains, 1);
-		TestFalse(Case, Host.RegisterScriptClass(&Descriptor));
+		const bool bAccepted = Host.RegisterScriptClassV2(&Descriptor, Probe,
+			[](void* Owner) { delete static_cast<FProbe*>(Owner); });
+		if (!bAccepted)
+		{
+			delete Probe;
+		}
+		TestFalse(Case, bAccepted);
 		TestNull(*FString::Printf(TEXT("%s: class not registered"), Case), Host.FindScriptClass(FName(*Name)));
 	};
 
@@ -71,6 +76,21 @@ bool FRsScsDescriptorValidationTest::RunTest(const FString& Parameters)
 		{{"Part", "/Script/Engine.Actor"}});
 	Reject(TEXT("Missing override target"), TEXT("invalid native component override"),
 		{{"MissingPart", SceneClass, EScriptComponentFlags::Override}});
+	Reject(TEXT("Incompatible native component class"), TEXT("invalid native component override"),
+		{{"StaticMeshComponent", SceneClass, EScriptComponentFlags::Override}}, {}, "/Script/Engine.StaticMeshActor");
+	Reject(TEXT("Native override cannot also attach"), TEXT("invalid native component override"),
+		{{"StaticMeshComponent", "/Script/Engine.InstancedStaticMeshComponent", EScriptComponentFlags::Override, 0, "RootComponent"}},
+		{}, "/Script/Engine.StaticMeshActor");
+	Reject(TEXT("Two aliases of the same native subobject"), TEXT("invalid native component override"),
+		{{"StaticMeshComponent", "/Script/Engine.StaticMeshComponent", EScriptComponentFlags::Override},
+		 {"RootComponent", "/Script/Engine.StaticMeshComponent", EScriptComponentFlags::Override}}, {}, "/Script/Engine.StaticMeshActor");
+	Reject(TEXT("User declaration cannot impersonate the fallback"), TEXT("reserved for the SCS fallback root"),
+		{{"DefaultSceneRoot", SceneClass}});
+	FRsScriptPropertyDescriptor Reserved{};
+	Reserved.Name = "DefaultSceneRoot";
+	Reserved.Kind = static_cast<uint32>(EScriptTypeKind::Int32);
+	Reject(TEXT("Fallback cannot write to a user field"), TEXT("conflicts with the SCS fallback root"),
+		{{"Movement", NonSceneClass}}, {Reserved});
 	Reject(TEXT("Root property without a default component"), TEXT("has no local component declaration"), {}, {Root});
 	Reject(TEXT("Non-scene root"), TEXT("invalid root component"), {{"RootPart", NonSceneClass}}, {NonSceneRoot});
 	Reject(TEXT("Explicit root with attachment"), TEXT("invalid root component"),
@@ -88,6 +108,8 @@ bool FRsScsDescriptorValidationTest::RunTest(const FString& Parameters)
 		{{"Part", SceneClass, 0, 0, "OtherPart"}, {"OtherPart", SceneClass, 0, 0, "Part"}});
 	Reject(TEXT("Socket without a parent"), TEXT("sockets require a named parent"),
 		{{"Part", SceneClass, 0, 0, nullptr, "MissingSocket"}});
+	Reject(TEXT("Spring arm does not accept arbitrary socket names"), TEXT("does not exist on parent"),
+		{{"Part", SceneClass, 0, 0, "Arm", "NotSpringEndpoint"}, {"Arm", "/Script/Engine.SpringArmComponent"}});
 	Reject(TEXT("Socket absent on parent template"), TEXT("does not exist on parent"),
 		{{"Part", SceneClass, 0, 0, "OtherPart", "MissingSocket"}, {"OtherPart", SceneClass}});
 	return true;

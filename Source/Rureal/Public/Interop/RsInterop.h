@@ -276,6 +276,13 @@ namespace Rureal::Interop
 	namespace ScriptClassFeatures
 	{
 		constexpr uint64 ModuleInfo = 1ull << 0;
+
+		/** 对应 SCRIPT_CLASS_FEATURE_DECLARED_INSTANCE_STATE。使用同一真实 UObject id，
+		 * 每个声明类独立创建、借用和幂等销毁自己的 Rust 值；构造失败通过现有
+		 * HostErrorCallback(Panic) 上报，允许宿主从失败层起逆序撤销。
+		 * 仅成对回调不足以证明支持此契约。继承链各层必须显式置位；未置位的
+		 * 旧描述符仍可独立使用，但不得作为 Rust 继承链的父层或子层。 */
+		inline constexpr uint64 DeclaredInstanceState = 1ull << 1;
 	}
 
 	/** 通用描述符扩展的作用域。 */

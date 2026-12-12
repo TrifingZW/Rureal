@@ -1,6 +1,7 @@
 #include "Runtime/RsRuntimeHost.h"
 
 #include "Binds/RsScriptAccess.h"
+#include "Extensions/DeveloperSettings/RsSettingsLifecycle.h"
 #include "Internal/RsRuntimeAccess.h"
 #include "Internal/RsRuntimeInternal.h"
 #include "Rureal.h"
@@ -16,7 +17,11 @@
 
 #include "Dom/JsonObject.h"
 #include "Engine/DataTable.h"
+#include "HAL/PlatformMisc.h"
 #include "HAL/PlatformProcess.h"
+#include "Misc/App.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "Misc/CoreDelegates.h"
 #include "Misc/EngineVersion.h"
 #include "Misc/FileHelper.h"
@@ -56,6 +61,9 @@ bool FRurealRuntimeHost::Initialize()
 
 	ScriptInstanceTracker = MakeUnique<FRsScriptInstanceTracker>(*this);
 	GUObjectArray.AddUObjectDeleteListener(ScriptInstanceTracker.Get());
+	// 增量 GC 的 PostGarbageCollect 可能早于并行清扫完成，须在 purge 之后排空。
+	ScriptDeletionHandle = FCoreUObjectDelegates::GetPostPurgeGarbageDelegate().AddRaw(
+		ScriptInstanceTracker.Get(), &FRsScriptInstanceTracker::DrainDeletions);
 
 	bEngineReady = GIsRunning;
 	EngineInitHandle = FCoreDelegates::GetOnPostEngineInit().AddRaw(this, &FRurealRuntimeHost::HandlePostEngineInit);
@@ -182,6 +190,21 @@ bool FRurealRuntimeHost::Shutdown(bool bForHotReload)
 	// Return owned descriptors and drop borrowed ones before any module teardown.
 	DiscardPendingScriptClassesForShutdown();
 	Rureal::Script::StopOwnedCallFrames();
+	if (ScriptInstanceTracker.IsValid())
+	{
+		ScriptInstanceTracker->DrainDeletions();
+	}
+
+	// 关闭已提交，旧 CDO 仍可用。只注销正式注册的类，不为 PIE 副本重复广播。
+	// 注销可能重入宿主，不能跨回调持有注册表的迭代器。
+	{
+		const auto PublishedClasses = ScriptClasses;
+		for (const auto& Pair : PublishedClasses)
+		{
+			Rureal::Extensions::UnregisterScriptExtensions(Pair.Value);
+		}
+	}
+
 	for (const auto& Pair : CompiledClasses)
 	{
 		if (Pair.Key == nullptr)
@@ -192,6 +215,10 @@ bool FRurealRuntimeHost::Shutdown(bool bForHotReload)
 		{
 			PreviousScriptClasses.AddUnique(Pair.Key);
 		}
+		if (URsClass* Script = Cast<URsClass>(Pair.Key))
+		{
+			Script->UnbindCustomReplication();
+		}
 
 		for (TFieldIterator<URsFunction> It(Pair.Key, EFieldIteratorFlags::ExcludeSuper); It; ++It)
 		{
@@ -199,16 +226,13 @@ bool FRurealRuntimeHost::Shutdown(bool bForHotReload)
 		}
 	}
 
-	// Destroy script state while every owner is still loaded.
-	for (TPair<uint64, FRsCompiledScriptClass*>& Pair : ScriptInstances)
+	// 每个对象先摘表、再由派生到基类析构。Drop 可以重入删除别的对象，不能持有迭代器。
+	TArray<uint64> InstanceIds;
+	ScriptInstances.GenerateKeyArray(InstanceIds);
+	for (uint64 ObjectId : InstanceIds)
 	{
-		if (Pair.Value != nullptr && Pair.Value->DestroyInstance != nullptr)
-		{
-			Pair.Value->DestroyInstance(Pair.Key);
-		}
+		OnScriptInstanceDeleted(ObjectId);
 	}
-	ScriptInstances.Reset();
-	ScriptObjects.Reset();
 
 	ShutdownScriptClasses();
 	ScriptExtensions.Reset();
@@ -225,6 +249,8 @@ bool FRurealRuntimeHost::Shutdown(bool bForHotReload)
 
 	if (ScriptInstanceTracker.IsValid())
 	{
+		FCoreUObjectDelegates::GetPostPurgeGarbageDelegate().Remove(ScriptDeletionHandle);
+		ScriptDeletionHandle.Reset();
 		GUObjectArray.RemoveUObjectDeleteListener(ScriptInstanceTracker.Get());
 		ScriptInstanceTracker.Reset();
 	}
@@ -343,18 +369,169 @@ void FRurealRuntimeHost::DumpModules() const
 	}
 }
 
+namespace
+{
+	/** 共享 Editor 在主项目模块注册前可能仍叫 UnrealEditor，不能从可执行文件名推断项目目标。 */
+	FString GetRurealTargetName(const FString& TargetType)
+	{
+		const FString EngineTarget = FString(TEXT("Unreal")) + TargetType;
+		const FString Registered = FPlatformMisc::GetUBTTargetName();
+		if (!Registered.IsEmpty() && Registered != EngineTarget)
+		{
+			return Registered;
+		}
+#if defined(UE_TARGET_NAME) && defined(UE_PROJECT_NAME)
+		if (FCString::Stricmp(FApp::GetProjectName(), TEXT(UE_STRINGIZE(UE_PROJECT_NAME))) == 0)
+		{
+			return TEXT(UE_STRINGIZE(UE_TARGET_NAME));
+		}
+#endif
+		FString Name = FApp::GetProjectName();
+		if (!Name.IsEmpty() && TargetType != TEXT("Game"))
+		{
+			Name += TargetType;
+		}
+		return Name;
+	}
+
+	/** 与 xtask 的单架构 ABI 白名单一致；未知平台或架构不借用宿主默认值。 */
+	FString GetRurealTargetTriple(const FString& Platform, const FString& Arch)
+	{
+		const bool bArm = Arch == TEXT("arm64");
+		if (!bArm && Arch != TEXT("x86_64"))
+		{
+			return {};
+		}
+		if (Platform == TEXT("Win64"))
+		{
+			return bArm ? TEXT("aarch64-pc-windows-msvc") : TEXT("x86_64-pc-windows-msvc");
+		}
+		if (Platform == TEXT("Mac"))
+		{
+			return bArm ? TEXT("aarch64-apple-darwin") : TEXT("x86_64-apple-darwin");
+		}
+		if (bArm && Platform == TEXT("LinuxArm64"))
+		{
+			return TEXT("aarch64-unknown-linux-gnu");
+		}
+		if (!bArm && Platform == TEXT("Linux"))
+		{
+			return TEXT("x86_64-unknown-linux-gnu");
+		}
+		return {};
+	}
+
+	bool MatchesRurealField(const FJsonObject& Object, const TCHAR* Key, const FString& Expected)
+	{
+		FString Actual;
+		return Object.HasTypedField<EJson::String>(Key) && Object.TryGetStringField(Key, Actual)
+			&& Actual.Equals(Expected, ESearchCase::CaseSensitive);
+	}
+
+	struct FRsManifestTarget
+	{
+		FString Platform = RsPaths::GetRuntimePlatformName();
+		FString Arch = RsPaths::GetRuntimeArchitectureName();
+		FString Configuration = RsPaths::GetRuntimeConfigurationName();
+		FString Type = RsPaths::GetRuntimeTargetTypeName();
+		FString Name = GetRurealTargetName(Type);
+		FString Triple = GetRurealTargetTriple(Platform, Arch);
+		FString Profile = Configuration == TEXT("Shipping") || Configuration == TEXT("Test") ? TEXT("release") : TEXT("debug");
+
+		bool Matches(const FJsonObject& Identity, const FString& Module) const
+		{
+			if (!MatchesRurealField(Identity, TEXT("configuration"), Configuration)
+				|| !MatchesRurealField(Identity, TEXT("targetType"), Type))
+			{
+				return false;
+			}
+#if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR && PLATFORM_WINDOWS
+			// 旧卸载夹具由一次性无代码项目手写两字段身份，不能将该例外扩展到正常投放。
+			if (Identity.Values.Num() == 2 && Type == TEXT("Editor") && Configuration == TEXT("Development")
+				&& Arch == TEXT("x86_64") && Module == TEXT("rureal_callback_unload_fixture")
+				&& FParse::Param(FCommandLine::Get(), TEXT("RurealScriptModuleUnloadFixture"))
+				&& FPaths::GetCleanFilename(FPaths::GetProjectFilePath()) == TEXT("RurealScriptModuleUnloadFixture.uproject"))
+			{
+				return true;
+			}
+#endif
+			return MatchesRurealField(Identity, TEXT("platform"), Platform)
+				&& MatchesRurealField(Identity, TEXT("arch"), Arch)
+				&& MatchesRurealField(Identity, TEXT("targetName"), Name)
+				&& MatchesRurealField(Identity, TEXT("targetTriple"), Triple)
+				&& MatchesRurealField(Identity, TEXT("profile"), Profile)
+				&& MatchesRurealField(Identity, TEXT("module"), Module);
+		}
+	};
+
+	/** 只允许本目录下由 xtask 生成的库名。版本标签来自清单，不按时间找最近的库。 */
+	bool MatchesRurealLibrary(const FJsonObject& Root, const FRsManifestEntry& Entry, const TSet<FString>& OtherTargetStems)
+	{
+		for (int32 Index = 0; Index < Entry.Name.Len(); ++Index)
+		{
+			const TCHAR C = Entry.Name[Index];
+			if (!(C >= 'a' && C <= 'z') && !(C >= 'A' && C <= 'Z') && !(C >= '0' && C <= '9') && C != '_' && C != '-')
+			{
+				return false;
+			}
+		}
+		const FString Crate = Entry.Name.Replace(TEXT("-"), TEXT("_"));
+		const FString Stem = PLATFORM_WINDOWS ? Crate : FString(TEXT("lib")) + Crate;
+		const FString Extension = FString(TEXT(".")) + FPlatformProcess::GetModuleExtension();
+		if (Entry.Library.Equals(Stem + Extension, ESearchCase::CaseSensitive))
+		{
+			// 非版本库名由多个配置共用，无法确认最后一次覆盖者。
+			return !OtherTargetStems.Contains(Crate);
+		}
+		FString Hash;
+		if (!Root.TryGetStringField(TEXT("libraryHash"), Hash) || Hash.Len() != 71
+			|| !Hash.StartsWith(TEXT("sha256:"), ESearchCase::CaseSensitive))
+		{
+			return false;
+		}
+		for (int32 Index = 7; Index < Hash.Len(); ++Index)
+		{
+			if (!FChar::IsHexDigit(Hash[Index]))
+			{
+				return false;
+			}
+		}
+		return Entry.Library.Equals(Stem + TEXT("-") + Hash.Mid(7, 16) + Extension, ESearchCase::CaseSensitive);
+	}
+}
+
 bool FRurealRuntimeHost::ScanManifests(const FString& Directory)
 {
-	TArray<FString> ManifestFiles;
-	const FString Wildcard = FPaths::Combine(Directory, FString::Printf(TEXT("*%s"), RsPaths::GetManifestExtension()));
-	IFileManager::Get().FindFiles(ManifestFiles, *Wildcard, true, false);
-	ManifestFiles.Sort();
-
 	Manifests.Reset();
-	const FString RuntimeConfiguration = RsPaths::GetRuntimeConfigurationName();
-	const FString RuntimeTargetType = RsPaths::GetRuntimeTargetTypeName();
-	TArray<FRsManifestEntry> LegacyEntries;
-	int32 SkippedManifests = 0;
+	const FRsManifestTarget Target;
+	if (Target.Triple.IsEmpty() || Target.Name.IsEmpty() || Target.Configuration == TEXT("Unknown")
+		|| Target.Type == TEXT("Unknown") || Target.Type == TEXT("Program"))
+	{
+		UE_LOG(LogRureal, Error, TEXT("Unsupported Rureal runtime target: %s/%s %s %s %s."),
+			*Target.Platform, *Target.Arch, *Target.Name, *Target.Type, *Target.Configuration);
+		return false;
+	}
+
+	TArray<FString> ManifestFiles;
+	const FString Wildcard = FPaths::Combine(Directory, FString::Printf(TEXT("*.%s"), RsPaths::GetManifestExtension()));
+	IFileManager::Get().FindFiles(ManifestFiles, *Wildcard, true, false);
+	const FString Suffix = FString::Printf(TEXT(".%s.%s.%s"), *Target.Configuration, *Target.Type, RsPaths::GetManifestExtension());
+	TSet<FString> OtherTargetStems;
+	// 在读 JSON 前排除其它配置、角色及无身份旧文件。旧文件不可在当前目标缺失时顶替它。
+	ManifestFiles.RemoveAll([&](const FString& FileName)
+	{
+		if (FileName.EndsWith(Suffix, ESearchCase::CaseSensitive))
+		{
+			return false;
+		}
+		int32 Dot = INDEX_NONE;
+		if (FileName.FindChar(TEXT('.'), Dot))
+		{
+			OtherTargetStems.Add(FileName.Left(Dot).Replace(TEXT("-"), TEXT("_")));
+		}
+		return true;
+	});
+	ManifestFiles.Sort();
 	for (const FString& FileName : ManifestFiles)
 	{
 		const FString ManifestPath = FPaths::Combine(Directory, FileName);
@@ -375,57 +552,29 @@ bool FRurealRuntimeHost::ScanManifests(const FString& Directory)
 		}
 
 		double SchemaVersion = 0.0;
-		if (!Root->TryGetNumberField(TEXT("schemaVersion"), SchemaVersion)
-			|| (SchemaVersion != 1.0 && SchemaVersion != 2.0))
+		if (!Root->HasTypedField<EJson::Number>(TEXT("schemaVersion"))
+			|| !Root->TryGetNumberField(TEXT("schemaVersion"), SchemaVersion) || SchemaVersion != 2.0)
 		{
-			UE_LOG(LogRureal, Error, TEXT("Unsupported Rureal manifest schema in %s (expected 1 or 2)."), *ManifestPath);
+			UE_LOG(LogRureal, Error, TEXT("Expected Rureal manifest schema 2; restage this target: %s"), *ManifestPath);
 			continue;
 		}
 
 		FRsManifestEntry Entry;
-
-		bool bHasIdentity = false;
-		if (Root->HasField(TEXT("identity")))
+		const TSharedPtr<FJsonObject>* Identity = nullptr;
+		if (!Root->TryGetStringField(TEXT("name"), Entry.Name) || Entry.Name.IsEmpty()
+			|| !FileName.Equals(Entry.Name + Suffix, ESearchCase::CaseSensitive)
+			|| !Root->TryGetObjectField(TEXT("identity"), Identity) || !Identity || !Identity->IsValid()
+			|| !Target.Matches(**Identity, Entry.Name))
 		{
-			const TSharedPtr<FJsonObject>* Identity = nullptr;
-			if (!Root->TryGetObjectField(TEXT("identity"), Identity) || Identity == nullptr || !Identity->IsValid())
-			{
-				UE_LOG(LogRureal, Error, TEXT("Invalid Rureal manifest 'identity': %s"), *ManifestPath);
-				++SkippedManifests;
-				continue;
-			}
-
-			FString Configuration;
-			FString TargetType;
-			if (!(*Identity)->TryGetStringField(TEXT("configuration"), Configuration)
-				|| !(*Identity)->TryGetStringField(TEXT("targetType"), TargetType))
-			{
-				UE_LOG(LogRureal, Error, TEXT("Rureal manifest identity is missing configuration or targetType: %s"), *ManifestPath);
-				++SkippedManifests;
-				continue;
-			}
-
-			if (!Configuration.Equals(RuntimeConfiguration, ESearchCase::IgnoreCase)
-				|| !TargetType.Equals(RuntimeTargetType, ESearchCase::IgnoreCase))
-			{
-				UE_LOG(LogRureal, Verbose,
-					TEXT("Skipping Rureal manifest for %s/%s (runtime is %s/%s): %s"),
-					*Configuration, *TargetType, *RuntimeConfiguration, *RuntimeTargetType, *ManifestPath);
-				++SkippedManifests;
-				continue;
-			}
-			bHasIdentity = true;
-		}
-
-		if (!Root->TryGetStringField(TEXT("name"), Entry.Name) || Entry.Name.IsEmpty())
-		{
-			UE_LOG(LogRureal, Error, TEXT("Rureal manifest missing 'name': %s"), *ManifestPath);
+			UE_LOG(LogRureal, Error, TEXT("Invalid Rureal manifest identity; expected %s %s/%s %s/%s (%s): %s"),
+				*Target.Name, *Target.Platform, *Target.Arch, *Target.Configuration, *Target.Type, *Target.Triple, *ManifestPath);
 			continue;
 		}
 
-		if (!Root->TryGetStringField(TEXT("library"), Entry.Library) || Entry.Library.IsEmpty())
+		if (!Root->TryGetStringField(TEXT("library"), Entry.Library) || !MatchesRurealLibrary(*Root, Entry, OtherTargetStems))
 		{
-			UE_LOG(LogRureal, Error, TEXT("Rureal manifest missing 'library': %s"), *ManifestPath);
+			UE_LOG(LogRureal, Error, TEXT("Invalid or ambiguous Rureal library '%s' in %s; restage with --versioned."),
+				*Entry.Library, *ManifestPath);
 			continue;
 		}
 
@@ -448,7 +597,7 @@ bool FRurealRuntimeHost::ScanManifests(const FString& Directory)
 
 		Entry.Priority = static_cast<int32>(Priority);
 		Entry.bUnloadable = bUnloadable;
-		Entry.bHasIdentity = bHasIdentity;
+		Entry.bHasIdentity = true;
 		Entry.ManifestPath = ManifestPath;
 
 		const TArray<TSharedPtr<FJsonValue>>* Dependencies = nullptr;
@@ -477,37 +626,9 @@ bool FRurealRuntimeHost::ScanManifests(const FString& Directory)
 			}
 		}
 
-		if (bHasIdentity)
-		{
-			Manifests.Add(Entry);
-		}
-		else
-		{
-			LegacyEntries.Add(MoveTemp(Entry));
-		}
+		Manifests.Add(MoveTemp(Entry));
 	}
-
-	TSet<FString> IdentifiedNames;
-	for (const FRsManifestEntry& Entry : Manifests)
-	{
-		if (Entry.bHasIdentity)
-		{
-			IdentifiedNames.Add(Entry.Name);
-		}
-	}
-	for (FRsManifestEntry& Legacy : LegacyEntries)
-	{
-		if (IdentifiedNames.Contains(Legacy.Name))
-		{
-			UE_LOG(LogRureal, Verbose,
-				TEXT("Skipping legacy Rureal manifest superseded by an identity-specific manifest: %s"),
-				*Legacy.ManifestPath);
-			++SkippedManifests;
-			continue;
-		}
-		Manifests.Add(MoveTemp(Legacy));
-	}
-	return Manifests.Num() + SkippedManifests == ManifestFiles.Num();
+	return Manifests.Num() == ManifestFiles.Num();
 }
 
 bool FRurealRuntimeHost::AreDependenciesLoaded(
@@ -589,6 +710,12 @@ bool FRurealRuntimeHost::TryReadLoadOrderFile(const FString& FilePath, TArray<FR
 		return false;
 	}
 
+	// 每个平台目录只有一份可选顺序文件，可能仍属于前一次 Editor/Client/Server 投放。
+	if (!MatchesRurealField(*Root, TEXT("platform"), RsPaths::GetRuntimePlatformName()) || Modules->Num() != Manifests.Num())
+	{
+		return false;
+	}
+
 	TMap<FString, const FRsManifestEntry*> ByName;
 	for (const FRsManifestEntry& Manifest : Manifests)
 	{
@@ -616,15 +743,13 @@ bool FRurealRuntimeHost::TryReadLoadOrderFile(const FString& FilePath, TArray<FR
 		}
 
 		const FRsManifestEntry* const* Found = ByName.Find(Name);
-		if (Found == nullptr)
+		if (Found == nullptr || Added.Contains(Name)
+			|| !MatchesRurealField(**ModuleObject, TEXT("manifest"), FPaths::GetCleanFilename((*Found)->ManifestPath))
+			|| !MatchesRurealField(**ModuleObject, TEXT("library"), (*Found)->Library))
 		{
-			UE_LOG(LogRureal, Warning, TEXT("Rureal load order references unknown module '%s'; skipping."), *Name);
-			continue;
-		}
-
-		if (Added.Contains(Name))
-		{
-			continue;
+			UE_LOG(LogRureal, Verbose, TEXT("Ignoring stale Rureal load order for '%s': %s"), *Name, *FilePath);
+			OutOrder.Reset();
+			return false;
 		}
 		OutOrder.Add(**Found);
 		Added.Add(Name);
@@ -1268,7 +1393,8 @@ UObject* FRurealRuntimeHost::ResolveObjectId(uint64 ObjectId) const
 
 	int32 Index = 0;
 	int32 Serial = 0;
-	if (!Rureal::Interop::DecodeObjectId(ObjectId, Index, Serial))
+	if (!Rureal::Interop::DecodeObjectId(ObjectId, Index, Serial)
+		|| Index <= 0 || Index >= GUObjectArray.GetObjectArrayNum())
 	{
 		return nullptr;
 	}
@@ -1298,8 +1424,32 @@ UObject* FRurealRuntimeHost::ResolveObjectId(uint64 ObjectId) const
 
 void FRsScriptInstanceTracker::NotifyUObjectDeleted(const UObjectBase* Object, int32 Index)
 {
-	Host.OnObjectDeleted(Object);
-	Host.OnScriptInstanceDeleted(Rureal::Interop::MakeObjectIdFromIndex(Index));
+	// 在构造/副本登记时已固定序列号。删除时不得为未跟踪对象新建弱引用身份。
+	const FUObjectItem* Item = Index > 0 ? GUObjectArray.IndexToObject(Index) : nullptr;
+	if (Item == nullptr || Item->GetSerialNumber() == 0)
+	{
+		return;
+	}
+	const uint64 ObjectId = Rureal::Interop::MakeObjectIdFromIndex(Index);
+	if (!IsInGameThread())
+	{
+		PendingDeletions.Enqueue(ObjectId);
+		return;
+	}
+	Host.OnScriptInstanceDeleted(ObjectId);
+}
+
+void FRsScriptInstanceTracker::DrainDeletions()
+{
+	if (!IsInGameThread())
+	{
+		return;
+	}
+	uint64 ObjectId;
+	while (PendingDeletions.Dequeue(ObjectId))
+	{
+		Host.OnScriptInstanceDeleted(ObjectId);
+	}
 }
 
 void FRsScriptInstanceTracker::OnUObjectArrayShutdown()

@@ -3,15 +3,21 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Engine/AssetManager.h"
+#include "Engine/Engine.h"
 #include "Engine/StreamableManager.h"
 #include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformTime.h"
 #include "Interop/RsInterop.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "RsKeyedBinding.h"
 #include "UObject/SoftObjectPath.h"
 
 #include <atomic>
+
+namespace RurealWorldModuleUnloadCrossingTest
+{
 
 // M4-06: World 销毁与模块卸载交叉场景。
 // 计时器、异步加载和排队的任务都在模块卸载前释放，随后销毁 World 不得再次
@@ -19,6 +25,43 @@
 // 回调必须重新注册。单独覆盖的 World 计时器清理与任务生命周期自检不在此重复。
 namespace
 {
+	// 虽不会卸载 DLL，但 PrepareForModuleUnload 会清空整个进程的异步工作。
+	// 保留无人值守审计路径，不允许在交互式编辑器里运行或在失败清理时误排空。
+	bool CanDrainWorldFixture()
+	{
+		const TCHAR* Args = FCommandLine::GetOriginal();
+		return FParse::Param(Args, TEXT("unattended")) && FParse::Param(Args, TEXT("nullrhi"));
+	}
+
+	bool HasLivePlayWorld()
+	{
+		if (GEngine)
+		{
+			for (const FWorldContext& Context : GEngine->GetWorldContexts())
+			{
+				if (Context.World() && (Context.WorldType == EWorldType::Game || Context.WorldType == EWorldType::PIE))
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	class FWorldDrainAutomationBase : public FAutomationTestBase
+	{
+	public:
+		using FAutomationTestBase::FAutomationTestBase;
+
+		bool CanRunInEnvironment(const FString&, FString* OutReason, bool* OutWarn) const override
+		{
+			if (CanDrainWorldFixture()) { return true; }
+			if (OutReason) { *OutReason = TEXT("Process-wide drain requires a dedicated -unattended -nullrhi editor."); }
+			if (OutWarn) { *OutWarn = false; }
+			return false;
+		}
+	};
+
 	constexpr ANSICHAR UnloadAssetPath[] = "/Engine/BasicShapes/Cube.Cube";
 	constexpr ANSICHAR UnloadSecondAssetPath[] = "/Engine/BasicShapes/Sphere.Sphere";
 
@@ -149,7 +192,9 @@ namespace
 		bool Start()
 		{
 			bStarted = true;
-			if (!Test.TestTrue(TEXT("Module unload crossing runs on the game thread"), IsInGameThread()))
+			if (!Test.TestTrue(TEXT("The process-wide drain starts on an idle, isolated game thread"),
+				IsInGameThread() && CanDrainWorldFixture() && !HasLivePlayWorld()
+				&& Rureal::Interop::GetPendingTaskCount() == 0))
 			{
 				return false;
 			}
@@ -225,6 +270,7 @@ namespace
 
 			// Module unload stops callbacks before it releases each payload. Worlds stay
 			// alive across the drain, so a later world teardown must not release again.
+			bDrainStarted = true;
 			if (!Test.TestTrue(TEXT("Module unload drained the pending work"),
 				Rureal::Interop::PrepareForModuleUnload(5.0)))
 			{
@@ -279,6 +325,7 @@ namespace
 
 			// Reset restores acceptance and re-registers the world cleanup hook on demand.
 			Rureal::Interop::ResetTaskTracker();
+			bDrainStarted = false;
 			Test.TestTrue(TEXT("Task submission is accepted after the module tracker resets"),
 				ScheduleGameThread(UnloadTaskCallback, UnloadTaskDestroy, nullptr));
 
@@ -339,11 +386,9 @@ namespace
 
 		void CleanUp()
 		{
-			if (IsInGameThread())
+			if (IsInGameThread() && bDrainStarted && CanDrainWorldFixture())
 			{
-				// Release any probe payload the test did not reach, then leave the
-				// process-wide tracker accepting submissions for later tests.
-				Rureal::Interop::PrepareForModuleUnload(2.0);
+				// 失败退出时才恢复；成功路径不再排空其它任务。
 				Rureal::Interop::ResetTaskTracker();
 			}
 
@@ -386,17 +431,22 @@ namespace
 		int32 PreviousDelay = -1;
 		bool bStarted = false;
 		bool bTaskObserved = false;
+		bool bDrainStarted = false;
 	};
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FRsWorldModuleUnloadCrossingTest,
+IMPLEMENT_CUSTOM_SIMPLE_AUTOMATION_TEST(
+	FRsWorldModuleUnloadCrossingTest, FWorldDrainAutomationBase,
 	"Rureal.Runtime.WorldModuleUnloadCrossing",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FRsWorldModuleUnloadCrossingTest::RunTest(const FString& Parameters)
 {
-	(void)Parameters;
+	if (!CanDrainWorldFixture())
+	{
+		AddError(TEXT("Refusing to drain the global task tracker in an interactive editor."));
+		return false;
+	}
 	const FSetWorldTimer SetTimer = ResolveBinding<FSetWorldTimer>("Bind_UReflection",
 		"Bind_UReflection_SetWorldTimer_v1_u64_object_payloadcallback_payloadcallback_ptr_f32_bool_c64");
 	const FRequestAsyncLoad RequestLoad = ResolveBinding<FRequestAsyncLoad>("Bind_UReflection",
@@ -417,4 +467,5 @@ bool FRsWorldModuleUnloadCrossingTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+} // namespace RurealWorldModuleUnloadCrossingTest
 #endif // WITH_DEV_AUTOMATION_TESTS

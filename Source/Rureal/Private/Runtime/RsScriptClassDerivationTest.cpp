@@ -1,275 +1,510 @@
 #include "Runtime/RsRuntimeHost.h"
 
+#if WITH_DEV_AUTOMATION_TESTS
+
+#include "Containers/StringConv.h"
 #include "Engine/BlueprintGeneratedClass.h"
-#include "Engine/EngineTypes.h"
-#include "Engine/World.h"
-#include "GameFramework/Actor.h"
 #include "Internal/RsRuntimeInternal.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/Guid.h"
-#include "Misc/ScopeExit.h"
 #include "Rureal.h"
 #include "Runtime/RsObjectId.h"
 #include "Types/RsClass.h"
 #include "Types/RsFunction.h"
 #include "UObject/Package.h"
+#include "UObject/Script.h"
+#include "UObject/StrongObjectPtr.h"
+#include "UObject/StructOnScope.h"
 #include "UObject/UObjectGlobals.h"
+#include "UObject/UnrealType.h"
 
-#if WITH_DEV_AUTOMATION_TESTS
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FRsScriptClassDerivationRejectionTest,
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsScriptClassDerivationRejectionTest,
 	"Rureal.Runtime.ScriptClassDerivationRejections",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FRsScriptClassParentDispatchTest,
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsScriptClassParentDispatchTest,
 	"Rureal.Runtime.ScriptClassParentDispatch",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-// M4-03 derived-class rejection. A script instance owns only the Rust state of the
-// class that created it, and the host never casts a derived instance to its parent
-// type, so a script class may not derive from another script class - neither directly
-// nor through an intermediate Blueprint class. These cases pin the rejection route and
-// prove that a rejected registration leaves no class object, name or binding residue.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsScriptInheritanceLifecycleTest,
+	"Rureal.Runtime.ScriptInheritanceLifecycle",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
 namespace
 {
-	constexpr const ANSICHAR* DerivationActorBase = "/Script/Engine.Actor";
+	using namespace Rureal::Interop;
 
-	/** Owns the UTF-8 strings and tables borrowed by one class descriptor. */
-	struct FRsDerivationClassFixture
+	/** 用两种不兼容的存储模拟两个 DLL 持有的声明，不把派生指针当作父类型。 */
+	struct FRsInheritanceProbe
 	{
-		TArray<TUniquePtr<FTCHARToUTF8>> Storage;
-		Rureal::Interop::FRsScriptFunctionDescriptor Functions[1] = {};
-		Rureal::Interop::FRsScriptClassDescriptor Descriptor = {};
-		FString ClassName;
-
-		const ANSICHAR* Intern(const FString& Value)
-		{
-			Storage.Add(MakeUnique<FTCHARToUTF8>(*Value));
-			return Storage.Last()->Get();
-		}
-
-		void Reset(const FString& InClassName, const ANSICHAR* BasePath)
-		{
-			Storage.Reset();
-			Functions[0] = {};
-			Descriptor = {};
-			ClassName = InClassName;
-			Descriptor.AbiVersion = Rureal::Interop::ScriptAbiVersion;
-			Descriptor.Size = sizeof(Descriptor);
-			Descriptor.ClassName = Intern(InClassName);
-			Descriptor.BaseClassPath = BasePath;
-		}
-
-		void AddFunction(const ANSICHAR* Name, Rureal::Interop::FScriptInvokeFn Invoke)
-		{
-			Functions[0].Name = Name;
-			Functions[0].Flags = 0;
-			Functions[0].Invoke = Invoke;
-			Descriptor.Functions = Functions;
-			Descriptor.FunctionCount = 1;
-		}
+		// 其它测试的 UObject 可能在本次 CollectGarbage 才被回收。
+		TSet<uint64> ObservedIds;
+		TMap<uint64, int32> Parents;
+		TMap<uint64, FString> Children;
+		TArray<int32> Events;
+		URsFunction* ParentMethod = nullptr;
+		URsFunction* ChildMethod = nullptr;
+		bool bFailChild = false;
+		bool bCancelDuringCreate = false;
+		bool bParentSucceeded = false;
+		bool bUnexpectedDispatch = false;
 	};
 
-	int32 RsParentDispatchCalls = 0;
-	FName RsParentDispatchObservedClass = NAME_None;
+	// 测试结束后类仍可能被编辑器引用；回调不得保存栈内夹具的悬空地址。
+	FRsInheritanceProbe* ActiveInheritanceProbe = nullptr;
 
-	int32 RsParentDispatchInvoke(uint64 ObjectId, const Rureal::Interop::FRsScriptCallContext*)
+	void CreateRsParent(uint64 Id)
 	{
-		++RsParentDispatchCalls;
-		if (UObject* Object = FRurealModule::Get().GetRuntimeHost().ResolveObjectId(ObjectId))
+		if (FRsInheritanceProbe* Probe = ActiveInheritanceProbe)
 		{
-			RsParentDispatchObservedClass = Object->GetClass()->GetFName();
+			Probe->ObservedIds.Add(Id);
+			Probe->Parents.Add(Id, 10);
+			Probe->Events.Add(1);
+			// 同一对象的重复构造通知必须被挡在未提交的事务之外。
+			FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
+			if (UObject* Object = Host.ResolveObjectId(Id))
+			{
+				Probe->bUnexpectedDispatch |= Host.FindScriptObject(Id) != nullptr;
+				static bool bReentering = false;
+				if (!bReentering)
+				{
+					TGuardValue<bool> Reenter(bReentering, true);
+					Host.OnScriptInstanceCreated(Object);
+				}
+			}
 		}
+	}
+
+	void CreateRsChild(uint64 Id)
+	{
+		if (FRsInheritanceProbe* Probe = ActiveInheritanceProbe)
+		{
+			Probe->Events.Add(2);
+			Probe->Children.Add(Id, TEXT("child"));
+			if (Probe->bCancelDuringCreate)
+			{
+				if (UObject* Receiver = FRurealModule::Get().GetRuntimeHost().ResolveObjectId(Id))
+				{
+					FRsScriptInstanceTracker Tracker(FRurealModule::Get().GetRuntimeHost());
+					Tracker.NotifyUObjectDeleted(Receiver, Receiver->GetUniqueID());
+					Tracker.NotifyUObjectDeleted(Receiver, Receiver->GetUniqueID());
+				}
+			}
+			if (Probe->bFailChild)
+			{
+				Rureal::Internal::HostErrorCallback("inheritance", "deliberate child construction failure",
+					static_cast<int32>(EResult::Panic));
+			}
+		}
+	}
+
+	void DestroyRsChild(uint64 Id)
+	{
+		if (FRsInheritanceProbe* Probe = ActiveInheritanceProbe; Probe != nullptr && Probe->ObservedIds.Contains(Id))
+		{
+			Probe->bUnexpectedDispatch |= !Probe->Parents.Contains(Id) || Probe->Children.Remove(Id) != 1;
+			Probe->Events.Add(-2);
+		}
+	}
+
+	void DestroyRsParent(uint64 Id)
+	{
+		if (FRsInheritanceProbe* Probe = ActiveInheritanceProbe; Probe != nullptr && Probe->ObservedIds.Contains(Id))
+		{
+			Probe->bUnexpectedDispatch |= Probe->Children.Contains(Id) || Probe->Parents.Remove(Id) != 1;
+			Probe->Events.Add(-1);
+		}
+	}
+
+	int32 InvokeRsParent(uint64 Id, const FRsScriptCallContext* Context)
+	{
+		FRsInheritanceProbe* Probe = ActiveInheritanceProbe;
+		if (Probe == nullptr || Context == nullptr || !Probe->Parents.Contains(Id))
+		{
+			return 1;
+		}
+		Probe->bUnexpectedDispatch |= Context->Function != Probe->ParentMethod || Context->Reserved != 0;
+		++Probe->Parents.FindChecked(Id);
 		return 0;
 	}
+
+	int32 QueryRsParent(uint64 Id, const FRsScriptCallContext* Context)
+	{
+		const FRsInheritanceProbe* Probe = ActiveInheritanceProbe;
+		if (Probe == nullptr || Context == nullptr || Context->Params == nullptr || Context->ParamOffsets == nullptr
+			|| Context->ReturnAddress == nullptr || !Probe->Parents.Contains(Id))
+		{
+			return 1;
+		}
+		const int32 Delta = *reinterpret_cast<const int32*>(Context->Params + Context->ParamOffsets[0]);
+		*reinterpret_cast<int32*>(Context->ReturnAddress) = Probe->Parents.FindChecked(Id) + Delta;
+		return 0;
+	}
+
+	int32 InvokeRsChild(uint64 Id, const FRsScriptCallContext* Context)
+	{
+		FRsInheritanceProbe* Probe = ActiveInheritanceProbe;
+		if (Probe == nullptr || Context == nullptr || !Probe->Children.Contains(Id))
+		{
+			return 1;
+		}
+		Probe->bUnexpectedDispatch |= Context->Function != Probe->ChildMethod;
+		FString& Child = Probe->Children.FindChecked(Id);
+		if (Child != TEXT("child"))
+		{
+			Probe->bUnexpectedDispatch = true; // 不让错误的 Super 查找无限递归。
+			return 0;
+		}
+		Child.AppendChar(TEXT('!'));
+		Probe->bParentSucceeded = URsFunction::InvokeParentById(Id, "ProbeState");
+		Probe->bUnexpectedDispatch |= URsFunction::InvokeParentById(Id, "MissingSuperMethod")
+			|| URsFunction::InvokeParentById(static_cast<uint32>(Id), "ProbeState")
+			|| URsFunction::InvokeParentById(Id, nullptr)
+			|| URsFunction::InvokeParentById(Id, "QueryParent"); // 不能用无参入口伪造调用帧。
+		return 0;
+	}
+
+	struct FRsDerivationClassFixture
+	{
+		FName Name;
+		FTCHARToUTF8 ClassName;
+		FTCHARToUTF8 BasePath;
+		FRsScriptClassDescriptor Descriptor{};
+		FRsScriptFunctionDescriptor Function{};
+
+		FRsDerivationClassFixture(UClass* Base, bool bParent = false)
+			: Name(*FString::Printf(TEXT("URsInheritance%s"), *FGuid::NewGuid().ToString(EGuidFormats::Digits)))
+			, ClassName(*Name.ToString())
+			, BasePath(*Base->GetPathName())
+		{
+			Descriptor.AbiVersion = ScriptAbiVersion;
+			Descriptor.Size = sizeof(Descriptor);
+			Descriptor.ClassName = ClassName.Get();
+			Descriptor.BaseClassPath = BasePath.Get();
+			Descriptor.FeatureFlags = ScriptClassFeatures::DeclaredInstanceState;
+			Descriptor.CreateInstance = bParent ? &CreateRsParent : &CreateRsChild;
+			Descriptor.DestroyInstance = bParent ? &DestroyRsParent : &DestroyRsChild;
+			Function.Name = "ProbeState";
+			Function.Flags = static_cast<uint32>(EScriptFunctionFlags::Event);
+			Function.Invoke = bParent ? &InvokeRsParent : &InvokeRsChild;
+			Descriptor.Functions = &Function;
+			Descriptor.FunctionCount = 1;
+		}
+
+		URsClass* Register(FRurealRuntimeHost& Host)
+		{
+			return Host.RegisterScriptClass(&Descriptor) ? Host.FindScriptClass(Name) : nullptr;
+		}
+	};
 }
 
 bool FRsScriptClassDerivationRejectionTest::RunTest(const FString& Parameters)
 {
-	(void)Parameters;
 	FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
-	const FString Suffix = FGuid::NewGuid().ToString(EGuidFormats::Digits);
-
-	// A script base published by this test keeps the cases independent of the project's
-	// Rust fixtures and their registration order.
-	FRsDerivationClassFixture BaseFixture;
-	const FString BaseName = FString::Printf(TEXT("ARsDerivationBase%s"), *Suffix);
-	BaseFixture.Reset(BaseName, DerivationActorBase);
-	if (!TestTrue(TEXT("The script base class registers"), Host.RegisterScriptClass(&BaseFixture.Descriptor)))
-	{
-		return false;
-	}
-	URsClass* const ScriptBase = Host.FindScriptClass(FName(*BaseName));
-	if (!TestNotNull(TEXT("The script base is published"), ScriptBase))
+	FRsDerivationClassFixture Base(UObject::StaticClass(), true);
+	Rureal::Interop::FRsScriptPropertyDescriptor Field{};
+	Field.Name = "ParentValue";
+	Field.Kind = static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Int32);
+	Base.Descriptor.Properties = &Field;
+	Base.Descriptor.PropertyCount = 1;
+	URsClass* Parent = Base.Register(Host);
+	if (!TestNotNull(TEXT("Publish a capable parent"), Parent))
 	{
 		return false;
 	}
 
-	const FString ChildName = FString::Printf(TEXT("ARsDerivationChild%s"), *Suffix);
-
-	// 1) Deriving directly from the published script class is rejected before any UE
-	//    class object exists, so no half-built class or CDO can leak.
+	FRsDerivationClassFixture Child(Parent);
+	const auto RejectBeforeConstruction = [&](const TCHAR* Reason)
 	{
-		FRsDerivationClassFixture ChildFixture;
-		FTCHARToUTF8 ScriptBasePath(*ScriptBase->GetPathName());
-		ChildFixture.Reset(ChildName, ScriptBasePath.Get());
-
-		AddExpectedError(TEXT("the base is a script class"), EAutomationExpectedErrorFlags::Contains, 1);
-		TestFalse(TEXT("A script class cannot derive from another script class"),
-			Host.RegisterScriptClass(&ChildFixture.Descriptor));
-		TestNull(TEXT("The rejected direct child is not registered"),
-			Host.FindScriptClass(FName(*ChildName)));
-		TestNull(TEXT("The rejected direct child owns no UE class object"),
-			FindObject<URsClass>(Rureal::Internal::GetScriptPackage(),
-				*FString::Printf(TEXT("%s_C"), *ChildName)));
-		TestTrue(TEXT("The script base still resolves to the same registration"),
-			Host.FindScriptClass(FName(*BaseName)) == ScriptBase);
-		TestTrue(TEXT("The script base keeps its engine super class"),
-			ScriptBase->GetSuperClass() == AActor::StaticClass());
+		AddExpectedError(Reason, EAutomationExpectedErrorFlags::Contains, 1);
+		TestFalse(TEXT("The incomplete chain is rejected"), Host.RegisterScriptClass(&Child.Descriptor));
+		TestNull(TEXT("No child registration leaked"), Host.FindScriptClass(Child.Name));
+		TestNull(TEXT("No child UClass leaked"), FindObject<URsClass>(Rureal::Internal::GetScriptPackage(),
+			*(Child.Name.ToString() + TEXT("_C"))));
+	};
+	{
+		TGuardValue<uint64> Legacy(Child.Descriptor.FeatureFlags, 0);
+		RejectBeforeConstruction(TEXT("deriving from script class"));
 	}
-
-	// 2) An intermediate Blueprint class does not restore the parent's Rust part, so a
-	//    script class behind any non-script base is rejected the same way.
 	{
-		const FString IntermediaryName = FString::Printf(TEXT("URsDerivationIntermediary%s"), *Suffix);
-		UBlueprintGeneratedClass* const Intermediary = NewObject<UBlueprintGeneratedClass>(
-			GetTransientPackage(), FName(*IntermediaryName), RF_Public | RF_Transient);
-		if (!TestNotNull(TEXT("The intermediate Blueprint class is created"), Intermediary))
+		TGuardValue<Rureal::Interop::FScriptInstanceFn> Missing(Child.Descriptor.DestroyInstance, nullptr);
+		RejectBeforeConstruction(TEXT("callbacks must be provided together"));
+		TGuardValue<Rureal::Interop::FScriptInstanceFn> MissingCreate(Child.Descriptor.CreateInstance, nullptr);
+		RejectBeforeConstruction(TEXT("declaring-class state requires instance callbacks"));
+	}
+	{
+		FRsDerivationClassFixture Legacy(UObject::StaticClass(), true);
+		Legacy.Descriptor.FeatureFlags = 0;
+		URsClass* LegacyBase = Legacy.Register(Host);
+		if (!TestNotNull(TEXT("Standalone legacy classes remain supported"), LegacyBase))
 		{
 			return false;
 		}
-		Intermediary->SetSuperStruct(ScriptBase);
-		TestTrue(TEXT("The intermediate class is not itself a script class"),
-			Cast<URsClass>(Intermediary) == nullptr);
-		TestTrue(TEXT("The intermediate class inherits the script base"),
-			Intermediary->GetSuperClass() == ScriptBase);
-
-		FRsDerivationClassFixture ChildFixture;
-		FTCHARToUTF8 IntermediaryPath(*Intermediary->GetPathName());
-		// The descriptor carries a borrowed path, so prove the fixture is reachable by
-		// the same resolver the host uses before asserting the rejection.
-		if (!TestTrue(TEXT("The intermediate class path resolves for the descriptor"),
-			Rureal::Internal::ResolveClassPath(IntermediaryPath.Get()) == Intermediary))
-		{
-			return false;
-		}
-		ChildFixture.Reset(ChildName, IntermediaryPath.Get());
-
-		AddExpectedError(TEXT("found through base"), EAutomationExpectedErrorFlags::Contains, 1);
-		TestFalse(TEXT("A script class cannot derive through a Blueprint class of a script class"),
-			Host.RegisterScriptClass(&ChildFixture.Descriptor));
-		TestNull(TEXT("The rejected transitive child is not registered"),
-			Host.FindScriptClass(FName(*ChildName)));
-		TestNull(TEXT("The rejected transitive child owns no UE class object"),
-			FindObject<URsClass>(Rureal::Internal::GetScriptPackage(),
-				*FString::Printf(TEXT("%s_C"), *ChildName)));
+		FTCHARToUTF8 Path(*LegacyBase->GetPathName());
+		TGuardValue<const ANSICHAR*> Override(Child.Descriptor.BaseClassPath, Path.Get());
+		RejectBeforeConstruction(TEXT("canonical registered parent"));
 	}
-
-	// 3) The rejected name stays usable: an engine base compiles without residue from
-	//    the earlier attempts, including the class default object.
 	{
-		FRsDerivationClassFixture RetryFixture;
-		RetryFixture.Reset(ChildName, DerivationActorBase);
-
-		TestTrue(TEXT("The rejected name is reusable with an engine base"),
-			Host.RegisterScriptClass(&RetryFixture.Descriptor));
-		URsClass* const Retried = Host.FindScriptClass(FName(*ChildName));
-		if (!TestNotNull(TEXT("The retried class is published"), Retried))
-		{
-			return false;
-		}
-		TestTrue(TEXT("The retried class derives from the requested engine base"),
-			Retried->GetSuperClass() == AActor::StaticClass());
-		TestNotNull(TEXT("The retried class completed its class default object"),
-			Retried->GetDefaultObject());
-		// Confirms the script-package lookup used by the rejection cases above.
-		TestTrue(TEXT("The published class object is reachable in the script package"),
-			FindObject<URsClass>(Rureal::Internal::GetScriptPackage(),
-				*FString::Printf(TEXT("%s_C"), *ChildName)) == Retried);
+		UBlueprintGeneratedClass* Intermediary = NewObject<UBlueprintGeneratedClass>(
+			GetTransientPackage(), NAME_None, RF_Public | RF_Transient);
+		Intermediary->SetSuperStruct(Parent);
+		FTCHARToUTF8 Path(*Intermediary->GetPathName());
+		TGuardValue<const ANSICHAR*> Override(Child.Descriptor.BaseClassPath, Path.Get());
+		RejectBeforeConstruction(TEXT("found through base"));
 	}
-
+	TestNotNull(TEXT("The rejected name can be reused with a complete chain"), Child.Register(Host));
+	FRsDerivationClassFixture Shadow(Parent);
+	Shadow.Function.Name = "pRoBeStAtE";
+	Shadow.Function.Flags = 0;
+	AddExpectedError(TEXT("cannot shadow an inherited function"), EAutomationExpectedErrorFlags::Contains, 1);
+	TestNull(TEXT("A non-event cannot hide the parent by case"), Shadow.Register(Host));
+	FRsDerivationClassFixture WrongSignature(Parent);
+	Rureal::Interop::FRsScriptParamDescriptor Param{};
+	Param.Name = "Extra";
+	Param.Kind = static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Int32);
+	WrongSignature.Function.ParamCount = 1;
+	WrongSignature.Function.Params = &Param;
+	AddExpectedError(TEXT("declares more parameters than its parent"), EAutomationExpectedErrorFlags::Contains, 1);
+	TestNull(TEXT("A different signature cannot override the parent"), WrongSignature.Register(Host));
+	FRsDerivationClassFixture HiddenField(Parent);
+	Field.Name = "pArEnTvAlUe";
+	HiddenField.Descriptor.Properties = &Field;
+	HiddenField.Descriptor.PropertyCount = 1;
+	AddExpectedError(TEXT("shadows an inherited property"), EAutomationExpectedErrorFlags::Contains, 1);
+	TestNull(TEXT("An inherited field cannot be hidden from its declaring thunk"), HiddenField.Register(Host));
+	TestTrue(TEXT("The parent registration is unchanged"), Host.FindScriptClass(Base.Name) == Parent);
 	return true;
 }
 
 bool FRsScriptClassParentDispatchTest::RunTest(const FString& Parameters)
 {
-	(void)Parameters;
 	FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
-	const FString Suffix = FGuid::NewGuid().ToString(EGuidFormats::Digits);
-
-	FRsDerivationClassFixture ParentFixture;
-	const FString ParentName = FString::Printf(TEXT("ARsParentState%s"), *Suffix);
-	ParentFixture.Reset(ParentName, DerivationActorBase);
-	ParentFixture.AddFunction("ProbeState", &RsParentDispatchInvoke);
-	if (!TestTrue(TEXT("The parent class with a method registers"),
-		Host.RegisterScriptClass(&ParentFixture.Descriptor)))
+	FRsInheritanceProbe Probe;
+	TGuardValue<FRsInheritanceProbe*> Observe(ActiveInheritanceProbe, &Probe);
+#if WITH_EDITOR
+	TGuardValue<bool> AllowScriptExecution(GAllowActorScriptExecutionInEditor, true);
+#endif
+	FRsDerivationClassFixture Base(UObject::StaticClass(), true);
+	const FString MessageName = TEXT("IRsInheritance") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	FTCHARToUTF8 MessageUtf8(*MessageName);
+	FTCHARToUTF8 MessagePath(*(TEXT("/Script/RurealGenerated.") + MessageName));
+	Rureal::Interop::FRsScriptInterfaceDescriptor Message{};
+	Message.AbiVersion = Rureal::Interop::ScriptTypeAbiVersion;
+	Message.Size = sizeof(Message);
+	Message.Name = MessageUtf8.Get();
+	Message.Path = MessagePath.Get();
+	Message.Functions = &Base.Function;
+	Message.FunctionCount = 1;
+	if (!TestTrue(TEXT("The reflected interface signature registers"), Host.RegisterScriptInterface(&Message)))
 	{
 		return false;
 	}
-
-	URsClass* const Parent = Host.FindScriptClass(FName(*ParentName));
-	URsFunction* const Probe = Parent != nullptr
-		? Cast<URsFunction>(Parent->FindFunctionByName(TEXT("ProbeState")))
-		: nullptr;
-	if (!TestNotNull(TEXT("The parent class is published"), Parent)
-		|| !TestNotNull(TEXT("The parent method is published"), Probe))
+	const ANSICHAR* Interfaces[] = {Message.Name};
+	FRsDerivationClassFixture MissingMethod(UObject::StaticClass(), true);
+	MissingMethod.Descriptor.Interfaces = Interfaces;
+	MissingMethod.Descriptor.InterfaceCount = 1;
+	MissingMethod.Function.Name = "NotTheInterfaceMethod";
+	AddExpectedError(TEXT("missing or incompatible interface message"), EAutomationExpectedErrorFlags::Contains, 1);
+	TestNull(TEXT("Interface without its message implementation is rejected"), MissingMethod.Register(Host));
+	Base.Descriptor.Interfaces = Interfaces;
+	Base.Descriptor.InterfaceCount = 1;
+	Rureal::Interop::FRsScriptParamDescriptor QuerySlots[2]{};
+	QuerySlots[0].Name = "Delta";
+	QuerySlots[0].Kind = static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Int32);
+	QuerySlots[1].Name = "ReturnValue";
+	QuerySlots[1].Kind = QuerySlots[0].Kind;
+	QuerySlots[1].Flags = static_cast<uint32>(Rureal::Interop::EScriptParamFlags::Return);
+	Rureal::Interop::FRsScriptFunctionDescriptor Methods[2] = {Base.Function, {}};
+	Methods[1].Name = "QueryParent";
+	Methods[1].Params = QuerySlots;
+	Methods[1].ParamCount = UE_ARRAY_COUNT(QuerySlots);
+	Methods[1].Invoke = &QueryRsParent;
+	Base.Descriptor.Functions = Methods;
+	Base.Descriptor.FunctionCount = UE_ARRAY_COUNT(Methods);
+	URsClass* Parent = Base.Register(Host);
+	if (!TestNotNull(TEXT("Parent registered"), Parent))
 	{
 		return false;
 	}
-	TestTrue(TEXT("The parent method owns its own Rust binding"),
-		Probe->RustBinding != nullptr && Probe->RustBinding->Invoke == &RsParentDispatchInvoke);
-
-	// A derived script class is rejected; the parent's declaration state must not move.
+	FRsDerivationClassFixture Derived(Parent);
+	URsClass* Child = Derived.Register(Host);
+	if (!TestNotNull(TEXT("Direct script child registered"), Child))
 	{
-		FRsDerivationClassFixture ChildFixture;
-		const FString ChildName = FString::Printf(TEXT("ARsParentStateChild%s"), *Suffix);
-		FTCHARToUTF8 ParentPath(*Parent->GetPathName());
-		ChildFixture.Reset(ChildName, ParentPath.Get());
-
-		AddExpectedError(TEXT("deriving from script class"), EAutomationExpectedErrorFlags::Contains, 1);
-		TestFalse(TEXT("The derived script class is rejected"),
-			Host.RegisterScriptClass(&ChildFixture.Descriptor));
-		TestNull(TEXT("The derived script class is not registered"),
-			Host.FindScriptClass(FName(*ChildName)));
+		return false;
 	}
-	TestTrue(TEXT("The parent keeps the same UFunction object"),
-		Parent->FindFunctionByName(TEXT("ProbeState")) == Probe);
-	TestTrue(TEXT("The parent keeps the same Rust binding after the rejection"),
-		Probe->RustBinding != nullptr && Probe->RustBinding->Invoke == &RsParentDispatchInvoke);
-
-	// Dispatch on a parent instance must locate the parent's own Rust state and report
-	// the declaring class, never a coerced derived type.
-	UWorld* const World = UWorld::CreateWorld(EWorldType::Game, false);
-	ON_SCOPE_EXIT
+	FRsDerivationClassFixture Third(Child);
+	Third.Descriptor.Functions = nullptr;
+	Third.Descriptor.FunctionCount = 0;
+	Third.Descriptor.CreateInstance = [](uint64 Id)
 	{
-		if (World != nullptr)
+		if (FRsInheritanceProbe* Active = ActiveInheritanceProbe)
 		{
-			World->DestroyWorld(false);
+			Active->bUnexpectedDispatch |= !Active->Children.Contains(Id);
+			Active->Events.Add(3);
 		}
 	};
-	if (!TestNotNull(TEXT("The dispatch world is created"), World))
+	Third.Descriptor.DestroyInstance = [](uint64 Id)
+	{
+		if (FRsInheritanceProbe* Active = ActiveInheritanceProbe; Active != nullptr && Active->ObservedIds.Contains(Id))
+		{
+			Active->Events.Add(-3);
+		}
+	};
+	URsClass* Leaf = Third.Register(Host);
+	if (!TestNotNull(TEXT("Concrete grandchild registered"), Leaf))
 	{
 		return false;
 	}
-
-	FActorSpawnParameters SpawnParameters;
-	SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-	AActor* const Instance = World->SpawnActor<AActor>(Parent, FTransform::Identity, SpawnParameters);
-	if (!TestNotNull(TEXT("The parent instance spawns"), Instance))
+	Probe.ParentMethod = Cast<URsFunction>(Parent->FindFunctionByName(TEXT("ProbeState")));
+	Probe.ChildMethod = Cast<URsFunction>(Leaf->FindFunctionByName(TEXT("ProbeState")));
+	if (!TestNotNull(TEXT("Parent declaration resolves"), Probe.ParentMethod)
+		|| !TestNotNull(TEXT("Inherited override resolves"), Probe.ChildMethod)
+		|| !TestTrue(TEXT("The inherited override has the exact declaration and super"),
+			Probe.ChildMethod->GetOwnerClass() == Child && Probe.ChildMethod->GetSuperFunction() == Probe.ParentMethod))
 	{
 		return false;
 	}
-	TestTrue(TEXT("The instance class is the declared script class"), Instance->GetClass() == Parent);
+	TestTrue(TEXT("CDOs do not allocate Rust values"), Probe.Events.IsEmpty());
+	TestFalse(TEXT("CDOs cannot borrow parent state"), Host.CanDispatchScriptFunction(Probe.ParentMethod, Leaf->GetDefaultObject()));
 
-	RsParentDispatchCalls = 0;
-	RsParentDispatchObservedClass = NAME_None;
-	Probe->RustBinding->Invoke(Rureal::Interop::MakeObjectId(Instance), nullptr);
-	TestEqual(TEXT("The parent method dispatched exactly once"), RsParentDispatchCalls, 1);
-	TestTrue(TEXT("The parent method observed its declaring class"),
-		RsParentDispatchObservedClass == Parent->GetFName());
+	TStrongObjectPtr<UObject> Object(NewObject<UObject>(GetTransientPackage(), Leaf));
+	TStrongObjectPtr<UObject> Other(NewObject<UObject>(GetTransientPackage(), Parent));
+	const uint64 Id = Rureal::Interop::MakeObjectId(Object.Get());
+	const uint64 OtherId = Rureal::Interop::MakeObjectId(Other.Get());
+	Host.OnScriptInstanceCreated(Object.Get());
+	if (!TestTrue(TEXT("Root-first, once per declaration, with independent objects"), Probe.Events == TArray<int32>{1, 2, 3, 1})
+		|| !TestTrue(TEXT("The object is committed only once"), Host.FindScriptObject(Id) == Object.Get()))
+	{
+		return false;
+	}
+	TestFalse(TEXT("A parent instance cannot receive its child override"), Host.CanDispatchScriptFunction(Probe.ChildMethod, Other.Get()));
+	TestFalse(TEXT("No ambient declaration outside a dispatch"), URsFunction::InvokeParent(Object.Get(), TEXT("ProbeState")));
+	UClass* Interface = Host.FindScriptInterface(FName(*MessageName));
+	UFunction* MessageFunction = Interface != nullptr ? Interface->FindFunctionByName(TEXT("ProbeState")) : nullptr;
+	if (!TestTrue(TEXT("The leaf inherits an actual UE interface without a native subobject"),
+		MessageFunction != nullptr && Leaf->ImplementsInterface(Interface)
+		&& Parent->Interfaces.ContainsByPredicate([Interface](const FImplementedInterface& Entry)
+		{
+			return Entry.Class == Interface && Entry.bImplementedByK2;
+		})))
+	{
+		return false;
+	}
+	UFunction* Implementation = Object->FindFunction(MessageFunction->GetFName());
+	if (!TestTrue(TEXT("The UE interface resolves to the inherited override"), Implementation == Probe.ChildMethod))
+	{
+		return false;
+	}
+	Object->ProcessEvent(Implementation, nullptr);
+	TestTrue(TEXT("Nested Super advanced from the middle declaration, not from the leaf"), Probe.bParentSucceeded);
+	TestEqual(TEXT("Parent updated its own state"), Probe.Parents.FindRef(Id), 11);
+	TestEqual(TEXT("Child retained its own state"), Probe.Children.FindRef(Id), FString(TEXT("child!")));
+	Object->ProcessEvent(Probe.ParentMethod, nullptr);
+	TestEqual(TEXT("Explicit parent UFunction did not redispatch virtually"), Probe.Parents.FindRef(Id), 12);
+	TestEqual(TEXT("The other instance was untouched"), Probe.Parents.FindRef(OtherId), 10);
+	UFunction* Query = Object->FindFunction(TEXT("QueryParent"));
+	if (!TestTrue(TEXT("A non-overridden method is owned by the parent"), Query != nullptr && Query->GetOwnerClass() == Parent))
+	{
+		return false;
+	}
+	const FIntProperty* Delta = FindFProperty<FIntProperty>(Query, TEXT("Delta"));
+	const FIntProperty* Return = CastField<FIntProperty>(Query->GetReturnProperty());
+	if (!TestNotNull(TEXT("Parent input"), Delta) || !TestNotNull(TEXT("Parent return"), Return))
+	{
+		return false;
+	}
+	{
+		FStructOnScope Frame(Query);
+		Delta->SetPropertyValue_InContainer(Frame.GetStructMemory(), 8);
+		Object->ProcessEvent(Query, Frame.GetStructMemory());
+		TestEqual(TEXT("Inherited parameter and return slots use the parent's value"),
+			Return->GetPropertyValue_InContainer(Frame.GetStructMemory()), 20);
+	}
+	TestEqual(TEXT("No fabricated parent invocation"), Host.GetFunctionInvokeCount(Base.Name, TEXT("QueryParent")), 1);
+	TestEqual(TEXT("Counters belong to the declaring parent"), Host.GetFunctionInvokeCount(Base.Name, TEXT("ProbeState")), 2);
+	TestEqual(TEXT("Exactly one override call"), Host.GetFunctionInvokeCount(Derived.Name, TEXT("ProbeState")), 1);
+	Object->MarkAsGarbage();
+	Object.Reset();
+	CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+	TestTrue(TEXT("Three-level destruction stops at this object's root"),
+		Probe.Events == TArray<int32>{1, 2, 3, 1, -3, -2, -1} && Probe.Parents.Num() == 1 && Probe.Parents.Contains(OtherId));
+	TestFalse(TEXT("All invocations used exact UE declaration identities"), Probe.bUnexpectedDispatch);
+	return true;
+}
 
+bool FRsScriptInheritanceLifecycleTest::RunTest(const FString& Parameters)
+{
+	FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
+	FRsInheritanceProbe Probe;
+	TGuardValue<FRsInheritanceProbe*> Observe(ActiveInheritanceProbe, &Probe);
+	FRsDerivationClassFixture Base(UObject::StaticClass(), true);
+	URsClass* Parent = Base.Register(Host);
+	if (!TestNotNull(TEXT("Parent class"), Parent))
+	{
+		return false;
+	}
+	FRsDerivationClassFixture Derived(Parent);
+	URsClass* Child = Derived.Register(Host);
+	if (!TestNotNull(TEXT("Child class"), Child))
+	{
+		return false;
+	}
+	const auto CheckUnwound = [&](uint64 Id)
+	{
+		TestTrue(TEXT("Both layers retired once in reverse order"), Probe.Events == TArray<int32>{1, 2, -2, -1});
+		TestTrue(TEXT("No residual Rust or host state"), Probe.Parents.IsEmpty() && Probe.Children.IsEmpty()
+			&& !Host.ScriptInstances.Contains(Id) && !Host.ChangingScriptInstances.Contains(Id) && Host.FindScriptObject(Id) == nullptr);
+		TestFalse(TEXT("Destroy never ran on a missing layer"), Probe.bUnexpectedDispatch);
+		Probe.Events.Reset();
+	};
+	{
+		TGuardValue<bool> Fail(Probe.bFailChild, true);
+		AddExpectedError(TEXT("deliberate child construction failure"), EAutomationExpectedErrorFlags::Contains, 1);
+		TStrongObjectPtr<UObject> Failed(NewObject<UObject>(GetTransientPackage(), Child));
+		const uint64 Id = Rureal::Interop::MakeObjectId(Failed.Get());
+		TestNull(TEXT("Failed construction never publishes an instance"), Host.FindScriptObject(Id));
+		TestFalse(TEXT("No parent dispatch after a partial construction"),
+			Host.CanDispatchScriptFunction(Cast<URsFunction>(Parent->FindFunctionByName(TEXT("ProbeState"))), Failed.Get()));
+		Host.OnScriptInstanceDeleted(Id);
+		CheckUnwound(Id);
+	}
+	{
+		TGuardValue<bool> Cancel(Probe.bCancelDuringCreate, true);
+		TStrongObjectPtr<UObject> Canceled(NewObject<UObject>(GetTransientPackage(), Child));
+		const uint64 Id = Rureal::Interop::MakeObjectId(Canceled.Get());
+		TestNull(TEXT("Reentrant deletion cannot republish the constructing object"), Host.FindScriptObject(Id));
+		CheckUnwound(Id);
+	}
+	{
+		TStrongObjectPtr<UObject> Live(NewObject<UObject>(GetTransientPackage(), Child));
+		const uint64 Id = Rureal::Interop::MakeObjectId(Live.Get());
+		TestTrue(TEXT("The complete object was published"), Host.FindScriptObject(Id) == Live.Get());
+		Live->MarkAsGarbage();
+		Live.Reset();
+		CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+		TestFalse(TEXT("Real deletion listener retired the chain"), Host.ScriptInstances.Contains(Id));
+		Host.OnScriptInstanceDeleted(Id);
+		CheckUnwound(Id);
+	}
+	FRsDerivationClassFixture Staged(Parent);
+	TStrongObjectPtr<UObject> StagedObject;
+	uint64 StagedId = 0;
+	const int32 Failure = static_cast<int32>(Rureal::Interop::EResult::RegistrationFailed);
+	const int32 Result = Host.RunModuleEntry([&]()
+	{
+		URsClass* Pending = Staged.Register(Host);
+		if (TestNotNull(TEXT("Staged child"), Pending))
+		{
+			StagedObject.Reset(NewObject<UObject>(GetTransientPackage(), Pending));
+			StagedId = Rureal::Interop::MakeObjectId(StagedObject.Get());
+			TestNotNull(TEXT("Staged instance"), Host.FindScriptObject(StagedId));
+		}
+		return Failure;
+	}, nullptr);
+	TestEqual(TEXT("Entry failure propagated"), Result, Failure);
+	CheckUnwound(StagedId);
+	TestTrue(TEXT("Rollback kept the earlier parent registration"), Host.FindScriptClass(Base.Name) == Parent);
+	TestNull(TEXT("Rollback removed the staged child"), Host.FindScriptClass(Staged.Name));
 	return true;
 }
 

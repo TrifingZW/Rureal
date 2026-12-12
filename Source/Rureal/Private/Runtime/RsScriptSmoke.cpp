@@ -35,7 +35,8 @@ namespace
 {
 	void RunDisabledCustomReplicationSmoke()
 	{
-		// Keep this independent of the project Rust fixture, which may not declare a custom condition.
+		// Negative control: a bare UObject has no ARsReplicationActor instance hooks.
+		// Keep its Custom slot local even when the property bypasses descriptor checks.
 		UClass* BaseClass = UObject::StaticClass();
 		URsClass* FixtureClass = NewObject<URsClass>(GetTransientPackage(), URsClass::StaticClass(), NAME_None, RF_Transient);
 		FixtureClass->SetSuperStruct(BaseClass);
@@ -54,10 +55,14 @@ namespace
 
 		FixtureClass->Bind();
 		FixtureClass->StaticLink(true);
+		FixtureClass->StaticLink(true); // Relinking must not accumulate replication slots.
 		FixtureClass->SetUpRuntimeReplicationData();
+		TArray<FLifetimeProperty> Lifetime;
+		FixtureClass->GetLifetimeBlueprintReplicationList(Lifetime);
 
 		if (CustomCounter->HasAnyPropertyFlags(CPF_Net | CPF_RepNotify)
 			|| CustomCounter->RepNotifyFunc != NAME_None
+			|| Lifetime.Num() != 1 || Lifetime[0].RepIndex != Counter->RepIndex
 			|| FixtureClass->ClassReps.Num() != 1
 			|| FixtureClass->ClassReps[0].Property != Counter)
 		{

@@ -13,6 +13,9 @@
 #include "TimerManager.h"
 #include "UObject/SoftObjectPath.h"
 
+namespace RurealWorldDeferredWorkStatesTest
+{
+
 // M4-06: 延时/计时器与异步加载的完整结果状态。
 // 计时器覆盖一次性成功、循环触发、显式取消与拒绝；异步加载覆盖主机拒绝、
 // 显式取消后不再完成，以及成功完成后的载荷释放。跨 World 清除、自取消和
@@ -481,4 +484,5 @@ bool FRsAsyncLoadOutcomeStatesTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+} // namespace RurealWorldDeferredWorkStatesTest
 #endif // WITH_DEV_AUTOMATION_TESTS

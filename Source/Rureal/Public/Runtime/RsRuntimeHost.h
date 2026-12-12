@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Containers/Queue.h"
 #include "Interop/RsInterop.h"
 #include "Misc/Optional.h"
 #include "Runtime/RsInstanceTable.h"
@@ -14,10 +15,13 @@
 
 class FRurealRuntimeHost;
 
+
 /** 单个已编译的脚本类及其持有的函数绑定。 */
 struct FRsCompiledScriptClass
 {
 	URsClass* Class = nullptr;
+	/** 注册时固定的直接脚本父声明。整个实例链撤销前不得释放任何一层。 */
+	FRsCompiledScriptClass* ParentDeclaration = nullptr;
 	// Copying these addresses does not extend the lifetime of the owning DLL.
 	Rureal::Interop::FScriptInstanceFn CreateInstance = nullptr;
 	Rureal::Interop::FScriptInstanceFn DestroyInstance = nullptr;
@@ -38,9 +42,12 @@ public:
 
 	virtual void NotifyUObjectDeleted(const UObjectBase* Object, int32 Index) override;
 	virtual void OnUObjectArrayShutdown() override;
+	/** 并行清扫只传递带序列号的 id；Rust 值和宿主映射始终在游戏线程销毁。 */
+	void DrainDeletions();
 
 private:
 	FRurealRuntimeHost& Host;
+	TQueue<uint64, EQueueMode::Mpsc> PendingDeletions;
 };
 
 /** 已通过 ABI 握手校验的 Rust 库。 */
@@ -154,6 +161,15 @@ public:
 	/** 由受管类构造函数调用，用于创建对应的 Rust 部分。 */
 	void OnScriptInstanceCreated(UObject* Object);
 
+	/** 按函数实际声明（含 PIE 副本）核对接收者和已提交的状态链，不按函数短名重选派生实现。 */
+	bool CanDispatchScriptFunction(const URsFunction* Function, const UObject* Receiver) const;
+
+	/** 对象必须已提交、具有成对的 Rust 生命周期回调，且仍匹配构造时的声明链。 */
+	bool HasScriptInstanceState(const UObject* Receiver) const;
+
+	/** 构造后及进入脚本前按实际 UE 声明层恢复委托，避免用规范类的属性偏移访问副本。 */
+	void BindDeclaredScriptDelegates(UObject* Object);
+
 	/** 将复制出的脚本类关联到其源类的受管注册信息。 */
 	void MapDuplicatedScriptClass(URsClass* DuplicateClass, URsClass* SourceClass);
 
@@ -266,6 +282,7 @@ public:
 
 private:
 	friend class FRsScriptInstanceTracker;
+	friend class URsFunction;
 
 	/** 读取目录中的每个清单文件；无法读取或非法的文件会记录日志并跳过。 */
 	bool ScanManifests(const FString& Directory);
@@ -329,6 +346,7 @@ private:
 	friend class FRsManifestDependencyTest;
 	friend class FRsDuplicateModuleLoadTest;
 	friend class FRsGeneratedNativeEventOverrideTest;
+	friend class FRsScriptInheritanceLifecycleTest;
 #endif
 
 	/** 调用模块的关闭导出（若有）并释放库句柄。 */
@@ -339,8 +357,9 @@ private:
 
 	void OnScriptInstanceDeleted(uint64 ObjectId);
 
-	/** 清理已删除的重复类对应的编译注册映射。 */
-	void OnObjectDeleted(const UObjectBase* Object);
+	/** 验证实例上的真实声明顺序，任何一层缺失、别名不匹配或正在重建均拒绝。 */
+	FRsCompiledScriptClass* ResolveScriptDeclarationChain(UClass* Class) const;
+	void DestroyScriptDeclarations(uint64 ObjectId, FRsCompiledScriptClass* Leaf);
 
 	/** 撤销本次入口新增的类注册，包括共享绑定的副本。 */
 	void RollbackModuleScriptClasses(const TSet<FRsCompiledScriptClass*>& PreviousRegistrations);
@@ -398,9 +417,15 @@ private:
 	TMap<FName, TArray<FName>> DelegateImpls;
 	TMap<FInterfaceProperty*, TWeakObjectPtr<UClass>> InterfaceProperties;
 	TMap<UClass*, FRsCompiledScriptClass*> CompiledClasses;
+	/** 副本不持有注册；删除时按完整对象 id 清除，避免在 GC 工作线程访问类表。 */
+	TMap<uint64, UClass*> DuplicatedScriptClasses;
+	/** 每个对象只计数一次；叶声明经 ParentDeclaration 持有完整的销毁顺序。 */
 	TMap<uint64, FRsCompiledScriptClass*> ScriptInstances;
+	/** 正在构造为 true，已取消或正在销毁为 false；禁止同一对象重入发布。 */
+	TMap<uint64, bool> ChangingScriptInstances;
 	TMap<uint64, TWeakObjectPtr<UObject>> ScriptObjects;
 	TUniquePtr<FRsScriptInstanceTracker> ScriptInstanceTracker;
+	FDelegateHandle ScriptDeletionHandle;
 	/** 依赖项尚未注册的脚本类。 */
 	TArray<FPendingScriptClass> PendingScriptClasses;
 	TArray<TWeakObjectPtr<UClass>> PreviousScriptClasses;

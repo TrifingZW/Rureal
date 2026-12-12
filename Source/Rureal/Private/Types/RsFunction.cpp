@@ -1,5 +1,6 @@
 #include "Types/RsFunction.h"
 #include "Runtime/RsObjectId.h"
+#include "Types/RsClass.h"
 
 #include "Binds/RsScriptAccess.h"
 #include "Internal/RsRuntimeInternal.h"
@@ -19,6 +20,17 @@ using Rureal::Internal::ConsumePendingScriptException;
 
 namespace
 {
+	// ProcessEvent 不返回跳板结果。嵌套的显式 Super 调用只允许当前声明、当前
+	// 接收者消费结果，不以计数器变化或实际接收者的最派生类猜测调用目标。
+	struct FRsActiveDispatch
+	{
+		TWeakObjectPtr<UObject> Receiver;
+		TWeakObjectPtr<URsFunction> Declaration;
+		URsFunction* AwaitedParent = nullptr;
+		bool bParentSucceeded = false;
+	};
+	thread_local FRsActiveDispatch* ActiveRustDispatch = nullptr;
+
 	enum class EUeParamDirection : uint8
 	{
 		Direction_in,
@@ -39,6 +51,95 @@ namespace
 		static_assert(UE_ARRAY_COUNT(Directions) == 8);
 		return Directions[(bOut ? 1 : 0) | (bReference ? 2 : 0) | (bConst ? 4 : 0)];
 	}
+}
+
+bool URsFunction::MatchesReflectedSignature(const UFunction* Signature, const UFunction* Target)
+{
+	if (!IsValid(Signature) || !IsValid(Target) || Signature->NumParms != Target->NumParms
+		|| Signature->ParmsSize != Target->ParmsSize || !Signature->IsSignatureCompatibleWith(Target))
+	{
+		return false;
+	}
+	// UE 的一般兼容性允许忽略部分标记。这里共享同一参数帧，必须额外核对
+	// 返回、纯 out、inout 和 const ref 的方向以及实际偏移，不比较参数名称。
+	constexpr EPropertyFlags Direction = CPF_ReturnParm | CPF_OutParm | CPF_ReferenceParm | CPF_ConstParm;
+	TFieldIterator<FProperty> Expected(Signature, EFieldIteratorFlags::ExcludeSuper);
+	TFieldIterator<FProperty> Actual(Target, EFieldIteratorFlags::ExcludeSuper);
+	for (int32 Index = 0; Index < Signature->NumParms; ++Index, ++Expected, ++Actual)
+	{
+		if (!Expected || !Actual || !Expected->HasAnyPropertyFlags(CPF_Parm) || !Actual->HasAnyPropertyFlags(CPF_Parm)
+			|| (Expected->PropertyFlags & Direction) != (Actual->PropertyFlags & Direction)
+			|| Expected->ArrayDim != Actual->ArrayDim || Expected->GetSize() != Actual->GetSize()
+			|| Expected->GetOffset_ForInternal() != Actual->GetOffset_ForInternal() || !Expected->SameType(*Actual))
+		{
+			return false;
+		}
+		if (const FBoolProperty* ExpectedBool = CastField<FBoolProperty>(*Expected))
+		{
+			const FBoolProperty* ActualBool = CastField<FBoolProperty>(*Actual);
+			// 脚本调用只支持原生 bool；位域即使字节偏移一致也未必是同一个位。
+			if (!ExpectedBool->IsNativeBool() || ActualBool == nullptr || !ActualBool->IsNativeBool())
+			{
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+bool URsFunction::InvokeParentById(uint64 ObjectId, const ANSICHAR* FunctionName)
+{
+	if (!IsInGameThread() || ObjectId == 0 || FunctionName == nullptr || FunctionName[0] == '\0'
+		|| ActiveRustDispatch == nullptr || !ActiveRustDispatch->Receiver.IsValid()
+		|| Rureal::Interop::MakeObjectId(ActiveRustDispatch->Receiver.Get()) != ObjectId)
+	{
+		return false;
+	}
+	return InvokeParent(ActiveRustDispatch->Receiver.Get(), FName(UTF8_TO_TCHAR(FunctionName), FNAME_Find));
+}
+
+bool URsFunction::InvokeParent(UObject* Receiver, FName FunctionName)
+{
+	FRsActiveDispatch* Current = ActiveRustDispatch;
+	FRurealRuntimeHost* Host = IsInGameThread() ? RsGetRuntimeHost() : nullptr;
+	if (Host == nullptr || Current == nullptr || Current->Receiver.Get() != Receiver || Receiver == nullptr
+		|| !Current->Declaration.IsValid() || FunctionName.IsNone() || Current->Declaration->HasAnyFunctionFlags(FUNC_Static)
+		|| !Host->CanDispatchScriptFunction(Current->Declaration.Get(), Receiver))
+	{
+		return false;
+	}
+	UClass* Super = Current->Declaration->GetOwnerClass()->GetSuperClass();
+	if (Super == nullptr)
+	{
+		return false;
+	}
+	UFunction* Parent = Super->FindFunctionByName(FunctionName);
+	if (!IsValid(Parent) || Parent->NumParms != 0 || Parent->ParmsSize != 0
+		|| Parent->HasAnyFunctionFlags(FUNC_Static | FUNC_Private | FUNC_Net | FUNC_Delegate)
+		|| !Parent->HasAnyFunctionFlags(FUNC_Native) || Parent->GetOwnerClass() == nullptr || !Receiver->IsA(Parent->GetOwnerClass())
+		|| (FunctionName == Current->Declaration->GetFName() && Parent != Current->Declaration->GetSuperFunction()))
+	{
+		return false;
+	}
+	URsFunction* ScriptParent = Cast<URsFunction>(Parent);
+	if (ScriptParent == nullptr)
+	{
+		// 这里只允许已反射的显式原生事件桥；不能把普通 C++ 虚函数当成脚本父方法。
+		if (!Parent->HasAnyFunctionFlags(FUNC_BlueprintEvent))
+		{
+			return false;
+		}
+		Receiver->ProcessEvent(Parent, nullptr);
+		return Current->Receiver.IsValid() && Current->Declaration.IsValid();
+	}
+	if (!Host->CanDispatchScriptFunction(ScriptParent, Receiver))
+	{
+		return false;
+	}
+	TGuardValue<URsFunction*> Awaited(Current->AwaitedParent, ScriptParent);
+	TGuardValue<bool> Result(Current->bParentSucceeded, false);
+	Receiver->ProcessEvent(ScriptParent, nullptr);
+	return Current->bParentSucceeded && Current->Receiver.IsValid() && Current->Declaration.IsValid();
 }
 
 void URsFunction::Bind()
@@ -199,21 +300,35 @@ void URsFunction::InvokeRust_Params(UObject* ObjectToInvokeOn, FFrame& Stack, RE
 
 bool URsFunction::DispatchRust(UObject* ObjectToInvokeOn, FFrame& Stack, uint8* Params, uint8* ReturnAddress)
 {
-	URsFunction* Function = Cast<URsFunction>(Stack.CurrentNativeFunction);
-	if (Function == nullptr)
-	{
-		Function = Cast<URsFunction>(Stack.Node);
-	}
-	if (Function->RustBinding == nullptr || Function->RustBinding->Invoke == nullptr)
+	if (!IsInGameThread())
 	{
 		return false;
 	}
-
-	const bool bStaticFunction = (Function->FunctionFlags & FUNC_Static) != 0;
-	if (ObjectToInvokeOn == nullptr && !bStaticFunction)
+	URsFunction* Function = Stack.CurrentNativeFunction != nullptr
+		? Cast<URsFunction>(Stack.CurrentNativeFunction) : Cast<URsFunction>(Stack.Node);
+	if (!IsValid(Function) || Function->RustBinding == nullptr || !IsValid(Function->GetOwnerClass()))
 	{
 		return false;
 	}
+	const bool bStaticFunction = Function->HasAnyFunctionFlags(FUNC_Static);
+	const bool bManaged = Cast<URsClass>(Function->GetOwnerClass()) != nullptr;
+	FRurealRuntimeHost* Host = RsGetRuntimeHost();
+	if ((!bStaticFunction && (!IsValid(ObjectToInvokeOn) || !ObjectToInvokeOn->IsA(Function->GetOwnerClass())))
+		|| (ObjectToInvokeOn != nullptr && !IsValid(ObjectToInvokeOn))
+		|| (bManaged && (Host == nullptr || !Host->CanDispatchScriptFunction(Function, ObjectToInvokeOn)))
+		|| Function->RustBinding->Invoke == nullptr)
+	{
+		return false;
+	}
+	// 包含直接注册的原生桥和校验阶段，不仅依靠 Rust 函数内部的 CallGuard。
+	TOptional<TGuardValue<bool>> Transition;
+	if (Host != nullptr)
+	{
+		Transition.Emplace(Host->bLifecycleTransition, true);
+	}
+	FRsActiveDispatch* Caller = ActiveRustDispatch;
+	FRsActiveDispatch Current{TWeakObjectPtr<UObject>(ObjectToInvokeOn), TWeakObjectPtr<URsFunction>(Function)};
+	TGuardValue<FRsActiveDispatch*> Scope(ActiveRustDispatch, &Current);
 
 	FRsRustFunctionBinding& Binding = *Function->RustBinding;
 	if (Binding.ParamOffsets.Contains(-1))
@@ -226,18 +341,15 @@ bool URsFunction::DispatchRust(UObject* ObjectToInvokeOn, FFrame& Stack, uint8* 
 		*Function->GetName(),
 		ObjectToInvokeOn != nullptr ? *ObjectToInvokeOn->GetName() : TEXT("<static>"));
 
-	Rureal::Interop::FRsScriptCallContext Context;
+	Rureal::Interop::FRsScriptCallContext Context{};
 	Context.Params = Params;
 	Context.ParamOffsets = Binding.ParamOffsets.GetData();
 	Context.ReturnAddress = ReturnAddress;
 	Context.Function = Function;
 
-	if (FRurealRuntimeHost* Host = RsGetRuntimeHost())
+	if (bManaged && !bStaticFunction)
 	{
-		if (ObjectToInvokeOn != nullptr)
-		{
-			Host->EnsureScriptDelegates(ObjectToInvokeOn);
-		}
+		Host->BindDeclaredScriptDelegates(ObjectToInvokeOn);
 	}
 
 	ClearPendingScriptException();
@@ -245,9 +357,24 @@ bool URsFunction::DispatchRust(UObject* ObjectToInvokeOn, FFrame& Stack, uint8* 
 		? Rureal::Interop::MakeObjectId(ObjectToInvokeOn)
 		: 0;
 
-	if ((Function->FunctionFlags & FUNC_NetValidate) != 0 && Binding.Validate != nullptr)
+	const auto StillCallable = [&]()
 	{
+		return Current.Declaration.IsValid() && Function->RustBinding == &Binding
+			&& (ObjectToInvokeOn == nullptr || Current.Receiver.IsValid())
+			&& (!bManaged || Host->CanDispatchScriptFunction(Function, ObjectToInvokeOn));
+	};
+	if (Function->HasAnyFunctionFlags(FUNC_NetValidate))
+	{
+		const uint64 Generation = Rureal::Script::GetReflectionGeneration();
+		if (Binding.Validate == nullptr)
+		{
+			return false;
+		}
 		const int32 Validated = Binding.Validate(ObjectId, &Context);
+		if (!StillCallable() || Generation != Rureal::Script::GetReflectionGeneration())
+		{
+			return false;
+		}
 		if (Validated != 0)
 		{
 			const FString Reason = FString::Printf(
@@ -259,9 +386,17 @@ bool URsFunction::DispatchRust(UObject* ObjectToInvokeOn, FFrame& Stack, uint8* 
 	}
 
 	const int32 Result = Binding.Invoke(ObjectId, &Context);
+	if (!StillCallable())
+	{
+		return false;
+	}
 	if (Result == 0)
 	{
 		++Binding.InvokeCount;
+		if (Caller != nullptr && Caller->Receiver.Get() == ObjectToInvokeOn && Caller->AwaitedParent == Function)
+		{
+			Caller->bParentSucceeded = true;
+		}
 		return true;
 	}
 

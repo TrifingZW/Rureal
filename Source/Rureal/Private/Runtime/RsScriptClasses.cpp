@@ -1,4 +1,6 @@
 #include "Runtime/RsRuntimeHost.h"
+#include "Runtime/RsComponentGraph.h"
+#include "Runtime/RsFieldNotifyAdapterBinding.h"
 #include "Runtime/RsObjectId.h"
 
 #include "Async/RurealAsyncActions.h"
@@ -7,27 +9,27 @@
 #include "Rureal.h"
 #include "Types/RsBlueprint.h"
 #include "Types/RsFunction.h"
+#include "Types/RsClass.h"
 #include "Types/RsScriptStruct.h"
 
 #include "Components/ActorComponent.h"
 #include "Containers/StringConv.h"
 #include "Containers/Utf8String.h"
-#include "Components/SceneComponent.h"
 #include "Engine/Blueprint.h"
-#include "Engine/SCS_Node.h"
 #include "Engine/SimpleConstructionScript.h"
 #include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
+#include "INotifyFieldValueChanged.h"
 #include "Misc/FileHelper.h"
-#include "Misc/Guid.h"
 #include "Misc/Paths.h"
-#include "Misc/SecureHash.h"
+#include "Misc/ScopeExit.h"
 #include "Subsystems/Subsystem.h"
 #include "Subsystems/SubsystemCollection.h"
 #include "UObject/Class.h"
 #include "UObject/CoreNetTypes.h"
 #include "UObject/ObjectMacros.h"
 #include "UObject/Package.h"
+#include "UObject/PropertyOptional.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UObjectHash.h"
 #include "UObject/TextProperty.h"
@@ -252,6 +254,47 @@ namespace
 		return true;
 	}
 
+	/** 按工厂实际生成的属性检查多播签名，兼顾扁平描述符和嵌套类型树。单播允许写回。 */
+	bool HasValidMulticastSignatures(const FProperty* Property)
+	{
+		if (const FMulticastDelegateProperty* Multicast = CastField<FMulticastDelegateProperty>(Property))
+		{
+			const UFunction* Signature = Multicast->SignatureFunction;
+			if (!IsValid(Signature) || !Signature->HasAllFunctionFlags(FUNC_Delegate | FUNC_MulticastDelegate)
+				|| Signature->GetReturnProperty() != nullptr)
+			{
+				return false;
+			}
+
+			// UE 的 const ref 输入也可能带 CPF_OutParm，不能仅凭 FUNC_HasOutParms 拒绝。
+			for (TFieldIterator<FProperty> It(Signature, EFieldIteratorFlags::ExcludeSuper); It; ++It)
+			{
+				if (It->HasAnyPropertyFlags(CPF_ReturnParm)
+					|| (It->HasAnyPropertyFlags(CPF_OutParm | CPF_ReferenceParm) && !It->HasAnyPropertyFlags(CPF_ConstParm)))
+				{
+					return false;
+				}
+			}
+		}
+		else if (const FOptionalProperty* Optional = CastField<FOptionalProperty>(Property))
+		{
+			return HasValidMulticastSignatures(Optional->GetValueProperty());
+		}
+		else if (const FArrayProperty* Array = CastField<FArrayProperty>(Property))
+		{
+			return HasValidMulticastSignatures(Array->Inner);
+		}
+		else if (const FSetProperty* Set = CastField<FSetProperty>(Property))
+		{
+			return HasValidMulticastSignatures(Set->ElementProp);
+		}
+		else if (const FMapProperty* Map = CastField<FMapProperty>(Property))
+		{
+			return HasValidMulticastSignatures(Map->KeyProp) && HasValidMulticastSignatures(Map->ValueProp);
+		}
+		return true;
+	}
+
 	bool ValidateScriptDelegateTypeTree(
 		const Rureal::Interop::FRsScriptTypeDescriptor* Type, const FString& Context, int32 Depth)
 	{
@@ -309,6 +352,13 @@ namespace
 		{
 			UE_LOG(LogRureal, Error,
 				TEXT("%s: create and destroy instance callbacks must be provided together."), *Context);
+			return false;
+		}
+
+		if ((Descriptor.FeatureFlags & Rureal::Interop::ScriptClassFeatures::DeclaredInstanceState) != 0
+			&& Descriptor.CreateInstance == nullptr)
+		{
+			UE_LOG(LogRureal, Error, TEXT("%s: declaring-class state requires instance callbacks."), *Context);
 			return false;
 		}
 
@@ -457,13 +507,7 @@ namespace
 		return true;
 	}
 
-	/**
-	 * 返回基类链条上第一个脚本类；没有时返回空。
-	 *
-	 * 一个脚本实例只持有创建它的那个类的 Rust 状态。父脚本类的函数跳板按自己的
-	 * 声明类型查找该状态，宿主也从不把派生实例强制转换为父类型。因此只要基类链
-	 * 上（直接父类或中间的蓝图类）出现脚本类，分派就必然失败，必须在注册期拒绝。
-	 */
+	/** 区分直接 Rust 父类和跨越中间 Blueprint 的另一条构造路径。 */
 	UClass* FindScriptClassInBaseChain(UClass* BaseClass)
 	{
 		for (UClass* It = BaseClass; It != nullptr; It = It->GetSuperClass())
@@ -528,6 +572,7 @@ namespace
 	{
 		if (NewClass != nullptr)
 		{
+			NewClass->UnbindCustomReplication();
 			for (TFieldIterator<URsFunction> It(NewClass, EFieldIteratorFlags::ExcludeSuper); It; ++It)
 			{
 				It->RustBinding = nullptr;
@@ -687,90 +732,6 @@ namespace
 		TickFunction->bCanEverTick = bHasScriptTick;
 		TickFunction->bStartWithTickEnabled = bHasScriptTick;
 	}
-
-	/**
-	 * SCS node GUIDs are persisted by Blueprint children as inherited-override keys.
-	 * FGuid::NewGuid() would give every editor/cook/runtime regeneration a different
-	 * key, so a cooked override silently stops matching. Derive the value from the
-	 * stable script class and component names instead so the same node has the same
-	 * identity in the editor, the cooked asset, and the packaged runtime.
-	 */
-	FGuid MakeStableScsNodeGuid(const FString& ClassName, FName ComponentName)
-	{
-		FString Identity = FString::Printf(
-			TEXT("RurealSCSNodeV1|%s|%s"), *ClassName, *ComponentName.ToString());
-		Identity.ToLowerInline();
-
-		// Hash UTF-8, not TCHAR, so the identity is identical when a Windows
-		// editor authors the key and a different host runs the cooked game.
-		FTCHARToUTF8 Utf8(*Identity);
-		uint32 Hash[5];
-		FSHA1::HashBuffer(Utf8.Get(), static_cast<uint64>(Utf8.Length()), reinterpret_cast<uint8*>(Hash));
-		const FGuid Guid(Hash[1], Hash[2], Hash[3], Hash[4]);
-		// FComponentKey treats an all-zero GUID as unset; keep the value usable.
-		return Guid.IsValid() ? Guid : FGuid(0x52555245u, 0x414C5343u, 0x53434E4Fu, 0x00000001u);
-	}
-
-	/** 为从原生父类继承而来的组件名称添加蓝图组件重写项。 */
-	void PopulateComponentOverrides(
-		UClass* BaseClass,
-		UBlueprint* OwningBlueprint,
-		const Rureal::Interop::FRsScriptClassDescriptor* Descriptor)
-	{
-#if WITH_EDITORONLY_DATA
-		if (OwningBlueprint == nullptr || Descriptor == nullptr)
-		{
-			return;
-		}
-
-		OwningBlueprint->ComponentClassOverrides.Reset();
-		if (Descriptor->ComponentCount <= 0 || Descriptor->Components == nullptr || BaseClass == nullptr)
-		{
-			return;
-		}
-
-		AActor* OwnerDefaultObject = Cast<AActor>(BaseClass->GetDefaultObject(false));
-		if (OwnerDefaultObject == nullptr)
-		{
-			return;
-		}
-
-		for (int32 Index = 0; Index < Descriptor->ComponentCount; ++Index)
-		{
-			const Rureal::Interop::FRsScriptComponentDescriptor& Component = Descriptor->Components[Index];
-			if (Component.Name == nullptr || Component.ClassPath == nullptr)
-			{
-				continue;
-			}
-
-			FObjectProperty* Property = FindFProperty<FObjectProperty>(BaseClass, FName(UTF8_TO_TCHAR(Component.Name)));
-			if (Property == nullptr)
-			{
-				continue;
-			}
-
-			UClass* ComponentClass = Rureal::Internal::ResolveClassPath(Component.ClassPath);
-			if (ComponentClass == nullptr)
-			{
-				continue;
-			}
-
-			UObject* ComponentObject = Property->GetObjectPropertyValue_InContainer(OwnerDefaultObject);
-			if (ComponentObject == nullptr)
-			{
-				continue;
-			}
-
-			FBPComponentClassOverride& Override = OwningBlueprint->ComponentClassOverrides.AddDefaulted_GetRef();
-			Override.ComponentName = ComponentObject->GetFName();
-			Override.ComponentClass = ComponentClass;
-		}
-#else
-		(void)BaseClass;
-		(void)OwningBlueprint;
-		(void)Descriptor;
-#endif
-	}
 }
 
 void FRurealRuntimeHost::FPendingScriptClass::ReleaseDescriptor()
@@ -912,10 +873,27 @@ bool FRurealRuntimeHost::ProcessPendingScriptClasses()
 	{
 		TArray<FPendingScriptClass> Remaining;
 		bool bProgress = false;
-
+		// 不同 DLL 的队列顺序不等于继承顺序。只推迟明确在本批中的父类，避免
+		// 误解析为旧的热重载残留类；无进展时仍由下面的失败路径归还所有权。
+		TSet<FName> PendingBases;
+		const FString PackagePrefix = GetScriptPackage()->GetName() + TEXT(".");
+		for (const FPendingScriptClass& Registration : Pending)
+		{
+			if (ValidateScriptClassDescriptorHeader(Registration.Descriptor, false) && Registration.Descriptor->ClassName != nullptr)
+			{
+				const FString Name(UTF8_TO_TCHAR(Registration.Descriptor->ClassName));
+				PendingBases.Add(FName(*Name));
+				PendingBases.Add(FName(*(Name + TEXT("_C"))));
+				PendingBases.Add(FName(*(PackagePrefix + Name)));
+				PendingBases.Add(FName(*(PackagePrefix + Name + TEXT("_C"))));
+			}
+		}
 		for (FPendingScriptClass& Registration : Pending)
 		{
-			if (CompileScriptClass(Registration.Descriptor))
+			const ANSICHAR* Base = ValidateScriptClassDescriptorHeader(Registration.Descriptor, false)
+				? Registration.Descriptor->BaseClassPath : nullptr;
+			const bool bPendingBase = Base != nullptr && PendingBases.Contains(FName(UTF8_TO_TCHAR(Base)));
+			if (!bPendingBase && CompileScriptClass(Registration.Descriptor))
 			{
 				bProgress = true;
 				Registration.ReleaseDescriptor();
@@ -991,26 +969,69 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		return false;
 	}
 
-	UClass* BaseClass = Rureal::Internal::ResolveClassPath(Descriptor->BaseClassPath);
+	UClass* BaseClass = nullptr;
+	if (BasePath.StartsWith(TEXT("/Script/RurealGenerated."), ESearchCase::IgnoreCase))
+	{
+		// Published script classes are host-owned; their object path is the canonical
+		// identity even when the linker has not indexed the generated package yet.
+		for (const auto& Pair : ScriptClasses)
+		{
+			if (IsValid(Pair.Value) && Pair.Value->GetPathName().Equals(BasePath, ESearchCase::IgnoreCase))
+			{
+				BaseClass = Pair.Value;
+				break;
+			}
+		}
+		if (BaseClass == nullptr)
+		{
+			FString ShortName = BasePath.RightChop(FCString::Strlen(TEXT("/Script/RurealGenerated.")));
+			ShortName.RemoveFromEnd(TEXT("_C"));
+			BaseClass = FindScriptClass(FName(*ShortName));
+		}
+	}
 	if (BaseClass == nullptr)
+	{
+		BaseClass = Rureal::Internal::ResolveClassPath(Descriptor->BaseClassPath);
+	}
+	if (BaseClass == nullptr || !IsValid(BaseClass)
+		|| BaseClass->HasAnyClassFlags(CLASS_NewerVersionExists | CLASS_Interface)
+		|| (BasePath.StartsWith(TEXT("/Script/RurealGenerated."), ESearchCase::IgnoreCase) && Cast<URsClass>(BaseClass) == nullptr))
 	{
 		UE_LOG(LogRureal, Error, TEXT("Script class '%s': base class not found: %s"), *ClassName, *BasePath);
 		return false;
 	}
 
-	// A script class holds only its own Rust value. Parent script methods expect the
-	// parent's Rust state on a parent-typed instance, so publishing this chain would fail
-	// at dispatch. The base chain is checked in full: an intermediate Blueprint class does
-	// not restore the parent's Rust part, so it is rejected the same way.
+	// 旧 DLL 的 insert/remove 只认识 ObjectId。任一端未声明分层契约，就不能
+	// 安全地复用旧回调；也不允许用 REINST/PIE 副本或同名短路径冒充已注册父类。
+	constexpr uint64 DeclaredState = Rureal::Interop::ScriptClassFeatures::DeclaredInstanceState;
+	FRsCompiledScriptClass* ParentDeclaration = nullptr;
 	if (const UClass* ScriptAncestor = FindScriptClassInBaseChain(BaseClass))
 	{
-		const FString Route = ScriptAncestor == BaseClass
-			? FString(TEXT("the base is a script class"))
-			: FString::Printf(TEXT("found through base '%s'"), *BaseClass->GetName());
-		UE_LOG(LogRureal, Error,
-			TEXT("Script class '%s': deriving from script class '%s' is not supported yet (%s); use an engine base class."),
-			*ClassName, *ScriptAncestor->GetName(), *Route);
-		return false;
+		if (ScriptAncestor != BaseClass)
+		{
+			UE_LOG(LogRureal, Error,
+				TEXT("Script class '%s': deriving from script class '%s' found through base '%s' requires a direct script base."),
+				*ClassName, *ScriptAncestor->GetName(), *BaseClass->GetName());
+			return false;
+		}
+
+		ParentDeclaration = ResolveScriptDeclarationChain(BaseClass);
+		const FString CanonicalPath = BaseClass->GetPathName();
+		const bool bExactBase = BasePath.Equals(CanonicalPath, ESearchCase::IgnoreCase)
+			|| BasePath.Equals(BaseClass->GetName(), ESearchCase::IgnoreCase)
+			|| (BasePath + TEXT("_C")).Equals(CanonicalPath, ESearchCase::IgnoreCase)
+			|| (BasePath + TEXT("_C")).Equals(BaseClass->GetName(), ESearchCase::IgnoreCase);
+		if (!bExactBase || ParentDeclaration == nullptr || ParentDeclaration->Class != BaseClass
+			|| ParentDeclaration->Class->GetScriptClassName() == FName(*ClassName)
+			|| ParentDeclaration->CreateInstance == nullptr || ParentDeclaration->DestroyInstance == nullptr
+			|| Descriptor->CreateInstance == nullptr
+			|| (ParentDeclaration->FeatureFlags & Descriptor->FeatureFlags & DeclaredState) == 0)
+		{
+			UE_LOG(LogRureal, Error,
+				TEXT("Script class '%s': deriving from script class '%s' requires the canonical registered parent and declaring-class lifecycle callbacks on both classes; rebuild and restage both modules."),
+				*ClassName, *ScriptAncestor->GetName());
+			return false;
+		}
 	}
 
 	// 运行时脚本类型位于稳定的编译期内置包中。这使已保存的蓝图子类在编辑器
@@ -1077,6 +1098,7 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 
 	FRsCompiledScriptClass* Compiled = new FRsCompiledScriptClass();
 	Compiled->Class = NewClass;
+	Compiled->ParentDeclaration = ParentDeclaration;
 	Compiled->CreateInstance = Descriptor->CreateInstance;
 	Compiled->DestroyInstance = Descriptor->DestroyInstance;
 	Compiled->ModuleName = Descriptor->ModuleName != nullptr ? FString(UTF8_TO_TCHAR(Descriptor->ModuleName)) : FString();
@@ -1180,7 +1202,15 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		const bool bIsEvent = (FunctionDescriptor.Flags & (EventFlag | TickFlag)) != 0;
 		const bool bIsPure = (FunctionDescriptor.Flags & PureFlag) != 0;
 
-		UFunction* ParentFunction = bIsEvent ? BaseClass->FindFunctionByName(FName(*FunctionName)) : nullptr;
+		// 不能让普通同名方法遮住父类事件，或把本地父函数重解释为 RPC。
+		UFunction* ParentFunction = (bIsEvent || ParentDeclaration != nullptr)
+			? BaseClass->FindFunctionByName(FunctionKey) : nullptr;
+		if (ParentDeclaration != nullptr && ParentFunction != nullptr
+			&& (!bIsEvent || ParentFunction->HasAnyFunctionFlags(FUNC_Net | FUNC_Private)
+				|| (FunctionDescriptor.Flags & (ServerFlag | ClientFlag | MulticastFlag | WithValidationFlag)) != 0))
+		{
+			return Fail(*FString::Printf(TEXT("function '%s' cannot shadow an inherited function or override an RPC."), *FunctionName));
+		}
 		TArray<FProperty*> Parameters;
 		FProperty* ExpectedReturnProperty = nullptr;
 		auto ReleaseParameters = [&Parameters]()
@@ -1406,6 +1436,14 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		NewFunction->Next = NewClass->Children;
 		NewClass->Children = NewFunction;
 		NewFunction->StaticLink(true);
+		// 链接后的布局才是 ProcessEvent 真正使用的帧。脚本父子不能仅凭
+		// 描述符兼容就接受偏移、方向或 Super 身份已经改变的覆盖。
+		if (Cast<URsFunction>(ParentFunction) != nullptr
+			&& (NewFunction->GetSuperFunction() != ParentFunction
+				|| !URsFunction::MatchesReflectedSignature(ParentFunction, NewFunction)))
+		{
+			return Fail(*FString::Printf(TEXT("override '%s' does not preserve the declaring script frame."), *FunctionName));
+		}
 		if (NewFunction->NumParms != DescriptorParamCount
 			|| bHasReturn != (NewFunction->GetReturnProperty() != nullptr)
 			|| (ExpectedReturnProperty != nullptr && NewFunction->GetReturnProperty() != ExpectedReturnProperty))
@@ -1456,6 +1494,11 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		if (PropertyKey.IsNone() || PropertyNames.Contains(PropertyKey))
 		{
 			return Fail(*FString::Printf(TEXT("invalid or duplicate property at index %d ('%s')."), Index, *PropertyName));
+		}
+		// 父跳板按真实接收者和反射名同步，遮蔽会让父写入落到子字段。
+		if (ParentDeclaration != nullptr && FindFProperty<FProperty>(BaseClass, PropertyKey) != nullptr)
+		{
+			return Fail(*FString::Printf(TEXT("property '%s' shadows an inherited property."), *PropertyName));
 		}
 		PropertyNames.Add(PropertyKey);
 
@@ -1553,6 +1596,12 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 			return Fail(*FString::Printf(TEXT("property '%s' has an unsupported declared type %u."), *PropertyName, PropertyDescriptor.Kind));
 		}
 
+		Properties.Emplace(NewProperty);
+		if (!HasValidMulticastSignatures(NewProperty))
+		{
+			return Fail(*FString::Printf(TEXT("property '%s': multicast delegates require an input-only signature without writeback or return slots; use a singlecast delegate for outputs."),
+				*PropertyName));
+		}
 		ApplyScriptPropertyFlags(NewProperty, PropertyDescriptor.Flags);
 
 		if (PropertyDescriptor.RepNotify != nullptr)
@@ -1569,12 +1618,7 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 					TEXT("property '%s' declares unknown lifetime condition '%s'."),
 					*PropertyName, UTF8_TO_TCHAR(PropertyDescriptor.LifetimeCondition)));
 			}
-			if (*Condition == COND_Custom)
-			{
-				return Fail(*FString::Printf(
-					TEXT("property '%s' requests a custom lifetime condition, which requires an instance condition hook and is not supported."),
-					*PropertyName));
-			}
+			// Custom 只在首次 Link 前由声明类一次性核对字段顺序、实例钩子和原生适配器。
 			NewProperty->SetBlueprintReplicationCondition(*Condition);
 		}
 
@@ -1610,7 +1654,6 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 #endif
 
 		NewProperty->Next = nullptr;
-		Properties.Emplace(NewProperty);
 	}
 
 	// AddCppProperty prepends and takes ownership.
@@ -1619,346 +1662,37 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		NewClass->AddCppProperty(Properties[PropertyIndex].Release());
 	}
 
-	const int32 ComponentCount = Descriptor->ComponentCount;
-	if (ComponentCount < 0 || (ComponentCount > 0 && Descriptor->Components == nullptr))
+	// UHT normally derives CLASS_Config from CPF_Config. Script properties are added after
+	// UHT, so derive the same flag before the CDO is constructed and settings are loaded.
+	for (TFieldIterator<FProperty> It(NewClass); It; ++It)
 	{
-		return Fail(TEXT("invalid component table."));
-	}
-	if (ComponentCount > 0 && !BaseClass->IsChildOf(AActor::StaticClass()))
-	{
-		return Fail(TEXT("default components require an Actor base class."));
-	}
-
-	struct FComponentPlan
-	{
-		FName Name;
-		FName ParentName;
-		FName SocketName;
-		FName ExternalParentName;
-		FName ExternalParentOwner;
-		UClass* Class = nullptr;
-		UActorComponent* OverrideTarget = nullptr;
-		int32 LocalParent = INDEX_NONE;
-		bool bNativeParent = false;
-	};
-
-	AActor* BaseActor = ComponentCount > 0 ? BaseClass->GetDefaultObject<AActor>() : nullptr;
-	auto FindNativeComponentProperty = [&](FName Name) -> UActorComponent*
-	{
-		const FObjectProperty* Property = FindFProperty<FObjectProperty>(BaseClass, Name);
-		return BaseActor != nullptr && Property != nullptr && Property->ArrayDim == 1
-			&& Property->PropertyClass->IsChildOf(UActorComponent::StaticClass())
-			? Cast<UActorComponent>(Property->GetObjectPropertyValue_InContainer(BaseActor)) : nullptr;
-	};
-	auto IsNativeDefaultComponent = [&](const UActorComponent* Component)
-	{
-		return Component != nullptr && Component->GetOuter() == BaseActor && Component->IsDefaultSubobject()
-			&& Component->CreationMethod == EComponentCreationMethod::Native;
-	};
-
-	TArray<FComponentPlan> ComponentPlans;
-	TMap<FName, int32> ComponentIndices;
-	TMap<const UActorComponent*, UClass*> NativeOverrides;
-	bool bHasLocalComponents = false;
-	for (int32 Index = 0; Index < ComponentCount; ++Index)
-	{
-		const auto& Component = Descriptor->Components[Index];
-		FComponentPlan& Plan = ComponentPlans.AddDefaulted_GetRef();
-		Plan.Name = Component.Name != nullptr ? FName(UTF8_TO_TCHAR(Component.Name)) : NAME_None;
-		FText InvalidNameReason;
-		if (Plan.Name.IsNone() || !Plan.Name.IsValidObjectName(InvalidNameReason) || ComponentIndices.Contains(Plan.Name)
-			|| (Component.Flags & ~Rureal::Interop::EScriptComponentFlags::Override) != 0)
+		if (It->HasAnyPropertyFlags(CPF_Config))
 		{
-			return Fail(*FString::Printf(TEXT("invalid or duplicate component declaration at index %d ('%s')."), Index, *Plan.Name.ToString()));
-		}
-		ComponentIndices.Add(Plan.Name, Index);
-		Plan.Class = Component.ClassPath != nullptr && Component.ClassPath[0] != '\0'
-			? Rureal::Internal::ResolveClassPath(Component.ClassPath) : nullptr;
-		if (Plan.Class == nullptr || !Plan.Class->IsChildOf(UActorComponent::StaticClass())
-			|| Plan.Class->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists))
-		{
-			return Fail(*FString::Printf(TEXT("component '%s' requires a concrete ActorComponent class."), *Plan.Name.ToString()));
-		}
-
-		if ((Component.Flags & Rureal::Interop::EScriptComponentFlags::Override) != 0)
-		{
-			// Match the property-based native override lookup used by PopulateComponentOverrides.
-			Plan.OverrideTarget = FindNativeComponentProperty(Plan.Name);
-			if (!IsNativeDefaultComponent(Plan.OverrideTarget) || !Plan.Class->IsChildOf(Plan.OverrideTarget->GetClass())
-				|| NativeOverrides.Contains(Plan.OverrideTarget) || Component.AttachmentComponent != nullptr || Component.AttachmentSocket != nullptr)
-			{
-				return Fail(*FString::Printf(TEXT("invalid native component override '%s': expected a unique compatible default subobject without attachment settings."), *Plan.Name.ToString()));
-			}
-			NativeOverrides.Add(Plan.OverrideTarget, Plan.Class);
-			continue;
-		}
-
-		bHasLocalComponents = true;
-		if (Plan.Name == FName(TEXT("DefaultSceneRoot")))
-		{
-			return Fail(TEXT("component name 'DefaultSceneRoot' is reserved for the SCS fallback root."));
-		}
-		if (!NewClass->GetClass()->IsChildOf(Plan.Class->ClassWithin) || FindFProperty<FProperty>(BaseClass, Plan.Name) != nullptr)
-		{
-			return Fail(*FString::Printf(TEXT("component '%s' has an incompatible template outer or shadows an inherited property."), *Plan.Name.ToString()));
-		}
-		Plan.ParentName = Component.AttachmentComponent != nullptr ? FName(UTF8_TO_TCHAR(Component.AttachmentComponent)) : NAME_None;
-		Plan.SocketName = Component.AttachmentSocket != nullptr ? FName(UTF8_TO_TCHAR(Component.AttachmentSocket)) : NAME_None;
-		if ((Component.AttachmentComponent != nullptr && Plan.ParentName.IsNone())
-			|| (Component.AttachmentSocket != nullptr && (Plan.SocketName.IsNone() || Plan.ParentName.IsNone())))
-		{
-			return Fail(*FString::Printf(TEXT("component '%s' has an invalid attachment parent or socket; sockets require a named parent."), *Plan.Name.ToString()));
+			NewClass->ClassFlags |= CLASS_Config;
+			break;
 		}
 	}
 
-	int32 RootIndex = INDEX_NONE;
-	const uint32 ComponentPropertyFlag = static_cast<uint32>(Rureal::Interop::EScriptPropertyFlags::Component);
-	const uint32 RootPropertyFlag = static_cast<uint32>(Rureal::Interop::EScriptPropertyFlags::RootComponent);
-	for (int32 Index = 0; Index < PropertyCount; ++Index)
+	FString ComponentError;
+	if (!Rureal::Internal::BuildComponentGraph(*NewClass, OwningBlueprint, *Descriptor, ComponentError))
 	{
-		const auto& Property = Descriptor->Properties[Index];
-		const FName Name(UTF8_TO_TCHAR(Property.Name)); // Property names were already validated.
-		const int32* ComponentIndex = ComponentIndices.Find(Name);
-		const bool bRoot = (Property.Flags & RootPropertyFlag) != 0;
-		const bool bComponent = (Property.Flags & ComponentPropertyFlag) != 0;
-		if (ComponentIndex == nullptr || ComponentPlans[*ComponentIndex].OverrideTarget != nullptr)
-		{
-			if (bRoot || bComponent)
-			{
-				return Fail(*FString::Printf(TEXT("component property '%s' has no local component declaration."), *Name.ToString()));
-			}
-			continue;
-		}
-
-		const FComponentPlan& Plan = ComponentPlans[*ComponentIndex];
-		const FObjectProperty* ObjectProperty = FindFProperty<FObjectProperty>(NewClass, Name);
-		if (ObjectProperty == nullptr || ObjectProperty->ArrayDim != 1 || !Plan.Class->IsChildOf(ObjectProperty->PropertyClass))
-		{
-			return Fail(*FString::Printf(TEXT("component '%s' is incompatible with its reflected property."), *Name.ToString()));
-		}
-		if (bRoot)
-		{
-			if (RootIndex != INDEX_NONE || !Plan.Class->IsChildOf(USceneComponent::StaticClass()) || !Plan.ParentName.IsNone())
-			{
-				return Fail(*FString::Printf(TEXT("invalid root component '%s': expected a single unattached SceneComponent."), *Name.ToString()));
-			}
-			RootIndex = *ComponentIndex;
-		}
+		return Fail(*ComponentError);
 	}
 
-	bool bHasInheritedSceneRoot = BaseActor != nullptr && BaseActor->GetRootComponent() != nullptr;
-	struct FInheritedNode
-	{
-		USCS_Node* Node;
-		FName OwnerName;
-	};
-	TMap<FName, FInheritedNode> InheritedNodes;
-	if (bHasLocalComponents)
-	{
-		for (UClass* Owner = BaseClass; Owner != nullptr; Owner = Owner->GetSuperClass())
-		{
-			UBlueprintGeneratedClass* GeneratedOwner = Cast<UBlueprintGeneratedClass>(Owner);
-			if (GeneratedOwner == nullptr || GeneratedOwner->SimpleConstructionScript == nullptr)
-			{
-				continue;
-			}
-			USimpleConstructionScript* ParentScript = GeneratedOwner->SimpleConstructionScript;
-			for (USCS_Node* Node : ParentScript->GetAllNodes())
-			{
-				if (Node != nullptr && !InheritedNodes.Contains(Node->GetVariableName()))
-				{
-					InheritedNodes.Add(Node->GetVariableName(), FInheritedNode{Node, Owner->GetFName()});
-				}
-			}
-			for (const USCS_Node* Node : ParentScript->GetRootNodes())
-			{
-				// An active engine fallback root can be replaced by a real local root.
-				bHasInheritedSceneRoot |= Node != nullptr && Node != ParentScript->GetDefaultSceneRootNode()
-					&& Node->ComponentClass != nullptr && Node->ComponentClass->IsChildOf(USceneComponent::StaticClass());
-			}
-		}
-	}
-
-	if (RootIndex != INDEX_NONE && bHasInheritedSceneRoot)
-	{
-		return Fail(*FString::Printf(TEXT("root component '%s' cannot replace an inherited scene root."), *ComponentPlans[RootIndex].Name.ToString()));
-	}
-
-	for (int32 Index = 0; Index < ComponentCount; ++Index)
-	{
-		FComponentPlan& Plan = ComponentPlans[Index];
-		if (Plan.OverrideTarget != nullptr)
-		{
-			continue;
-		}
-		if (InheritedNodes.Contains(Plan.Name))
-		{
-			return Fail(*FString::Printf(TEXT("component '%s' shadows an inherited SCS component."), *Plan.Name.ToString()));
-		}
-		if (Plan.ParentName.IsNone())
-		{
-			continue;
-		}
-		if (!Plan.Class->IsChildOf(USceneComponent::StaticClass()) || Plan.ParentName == Plan.Name)
-		{
-			return Fail(*FString::Printf(TEXT("invalid attachment on component '%s': only scene components may attach, and cannot attach to themselves."), *Plan.Name.ToString()));
-		}
-
-		const USceneComponent* ParentTemplate = nullptr;
-		const int32* ParentIndex = ComponentIndices.Find(Plan.ParentName);
-		if (ParentIndex != nullptr && ComponentPlans[*ParentIndex].OverrideTarget == nullptr)
-		{
-			Plan.LocalParent = *ParentIndex;
-			ParentTemplate = Cast<USceneComponent>(ComponentPlans[*ParentIndex].Class->GetDefaultObject());
-		}
-		else if (const FInheritedNode* Inherited = InheritedNodes.Find(Plan.ParentName); ParentIndex == nullptr && Inherited != nullptr)
-		{
-			ParentTemplate = Cast<USceneComponent>(Inherited->Node->GetActualComponentTemplate(Cast<UBlueprintGeneratedClass>(BaseClass)));
-			Plan.ExternalParentName = Inherited->Node->GetVariableName();
-			Plan.ExternalParentOwner = Inherited->OwnerName;
-		}
-		else if (BaseActor != nullptr)
-		{
-			UActorComponent* Native = ParentIndex != nullptr ? ComponentPlans[*ParentIndex].OverrideTarget
-				: Cast<UActorComponent>(BaseActor->GetDefaultSubobjectByName(Plan.ParentName));
-			if (Native == nullptr)
-			{
-				Native = FindNativeComponentProperty(Plan.ParentName);
-			}
-			if (IsNativeDefaultComponent(Native))
-			{
-				UClass* const* OverrideClass = NativeOverrides.Find(Native);
-				ParentTemplate = Cast<USceneComponent>(OverrideClass != nullptr ? (*OverrideClass)->GetDefaultObject() : Native);
-				Plan.ExternalParentName = Native->GetFName();
-				Plan.bNativeParent = true;
-			}
-		}
-		if (ParentTemplate == nullptr)
-		{
-			return Fail(*FString::Printf(TEXT("component '%s' attachment parent '%s' is missing or not a scene component."), *Plan.Name.ToString(), *Plan.ParentName.ToString()));
-		}
-		if (!Plan.SocketName.IsNone() && !ParentTemplate->DoesSocketExist(Plan.SocketName))
-		{
-			return Fail(*FString::Printf(TEXT("component '%s' attachment socket '%s' does not exist on parent '%s'."),
-				*Plan.Name.ToString(), *Plan.SocketName.ToString(), *Plan.ParentName.ToString()));
-		}
-	}
-
-	if (RootIndex == INDEX_NONE && !bHasInheritedSceneRoot)
-	{
-		RootIndex = ComponentPlans.IndexOfByPredicate([](const FComponentPlan& Plan)
-		{
-			return Plan.OverrideTarget == nullptr && Plan.ParentName.IsNone() && Plan.Class->IsChildOf(USceneComponent::StaticClass());
-		});
-	}
-	if (RootIndex != INDEX_NONE)
-	{
-		for (int32 Index = 0; Index < ComponentCount; ++Index)
-		{
-			FComponentPlan& Plan = ComponentPlans[Index];
-			if (Index != RootIndex && Plan.OverrideTarget == nullptr && Plan.ParentName.IsNone()
-				&& Plan.Class->IsChildOf(USceneComponent::StaticClass()))
-			{
-				Plan.LocalParent = RootIndex;
-			}
-		}
-	}
-
-	// Validate the complete local graph before allocating templates or passing edges to the SCS.
-	TArray<int32> Walks;
-	Walks.Init(INDEX_NONE, ComponentCount);
-	for (int32 Index = 0; Index < ComponentCount; ++Index)
-	{
-		int32 NodeIndex = Index;
-		while (NodeIndex != INDEX_NONE && Walks[NodeIndex] == INDEX_NONE)
-		{
-			Walks[NodeIndex] = Index;
-			NodeIndex = ComponentPlans[NodeIndex].LocalParent;
-		}
-		if (NodeIndex != INDEX_NONE && Walks[NodeIndex] == Index)
-		{
-			return Fail(*FString::Printf(TEXT("component '%s' is in a local attachment cycle."), *ComponentPlans[NodeIndex].Name.ToString()));
-		}
-	}
-
-	if (bHasLocalComponents)
-	{
-		USimpleConstructionScript* ConstructionScript = NewObject<USimpleConstructionScript>(NewClass);
-		TArray<USCS_Node*> Nodes;
-		Nodes.SetNumZeroed(ComponentCount);
-		for (int32 Index = 0; Index < ComponentCount; ++Index)
-		{
-			const FComponentPlan& Plan = ComponentPlans[Index];
-			if (Plan.OverrideTarget != nullptr)
-			{
-				continue;
-			}
-			USCS_Node* Node = NewObject<USCS_Node>(ConstructionScript, NAME_None, RF_Transient);
-			Node->SetVariableName(Plan.Name, false);
-			Node->VariableGuid = MakeStableScsNodeGuid(ClassName, Plan.Name);
-			Node->ComponentClass = Plan.Class;
-			Node->ParentComponentOrVariableName = Plan.ExternalParentName;
-			Node->ParentComponentOwnerClassName = Plan.ExternalParentOwner;
-			Node->bIsParentComponentNative = Plan.bNativeParent;
-			Node->AttachToName = Plan.SocketName;
-			const FName TemplateName(*FString::Printf(TEXT("%s_GEN_VARIABLE"), *Plan.Name.ToString()));
-			Node->ComponentTemplate = NewObject<UActorComponent>(NewClass, Plan.Class, TemplateName, RF_Transient);
-			Nodes[Index] = Node;
-		}
-		// The explicit/selected local root must precede externally attached top-level nodes.
-		if (RootIndex != INDEX_NONE)
-		{
-			ConstructionScript->AddNode(Nodes[RootIndex]);
-		}
-		for (int32 Index = 0; Index < ComponentCount; ++Index)
-		{
-			if (Nodes[Index] == nullptr || Index == RootIndex)
-			{
-				continue;
-			}
-			if (ComponentPlans[Index].LocalParent == INDEX_NONE)
-			{
-				ConstructionScript->AddNode(Nodes[Index]);
-			}
-		}
-		for (int32 Index = 0; Index < ComponentCount; ++Index)
-		{
-			const int32 ParentIndex = ComponentPlans[Index].LocalParent;
-			if (ParentIndex != INDEX_NONE)
-			{
-				Nodes[ParentIndex]->AddChildNode(Nodes[Index]);
-			}
-		}
-
-		ConstructionScript->FixupRootNodeParentReferences();
-		ConstructionScript->ValidateSceneRootNodes();
-		NewClass->SimpleConstructionScript = ConstructionScript;
-
-#if WITH_EDITORONLY_DATA
-		// 所属蓝图驱动子对象编辑器与组件重写项。
-		if (OwningBlueprint != nullptr)
-		{
-			OwningBlueprint->SimpleConstructionScript = ConstructionScript;
-		}
-#endif
-	}
-
-	PopulateComponentOverrides(BaseClass, OwningBlueprint, Descriptor);
-
-	const int32 InterfaceCount = Descriptor->InterfaceCount > 0 ? Descriptor->InterfaceCount : 0;
-	if (InterfaceCount > 0 && Descriptor->Interfaces != nullptr)
+	const int32 InterfaceCount = Descriptor->InterfaceCount;
+	TSet<UClass*> DeclaredInterfaces;
+	if (InterfaceCount > 0)
 	{
 		for (int32 Index = 0; Index < InterfaceCount; ++Index)
 		{
 			const ANSICHAR* InterfaceNameUtf8 = Descriptor->Interfaces[Index];
-			if (InterfaceNameUtf8 == nullptr)
+			if (InterfaceNameUtf8 == nullptr || *InterfaceNameUtf8 == '\0')
 			{
-				continue;
+				return Fail(TEXT("missing interface reference."));
 			}
 
 			const FName InterfaceName(UTF8_TO_TCHAR(InterfaceNameUtf8));
 			UClass* InterfaceClass = FindScriptInterface(InterfaceName);
-			const bool bScriptInterface = InterfaceClass != nullptr;
 			if (InterfaceClass == nullptr)
 			{
 				// 原生 UInterface 以短名或对象路径注册；仅接受标记为 Interface 的类。
@@ -1974,18 +1708,76 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 				}
 			}
 
-			if (InterfaceClass == nullptr)
+			if (!IsValid(InterfaceClass) || !InterfaceClass->HasAnyClassFlags(CLASS_Interface)
+				|| InterfaceClass->HasAnyClassFlags(CLASS_NewerVersionExists) || DeclaredInterfaces.Contains(InterfaceClass))
 			{
-				UE_LOG(LogRureal, Warning, TEXT("Script class '%s': interface '%s' is not registered."), *ClassName, *InterfaceName.ToString());
+				return Fail(*FString::Printf(TEXT("unresolved or duplicate interface '%s'."), *InterfaceName.ToString()));
+			}
+			DeclaredInterfaces.Add(InterfaceClass);
+			if (InterfaceClass == UNotifyFieldValueChanged::StaticClass())
+			{
+				return Fail(TEXT("a dynamic class cannot declare the native INotifyFieldValueChanged interface; use the FieldNotify adapter."));
+			}
+			const bool bScriptInterface = FindScriptInterface(InterfaceClass->GetFName()) == InterfaceClass;
+			const bool bInherited = BaseClass->ImplementsInterface(InterfaceClass);
+			if (!bScriptInterface && !bInherited && !InterfaceClass->HasAnyClassFlags(CLASS_Native))
+			{
+				return Fail(TEXT("interface is not an active script or native declaration."));
+			}
+#if WITH_METADATA
+			if (!bScriptInterface && !bInherited && InterfaceClass->HasMetaData(TEXT("CannotImplementInterfaceInBlueprint")))
+			{
+				return Fail(TEXT("a native-only interface requires a native implementation."));
+			}
+#endif
+			// 消息按接收者及 UE 名称查找，不会替我们验证参数缓冲区。不得把接口
+			// 自己的签名桩当作实例实现，也不能让动态 UClass 伪造 C++ 接口偏移。
+			bool bHasMessage = false;
+			for (TFieldIterator<UFunction> Method(InterfaceClass, EFieldIteratorFlags::ExcludeSuper); Method; ++Method)
+			{
+				UFunction* Implementation = NewClass->FindFunctionByName(Method->GetFName(), EIncludeSuperFlag::ExcludeSuper);
+				if (Implementation == nullptr && bInherited)
+				{
+					continue; // 保留原生父类的真实接口子对象及其虚函数表。
+				}
+				if (Implementation == nullptr)
+				{
+					Implementation = BaseClass->FindFunctionByName(Method->GetFName());
+				}
+				if (!Method->HasAnyFunctionFlags(FUNC_BlueprintEvent) || !IsValid(Implementation)
+					|| Implementation->HasAnyFunctionFlags(FUNC_Static | FUNC_Net | FUNC_Delegate)
+					|| Cast<URsFunction>(Implementation) == nullptr || Implementation->GetOwnerClass() == InterfaceClass
+					|| !URsFunction::MatchesReflectedSignature(*Method, Implementation))
+				{
+					return Fail(*FString::Printf(TEXT("missing or incompatible interface message '%s'."), *Method->GetPathName()));
+				}
+				bHasMessage = true;
+			}
+			if (bInherited)
+			{
 				continue;
 			}
-
+			if (!bScriptInterface && !bHasMessage)
+			{
+				return Fail(TEXT("native interface has no dispatchable UE messages."));
+			}
 			FImplementedInterface ImplementedInterface;
 			ImplementedInterface.Class = InterfaceClass;
-			ImplementedInterface.bImplementedByK2 = bScriptInterface;
+			ImplementedInterface.bImplementedByK2 = true;
 			ImplementedInterface.PointerOffset = 0;
 			NewClass->Interfaces.Add(ImplementedInterface);
 		}
+	}
+
+	FString ReplicationError;
+	if (!NewClass->ConfigureCustomReplication(*Descriptor, ReplicationError))
+	{
+		return Fail(*ReplicationError);
+	}
+	FString AdapterError;
+	if (!URsFieldNotifyAdapterBinding::Install(*NewClass, *Descriptor, AdapterError))
+	{
+		return Fail(*AdapterError);
 	}
 
 	NewClass->ClassConstructor = &URsClass::ManagedRsConstructor;
@@ -1996,6 +1788,10 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 	NewClass->bDeferredCreation = true;
 	UObject* ClassDefaultObject = NewClass->GetDefaultObject(true);
 	NewClass->bDeferredCreation = false;
+	if (!Rureal::Internal::CheckComponentDefaults(*NewClass, ClassDefaultObject, ComponentError))
+	{
+		return Fail(*ComponentError);
+	}
 
 	for (int32 Index = 0; Index < PropertyCount; ++Index)
 	{
@@ -2176,38 +1972,183 @@ void FRurealRuntimeHost::PublishScriptClass(URsClass* Class)
 	}
 }
 
-void FRurealRuntimeHost::OnScriptInstanceCreated(UObject* Object)
+FRsCompiledScriptClass* FRurealRuntimeHost::ResolveScriptDeclarationChain(UClass* Class) const
 {
-	if (Object == nullptr)
+	FRsCompiledScriptClass* Leaf = nullptr;
+	FRsCompiledScriptClass* Expected = nullptr;
+	for (UClass* It = Class; It != nullptr; It = It->GetSuperClass())
+	{
+		const URsClass* Script = Cast<URsClass>(It);
+		if (Script == nullptr)
+		{
+			if (Expected != nullptr)
+			{
+				return nullptr;
+			}
+			continue; // Blueprint 派生实例本身不增加 Rust 声明。
+		}
+		FRsCompiledScriptClass* Found = CompiledClasses.FindRef(It);
+		if (!IsValid(Script) || Script->bDeferredCreation || It->HasAnyClassFlags(CLASS_NewerVersionExists)
+			|| Found == nullptr || !IsValid(Found->Class) || FindScriptClass(Script->GetScriptClassName()) != Found->Class
+			|| (Leaf != nullptr && Found != Expected)
+			|| (It != Found->Class && DuplicatedScriptClasses.FindRef(Rureal::Interop::MakeObjectId(It)) != It))
+		{
+			return nullptr;
+		}
+		if (Leaf == nullptr)
+		{
+			Leaf = Found;
+		}
+		Expected = Found->ParentDeclaration;
+	}
+	return Expected == nullptr ? Leaf : nullptr;
+}
+
+bool FRurealRuntimeHost::CanDispatchScriptFunction(const URsFunction* Function, const UObject* Receiver) const
+{
+	if (!IsInGameThread() || bRollingBackEntry || !IsValid(Function))
+	{
+		return false;
+	}
+	UClass* Owner = Function->GetOwnerClass();
+	const FRsCompiledScriptClass* Declaration = CompiledClasses.FindRef(Owner);
+	if (!IsValid(Owner) || Declaration == nullptr || Function->RustBinding == nullptr
+		|| !Declaration->FunctionBindings.Contains(Function->RustBinding)
+		|| Function->RustBinding->FunctionName != Function->GetFName()
+		|| Owner->FindFunctionByName(Function->GetFName(), EIncludeSuperFlag::ExcludeSuper) != Function
+		|| ResolveScriptDeclarationChain(Owner) != Declaration)
+	{
+		return false;
+	}
+	if (Function->HasAnyFunctionFlags(FUNC_Static))
+	{
+		return true;
+	}
+	if (!IsValid(Receiver) || !Receiver->IsA(Owner))
+	{
+		return false;
+	}
+	// 原生测试桥等无状态描述符可在 CDO 上调用；Rust 实例跳板绝不借用 CDO。
+	if (Declaration->CreateInstance == nullptr)
+	{
+		return Declaration->ParentDeclaration == nullptr;
+	}
+	return HasScriptInstanceState(Receiver);
+}
+
+bool FRurealRuntimeHost::HasScriptInstanceState(const UObject* Receiver) const
+{
+	if (!IsInGameThread() || bRollingBackEntry || !IsValid(Receiver)
+		|| Receiver->HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed | RF_NewerVersionExists))
+	{
+		return false;
+	}
+	const uint64 Id = Rureal::Interop::MakeObjectId(Receiver);
+	const FRsCompiledScriptClass* Leaf = ScriptInstances.FindRef(Id);
+	return Leaf != nullptr && Leaf->CreateInstance != nullptr && FindScriptObject(Id) == Receiver
+		&& ResolveScriptDeclarationChain(Receiver->GetClass()) == Leaf;
+}
+
+void FRurealRuntimeHost::BindDeclaredScriptDelegates(UObject* Object)
+{
+	if (!IsInGameThread() || bRollingBackEntry || !IsValid(Object) || DelegateImpls.IsEmpty())
 	{
 		return;
 	}
-
-	FRsCompiledScriptClass* Compiled = nullptr;
-	for (UClass* Class = Object->GetClass(); Class != nullptr; Class = Class->GetSuperClass())
+	const uint64 Id = Rureal::Interop::MakeObjectId(Object);
+	const FRsCompiledScriptClass* Leaf = ScriptInstances.FindRef(Id);
+	if (Leaf == nullptr || FindScriptObject(Id) != Object || Leaf != ResolveScriptDeclarationChain(Object->GetClass()))
 	{
-		FRsCompiledScriptClass* const* Found = CompiledClasses.Find(Class);
-		if (Found != nullptr && *Found != nullptr)
-		{
-			Compiled = *Found;
-			break;
-		}
+		return;
 	}
+	for (UClass* It = Object->GetClass(); It != nullptr; It = It->GetSuperClass())
+	{
+		const URsClass* Script = Cast<URsClass>(It);
+		if (Script == nullptr || !CompiledClasses.Contains(It))
+		{
+			continue;
+		}
+		const TArray<FName>* Names = DelegateImpls.Find(Script->GetScriptClassName());
+		if (Names == nullptr)
+		{
+			continue;
+		}
+		// BindUFunction 按接收者查找最派生方法。校验的必须是最终方法，而不是
+		// 仅检查声明上同名的函数；整组通过后才交给既有幂等绑定逻辑。
+		for (FName Name : *Names)
+		{
+			FProperty* Property = FindFProperty<FProperty>(It, Name);
+			const FMulticastDelegateProperty* Multi = CastField<FMulticastDelegateProperty>(Property);
+			const FDelegateProperty* Single = CastField<FDelegateProperty>(Property);
+			const UFunction* Signature = nullptr;
+			if (Multi != nullptr) { Signature = Multi->SignatureFunction; }
+			if (Single != nullptr) { Signature = Single->SignatureFunction; }
+			const UFunction* Target = Object->FindFunction(Name);
+			const URsFunction* Handler = Cast<URsFunction>(Target);
+			if (Property == nullptr || Property->ArrayDim != 1 || !IsValid(Target)
+				|| (Handler != nullptr && !CanDispatchScriptFunction(Handler, Object))
+				|| Target->HasAnyFunctionFlags(FUNC_Static | FUNC_Delegate)
+				|| !URsFunction::MatchesReflectedSignature(Signature, Target))
+			{
+				return;
+			}
+		}
+		BindDelegatesForObject(Object, It);
+	}
+}
 
-	if (Compiled == nullptr)
+void FRurealRuntimeHost::OnScriptInstanceCreated(UObject* Object)
+{
+	if (!IsInGameThread() || bRollingBackEntry || !IsValid(Object)
+		|| Object->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject | RF_BeginDestroyed | RF_FinishDestroyed))
 	{
 		return;
 	}
 	const uint64 ObjectId = Rureal::Interop::MakeObjectId(Object);
-
-	if (Compiled->CreateInstance != nullptr)
+	if (ObjectId == 0 || ScriptInstances.Contains(ObjectId) || ChangingScriptInstances.Contains(ObjectId))
 	{
-		Compiled->CreateInstance(ObjectId);
+		return;
+	}
+	FRsCompiledScriptClass* Leaf = ResolveScriptDeclarationChain(Object->GetClass());
+	if (Leaf == nullptr)
+	{
+		return;
 	}
 
-	ScriptInstances.Add(ObjectId, Compiled);
-	ScriptObjects.Add(ObjectId, Object);
-	BindDelegatesForObject(Object, Compiled->Class);
+	TGuardValue<bool> Transition(bLifecycleTransition, true);
+	ChangingScriptInstances.Add(ObjectId, true);
+	ON_SCOPE_EXIT { ChangingScriptInstances.Remove(ObjectId); };
+	const TWeakObjectPtr<UObject> WeakObject(Object);
+	TArray<FRsCompiledScriptClass*, TInlineAllocator<4>> Chain;
+	for (FRsCompiledScriptClass* It = Leaf; It != nullptr; It = It->ParentDeclaration)
+	{
+		Chain.Add(It);
+	}
+	for (int32 Index = Chain.Num() - 1; Index >= 0; --Index)
+	{
+		FRsCompiledScriptClass* Current = Chain[Index];
+		if (Current->CreateInstance == nullptr)
+		{
+			continue;
+		}
+		// void(u64) 的 ABI 不变。宏包装器在未安装状态（包括 panic）时上报异常。
+		Rureal::Internal::ClearPendingScriptException();
+		Current->CreateInstance(ObjectId);
+		FString Failure;
+		if (Rureal::Internal::ConsumePendingScriptException(Failure) || !ChangingScriptInstances.FindRef(ObjectId)
+			|| !WeakObject.IsValid() || ResolveScriptDeclarationChain(Object->GetClass()) != Leaf)
+		{
+			// 包括可能已经部分安装状态的当前声明，不触碰尚未开始的派生声明。
+			DestroyScriptDeclarations(ObjectId, Current);
+			UE_LOG(LogRureal, Warning, TEXT("Script instance creation aborted (%llu): %s"), ObjectId,
+				Failure.IsEmpty() ? TEXT("receiver or declaration invalidated") : TEXT("constructor error reported by module"));
+			return;
+		}
+	}
+	ChangingScriptInstances.Remove(ObjectId);
+	ScriptInstances.Add(ObjectId, Leaf);
+	ScriptObjects.Add(ObjectId, WeakObject);
+	BindDeclaredScriptDelegates(Object);
 	UE_LOG(LogRureal, Log, TEXT("Script instance created: %s (%llu)."), *Object->GetName(), ObjectId);
 }
 
@@ -2218,8 +2159,15 @@ void FRurealRuntimeHost::MapDuplicatedScriptClass(URsClass* DuplicateClass, URsC
 		return;
 	}
 
-	FRsCompiledScriptClass* const* Compiled = CompiledClasses.Find(SourceClass);
-	if (Compiled == nullptr || *Compiled == nullptr)
+	if (!IsInGameThread() || bRollingBackEntry || !IsValid(DuplicateClass) || !IsValid(SourceClass)
+		|| DuplicateClass->GetScriptClassName() != SourceClass->GetScriptClassName())
+	{
+		return;
+	}
+	// Add 可能使 TMap 内的指针失效，先复制注册指针。
+	FRsCompiledScriptClass* Compiled = CompiledClasses.FindRef(SourceClass);
+	if (Compiled == nullptr || ResolveScriptDeclarationChain(SourceClass) != Compiled
+		|| (CompiledClasses.Contains(DuplicateClass) && CompiledClasses.FindRef(DuplicateClass) != Compiled))
 	{
 		UE_LOG(LogRureal, Warning,
 			TEXT("Duplicated script class '%s' has no managed registration for '%s'."),
@@ -2229,21 +2177,54 @@ void FRurealRuntimeHost::MapDuplicatedScriptClass(URsClass* DuplicateClass, URsC
 
 	// 副本共享源类的注册信息及其函数绑定。
 	// ShutdownScriptClasses 在释放前会对指针去重。
-	CompiledClasses.Add(DuplicateClass, *Compiled);
-
-	// 参数偏移与跳板函数指针不是 UPROPERTY 数据，
-	// 因此被复制的函数必须显式重新挂接源类的绑定。
+	if (Compiled->Class == DuplicateClass)
+	{
+		return;
+	}
+	const uint64 DuplicateId = Rureal::Interop::MakeObjectId(DuplicateClass);
+	if (DuplicateId == 0)
+	{
+		return;
+	}
+	// 参数偏移与跳板函数指针不是 UPROPERTY 数据。先逐项核对副本，再原子
+	// 发布映射，不能让一部分方法从同名父声明借用绑定，另一部分仍指向旧模块。
+	TMap<FRsRustFunctionBinding*, URsFunction*> Rebindings;
+	bool bCompatible = true;
 	for (TFieldIterator<URsFunction> It(DuplicateClass, EFieldIteratorFlags::ExcludeSuper); It; ++It)
 	{
-		URsFunction* SourceFunction = Cast<URsFunction>(SourceClass->FindFunctionByName(It->GetFName()));
-		if (SourceFunction == nullptr || SourceFunction->RustBinding == nullptr)
+		if (It->GetOwnerClass() != DuplicateClass)
 		{
+			bCompatible = false;
 			continue;
 		}
-
-		It->RustBinding = SourceFunction->RustBinding;
-		It->Bind();
+		It->RustBinding = nullptr;
+		URsFunction* SourceFunction = Cast<URsFunction>(SourceClass->FindFunctionByName(It->GetFName(), EIncludeSuperFlag::ExcludeSuper));
+		constexpr EFunctionFlags DispatchFlags = FUNC_Static | FUNC_Native | FUNC_Net | FUNC_NetValidate | FUNC_BlueprintEvent;
+		if (!IsValid(SourceFunction) || SourceFunction->GetOwnerClass() != SourceClass
+			|| SourceFunction->RustBinding == nullptr || Rebindings.Contains(SourceFunction->RustBinding)
+			|| !Compiled->FunctionBindings.Contains(SourceFunction->RustBinding)
+			|| (SourceFunction->FunctionFlags & DispatchFlags) != (It->FunctionFlags & DispatchFlags)
+			|| !URsFunction::MatchesReflectedSignature(SourceFunction, *It))
+		{
+			bCompatible = false;
+			continue;
+		}
+		Rebindings.Add(SourceFunction->RustBinding, *It);
 	}
+	if (!bCompatible || Rebindings.Num() != Compiled->FunctionBindings.Num())
+	{
+		DuplicatedScriptClasses.Remove(DuplicateId);
+		CompiledClasses.Remove(DuplicateClass);
+		UE_LOG(LogRureal, Warning, TEXT("Duplicated script class '%s' has incompatible local functions."), *DuplicateClass->GetName());
+		return;
+	}
+	for (const auto& Pair : Rebindings)
+	{
+		Pair.Value->RustBinding = Pair.Key;
+		Pair.Value->Bind();
+	}
+	DuplicatedScriptClasses.Add(DuplicateId, DuplicateClass);
+	CompiledClasses.Add(DuplicateClass, Compiled);
 
 	UE_LOG(LogRureal, Verbose, TEXT("Duplicated script class mapped: %s -> %s."),
 		*DuplicateClass->GetName(), *SourceClass->GetName());
@@ -2289,47 +2270,46 @@ void FRurealRuntimeHost::DumpScriptTypes() const
 	}
 }
 
-void FRurealRuntimeHost::OnObjectDeleted(const UObjectBase* Object)
+void FRurealRuntimeHost::DestroyScriptDeclarations(uint64 ObjectId, FRsCompiledScriptClass* Leaf)
 {
-	if (Object == nullptr)
+	// 不再遍历已销毁的 UObject 或其类。注册记录直到整条链退出才释放。
+	for (FRsCompiledScriptClass* It = Leaf; It != nullptr; It = It->ParentDeclaration)
 	{
-		return;
-	}
-
-	const UClass* ObjectClass = Object->GetClass();
-	if (ObjectClass == nullptr || !ObjectClass->IsChildOf(UClass::StaticClass()))
-	{
-		return;
-	}
-
-	UClass* DeletedClass = const_cast<UClass*>(static_cast<const UClass*>(Object));
-	for (const TPair<FName, URsClass*>& Pair : ScriptClasses)
-	{
-		if (Pair.Value == DeletedClass)
+		if (It->DestroyInstance != nullptr)
 		{
-			return;
+			It->DestroyInstance(ObjectId);
+			Rureal::Internal::ClearPendingScriptException(); // Drop panic 已上报，不中断其它声明。
 		}
 	}
-
-	// 只有 PIE/编辑器副本可能不在规范注册表中。
-	CompiledClasses.Remove(DeletedClass);
 }
 
 void FRurealRuntimeHost::OnScriptInstanceDeleted(uint64 ObjectId)
 {
-	ScriptObjects.Remove(ObjectId);
-
-	FRsCompiledScriptClass* Compiled = nullptr;
-	if (!ScriptInstances.RemoveAndCopyValue(ObjectId, Compiled) || Compiled == nullptr)
+	UClass* Duplicate = nullptr;
+	if (DuplicatedScriptClasses.RemoveAndCopyValue(ObjectId, Duplicate))
+	{
+		// 异步清扫的旧通知可能晚于同一地址上的新副本登记，不能按地址误删。
+		const FRsCompiledScriptClass* Registration = CompiledClasses.FindRef(Duplicate);
+		if (Registration != nullptr && Registration->Class != Duplicate && DuplicatedScriptClasses.FindKey(Duplicate) == nullptr)
+		{
+			CompiledClasses.Remove(Duplicate);
+		}
+	}
+	if (bool* Creating = ChangingScriptInstances.Find(ObjectId))
+	{
+		*Creating = false; // 构造回调退栈后，由构造者回滚已开始的声明。
+		return;
+	}
+	FRsCompiledScriptClass* Leaf = nullptr;
+	if (!ScriptInstances.RemoveAndCopyValue(ObjectId, Leaf))
 	{
 		return;
 	}
-
-	if (Compiled->DestroyInstance != nullptr)
-	{
-		Compiled->DestroyInstance(ObjectId);
-	}
-
+	ScriptObjects.Remove(ObjectId);
+	TGuardValue<bool> Transition(bLifecycleTransition, true);
+	ChangingScriptInstances.Add(ObjectId, false);
+	ON_SCOPE_EXIT { ChangingScriptInstances.Remove(ObjectId); };
+	DestroyScriptDeclarations(ObjectId, Leaf);
 	UE_LOG(LogRureal, Log, TEXT("Script instance destroyed (%llu)."), ObjectId);
 }
 
@@ -2393,6 +2373,10 @@ void FRurealRuntimeHost::FinalizeHotReload()
 
 void FRurealRuntimeHost::RollbackModuleScriptClasses(const TSet<FRsCompiledScriptClass*>& PreviousRegistrations)
 {
+	if (ScriptInstanceTracker.IsValid())
+	{
+		ScriptInstanceTracker->DrainDeletions();
+	}
 	TSet<FRsCompiledScriptClass*> RegistrationsToRemove;
 	TArray<UClass*> ClassesToRemove;
 	for (const auto& Pair : CompiledClasses)
@@ -2410,6 +2394,11 @@ void FRurealRuntimeHost::RollbackModuleScriptClasses(const TSet<FRsCompiledScrip
 		CompiledClasses.Remove(Class);
 		if (Class != nullptr)
 		{
+			if (URsClass* Script = Cast<URsClass>(Class))
+			{
+				Script->UnbindCustomReplication();
+			}
+			DuplicatedScriptClasses.Remove(Rureal::Interop::MakeObjectId(Class));
 			for (TFieldIterator<URsFunction> It(Class, EFieldIteratorFlags::ExcludeSuper); It; ++It)
 			{
 				It->RustBinding = nullptr;
@@ -2420,9 +2409,13 @@ void FRurealRuntimeHost::RollbackModuleScriptClasses(const TSet<FRsCompiledScrip
 	TArray<uint64> InstanceIds;
 	for (const auto& Pair : ScriptInstances)
 	{
-		if (RegistrationsToRemove.Contains(Pair.Value))
+		for (FRsCompiledScriptClass* It = Pair.Value; It != nullptr; It = It->ParentDeclaration)
 		{
-			InstanceIds.Add(Pair.Key);
+			if (RegistrationsToRemove.Contains(It))
+			{
+				InstanceIds.Add(Pair.Key);
+				break;
+			}
 		}
 	}
 	for (uint64 ObjectId : InstanceIds)
@@ -2465,6 +2458,8 @@ void FRurealRuntimeHost::ShutdownScriptClasses()
 	}
 
 	CompiledClasses.Empty();
+	DuplicatedScriptClasses.Empty();
+	ChangingScriptInstances.Empty();
 	ScriptInstances.Empty();
 	ScriptObjects.Empty();
 	ScriptClasses.Empty();

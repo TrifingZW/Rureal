@@ -54,8 +54,8 @@ bool FRsGeneratedProcessEventArrayReturnStagingTest::RunTest(const FString& Para
 	}
 
 	const FString CallerValue(TEXT("caller-ref"));
-	const FString CallerOutput(TEXT("caller-out"));
-	const TCHAR* const CallerReturn[] = {TEXT("caller-first"), TEXT("caller-second"), TEXT("caller-third")};
+	const FString SeedOutput(TEXT("caller-out"));
+	const TCHAR* const SeedReturn[] = {TEXT("caller-first"), TEXT("caller-second"), TEXT("caller-third")};
 	const TCHAR* const WrittenReturn[] = {TEXT("first"), TEXT("second")};
 	UObject* Receiver = ScriptClass->GetDefaultObject();
 	FRsRustFunctionBinding& Binding = *Probe->RustBinding;
@@ -68,10 +68,10 @@ bool FRsGeneratedProcessEventArrayReturnStagingTest::RunTest(const FString& Para
 		FStructOnScope Frame(Probe);
 		uint8* Params = Frame.GetStructMemory();
 		Value->SetPropertyValue_InContainer(Params, CallerValue);
-		Output->SetPropertyValue_InContainer(Params, CallerOutput);
+		Output->SetPropertyValue_InContainer(Params, SeedOutput);
 		RejectReturn->SetPropertyValue_InContainer(Params, bRejectReturn);
 		FScriptArrayHelper Array(Return, Return->ContainerPtrToValuePtr<uint8>(Params));
-		for (const TCHAR* Seed : CallerReturn)
+		for (const TCHAR* Seed : SeedReturn)
 		{
 			Element->SetPropertyValue(Array.GetRawPtr(Array.AddValue()), FString(Seed));
 		}
@@ -88,11 +88,11 @@ bool FRsGeneratedProcessEventArrayReturnStagingTest::RunTest(const FString& Para
 		TestEqual(Prefix + TEXT("mutable ref"), Value->GetPropertyValue_InContainer(Params),
 			bRejectReturn ? CallerValue : FString(TEXT("caller-ref-updated")));
 		TestEqual(Prefix + TEXT("pure out"), Output->GetPropertyValue_InContainer(Params),
-			bRejectReturn ? CallerOutput : FString(TEXT("written-out")));
-		const int32 ExpectedNum = bRejectReturn ? UE_ARRAY_COUNT(CallerReturn) : UE_ARRAY_COUNT(WrittenReturn);
+			bRejectReturn ? SeedOutput : FString(TEXT("written-out")));
+		const int32 ExpectedNum = bRejectReturn ? UE_ARRAY_COUNT(SeedReturn) : UE_ARRAY_COUNT(WrittenReturn);
 		if (TestEqual(Prefix + TEXT("return length"), Array.Num(), ExpectedNum))
 		{
-			const TCHAR* const* Expected = bRejectReturn ? CallerReturn : WrittenReturn;
+			const TCHAR* const* Expected = bRejectReturn ? SeedReturn : WrittenReturn;
 			for (int32 Index = 0; Index < ExpectedNum; ++Index)
 			{
 				TestEqual(Prefix + FString::Printf(TEXT("return element %d"), Index),

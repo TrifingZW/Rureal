@@ -296,6 +296,18 @@ namespace
 		{
 			return false;
 		}
+		Test.TestFalse(Prefix + TEXT(": the clear sentinel must have a non-null empty name"),
+			Api.Remove(OwnerId, SingleProperty, 0, nullptr));
+		Test.TestFalse(Prefix + TEXT(": a name with no target is not a clear request"),
+			Api.Remove(OwnerId, SingleProperty, 0, ReferenceFunction));
+		Test.TestFalse(Prefix + TEXT(": same object and compatible but different method cannot unbind"),
+			Api.Remove(OwnerId, SingleProperty, FirstId, "OnMulticastReferences"));
+		Test.TestFalse(Prefix + TEXT(": same slot types with out direction cannot replace an input binding"),
+			Api.Add(OwnerId, SingleProperty, SecondId, "OnReferencesOut"));
+		Test.TestFalse(Prefix + TEXT(": same slot types with inout direction cannot replace an input binding"),
+			Api.Add(OwnerId, SingleProperty, SecondId, "OnReferencesInOut"));
+		Test.TestFalse(Prefix + TEXT(": an interface mismatch cannot replace the pair"),
+			Api.Add(OwnerId, SingleProperty, SecondId, "OnWrongReferences"));
 		Test.TestTrue(Prefix + TEXT(": the singlecast pair is present"),
 			Api.Contains(OwnerId, SingleProperty, FirstId, ReferenceFunction));
 		int32 FirstBefore = First->ReferenceCount;
@@ -478,6 +490,29 @@ bool FRsNativeDelegateWorldIsolationTest::RunTest(const FString& Parameters)
 		return false;
 	}
 
+	// 只改变相同 UE 类型的参数方向。普通 IsSignatureCompatibleWith 可能忽略这些标记。
+	TStrongObjectPtr<URsReferenceMulticastTestOwner> DirectionOwner(NewObject<URsReferenceMulticastTestOwner>(FirstWorld));
+	const uint64 DirectionOwnerId = Rureal::Interop::MakeObjectId(DirectionOwner.Get());
+	const uint64 DirectionTarget = Rureal::Interop::MakeObjectId(First->MulticastFirst.Get());
+	TestTrue(TEXT("Input-only multicast signature accepts the matching handler"),
+		Api.Add(DirectionOwnerId, "InValueNotify", DirectionTarget, "OnMulticastReferences"));
+	if (!TestFalse(TEXT("Multicast rejects the same slot types with out direction"),
+		Api.Add(DirectionOwnerId, "InValueNotify", DirectionTarget, "OnReferencesOut"))
+		|| !TestFalse(TEXT("Multicast rejects the same slot types with const-reference direction"),
+			Api.Add(DirectionOwnerId, "InValueNotify", DirectionTarget, "OnMulticastConstRefReferences")))
+	{
+		return false;
+	}
+	TestFalse(TEXT("Compatible but different method cannot remove the multicast pair"),
+		Api.Remove(DirectionOwnerId, "InValueNotify", DirectionTarget, "OnReferences"));
+	TestTrue(TEXT("Rejected mutations preserve exactly the original multicast callback"),
+		BroadcastEmptyArguments(*this, Api, DirectionOwnerId, "InValueNotify",
+			FindDelegateSignature(DirectionOwner->GetClass(), "InValueNotify"), FirstLabel));
+	TestEqual(TEXT("Only the correct direction ran"), First->MulticastFirst->MulticastReferenceCount, 1);
+	TestEqual(TEXT("No const-reference callback"), First->MulticastFirst->MulticastConstRefCount, 0);
+	TestEqual(TEXT("No out callback"), First->MulticastFirst->OutCount, 0);
+	TestTrue(TEXT("Matching multicast removal"), Api.Remove(DirectionOwnerId, "InValueNotify", DirectionTarget, "OnMulticastReferences"));
+
 	// Each owner has its own list; cross-owner contains/broadcast must miss.
 	const uint64 FirstOwnerId = Rureal::Interop::MakeObjectId(First->MulticastOwner.Get());
 	const uint64 SecondOwnerId = Rureal::Interop::MakeObjectId(Second->MulticastOwner.Get());
@@ -490,6 +525,14 @@ bool FRsNativeDelegateWorldIsolationTest::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
+	TestFalse(TEXT("An explicit cross-world multicast subscription is refused"),
+		Api.Add(FirstOwnerId, MulticastProperty, SecondTargetId, ListenerFunction));
+	TestFalse(TEXT("Cross-world removal is refused without changing either list"),
+		Api.Remove(SecondOwnerId, MulticastProperty, FirstTargetId, ListenerFunction));
+	TestFalse(TEXT("A legacy index-only target cannot remove a live full-id pair"),
+		Api.Remove(FirstOwnerId, MulticastProperty, static_cast<uint32>(FirstTargetId), ListenerFunction));
+	TestFalse(TEXT("A legacy index-only owner cannot mutate the live list"),
+		Api.Remove(static_cast<uint32>(FirstOwnerId), MulticastProperty, FirstTargetId, ListenerFunction));
 	TestFalse(TEXT("The first world's owner does not see the second world's target"),
 		Api.Contains(FirstOwnerId, MulticastProperty, SecondTargetId, ListenerFunction));
 	TestFalse(TEXT("The second world's owner does not see the first world's target"),
@@ -537,6 +580,19 @@ bool FRsNativeDelegateWorldIsolationTest::RunTest(const FString& Parameters)
 		Second->MulticastFirst->Count - SecondBefore, 1);
 
 	// Tearing down one world must not disturb the surviving world's delegate list.
+	const uint64 FirstSingleOwner = Rureal::Interop::MakeObjectId(First->SingleOwner.Get());
+	const uint64 FirstSingleTarget = Rureal::Interop::MakeObjectId(First->SingleFirst.Get());
+	TestTrue(TEXT("Singlecast owner binds before world teardown"),
+		Api.Add(FirstSingleOwner, SingleProperty, FirstSingleTarget, ReferenceFunction));
+	TestFalse(TEXT("A target from another world cannot replace the singlecast"),
+		Api.Add(FirstSingleOwner, SingleProperty, Rureal::Interop::MakeObjectId(Second->SingleFirst.Get()), ReferenceFunction));
+	TestTrue(TEXT("The local singlecast remains bound"),
+		Api.Contains(FirstSingleOwner, SingleProperty, FirstSingleTarget, ReferenceFunction));
+	First->SingleOwner->MarkAsGarbage();
+	First->SingleOwner.Reset();
+	TestFalse(TEXT("Dead owner cannot receive a clear sentinel"), Api.Remove(FirstSingleOwner, SingleProperty, 0, ""));
+	TestFalse(TEXT("Dead owner cannot broadcast to a surviving listener"), BroadcastEmptyArguments(
+		*this, Api, FirstSingleOwner, SingleProperty, SingleSignature, FirstLabel));
 	FirstWorld->DestroyWorld(false);
 	FirstWorld = nullptr;
 	const int32 SurvivingBefore = Second->MulticastFirst->Count;

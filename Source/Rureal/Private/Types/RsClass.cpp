@@ -1,29 +1,189 @@
 #include "Types/RsClass.h"
 
+#include "Binds/RsScriptAccess.h"
 #include "Engine/Blueprint.h"
 #include "Engine/SCS_Node.h"
 #include "Engine/SimpleConstructionScript.h"
+#include "Extensions/Replication/RsReplicationActor.h"
 #include "Internal/RsRuntimeAccess.h"
+#include "Net/Core/PropertyConditions/PropertyConditions.h"
+#include "Net/Core/PropertyConditions/RepChangedPropertyTracker.h"
+#include "Runtime/RsObjectId.h"
 #include "Runtime/RsRuntimeHost.h"
 #include "Rureal.h"
 #include "UObject/CoreNet.h"
+#include "UObject/GarbageCollection.h"
 #include "UObject/UnrealType.h"
+
+bool URsClass::ConfigureCustomReplication(
+	const Rureal::Interop::FRsScriptClassDescriptor& Descriptor, FString& OutError)
+{
+	OutError.Reset();
+	if (!IsInGameThread() || HasAnyClassFlags(CLASS_ReplicationDataIsSetUp)
+		|| Descriptor.PropertyCount < 0 || (Descriptor.PropertyCount > 0 && Descriptor.Properties == nullptr))
+	{
+		OutError = TEXT("invalid custom replication table or class already linked for networking.");
+		return false;
+	}
+
+	TArray<FName> Names;
+	for (int32 Index = 0; Index < Descriptor.PropertyCount; ++Index)
+	{
+		const auto& Field = Descriptor.Properties[Index];
+		if (Field.LifetimeCondition == nullptr)
+		{
+			continue;
+		}
+		FString Condition(UTF8_TO_TCHAR(Field.LifetimeCondition));
+		Condition.RemoveFromStart(TEXT("COND_"));
+		if (Condition != TEXT("Custom"))
+		{
+			continue;
+		}
+
+		const FName Name = Field.Name != nullptr ? FName(UTF8_TO_TCHAR(Field.Name)) : NAME_None;
+		if (Name.IsNone() || Names.Contains(Name) || Names.Num() >= 32
+			|| (Field.Flags & static_cast<uint32>(Rureal::Interop::EScriptPropertyFlags::Replicated)) == 0)
+		{
+			OutError = FString::Printf(TEXT("invalid Custom property '%s'; expected at most 32 distinct replicated fields."),
+				*Name.ToString());
+			return false;
+		}
+		Names.Add(Name);
+	}
+
+	if ((!Names.IsEmpty() || Descriptor.GetCustomReplicationState != nullptr)
+		&& (Names.IsEmpty() || GetSuperClass() != ARsReplicationActor::StaticClass()
+			|| Descriptor.GetCustomReplicationState == nullptr
+			|| Descriptor.CreateInstance == nullptr || Descriptor.DestroyInstance == nullptr))
+	{
+		OutError = TEXT("Custom replication requires RsReplicationActor, replicated Custom fields and an instance condition hook with create/destroy.");
+		return false;
+	}
+	CustomReplicationProperties = MoveTemp(Names);
+	CustomReplicationCallback = Descriptor.GetCustomReplicationState;
+	return true;
+}
 
 void URsClass::Link(FArchive& Ar, bool bRelinkExistingProperties)
 {
 	Super::Link(Ar, bRelinkExistingProperties);
 
-	// UE initializes COND_Custom on the replicated UObject, not on its UClass.
-	// Its default is active, so exclude these fields from replication entirely.
+	// GetLifetimeBlueprintReplicationList stops at this count. Recompute rather than
+	// incrementing on relink, and never count the native parent's replicated fields.
+	NumReplicatedProperties = 0;
 	for (FProperty* Property : TFieldRange<FProperty>(this, EFieldIteratorFlags::ExcludeSuper))
 	{
-		if (Property->HasAnyPropertyFlags(CPF_Net) && Property->GetBlueprintReplicationCondition() == COND_Custom)
+		if (!Property->HasAnyPropertyFlags(CPF_Net))
+		{
+			continue;
+		}
+		if (Property->GetBlueprintReplicationCondition() == COND_Custom
+			&& (!IsChildOf(ARsReplicationActor::StaticClass()) || !CustomReplicationProperties.Contains(Property->GetFName())))
 		{
 			Property->ClearPropertyFlags(CPF_Net | CPF_RepNotify);
 			Property->RepNotifyFunc = NAME_None;
 			UE_LOG(LogRureal, Warning, TEXT("Script class '%s': custom replication disabled for '%s' (no instance condition hook)."),
 				*GetName(), *Property->GetName());
+			continue;
 		}
+		++NumReplicatedProperties;
+	}
+}
+
+void URsClass::ApplyReplicationConditions(const ARsReplicationActor& Instance, FCustomPropertyConditionState* InitialState)
+{
+	// The tracker is created lazily *after* GetReplicatedCustomConditionState.
+	// PreReplication's IRepChangedPropertyTracker argument is a dummy in UE 5.8.
+	const bool bGameThread = IsInGameThread();
+	TSharedPtr<FRepChangedPropertyTracker> Tracker;
+	if (InitialState == nullptr)
+	{
+		if (!bGameThread || !IsValid(&Instance))
+		{
+			return;
+		}
+		Tracker = UE::Net::Private::FNetPropertyConditionManager::Get().FindPropertyTracker(FObjectKey(&Instance));
+		if (!Tracker.IsValid())
+		{
+			return;
+		}
+	}
+	const UClass* Actual = Instance.GetClass();
+	for (const UClass* It = Actual; It != nullptr; It = It->GetSuperClass())
+	{
+		const URsClass* Declaring = Cast<URsClass>(It);
+		if (Declaring == nullptr || Declaring->CustomReplicationProperties.IsEmpty())
+		{
+			continue;
+		}
+
+		// UE prepends parent slots and sorts ClassReps by offset. Snapshot indices,
+		// not FProperty pointers, before a callback that can invalidate reflection.
+		struct FSlot { uint16 RepIndex; uint32 Bit; };
+		TArray<FSlot, TInlineAllocator<32>> Slots;
+		const int32 Count = InitialState != nullptr ? InitialState->GetNumProperties() : Tracker->GetParentCount();
+		for (const FRepRecord& Rep : Actual->ClassReps)
+		{
+			const FProperty* Property = Rep.Property;
+			if (Property == nullptr || Property->GetOwnerClass() != Declaring
+				|| Property->GetBlueprintReplicationCondition() != COND_Custom || Property->RepIndex >= Count)
+			{
+				continue;
+			}
+			const int32 Bit = Declaring->CustomReplicationProperties.IndexOfByKey(Property->GetFName());
+			Slots.Add(FSlot{Property->RepIndex, Bit >= 0 && Bit < 32 ? (1u << Bit) : 0u});
+			if (InitialState != nullptr)
+			{
+				InitialState->SetActiveState(Property->RepIndex, false);
+			}
+		}
+
+		// A PIE copy has the same bit order, but never owns the DLL callback.
+		uint32 Mask = 0;
+		FRurealRuntimeHost* Host = bGameThread ? RsGetRuntimeHost() : nullptr;
+		if (!Slots.IsEmpty() && Host != nullptr && Host->CanScheduleScriptCallbacks()
+			&& !IsGarbageCollecting() && Host->HasScriptInstanceState(&Instance)
+			&& !Instance.IsTemplate() && !Instance.IsActorBeingDestroyed()
+			&& !Actual->HasAnyClassFlags(CLASS_NewerVersionExists))
+		{
+			const FName Name = Declaring->GetScriptClassName();
+			const URsClass* Registered = Host->FindScriptClass(Name);
+			const uint64 ObjectId = Rureal::Interop::MakeObjectId(&Instance);
+			if (IsValid(Registered) && Registered->CustomReplicationCallback != nullptr
+				&& Registered->CustomReplicationProperties == Declaring->CustomReplicationProperties && ObjectId != 0)
+			{
+				const uint64 Generation = Rureal::Script::GetReflectionGeneration();
+				const TWeakObjectPtr<const ARsReplicationActor> WeakInstance(&Instance);
+				const auto Callback = Registered->CustomReplicationCallback;
+				Mask = Callback(ObjectId);
+				if (!WeakInstance.IsValid() || Instance.GetClass() != Actual || Instance.IsActorBeingDestroyed()
+					|| (Tracker.IsValid() && Tracker != UE::Net::Private::FNetPropertyConditionManager::Get().FindPropertyTracker(FObjectKey(&Instance))))
+				{
+					return;
+				}
+				if (Generation != Rureal::Script::GetReflectionGeneration() || Host != RsGetRuntimeHost()
+					|| Host->FindScriptClass(Name) != Registered || !Host->HasScriptInstanceState(&Instance)
+					|| Registered->CustomReplicationCallback != Callback)
+				{
+					Mask = 0;
+				}
+			}
+		}
+		for (const FSlot& Slot : Slots)
+		{
+			const bool bActive = (Mask & Slot.Bit) != 0;
+			if (InitialState != nullptr)
+			{
+				InitialState->SetActiveState(Slot.RepIndex, bActive);
+			}
+			else if (Tracker->IsParentActive(Slot.RepIndex) != bActive)
+			{
+				UE::Net::Private::FNetPropertyConditionManager::Get().SetPropertyActiveOverride(&Instance, Slot.RepIndex, bActive);
+			}
+		}
+		// Only the direct native-adapter child can declare a custom mask.
+		return;
 	}
 }
 
@@ -61,6 +221,8 @@ void URsClass::PostDuplicate(bool bDuplicateForPIE)
 
 void URsClass::PurgeClass(bool bRecompilingOnLoad)
 {
+	UnbindCustomReplication();
+	CustomReplicationProperties.Reset();
 	Super::PurgeClass(bRecompilingOnLoad);
 	bDeferredCreation = false;
 	NumReplicatedProperties = 0;

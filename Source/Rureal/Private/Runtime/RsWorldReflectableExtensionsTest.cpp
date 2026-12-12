@@ -7,10 +7,12 @@
 #include "Extensions/CheatManager/RurealCheatManagerExtension.h"
 #include "Extensions/DataAssets/RurealPrimaryDataAsset.h"
 #include "Extensions/DeveloperSettings/RurealDeveloperSettings.h"
+#include "Extensions/DeveloperSettings/RsSettingsLifecycle.h"
 #include "Extensions/Replication/RurealReplicatedObject.h"
 #include "GameFramework/CheatManager.h"
 #include "Interop/RsInterop.h"
 #include "Misc/Guid.h"
+#include "Misc/ScopeExit.h"
 #include "RsKeyedBinding.h"
 #include "Rureal.h"
 #include "Runtime/RsRuntimeHost.h"
@@ -19,6 +21,9 @@
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UnrealType.h"
+
+namespace RurealWorldReflectableExtensionsTest
+{
 
 // M4-06: 公开可反射扩展的逐项对照（可自动化的部分）。
 // 不重复 DataTable、委托、CDO/SCS 等已有回归；这里聚焦开发者设置、主数据
@@ -218,6 +223,7 @@ bool FRsReflectableExtensionMatrixTest::RunTest(const FString& Parameters)
 		return false;
 	}
 	URsClass* const SettingsClass = Host.FindScriptClass(FName(*SettingsClassName));
+	ON_SCOPE_EXIT { Rureal::Extensions::UnregisterScriptExtensions(SettingsClass); };
 	if (!TestNotNull(TEXT("The script developer settings class is published"), SettingsClass)
 		|| !TestTrue(TEXT("The script developer settings class is concrete"),
 			SettingsClass->IsChildOf(URurealDeveloperSettings::StaticClass())
@@ -320,4 +326,5 @@ bool FRsReflectableExtensionMatrixTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+} // namespace RurealWorldReflectableExtensionsTest
 #endif // WITH_DEV_AUTOMATION_TESTS

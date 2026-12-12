@@ -5,6 +5,7 @@
 #include "Internal/RsRuntimeAccess.h"
 #include "Rureal.h"
 #include "Runtime/RsRuntimeHost.h"
+#include "Types/RsFunction.h"
 
 #include "Containers/Utf8String.h"
 #include "UObject/Class.h"
@@ -33,7 +34,7 @@
 #include "UObject/StructOnScope.h"
 #endif
 
-DECLARE_RUREAL_BINDER_CONTINUATION(Bind_RsScript)
+DECLARE_RUREAL_BINDER(Bind_RsScript)
 {
 using namespace Rureal::Script;
 
@@ -3746,45 +3747,8 @@ using namespace Rureal::Script;
 
 	bool InvokeParent(uint64 ObjectId, const ANSICHAR* FunctionName)
 	{
-		UObject* Object = ResolveObject(ObjectId);
-		if (Object == nullptr || FunctionName == nullptr)
-		{
-			return false;
-		}
-
-		UClass* ParentClass = Object->GetClass() != nullptr ? Object->GetClass()->GetSuperClass() : nullptr;
-		if (ParentClass == nullptr)
-		{
-			return false;
-		}
-
-		UFunction* ParentFunction = ParentClass->FindFunctionByName(FName(UTF8_TO_TCHAR(FunctionName)));
-		if (ParentFunction == nullptr)
-		{
-			UE_LOG(LogRureal, Warning, TEXT("Script parent call: function '%s' not found on %s."), UTF8_TO_TCHAR(FunctionName), *ParentClass->GetName());
-			return false;
-		}
-
-		// 父类事件可能有参数；ProcessEvent 需要按反射布局初始化的缓冲区。
-		const int32 ParmsSize = FMath::Max(static_cast<int32>(ParentFunction->ParmsSize), 1);
-		uint8* Params = static_cast<uint8*>(FMemory::Malloc(ParmsSize, 16));
-		FMemory::Memzero(Params, ParmsSize);
-
-		uint8 ParamsLeft = ParentFunction->NumParms;
-		for (TFieldIterator<FProperty> It(ParentFunction); It && ParamsLeft; ++It, --ParamsLeft)
-		{
-			It->InitializeValue_InContainer(Params);
-		}
-
-		Object->ProcessEvent(ParentFunction, Params);
-
-		ParamsLeft = ParentFunction->NumParms;
-		for (TFieldIterator<FProperty> It(ParentFunction); It && ParamsLeft; ++It, --ParamsLeft)
-		{
-			It->DestroyValue_InContainer(Params);
-		}
-		FMemory::Free(Params);
-		return true;
+		// Super 必须从当前跳板的声明类向上查找，不能从最派生接收者重新开始。
+		return URsFunction::InvokeParentById(ObjectId, FunctionName);
 	}
 #include "../../../../Rust/crates/rureal-core/keyed_bindings_rsscript.inl"
 }

@@ -2,6 +2,8 @@
 
 #include "Binds/RsScriptAccess.h"
 #include "Internal/RsRuntimeInternal.h"
+#include "Runtime/RsObjectId.h"
+#include "Types/RsFunction.h"
 #include "Rureal.h"
 
 #include "UObject/Class.h"
@@ -924,15 +926,34 @@ bool FRurealRuntimeHost::RegisterScriptDelegate(const Rureal::Interop::FRsScript
 		return false;
 	}
 	const int32 ParamCount = Descriptor->ParamCount;
+	if (ParamCount > MAX_uint8)
+	{
+		UE_LOG(LogRureal, Error, TEXT("%s: too many reflected parameter slots (%d)."), *Context, ParamCount);
+		return false;
+	}
 
+	using Rureal::Interop::EScriptParamFlags;
+	constexpr uint32 ReturnFlag = static_cast<uint32>(EScriptParamFlags::Return);
+	constexpr uint32 OutFlag = static_cast<uint32>(EScriptParamFlags::Out);
+	constexpr uint32 ReferenceFlag = static_cast<uint32>(EScriptParamFlags::Reference);
+	constexpr uint32 ConstFlag = static_cast<uint32>(EScriptParamFlags::Const);
 	TSet<FName> ParamNames;
 	bool bHasReturn = false;
+	bool bHasOutParams = false;
 	for (int32 Index = 0; Index < ParamCount; ++Index)
 	{
 		const Rureal::Interop::FRsScriptParamDescriptor& Param = Descriptor->Params[Index];
 		const FString ParamName = Param.Name != nullptr ? FString(UTF8_TO_TCHAR(Param.Name)) : FString();
 		const FName ParamKey(*ParamName);
-		const bool bReturn = (Param.Flags & static_cast<uint32>(Rureal::Interop::EScriptParamFlags::Return)) != 0;
+		// 描述符区分值、只读输入、纯 out、inout 和返回；不能将未知组合降级为输入。
+		if (Param.Flags != 0 && Param.Flags != ConstFlag && Param.Flags != OutFlag
+			&& Param.Flags != (OutFlag | ReferenceFlag) && Param.Flags != ReturnFlag)
+		{
+			UE_LOG(LogRureal, Error, TEXT("%s: invalid direction flags 0x%x at slot %d."), *Context, Param.Flags, Index);
+			return false;
+		}
+		const bool bReturn = (Param.Flags & ReturnFlag) != 0;
+		bHasOutParams |= (Param.Flags & (OutFlag | ReturnFlag)) != 0;
 		if (ParamName.IsEmpty() || ParamKey.IsNone() || ParamNames.Contains(ParamKey) || (bReturn && bHasReturn))
 		{
 			UE_LOG(LogRureal, Error, TEXT("Script delegate '%s': invalid or duplicate parameter at index %d."), *DelegateName, Index);
@@ -965,37 +986,57 @@ bool FRurealRuntimeHost::RegisterScriptDelegate(const Rureal::Interop::FRsScript
 		// 热重载会复用签名对象；重建前先清除参数。
 		PurgeScriptStruct(Signature);
 	}
-	Signature->FunctionFlags = FUNC_Public | FUNC_Delegate | FUNC_MulticastDelegate;
+	Signature->FunctionFlags = FUNC_Public | FUNC_Delegate;
+	// 描述符没有单播/多播位。带写回的签名只允许单播，不能把多个监听者的输出混在一起。
+	Signature->FunctionFlags |= bHasOutParams ? FUNC_HasOutParms : FUNC_MulticastDelegate;
 
-	TArray<FProperty*> Parameters;
+	TArray<TUniquePtr<FProperty>> Parameters;
 	for (int32 Index = 0; Index < ParamCount; ++Index)
 	{
 		const Rureal::Interop::FRsScriptParamDescriptor& Param = Descriptor->Params[Index];
-		const FString ParamName = Param.Name != nullptr ? FString(UTF8_TO_TCHAR(Param.Name)) : FString();
-		if (ParamName.IsEmpty())
+		const FName ParamName(UTF8_TO_TCHAR(Param.Name));
+		TUniquePtr<FProperty> Property(Param.TypeTree != nullptr
+			? CreateScriptPropertyFromType(Signature, ParamName, Param.TypeTree)
+			: CreateScriptProperty(Signature, ParamName, Param.Kind, Param.TypePath));
+		if (!Property)
 		{
-			continue;
+			UE_LOG(LogRureal, Error, TEXT("%s: cannot create parameter '%s'."), *Context, *ParamName.ToString());
+			QuarantineFailedType(Signature);
+			return false;
 		}
 
-		FProperty* Property = Param.TypeTree != nullptr
-			? CreateScriptPropertyFromType(Signature, FName(*ParamName), Param.TypeTree)
-			: CreateScriptProperty(Signature, FName(*ParamName), Param.Kind, Param.TypePath);
-		if (Property == nullptr)
+		Property->SetPropertyFlags(CPF_Parm);
+		if ((Param.Flags & ReturnFlag) != 0)
 		{
-			UE_LOG(LogRureal, Error, TEXT("Script delegate '%s': parameter '%s' has unsupported type %u."), *DelegateName, *ParamName, Param.Kind);
-			continue;
+			Property->SetPropertyFlags(CPF_OutParm | CPF_ReturnParm);
 		}
-
-		Property->PropertyFlags |= CPF_Parm;
-		ApplyScriptMetadata(Property, Param.Metadata, Param.MetadataCount);
-		Parameters.Add(Property);
+		else if ((Param.Flags & OutFlag) != 0)
+		{
+			Property->SetPropertyFlags(CPF_OutParm);
+			if ((Param.Flags & ReferenceFlag) != 0)
+			{
+				Property->SetPropertyFlags(CPF_ReferenceParm);
+			}
+		}
+		else if ((Param.Flags & ConstFlag) != 0)
+		{
+			Property->SetPropertyFlags(CPF_ConstParm);
+		}
+		ApplyScriptMetadata(Property.Get(), Param.Metadata, Param.MetadataCount);
+		Parameters.Add(MoveTemp(Property));
 	}
 
 	for (int32 ParameterIndex = Parameters.Num() - 1; ParameterIndex >= 0; --ParameterIndex)
 	{
-		Signature->AddCppProperty(Parameters[ParameterIndex]);
+		Signature->AddCppProperty(Parameters[ParameterIndex].Release());
 	}
 	Signature->StaticLink(true);
+	if (Signature->NumParms != ParamCount || bHasReturn != (Signature->GetReturnProperty() != nullptr))
+	{
+		UE_LOG(LogRureal, Error, TEXT("%s: linked delegate signature lost a parameter or return slot."), *Context);
+		QuarantineFailedType(Signature);
+		return false;
+	}
 	ApplyScriptTypeMetadata(
 		Signature,
 		DelegateName,
@@ -1024,6 +1065,10 @@ bool FRurealRuntimeHost::RegisterScriptDelegateImpl(const ANSICHAR* ClassName, c
 
 	const FName ScriptClassName(UTF8_TO_TCHAR(ClassName));
 	const FName DelegatePropertyName(UTF8_TO_TCHAR(PropertyName));
+	if (ScriptClassName.IsNone() || DelegatePropertyName.IsNone())
+	{
+		return false;
+	}
 	if (EntryReflection != nullptr)
 	{
 		EntryReflection->DelegateImpls.FindOrAdd(ScriptClassName).AddUnique(DelegatePropertyName);
@@ -1038,13 +1083,21 @@ bool FRurealRuntimeHost::RegisterScriptDelegateImpl(const ANSICHAR* ClassName, c
 
 void FRurealRuntimeHost::RefreshScriptDelegateBindings(const FName& ScriptClassName)
 {
-	if (URsClass* const* ScriptClass = ScriptClasses.Find(ScriptClassName); ScriptClass != nullptr && *ScriptClass != nullptr)
+	const FRsCompiledScriptClass* Declaration = CompiledClasses.FindRef(FindScriptClass(ScriptClassName));
+	if (Declaration == nullptr)
 	{
-		for (const TPair<uint64, TWeakObjectPtr<UObject>>& Pair : ScriptObjects)
+		return; // 类仍在等待依赖，实例提交时再绑定。
+	}
+	for (const auto& Pair : ScriptObjects)
+	{
+		UObject* Object = Pair.Value.Get();
+		for (UClass* It = Object != nullptr ? Object->GetClass() : nullptr; It != nullptr; It = It->GetSuperClass())
 		{
-			if (UObject* Object = Pair.Value.Get(); Object != nullptr && Object->IsA(*ScriptClass))
+			// PIE 副本共享声明，但不一定是规范 UClass 的 IsA；只能用副本自己的属性布局。
+			if (CompiledClasses.FindRef(It) == Declaration)
 			{
-				BindDelegatesForObject(Object, *ScriptClass);
+				EnsureScriptDelegates(Object);
+				break;
 			}
 		}
 	}
@@ -1150,34 +1203,22 @@ bool FRurealRuntimeHost::RegisterScriptExtensions(const Rureal::Interop::FRsScri
 
 void FRurealRuntimeHost::EnsureScriptDelegates(UObject* Object)
 {
-	if (Object == nullptr)
-	{
-		return;
-	}
-
-	for (UClass* Class = Object->GetClass(); Class != nullptr; Class = Class->GetSuperClass())
-	{
-		FRsCompiledScriptClass* const* Compiled = CompiledClasses.Find(Class);
-		if (Compiled != nullptr && *Compiled != nullptr)
-		{
-			BindDelegatesForObject(Object, (*Compiled)->Class);
-			return;
-		}
-	}
+	BindDeclaredScriptDelegates(Object);
 }
 
 void FRurealRuntimeHost::BindDelegatesForObject(UObject* Object, UClass* ScriptClass)
 {
-	if (Object == nullptr || ScriptClass == nullptr)
+	if (!IsInGameThread() || bRollingBackEntry || !IsValid(Object) || !IsValid(ScriptClass)
+		|| !Object->IsA(ScriptClass) || FindScriptObject(Rureal::Interop::MakeObjectId(Object)) != Object)
 	{
 		return;
 	}
-
-	const URsClass* RsScriptClass = Cast<URsClass>(ScriptClass);
-	const FName ScriptName = RsScriptClass != nullptr
-		? RsScriptClass->GetScriptClassName()
-		: ScriptClass->GetFName();
-	const TArray<FName>* Properties = DelegateImpls.Find(ScriptName);
+	const FRsCompiledScriptClass* Declaration = CompiledClasses.FindRef(ScriptClass);
+	if (Declaration == nullptr || !IsValid(Declaration->Class))
+	{
+		return;
+	}
+	const TArray<FName>* Properties = DelegateImpls.Find(Declaration->Class->GetScriptClassName());
 	if (Properties == nullptr)
 	{
 		return;
@@ -1186,18 +1227,41 @@ void FRurealRuntimeHost::BindDelegatesForObject(UObject* Object, UClass* ScriptC
 	for (const FName& PropertyName : *Properties)
 	{
 		FProperty* Property = FindFProperty<FProperty>(ScriptClass, PropertyName);
-		UFunction* Function = ScriptClass->FindFunctionByName(PropertyName);
-		if (Property == nullptr || Function == nullptr)
+		// BindUFunction 最终在接收者上按名称分派；检查该实现，而不是父类的同名桩。
+		UFunction* Function = Object->FindFunction(PropertyName);
+		FMulticastDelegateProperty* Multicast = CastField<FMulticastDelegateProperty>(Property);
+		FDelegateProperty* Single = CastField<FDelegateProperty>(Property);
+		UFunction* Signature = nullptr;
+		if (Multicast != nullptr)
 		{
-			UE_LOG(LogRureal, Warning, TEXT("Script delegate '%s': missing property or function."), *PropertyName.ToString());
+			Signature = Multicast->SignatureFunction;
+		}
+		else if (Single != nullptr)
+		{
+			Signature = Single->SignatureFunction;
+		}
+		const URsFunction* Handler = Cast<URsFunction>(Function);
+		if (!IsValid(Signature) || !IsValid(Function) || Property == nullptr || Property->ArrayDim != 1
+			|| FindFProperty<FProperty>(Object->GetClass(), PropertyName) != Property
+			|| (Multicast != nullptr && !Signature->HasAnyFunctionFlags(FUNC_MulticastDelegate))
+			|| Function->HasAnyFunctionFlags(FUNC_Static | FUNC_Delegate)
+			|| !URsFunction::MatchesReflectedSignature(Signature, Function)
+			|| (Handler != nullptr && !CanDispatchScriptFunction(Handler, Object)))
+		{
+			UE_LOG(LogRureal, Warning, TEXT("Script delegate '%s': missing or incompatible target on '%s'."),
+				*PropertyName.ToString(), *Object->GetClass()->GetName());
 			continue;
 		}
 
 		FScriptDelegate ScriptDelegate;
 		ScriptDelegate.BindUFunction(Object, PropertyName);
+		if (!ScriptDelegate.IsBound())
+		{
+			continue;
+		}
 		uint8* Data = Property->ContainerPtrToValuePtr<uint8>(Object);
 
-		if (FMulticastDelegateProperty* Multicast = CastField<FMulticastDelegateProperty>(Property))
+		if (Multicast != nullptr)
 		{
 			const FMulticastScriptDelegate* Existing = Multicast->GetMulticastDelegate(Data);
 			if (Existing != nullptr && Existing->Contains(ScriptDelegate))
@@ -1209,7 +1273,7 @@ void FRurealRuntimeHost::BindDelegatesForObject(UObject* Object, UClass* ScriptC
 			continue;
 		}
 
-		if (FDelegateProperty* Single = CastField<FDelegateProperty>(Property))
+		if (Single != nullptr)
 		{
 			const FScriptDelegate* Existing = Single->GetPropertyValuePtr(Data);
 			if (Existing == nullptr || !Existing->IsBound())

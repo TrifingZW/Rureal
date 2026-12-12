@@ -21,6 +21,9 @@
 #include "UObject/SoftObjectPath.h"
 #include "UObject/StrongObjectPtr.h"
 
+namespace RurealSecondPieIsolationTest
+{
+
 // M4-06 cross-scenario: a Rust-derived cancellable async action starts a real
 // world-scoped stream from ReceiveActivate. A second PIE world appears and is torn
 // down while the first action is still in flight; the first action, its stream, and
@@ -658,4 +661,5 @@ bool FRsRustDerivedAsyncSecondPieIsolationTest::RunTest(const FString& Parameter
 	return true;
 }
 
+} // namespace RurealSecondPieIsolationTest
 #endif // WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR

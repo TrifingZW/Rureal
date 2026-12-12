@@ -6,7 +6,8 @@
 #include "UObject/Object.h"
 #include "RsFieldNotifyAdapter.generated.h"
 
-class FIntProperty;
+class FProperty;
+class URsFieldNotifyAdapterBinding;
 
 /**
  * Native INotifyFieldValueChanged adapter for one script-exposed reflected field.
@@ -32,19 +33,18 @@ public:
 	/**
 	 * Binds this adapter to FieldName on InTarget.
 	 *
-	 * Succeeds only when the target is non-null, the property exists on its class,
-	 * is a single non-container int32, and is reflected. Binding always replaces the
-	 * previous state: any previous binding and all subscriptions are cleared first,
-	 * so a failed bind leaves the adapter unbound.
+	 * Requires a live instance and a supported writable, Blueprint-visible script field.
+	 * Ordinary game-thread binds clear all previous subscriptions even on failure.
+	 * Off-thread and reentrant binds are refused without touching the current binding.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Rureal|FieldNotify")
 	bool BindToField(UObject* InTarget, FName InFieldName);
 
-	/** Drops the binding and all subscriptions. */
+	/** Drops the binding and subscriptions. During delivery, takes effect after that broadcast. */
 	UFUNCTION(BlueprintCallable, Category = "Rureal|FieldNotify")
 	void Unbind();
 
-	/** True when a target is alive and its reflected int32 field resolves. */
+	/** True while the target, declaring class policy and reflected field still agree. */
 	UFUNCTION(BlueprintPure, Category = "Rureal|FieldNotify")
 	bool IsBound() const;
 
@@ -59,16 +59,44 @@ public:
 	/** Field id published by this adapter; invalid when unbound. */
 	UE::FieldNotification::FFieldId GetFieldId() const;
 
-	/** Reads the target property storage. False when unbound or not an int32 field. */
+	/** Reads int32 storage or the declared script getter. A failed read preserves OutValue. */
 	UFUNCTION(BlueprintPure, Category = "Rureal|FieldNotify")
 	bool GetInt32(int32& OutValue) const;
 
 	/**
-	 * Writes the target property storage.
-	 * Broadcasts once only when the stored value actually changes.
+	 * Writes int32 storage or calls the paired script setter. Broadcasts only on a
+	 * confirmed change of the observable value, including after setter normalization.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Rureal|FieldNotify")
 	bool SetInt32(int32 InValue);
+
+	/** Exact-width signed integer access, without a floating-point intermediate. */
+	UFUNCTION(BlueprintPure, Category = "Rureal|FieldNotify")
+	bool GetInt64(int64& OutValue) const;
+
+	UFUNCTION(BlueprintCallable, Category = "Rureal|FieldNotify")
+	bool SetInt64(int64 InValue);
+
+	/** Uses FBoolProperty's storage operations rather than reinterpreting a bitfield. */
+	UFUNCTION(BlueprintPure, Category = "Rureal|FieldNotify")
+	bool GetBool(bool& OutValue) const;
+
+	UFUNCTION(BlueprintCallable, Category = "Rureal|FieldNotify")
+	bool SetBool(bool InValue);
+
+	/** Copies the string; no borrowed storage crosses the notification callback. */
+	UFUNCTION(BlueprintPure, Category = "Rureal|FieldNotify")
+	bool GetString(FString& OutValue) const;
+
+	UFUNCTION(BlueprintCallable, Category = "Rureal|FieldNotify")
+	bool SetString(const FString& InValue);
+
+	/** Compares names using UE name identity. */
+	UFUNCTION(BlueprintPure, Category = "Rureal|FieldNotify")
+	bool GetNameValue(FName& OutValue) const;
+
+	UFUNCTION(BlueprintCallable, Category = "Rureal|FieldNotify")
+	bool SetNameValue(FName InValue);
 
 	/** Broadcasts the current field without writing to the target. */
 	UFUNCTION(BlueprintCallable, Category = "Rureal|FieldNotify")
@@ -90,20 +118,33 @@ public:
 	//~ End INotifyFieldValueChanged
 
 private:
-	/** Resolves the bound property as a writable int32, or null. */
-	FIntProperty* FindIntProperty() const;
+	/** Re-resolve on each use. A recompiled class must not reuse an old slot or route. */
+	FProperty* ResolveField() const;
+	bool MatchesField(UE::FieldNotification::FFieldId Id) const;
+	bool InvokeAccessor(FName FunctionName, bool bSetter, int32& Value) const;
+
+	template <typename PropertyType, typename ValueType>
+	bool ReadStorage(ValueType& OutValue) const;
+
+	template <typename PropertyType, typename ValueType>
+	bool WriteStorage(const ValueType& InValue);
 
 	/** One-field descriptor so the standard FieldNotify lookup resolves this adapter. */
 	struct FSingleFieldDescriptor : public UE::FieldNotification::IClassDescriptor
 	{
-		FName FieldName;
+		TWeakObjectPtr<URsFieldNotifyAdapter> Adapter;
 		virtual void ForEachField(
 			const UClass* Class,
 			TFunctionRef<bool(UE::FieldNotification::FFieldId)> Callback) const override;
 	};
 
 	TWeakObjectPtr<UObject> Target;
+	TWeakObjectPtr<UClass> TargetClass;
+	TWeakObjectPtr<URsFieldNotifyAdapterBinding> Policy;
 	FName FieldName;
+	mutable bool bCallingAccessor = false;
+	bool bBroadcasting = false;
+	bool bPendingUnbind = false;
 	FSingleFieldDescriptor FieldDescriptor;
 	UE::FieldNotification::FFieldMulticastDelegate Delegates;
 };

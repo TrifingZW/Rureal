@@ -14,6 +14,9 @@
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
 
+namespace RurealRustDerivedAsyncActionTest
+{
+
 // M4-06 cross-scenario: a Rust script class (the production descriptor path) derives
 // from the cancellable async base and overrides ReceiveActivate/ReceiveCancel. The K2
 // cancellation fixtures cover a Blueprint override; this one covers the Rust-derived
@@ -230,4 +233,5 @@ bool FRsRustDerivedAsyncActionTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+} // namespace RurealRustDerivedAsyncActionTest
 #endif // WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR

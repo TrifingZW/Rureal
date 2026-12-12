@@ -12,6 +12,9 @@
 #include "Runtime/RsObjectId.h"
 #include "UObject/SoftObjectPath.h"
 
+namespace RurealWorldAsyncLoadCleanupTest
+{
+
 namespace
 {
 	constexpr ANSICHAR AsyncLoadFixturePath[] = "/Engine/BasicShapes/Cube.Cube";
@@ -231,4 +234,5 @@ bool FRsWorldAsyncLoadCleanupTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+} // namespace RurealWorldAsyncLoadCleanupTest
 #endif // WITH_DEV_AUTOMATION_TESTS

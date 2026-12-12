@@ -5,6 +5,8 @@
 #include "Interop/RsInterop.h"
 #include "RsClass.generated.h"
 
+class ARsReplicationActor;
+
 /** 需要依赖蓝图重新编译的结构性变更。 */
 enum class ERsClassDirtyFlags : uint8
 {
@@ -75,7 +77,16 @@ public:
 	/** 所属蓝图被复制时重建生成的类。 */
 	virtual void PostDuplicate(bool bDuplicateForPIE) override;
 
-	/** 在创建复制布局之前禁用没有实例钩子的自定义复制属性。 */
+	/** 编译期间、首次 Link 前调用；只复制字段名与模块期回调，不借用注册期描述符。 */
+	bool ConfigureCustomReplication(const Rureal::Interop::FRsScriptClassDescriptor& Descriptor, FString& OutError);
+
+	/** 撤销注册时解绑，保留存量布局的位序，以便剩余对象按全关闭处理。 */
+	void UnbindCustomReplication() { CustomReplicationCallback = nullptr; }
+
+	/** 初始化或刷新实际 Actor 上的脚本条件；InitialState 为空表示 PreReplication。 */
+	static void ApplyReplicationConditions(const ARsReplicationActor& Instance, FCustomPropertyConditionState* InitialState);
+
+	/** 重算本类复制属性数，并在创建复制布局前排除没有实例钩子的自定义属性。 */
 	virtual void Link(FArchive& Ar, bool bRelinkExistingProperties) override;
 
 	/** 类被清除时重置延迟构造状态。 */
@@ -94,6 +105,12 @@ private:
 	/** 来自 Rust 描述符的逻辑类名。 */
 	UPROPERTY()
 	FName ScriptClassName;
+
+	/** Custom 子序列按描述符顺序编号；PIE 副本保留位序，不复制或序列化 DLL 地址。 */
+	UPROPERTY()
+	TArray<FName> CustomReplicationProperties;
+
+	Rureal::Interop::FScriptCustomReplicationFn CustomReplicationCallback = nullptr;
 
 	/** 仅编辑器使用的重编译状态；按设计不参与序列化。 */
 	ERsClassDirtyFlags DirtyFlags = ERsClassDirtyFlags::None;

@@ -1,30 +1,31 @@
-#include "Misc/AutomationTest.h"
+#include "Runtime/RsScriptInheritanceDelegateEndpoint.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
-#include "Engine/EngineTypes.h"
 #include "Engine/World.h"
+#include "GameFramework/Actor.h"
+#include "HAL/PlatformProcess.h"
+#include "Internal/RsRuntimeAccess.h"
+#include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
+#include "Misc/Guid.h"
 #include "Misc/Parse.h"
 #include "Misc/ScopeExit.h"
 #include "RsKeyedBinding.h"
 #include "Runtime/RsObjectId.h"
+#include "Runtime/RsRuntimeHost.h"
 #include "Types/RsDelegateTest.h"
-#include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/StructOnScope.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UnrealType.h"
 
-// M4-03 delegate lifecycle across two ends. The enabled case drives two independent
-// endpoint object graphs step by step and asserts that every bind, unbind, expiry and
-// broadcast is scoped to the end that performed it. The cross-process half - real
-// replication, RPC delivery and per-endpoint receipts - needs the M4-05 network
-// fixture and stays as a disabled skeleton below.
 namespace
 {
 	constexpr ANSICHAR LifecycleProperty[] = "ContainerNotify";
 	constexpr ANSICHAR LifecycleFunction[] = "OnLabels";
+	constexpr ANSICHAR LifecycleSingle[] = "ReferenceQuery";
+	constexpr ANSICHAR LifecycleQuery[] = "OnReferences";
 
 	using FLifecyclePair = bool (RUREAL_KEYED_CC *)(uint64, const ANSICHAR*, uint64, const ANSICHAR*);
 	using FLifecycleBroadcast = bool (RUREAL_KEYED_CC *)(uint64, const ANSICHAR*, uint8*);
@@ -52,62 +53,225 @@ namespace
 			return Add != nullptr && Remove != nullptr && Contains != nullptr && Broadcast != nullptr;
 		}
 	};
+}
 
-	UFunction* FindLifecycleSignature()
+/** 每个阶段都经过发布的绑定键，不调用测试对象的原生委托捷径。 */
+struct FRsScriptInheritanceDelegateEndpoint::FState
+{
+	FState(UObject* InScope, bool bInServer)
+		: Scope(InScope)
+		, bServer(bInServer)
+		, Owner(NewObject<URsDelegateTestListener>(InScope))
+		, Single(NewObject<URsReferenceDelegateTestOwner>(InScope))
+		, First(NewObject<URsDelegateTestListener>(InScope))
+		, Second(NewObject<URsDelegateTestListener>(InScope))
+		, OwnerId(Rureal::Interop::MakeObjectId(Owner.Get()))
+		, SingleId(Rureal::Interop::MakeObjectId(Single.Get()))
+		, A(Rureal::Interop::MakeObjectId(First.Get()))
+		, B(Rureal::Interop::MakeObjectId(Second.Get()))
 	{
-		FProperty* const Property = FindFProperty<FProperty>(
-			URsDelegateTestListener::StaticClass(), FName(UTF8_TO_TCHAR(LifecycleProperty)));
-		const FMulticastDelegateProperty* const Multicast = CastField<FMulticastDelegateProperty>(Property);
-		return Multicast != nullptr ? Multicast->SignatureFunction : nullptr;
 	}
 
-	/**
-	 * One network end. Every object lives in `World`, which keeps the two ends apart
-	 * without relying on process-local object ids being distinct.
-	 */
-	struct FDelegateEndpoint
+	TWeakObjectPtr<UObject> Scope;
+	bool bServer;
+	int32 NextPhase = 0;
+	TStrongObjectPtr<URsDelegateTestListener> Owner;
+	TStrongObjectPtr<URsReferenceDelegateTestOwner> Single;
+	TStrongObjectPtr<URsDelegateTestListener> First;
+	TStrongObjectPtr<URsDelegateTestListener> Second;
+	const uint64 OwnerId;
+	const uint64 SingleId;
+	const uint64 A;
+	const uint64 B;
+	uint64 Expired = 0;
+
+	bool Run(int32 Phase, FString& Receipt)
 	{
-		FDelegateEndpoint(UWorld* InWorld, const FString& InLabel)
-			: World(InWorld)
-			, Label(InLabel)
-			, Owner(NewObject<URsDelegateTestListener>(InWorld))
-			, First(NewObject<URsDelegateTestListener>(InWorld))
-			, Second(NewObject<URsDelegateTestListener>(InWorld))
+		const FLifecycleApi Api;
+		const auto* MultiProperty = FindFProperty<FMulticastDelegateProperty>(
+			URsDelegateTestListener::StaticClass(), TEXT("ContainerNotify"));
+		const auto* SingleProperty = FindFProperty<FDelegateProperty>(
+			URsReferenceDelegateTestOwner::StaticClass(), TEXT("ReferenceQuery"));
+		if (!Api.IsComplete() || MultiProperty == nullptr || SingleProperty == nullptr
+			|| !IsValid(MultiProperty->SignatureFunction) || !IsValid(SingleProperty->SignatureFunction)
+			|| !IsValid(Owner.Get()) || !IsValid(Single.Get()) || !IsValid(First.Get()) || !IsValid(Second.Get())
+			|| OwnerId == 0 || SingleId == 0 || A == 0 || B == 0 || A == B)
 		{
+			Receipt += TEXT(" missing-input");
+			return false;
 		}
-
-		uint64 OwnerId() const { return Rureal::Interop::MakeObjectId(Owner.Get()); }
-		uint64 FirstId() const { return Rureal::Interop::MakeObjectId(First.Get()); }
-		uint64 SecondId() const { return Rureal::Interop::MakeObjectId(Second.Get()); }
-
-		/** Dispatches through the published key; the signature has one array input. */
-		bool Broadcast(FAutomationTestBase& Test, const FLifecycleApi& Api, UFunction* Signature) const
+		Receipt += FString::Printf(TEXT(" owner=%llu single=%llu a=%llu b=%llu"), OwnerId, SingleId, A, B);
+		bool bPassed = true;
+		const auto Expect = [&](const TCHAR* Operation, bool Actual, bool Expected = true)
 		{
-			if (!Test.TestNotNull(Label + TEXT(": delegate signature"), Signature))
+			Receipt += FString::Printf(TEXT(" %s=%d"), Operation, Actual ? 1 : 0);
+			bPassed &= Actual == Expected;
+		};
+		const auto Broadcast = [&](uint64 Id, const ANSICHAR* Name, UFunction* Signature)
+		{
+			FStructOnScope Frame(Signature);
+			return Api.Broadcast(Id, Name, Frame.GetStructMemory());
+		};
+		const int32 BeforeA = First->Count;
+		const int32 BeforeB = Second->Count;
+		const int32 BeforeSingleA = First->ReferenceCount;
+		const int32 BeforeSingleB = Second->ReferenceCount;
+		const uint64 Removed = bServer ? A : B;
+		const uint64 Survivor = bServer ? B : A;
+
+		if (Phase == 0)
+		{
+			Expect(TEXT("addA"), Api.Add(OwnerId, LifecycleProperty, A, LifecycleFunction));
+			Expect(TEXT("replayA"), Api.Add(OwnerId, LifecycleProperty, A, LifecycleFunction));
+			Expect(TEXT("addB"), Api.Add(OwnerId, LifecycleProperty, B, LifecycleFunction));
+			Expect(TEXT("singleA"), Api.Add(SingleId, LifecycleSingle, A, LifecycleQuery));
+			Expect(TEXT("replaySingle"), Api.Add(SingleId, LifecycleSingle, A, LifecycleQuery));
+			Expect(TEXT("unknown"), Api.Add(OwnerId, LifecycleProperty, A, "MissingHandler"), false);
+			Expect(TEXT("wrongReturn"), Api.Add(OwnerId, LifecycleProperty, A, "QueryContainers"), false);
+			Expect(TEXT("zero"), Api.Add(OwnerId, LifecycleProperty, 0, LifecycleFunction), false);
+			Expect(TEXT("wrongPair"), Api.Remove(SingleId, LifecycleSingle, A, "OnMulticastReferences"), false);
+			Expect(TEXT("wrongDirection"), Api.Add(SingleId, LifecycleSingle, B, "OnReferencesInOut"), false);
+			Expect(TEXT("multiClear"), Api.Remove(OwnerId, LifecycleProperty, 0, ""), false);
+			Expect(TEXT("nullClear"), Api.Remove(SingleId, LifecycleSingle, 0, nullptr), false);
+			if (!bPassed)
+			{
+				return false; // 错误签名若意外被接受，不得拿合法签名的缓冲区调用它。
+			}
+		}
+		// Server 先删 A，Client 下一轮才删 B。未操作的一端必须继续收到原始订阅。
+		if ((Phase == 1 && bServer) || (Phase == 2 && !bServer))
+		{
+			Expect(TEXT("remove"), Api.Remove(OwnerId, LifecycleProperty, Removed, LifecycleFunction));
+			Expect(TEXT("repeatRemove"), Api.Remove(OwnerId, LifecycleProperty, Removed, LifecycleFunction), false);
+			Expect(TEXT("replace"), Api.Add(SingleId, LifecycleSingle, B, LifecycleQuery));
+			Expect(TEXT("displaced"), Api.Remove(SingleId, LifecycleSingle, A, LifecycleQuery), false);
+		}
+		if (Phase == 3)
+		{
+			TStrongObjectPtr<URsDelegateTestListener> Expiring(NewObject<URsDelegateTestListener>(Scope.Get()));
+			if (!IsValid(Expiring.Get()))
 			{
 				return false;
 			}
-			FStructOnScope Frame(Signature);
-			return Api.Broadcast(OwnerId(), LifecycleProperty, Frame.GetStructMemory());
+			Expired = Rureal::Interop::MakeObjectId(Expiring.Get());
+			Receipt += FString::Printf(TEXT(" expired=%llu"), Expired);
+			Expect(TEXT("temporary"), Api.Add(OwnerId, LifecycleProperty, Expired, LifecycleFunction));
+			Expect(TEXT("temporarySingle"), Api.Add(SingleId, LifecycleSingle, Expired, LifecycleQuery));
+			Expiring->MarkAsGarbage();
+			Expiring.Reset();
+			Expect(TEXT("deadContains"), Api.Contains(OwnerId, LifecycleProperty, Expired, LifecycleFunction), false);
+			Expect(TEXT("deadAdd"), Api.Add(OwnerId, LifecycleProperty, Expired, LifecycleFunction), false);
+			Expect(TEXT("deadRemove"), Api.Remove(OwnerId, LifecycleProperty, Expired, LifecycleFunction), false);
+			Expect(TEXT("deadSingle"), Broadcast(SingleId, LifecycleSingle, SingleProperty->SignatureFunction), false);
+			Expect(TEXT("recover"), Api.Add(SingleId, LifecycleSingle, B, LifecycleQuery));
+			Expect(TEXT("staleSingle"), Api.Remove(SingleId, LifecycleSingle, Expired, LifecycleQuery), false);
+		}
+		if (Phase == 4)
+		{
+			Expect(TEXT("lateRemove"), Api.Remove(OwnerId, LifecycleProperty, Expired, LifecycleFunction), false);
+			Expect(TEXT("survived"), Api.Contains(OwnerId, LifecycleProperty, Survivor, LifecycleFunction));
+			Expect(TEXT("last"), Api.Remove(OwnerId, LifecycleProperty, Survivor, LifecycleFunction));
+			Expect(TEXT("clear"), Api.Remove(SingleId, LifecycleSingle, 0, ""));
+			Expect(TEXT("repeatClear"), Api.Remove(SingleId, LifecycleSingle, 0, ""));
+		}
+		if (Phase == 5)
+		{
+			Expect(TEXT("rearm"), Api.Add(OwnerId, LifecycleProperty, A, LifecycleFunction));
+			Expect(TEXT("rearmSingle"), Api.Add(SingleId, LifecycleSingle, B, LifecycleQuery));
+			Owner->MarkAsGarbage();
+			Single->MarkAsGarbage();
+			Owner.Reset();
+			Single.Reset();
+			Expect(TEXT("deadOwnerAdd"), Api.Add(OwnerId, LifecycleProperty, A, LifecycleFunction), false);
+			Expect(TEXT("deadOwnerRemove"), Api.Remove(OwnerId, LifecycleProperty, A, LifecycleFunction), false);
+			Expect(TEXT("deadOwnerClear"), Api.Remove(SingleId, LifecycleSingle, 0, ""), false);
 		}
 
-		UWorld* World = nullptr;
-		FString Label;
-		TStrongObjectPtr<URsDelegateTestListener> Owner;
-		TStrongObjectPtr<URsDelegateTestListener> First;
-		TStrongObjectPtr<URsDelegateTestListener> Second;
-	};
-
-	struct FEndpointCounts
-	{
-		int32 First = 0;
-		int32 Second = 0;
-	};
-
-	FEndpointCounts SnapshotCounts(const FDelegateEndpoint& Endpoint)
-	{
-		return FEndpointCounts{Endpoint.First->Count, Endpoint.Second->Count};
+		const bool bActive = Phase < 4;
+		const bool bChanged = Phase >= (bServer ? 1 : 2);
+		const bool bA = bActive && (!bChanged || !bServer);
+		const bool bB = bActive && (!bChanged || bServer);
+		const bool bSingleA = bActive && !bChanged;
+		const bool bSingleB = bActive && bChanged;
+		Expect(TEXT("hasA"), Api.Contains(OwnerId, LifecycleProperty, A, LifecycleFunction), bA);
+		Expect(TEXT("hasB"), Api.Contains(OwnerId, LifecycleProperty, B, LifecycleFunction), bB);
+		Expect(TEXT("hasSingleA"), Api.Contains(SingleId, LifecycleSingle, A, LifecycleQuery), bSingleA);
+		Expect(TEXT("hasSingleB"), Api.Contains(SingleId, LifecycleSingle, B, LifecycleQuery), bSingleB);
+		Expect(TEXT("broadcast"), Broadcast(OwnerId, LifecycleProperty, MultiProperty->SignatureFunction), bActive);
+		Expect(TEXT("query"), Broadcast(SingleId, LifecycleSingle, SingleProperty->SignatureFunction), bActive);
+		const int32 DeltaA = First->Count - BeforeA;
+		const int32 DeltaB = Second->Count - BeforeB;
+		const int32 DeltaSingleA = First->ReferenceCount - BeforeSingleA;
+		const int32 DeltaSingleB = Second->ReferenceCount - BeforeSingleB;
+		Receipt += FString::Printf(TEXT(" delta=%d,%d,%d,%d"), DeltaA, DeltaB, DeltaSingleA, DeltaSingleB);
+		return bPassed && DeltaA == int32(bA) && DeltaB == int32(bB)
+			&& DeltaSingleA == int32(bSingleA) && DeltaSingleB == int32(bSingleB)
+			&& First->InOutCount == 0 && Second->InOutCount == 0;
 	}
+};
+
+FRsScriptInheritanceDelegateEndpoint::FRsScriptInheritanceDelegateEndpoint() = default;
+FRsScriptInheritanceDelegateEndpoint::~FRsScriptInheritanceDelegateEndpoint() = default;
+
+bool FRsScriptInheritanceDelegateEndpoint::Advance(AActor* ReplicatedActor, int32 Phase, FString& OutReceipt)
+{
+	OutReceipt.Reset();
+	FString RunId;
+	FGuid Run;
+	if (!IsInGameThread() || !IsValid(ReplicatedActor) || ReplicatedActor->IsActorBeingDestroyed()
+		|| !ReplicatedActor->GetIsReplicated() || ReplicatedActor->IsTemplate()
+		|| !FParse::Value(FCommandLine::Get(), TEXT("RurealNetworkFixture="), RunId)
+		|| !FGuid::ParseExact(RunId, EGuidFormats::Digits, Run) || !Run.IsValid())
+	{
+		return false;
+	}
+	UWorld* World = ReplicatedActor->GetWorld();
+	const FRurealRuntimeHost* Host = RsGetRuntimeHost();
+	if (!IsValid(World) || World->bIsTearingDown || World->GetNetDriver() == nullptr
+		|| Host == nullptr || !Host->HasScriptInstanceState(ReplicatedActor))
+	{
+		return false;
+	}
+	const bool bServer = World->GetNetMode() == NM_DedicatedServer;
+	if ((!bServer && World->GetNetMode() != NM_Client) || bServer != ReplicatedActor->HasAuthority())
+	{
+		return false;
+	}
+	FString Detail;
+	const TWeakObjectPtr<AActor> Receiver(ReplicatedActor);
+	const uint64 ReceiverId = Rureal::Interop::MakeObjectId(ReplicatedActor);
+	const FString ActorName = ReplicatedActor->GetName();
+	const bool bPassed = AdvanceLocal(ReplicatedActor, bServer, Phase, Detail)
+		&& Receiver.IsValid() && Host->HasScriptInstanceState(Receiver.Get())
+		&& Receiver->GetWorld() == World && !Receiver->IsActorBeingDestroyed();
+	OutReceipt = FString::Printf(TEXT("run=%s pid=%u role=%s actor=%s id=%llu phase=%d passed=%d%s"),
+		*RunId, FPlatformProcess::GetCurrentProcessId(), bServer ? TEXT("Server") : TEXT("Client"),
+		*ActorName, ReceiverId, Phase, bPassed ? 1 : 0, *Detail);
+	return bPassed;
+}
+
+bool FRsScriptInheritanceDelegateEndpoint::AdvanceLocal(UObject* Scope, bool bServer, int32 Phase, FString& OutReceipt)
+{
+	OutReceipt.Reset();
+	if (!IsInGameThread() || !IsValid(Scope) || Phase < 0 || Phase >= PhaseCount)
+	{
+		return false;
+	}
+	if (Phase == 0 && !State)
+	{
+		State = MakeUnique<FState>(Scope, bServer);
+	}
+	if (!State || State->Scope.Get() != Scope || State->bServer != bServer || State->NextPhase != Phase)
+	{
+		return false;
+	}
+	State->NextPhase = INDEX_NONE; // 失败或同步重入不可重放半完成阶段。
+	if (!State->Run(Phase, OutReceipt))
+	{
+		return false;
+	}
+	State->NextPhase = Phase + 1;
+	return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsNativeDelegateEndpointLifecycleTest,
@@ -116,335 +280,57 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsNativeDelegateEndpointLifecycleTest,
 
 bool FRsNativeDelegateEndpointLifecycleTest::RunTest(const FString& Parameters)
 {
-	(void)Parameters;
-	if (!TestTrue(TEXT("The endpoint lifecycle runs on the game thread"), IsInGameThread()))
+	if (!TestTrue(TEXT("Game thread"), IsInGameThread()))
 	{
 		return false;
 	}
-
-	const FLifecycleApi Api;
-	if (!TestTrue(TEXT("The published delegate bindings are registered"), Api.IsComplete()))
-	{
-		return false;
-	}
-	UFunction* const Signature = FindLifecycleSignature();
-	if (!TestNotNull(TEXT("The multicast delegate signature is available"), Signature))
-	{
-		return false;
-	}
-
-	// Two worlds model the two ends; nothing below is shared between them except the
-	// published bind keys.
-	UWorld* const FirstWorld = UWorld::CreateWorld(EWorldType::Game, false);
-	UWorld* const SecondWorld = UWorld::CreateWorld(EWorldType::Game, false);
+	UWorld* ServerWorld = UWorld::CreateWorld(EWorldType::Game, false);
+	UWorld* ClientWorld = UWorld::CreateWorld(EWorldType::Game, false);
 	ON_SCOPE_EXIT
 	{
-		if (FirstWorld != nullptr)
-		{
-			FirstWorld->DestroyWorld(false);
-		}
-		if (SecondWorld != nullptr)
-		{
-			SecondWorld->DestroyWorld(false);
-		}
+		if (ServerWorld != nullptr) { ServerWorld->DestroyWorld(false); }
+		if (ClientWorld != nullptr) { ClientWorld->DestroyWorld(false); }
 	};
-	if (!TestNotNull(TEXT("The first endpoint world was created"), FirstWorld)
-		|| !TestNotNull(TEXT("The second endpoint world was created"), SecondWorld))
+	if (!TestNotNull(TEXT("First world"), ServerWorld) || !TestNotNull(TEXT("Second world"), ClientWorld))
 	{
 		return false;
 	}
-
-	FDelegateEndpoint First(FirstWorld, TEXT("first end"));
-	FDelegateEndpoint Second(SecondWorld, TEXT("second end"));
-	if (!TestNotNull(TEXT("The first end's owner exists"), First.Owner.Get())
-		|| !TestTrue(TEXT("The first end's listeners exist"),
-			First.First.Get() != nullptr && First.Second.Get() != nullptr)
-		|| !TestNotNull(TEXT("The second end's owner exists"), Second.Owner.Get())
-		|| !TestTrue(TEXT("The second end's listeners exist"),
-			Second.First.Get() != nullptr && Second.Second.Get() != nullptr))
+	// 与联网入口共享完整阶段，但不伪造网络角色、复制实例或对端回执。
+	FRsScriptInheritanceDelegateEndpoint Server;
+	FRsScriptInheritanceDelegateEndpoint Client;
+	FString Receipt;
+	TestFalse(TEXT("No network evidence without a replicated actor"), Server.Advance(nullptr, 0, Receipt));
+	TestFalse(TEXT("Cannot skip the initial bind"), Client.AdvanceLocal(ClientWorld, false, 1, Receipt));
+	for (int32 Phase = 0; Phase < FRsScriptInheritanceDelegateEndpoint::PhaseCount; ++Phase)
 	{
-		return false;
-	}
-
-	// Step 1: each end binds its own target. The order is interleaved so a stray
-	// process-global list would be visible in the next step.
-	if (!TestTrue(TEXT("The first end binds its first target"),
-			Api.Add(First.OwnerId(), LifecycleProperty, First.FirstId(), LifecycleFunction))
-		|| !TestTrue(TEXT("The second end binds its first target"),
-			Api.Add(Second.OwnerId(), LifecycleProperty, Second.FirstId(), LifecycleFunction)))
-	{
-		return false;
-	}
-
-	// Step 2: a broadcast on one end must not reach the other end's listener.
-	{
-		const FEndpointCounts FirstBefore = SnapshotCounts(First);
-		const FEndpointCounts SecondBefore = SnapshotCounts(Second);
-		if (!TestTrue(TEXT("The first end dispatches"), First.Broadcast(*this, Api, Signature)))
+		const int32 PeerBefore = Phase == 0 ? 0 : Client.State->First->Count + Client.State->Second->Count;
+		const bool bServerPassed = Server.AdvanceLocal(ServerWorld, true, Phase, Receipt);
+		if (!TestTrue(FString::Printf(TEXT("First end phase %d:%s"), Phase, *Receipt), bServerPassed))
 		{
 			return false;
 		}
-		const FEndpointCounts FirstAfter = SnapshotCounts(First);
-		const FEndpointCounts SecondAfterFirst = SnapshotCounts(Second);
-		TestEqual(TEXT("The first end's first listener was called once"),
-			FirstAfter.First, FirstBefore.First + 1);
-		TestEqual(TEXT("The first end's second listener stayed idle"),
-			FirstAfter.Second, FirstBefore.Second);
-		TestEqual(TEXT("The first end's dispatch did not reach the second end"),
-			SecondAfterFirst.First, SecondBefore.First);
-
-		if (!TestTrue(TEXT("The second end dispatches"), Second.Broadcast(*this, Api, Signature)))
+		if (Phase != 0)
+		{
+			TestEqual(TEXT("No cross-end delivery"), Client.State->First->Count + Client.State->Second->Count, PeerBefore);
+		}
+		const bool bClientPassed = Client.AdvanceLocal(ClientWorld, false, Phase, Receipt);
+		if (!TestTrue(FString::Printf(TEXT("Second end phase %d:%s"), Phase, *Receipt), bClientPassed))
 		{
 			return false;
 		}
-		const FEndpointCounts SecondAfter = SnapshotCounts(Second);
-		TestEqual(TEXT("The second end's listener was called by its own broadcast"),
-			SecondAfter.First, SecondAfterFirst.First + 1);
-		TestEqual(TEXT("The second end's second listener stayed idle"),
-			SecondAfter.Second, SecondAfterFirst.Second);
-		TestEqual(TEXT("The second end's dispatch did not reach the first end"),
-			First.First->Count, FirstAfter.First);
-	}
-
-	// Step 3: a repeated bind from a replayed message is idempotent on that end only.
-	if (!TestTrue(TEXT("Repeating the first end's bind succeeds"),
-			Api.Add(First.OwnerId(), LifecycleProperty, First.FirstId(), LifecycleFunction))
-		|| !TestTrue(TEXT("The first end still contains the pair"),
-			Api.Contains(First.OwnerId(), LifecycleProperty, First.FirstId(), LifecycleFunction)))
-	{
-		return false;
-	}
-	{
-		const FEndpointCounts FirstBefore = SnapshotCounts(First);
-		if (!TestTrue(TEXT("The first end dispatches after the repeated bind"),
-			First.Broadcast(*this, Api, Signature)))
+		if (Phase == 0)
 		{
-			return false;
+			TestFalse(TEXT("Different role cannot take over a sequence"), Client.AdvanceLocal(ClientWorld, true, 1, Receipt));
+			TestFalse(TEXT("Different scope cannot take over a sequence"), Client.AdvanceLocal(ServerWorld, false, 1, Receipt));
+			TestFalse(TEXT("An acknowledged phase cannot run twice"), Server.AdvanceLocal(ServerWorld, true, 0, Receipt));
 		}
-		TestEqual(TEXT("A repeated bind produced one callback, not two"),
-			First.First->Count, FirstBefore.First + 1);
-	}
-
-	// Step 4: binding a second target on both ends keeps each list independent.
-	if (!TestTrue(TEXT("The first end binds its second target"),
-			Api.Add(First.OwnerId(), LifecycleProperty, First.SecondId(), LifecycleFunction))
-		|| !TestTrue(TEXT("The second end binds its second target"),
-			Api.Add(Second.OwnerId(), LifecycleProperty, Second.SecondId(), LifecycleFunction)))
-	{
-		return false;
-	}
-
-	// Step 5: removing on one end leaves the other end's pair untouched.
-	if (!TestTrue(TEXT("The first end removes its first target"),
-			Api.Remove(First.OwnerId(), LifecycleProperty, First.FirstId(), LifecycleFunction)))
-	{
-		return false;
-	}
-	TestFalse(TEXT("The first end no longer contains the removed pair"),
-		Api.Contains(First.OwnerId(), LifecycleProperty, First.FirstId(), LifecycleFunction));
-	TestTrue(TEXT("The second end still contains its own pair"),
-		Api.Contains(Second.OwnerId(), LifecycleProperty, Second.FirstId(), LifecycleFunction));
-	{
-		const FEndpointCounts FirstBefore = SnapshotCounts(First);
-		const FEndpointCounts SecondBefore = SnapshotCounts(Second);
-		if (!TestTrue(TEXT("The first end dispatches after the removal"),
-			First.Broadcast(*this, Api, Signature)))
+		if (Phase == 3)
 		{
-			return false;
+			CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
 		}
-		TestEqual(TEXT("The removed listener was not called again"),
-			First.First->Count, FirstBefore.First);
-		TestEqual(TEXT("The surviving listener was called once"),
-			First.Second->Count, FirstBefore.Second + 1);
-		TestEqual(TEXT("The removal did not reach the second end"),
-			Second.First->Count, SecondBefore.First);
-
-		if (!TestTrue(TEXT("The second end dispatches after the first end's removal"),
-			Second.Broadcast(*this, Api, Signature)))
-		{
-			return false;
-		}
-		TestEqual(TEXT("The second end still delivers to its first listener"),
-			Second.First->Count, SecondBefore.First + 1);
-		TestEqual(TEXT("The second end delivered to its second listener"),
-			Second.Second->Count, SecondBefore.Second + 1);
 	}
-
-	// Step 6: an expired target is refused rather than dispatched, and a stale removal
-	// cannot clear the replacement on the same end.
-	{
-		TStrongObjectPtr<URsDelegateTestListener> Expiring(
-			NewObject<URsDelegateTestListener>(FirstWorld));
-		const uint64 ExpiringId = Rureal::Interop::MakeObjectId(Expiring.Get());
-		if (!TestTrue(TEXT("The first end binds an expiring target"),
-			Api.Add(First.OwnerId(), LifecycleProperty, ExpiringId, LifecycleFunction)))
-		{
-			return false;
-		}
-		const int32 SecondBefore = First.Second->Count;
-		const FEndpointCounts SecondEndBefore = SnapshotCounts(Second);
-		Expiring->MarkAsGarbage();
-		Expiring.Reset();
-		TestFalse(TEXT("An invalidated target is not a member"),
-			Api.Contains(First.OwnerId(), LifecycleProperty, ExpiringId, LifecycleFunction));
-		TestFalse(TEXT("An invalidated target cannot be removed as a live pair"),
-			Api.Remove(First.OwnerId(), LifecycleProperty, ExpiringId, LifecycleFunction));
-		if (!TestTrue(TEXT("The first end dispatches with an expired target"),
-			First.Broadcast(*this, Api, Signature)))
-		{
-			return false;
-		}
-		TestEqual(TEXT("The surviving listener still ran once"),
-			First.Second->Count, SecondBefore + 1);
-		TestEqual(TEXT("The expired target did not reach the second end"),
-			Second.First->Count, SecondEndBefore.First);
-
-		TestTrue(TEXT("The first end rebinds the second target"),
-			Api.Add(First.OwnerId(), LifecycleProperty, First.SecondId(), LifecycleFunction));
-		TestFalse(TEXT("A stale removal cannot clear the replacement"),
-			Api.Remove(First.OwnerId(), LifecycleProperty, ExpiringId, LifecycleFunction));
-		TestTrue(TEXT("The replacement is still bound"),
-			Api.Contains(First.OwnerId(), LifecycleProperty, First.SecondId(), LifecycleFunction));
-	}
-
-	// Step 7: tearing down one end must not disturb the other end's list. The first
-	// end's objects are released and collected while the second end stays live.
-	First.Owner.Reset();
-	First.First.Reset();
-	First.Second.Reset();
-	CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
-	{
-		const FEndpointCounts SecondBefore = SnapshotCounts(Second);
-		if (!TestTrue(TEXT("The second end dispatches after the first end's teardown"),
-			Second.Broadcast(*this, Api, Signature)))
-		{
-			return false;
-		}
-		TestEqual(TEXT("The second end still delivers after the first end was destroyed"),
-			Second.First->Count, SecondBefore.First + 1);
-		TestEqual(TEXT("The second end still delivers to its second listener"),
-			Second.Second->Count, SecondBefore.Second + 1);
-		TestTrue(TEXT("The second end still contains its own pairs"),
-			Api.Contains(Second.OwnerId(), LifecycleProperty, Second.FirstId(), LifecycleFunction)
-			&& Api.Contains(Second.OwnerId(), LifecycleProperty, Second.SecondId(), LifecycleFunction));
-	}
-
-	return true;
-}
-
-// ---------------------------------------------------------------------------------
-// M4-03 / M4-05 handoff: the cross-process half of the delegate lifecycle.
-//
-// This test is intentionally `Disabled`: it cannot pass in a single process, because
-// the acceptance requires a dedicated server and a client launched with the same
-// `-RurealNetworkFixture=<run ID>` token and one explicit
-// `-RurealDelegateLifecycleRole=Server|Client` each. Enable it only from the fixture
-// launcher, after the run token and role are parsed, and after the endpoint world
-// comes from the fixture (not from a world this test creates).
-//
-// Required per-endpoint assertions, in delivery order:
-//   1. The script instance created by replication exists before the first bind, i.e.
-//      the owner resolved from the replicated actor still has its Rust part.
-//   2. Binding the same object/function pair twice (a replayed message) delivers
-//      exactly one callback on that end.
-//   3. An unbind performed on the server does not remove or rebind the client's pair,
-//      and a client-side unbind does not affect the server.
-//   4. Removal order is independent of binding order on each end, and a removal of an
-//      already-released target fails with the original pair preserved.
-//   5. Every broadcast count and bind/remove result is written to that endpoint's
-//      receipt together with the owner and target object ids, so the launcher can
-//      compare both ends without trusting a single log stream.
-//
-// The bind keys, the signature and the listener fixture below are the same ones the
-// enabled in-process case uses, so enabling this skeleton exercises the same host
-// path once the fixture supplies the endpoint.
-// ---------------------------------------------------------------------------------
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsNativeDelegateDualEndSkeletonTest,
-	"Rureal.Interop.NativeDelegateDualEndNetwork.Skeleton",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
-		| EAutomationTestFlags::Disabled)
-
-bool FRsNativeDelegateDualEndSkeletonTest::RunTest(const FString& Parameters)
-{
-	(void)Parameters;
-	FString Role;
-	FString RunId;
-	if (!TestTrue(TEXT("The dual-end skeleton requires -RurealDelegateLifecycleRole=Server|Client"),
-			FParse::Value(FCommandLine::Get(), TEXT("RurealDelegateLifecycleRole="), Role))
-		|| !TestTrue(TEXT("The dual-end skeleton requires -RurealNetworkFixture=<run ID>"),
-			FParse::Value(FCommandLine::Get(), TEXT("RurealNetworkFixture="), RunId))
-		|| !TestTrue(TEXT("The dual-end skeleton requires the Server or Client role"),
-			Role == TEXT("Server") || Role == TEXT("Client")))
-	{
-		return false;
-	}
-
-	const FLifecycleApi Api;
-	if (!TestTrue(TEXT("The published delegate bindings are registered"), Api.IsComplete()))
-	{
-		return false;
-	}
-	UFunction* const Signature = FindLifecycleSignature();
-	if (!TestNotNull(TEXT("The multicast delegate signature is available"), Signature))
-	{
-		return false;
-	}
-
-	// M4-05 replaces this world with the fixture world of the running endpoint. A local
-	// world keeps the skeleton compilable and makes the sequencing reviewable.
-	UWorld* const World = UWorld::CreateWorld(EWorldType::Game, false);
-	ON_SCOPE_EXIT
-	{
-		if (World != nullptr)
-		{
-			World->DestroyWorld(false);
-		}
-	};
-	if (!TestNotNull(TEXT("The skeleton endpoint world was created"), World))
-	{
-		return false;
-	}
-
-	FDelegateEndpoint Endpoint(World, Role);
-	if (!TestNotNull(TEXT("The endpoint owner exists"), Endpoint.Owner.Get())
-		|| !TestTrue(TEXT("The endpoint listeners exist"),
-			Endpoint.First.Get() != nullptr && Endpoint.Second.Get() != nullptr))
-	{
-		return false;
-	}
-
-	if (!TestTrue(TEXT("The endpoint binds the first target"),
-			Api.Add(Endpoint.OwnerId(), LifecycleProperty, Endpoint.FirstId(), LifecycleFunction))
-		|| !TestTrue(TEXT("The replayed bind is idempotent"),
-			Api.Add(Endpoint.OwnerId(), LifecycleProperty, Endpoint.FirstId(), LifecycleFunction)))
-	{
-		return false;
-	}
-	const int32 FirstBefore = Endpoint.First->Count;
-	if (!TestTrue(TEXT("The endpoint dispatches the replicated signal"),
-		Endpoint.Broadcast(*this, Api, Signature)))
-	{
-		return false;
-	}
-	TestEqual(TEXT("The endpoint delivered exactly one callback"), Endpoint.First->Count, FirstBefore + 1);
-
-	if (!TestTrue(TEXT("The endpoint binds the second target"),
-			Api.Add(Endpoint.OwnerId(), LifecycleProperty, Endpoint.SecondId(), LifecycleFunction))
-		|| !TestTrue(TEXT("The endpoint removes the first target before the second"),
-			Api.Remove(Endpoint.OwnerId(), LifecycleProperty, Endpoint.FirstId(), LifecycleFunction)))
-	{
-		return false;
-	}
-	TestFalse(TEXT("The removed pair is gone on this endpoint"),
-		Api.Contains(Endpoint.OwnerId(), LifecycleProperty, Endpoint.FirstId(), LifecycleFunction));
-	TestTrue(TEXT("The surviving pair is still bound on this endpoint"),
-		Api.Contains(Endpoint.OwnerId(), LifecycleProperty, Endpoint.SecondId(), LifecycleFunction));
-
-	// The launcher owns the cross-end checks: it compares this endpoint's receipt
-	// against the peer's. A single process must never claim that verification.
-	AddInfo(FString::Printf(
-		TEXT("Dual-end skeleton role %s, run %s: endpoint-local sequencing only. The peer comparison, RPC delivery and receipt binding are verified by the M4-05 launcher."),
-		*Role, *RunId));
+	TestFalse(TEXT("No successful phase beyond teardown"), Server.AdvanceLocal(ServerWorld, true,
+		FRsScriptInheritanceDelegateEndpoint::PhaseCount, Receipt));
 	return true;
 }
 

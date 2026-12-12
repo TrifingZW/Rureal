@@ -1,12 +1,18 @@
 #include "RsScriptAccess.h"
 
 #include "RsKeyedBinding.h"
+#include "Engine/World.h"
+#include "Internal/RsRuntimeAccess.h"
+#include "Runtime/RsObjectId.h"
+#include "Runtime/RsRuntimeHost.h"
+#include "Types/RsFunction.h"
+#include "UObject/UObjectArray.h"
 #include "UObject/ScriptDelegates.h"
 #include "UObject/UnrealType.h"
 
 namespace Bind_RsScript
 {
-	bool CanBindDelegateTarget(const FProperty* Property, uint64 TargetId, const ANSICHAR* FunctionName);
+	UFunction* GetDelegateSignatureFunction(const FProperty* Property);
 	bool BroadcastDelegate(uint64 ObjectId, const ANSICHAR* PropertyName, uint8* Params);
 }
 
@@ -21,13 +27,63 @@ namespace Bind_RsScript::NativeDelegates
 		Contains
 	};
 
+	/** 旧式无序列号 id 不能用于订阅，槽位复用后绝不能删除新对象的绑定。 */
+	static UObject* ResolveEndpoint(uint64 Id)
+	{
+		int32 Index = 0;
+		int32 Serial = 0;
+		if (!IsInGameThread() || !Rureal::Interop::DecodeObjectId(Id, Index, Serial) || Serial == 0
+			|| Index <= 0 || Index >= GUObjectArray.GetObjectArrayNum())
+		{
+			return nullptr;
+		}
+		const FUObjectItem* Item = GUObjectArray.IndexToObject(Index);
+		if (Item == nullptr || Item->GetSerialNumber() != Serial)
+		{
+			return nullptr;
+		}
+		UObject* Object = static_cast<UObject*>(Item->GetObject());
+		if (!IsValid(Object) || Object->IsUnreachable() || Object->HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed | RF_NewerVersionExists)
+			|| Object->GetClass()->HasAnyClassFlags(CLASS_NewerVersionExists) || Rureal::Script::ResolveObject(Id) != Object)
+		{
+			return nullptr;
+		}
+		const UWorld* World = Object->GetWorld();
+		return World == nullptr || (IsValid(World) && !World->bIsTearingDown) ? Object : nullptr;
+	}
+
+	static bool SameEndpointWorld(const UObject* Owner, const UObject* Target)
+	{
+		const UWorld* OwnerWorld = Owner->GetWorld();
+		const UWorld* TargetWorld = Target->GetWorld();
+		// 允许没有 World 的工具对象；两个已经明确归属的 World 不能交叉订阅。
+		return OwnerWorld == nullptr || TargetWorld == nullptr || OwnerWorld == TargetWorld;
+	}
+
+	static bool MatchesTarget(const FProperty* Property, UObject* Target, FName Name)
+	{
+		UFunction* Function = Target->FindFunction(Name);
+		if (!IsValid(Function) || Function->HasAnyFunctionFlags(FUNC_Static | FUNC_Delegate)
+			|| !URsFunction::MatchesReflectedSignature(GetDelegateSignatureFunction(Property), Function))
+		{
+			return false;
+		}
+		const URsFunction* Script = Cast<URsFunction>(Function);
+		if (Script != nullptr && Cast<URsClass>(Script->GetOwnerClass()) != nullptr)
+		{
+			const FRurealRuntimeHost* Host = RsGetRuntimeHost();
+			return Host != nullptr && Host->CanDispatchScriptFunction(Script, Target);
+		}
+		return true;
+	}
+
 	static FProperty* ResolveProperty(uint64 OwnerId, const ANSICHAR* PropertyName, bool bForWrite, UObject*& Owner)
 	{
 		if (!IsInGameThread() || PropertyName == nullptr || PropertyName[0] == '\0')
 		{
 			return nullptr;
 		}
-		Owner = Rureal::Script::ResolveObject(OwnerId);
+		Owner = ResolveEndpoint(OwnerId);
 		if (!IsValid(Owner))
 		{
 			return nullptr;
@@ -45,15 +101,16 @@ namespace Bind_RsScript::NativeDelegates
 		{
 			return false;
 		}
-		UObject* Target = Rureal::Script::ResolveObject(TargetId);
-		if (!IsValid(Target) || (Operation == EBindingOperation::Add && !CanBindDelegateTarget(Property, TargetId, FunctionName)))
+		UObject* Target = ResolveEndpoint(TargetId);
+		const FName Name(UTF8_TO_TCHAR(FunctionName), FNAME_Find);
+		if (Target == nullptr || Name.IsNone() || !SameEndpointWorld(Owner, Target) || !MatchesTarget(Property, Target, Name))
 		{
 			return false;
 		}
 
 		// An unresolved pair must never compare equal to an empty singlecast slot.
 		FScriptDelegate Handler;
-		Handler.BindUFunction(Target, FName(UTF8_TO_TCHAR(FunctionName)));
+		Handler.BindUFunction(Target, Name);
 		if (!Handler.IsBound())
 		{
 			return false;
@@ -76,6 +133,7 @@ namespace Bind_RsScript::NativeDelegates
 			if (bContains && Operation == EBindingOperation::Remove)
 			{
 				Multicast->RemoveDelegate(Handler, nullptr, Data);
+				return !ContainsHandler();
 			}
 			return bContains;
 		}
@@ -137,11 +195,43 @@ namespace Bind_RsScript::NativeDelegates
 		{
 			return false;
 		}
+		const UFunction* Signature = GetDelegateSignatureFunction(Property);
+		if (!IsValid(Signature) || (Params == nullptr && Signature->ParmsSize != 0))
+		{
+			return false;
+		}
 		if (const FMulticastDelegateProperty* Multicast = CastField<FMulticastDelegateProperty>(Property))
 		{
-			// A nonempty invocation list may consist entirely of expired weak targets.
+			// 失效弱引用由 UE 清理；全失效不能报成功。不得让外部插入的跨世界
+			// 监听者借一次合法广播收到事件。
 			const auto* Value = Multicast->GetMulticastDelegate(Property->ContainerPtrToValuePtr<uint8>(Owner));
-			if (Value == nullptr || !Value->GetAllObjects().ContainsByPredicate([](const UObject* Target) { return IsValid(Target); }))
+			if (Value == nullptr)
+			{
+				return false;
+			}
+			bool bHasLiveListener = false;
+			for (const UObject* Target : Value->GetAllObjects())
+			{
+				if (IsValid(Target))
+				{
+					if (!SameEndpointWorld(Owner, Target) || ResolveEndpoint(Rureal::Interop::MakeObjectId(Target)) != Target)
+					{
+						return false;
+					}
+					bHasLiveListener = true;
+				}
+			}
+			if (!bHasLiveListener)
+			{
+				return false;
+			}
+		}
+		else if (FDelegateProperty* Single = CastField<FDelegateProperty>(Property))
+		{
+			FScriptDelegate* Value = Single->GetPropertyValuePtr(Single->ContainerPtrToValuePtr<uint8>(Owner));
+			UObject* Target = Value != nullptr ? Value->GetUObject() : nullptr;
+			if (!IsValid(Target) || !SameEndpointWorld(Owner, Target) || ResolveEndpoint(Rureal::Interop::MakeObjectId(Target)) != Target
+				|| !MatchesTarget(Property, Target, Value->GetFunctionName()))
 			{
 				return false;
 			}

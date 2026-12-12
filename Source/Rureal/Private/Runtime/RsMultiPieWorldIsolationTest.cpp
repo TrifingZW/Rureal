@@ -7,6 +7,9 @@
 #include "RsKeyedBinding.h"
 #include "TimerManager.h"
 
+namespace RurealMultiPieWorldIsolationTest
+{
+
 namespace
 {
 	using FGetCurrentWorld = UObject* (RUREAL_KEYED_CC*)();
@@ -215,4 +218,5 @@ bool FRsMultiPieWorldIsolationTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+} // namespace RurealMultiPieWorldIsolationTest
 #endif // WITH_DEV_AUTOMATION_TESTS

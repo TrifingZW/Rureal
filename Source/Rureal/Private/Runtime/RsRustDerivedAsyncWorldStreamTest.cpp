@@ -23,6 +23,9 @@
 #include "UObject/SoftObjectPath.h"
 #include "UObject/StrongObjectPtr.h"
 
+namespace RurealRustDerivedWorldStreamTest
+{
+
 // M4-06 cross-scenario: a Rust-derived cancellable async action starts real asset
 // streams from inside ReceiveActivate, one bound to a world that is destroyed while
 // the stream is pending and one that survives. The existing Rust-derived fixture
@@ -516,4 +519,5 @@ bool FRsRustDerivedAsyncWorldStreamTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+} // namespace RurealRustDerivedWorldStreamTest
 #endif // WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
