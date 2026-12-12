@@ -21,6 +21,7 @@ pub const GAMEPLAY_TAGS_USAGE: &str =
 pub const STRING_TABLES_USAGE: &str =
     "cargo xtask content string-tables <string-tables.tsv> <string-tables.rs>";
 pub const COLLISION_USAGE: &str = "cargo xtask content collision <collision.tsv> <collision.rs>";
+pub const CATALOGS_USAGE: &str = "cargo xtask content catalogs <snapshot-directory> <catalogs.rs>";
 
 struct AssetType<'a> {
     name: &'a str,
@@ -51,7 +52,33 @@ pub fn render_string_tables(input: &str) -> Result<String, String> {
 
 /// Generate configured collision channel mappings and profile IDs without launching Unreal.
 pub fn generate_collision(snapshot: &Path, output: &Path) -> Result<WriteOutcome, String> {
-    generate_snapshot(snapshot, output, catalogs::render_collision)
+    generate_snapshot(snapshot, output, render_collision)
+}
+
+/// Render a collision snapshot already read by the caller.
+pub fn render_collision(input: &str) -> Result<String, String> {
+    catalogs::render_collision(input)
+}
+
+/// Publish both catalogs as one include file, or leave the last good pair untouched.
+/// The caller must supply an immutable capture directory, not a live export in progress.
+pub fn generate_catalogs(directory: &Path, output: &Path) -> Result<WriteOutcome, String> {
+    let tags_path = directory.join("GameplayTags.tsv");
+    let collision_path = directory.join("Collision.tsv");
+    let mut source = read_snapshot(&tags_path, render_gameplay_tags)?;
+    let collision = read_snapshot(&collision_path, render_collision)?;
+    source.push_str(collision.strip_prefix(GENERATED_HEADER).unwrap_or(&collision));
+    publish_source(output, &source, &[&tags_path, &collision_path])
+}
+
+fn read_snapshot(
+    snapshot: &Path,
+    render: fn(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    let input = fs::read_to_string(snapshot)
+        .map_err(|error| format!("cannot read {}: {error}", snapshot.display()))?;
+
+    render(&input).map_err(|error| format!("{}: {error}", snapshot.display()))
 }
 
 fn generate_snapshot(
@@ -59,19 +86,38 @@ fn generate_snapshot(
     output: &Path,
     render: fn(&str) -> Result<String, String>,
 ) -> Result<WriteOutcome, String> {
-    let input = fs::read_to_string(snapshot)
-        .map_err(|error| format!("cannot read {}: {error}", snapshot.display()))?;
-    if output.canonicalize().ok().is_some_and(|path| snapshot.canonicalize().ok() == Some(path)) {
-        return Err("snapshot and Rust output must be different files".into());
-    }
-    let rendered = render(&input).map_err(|error| format!("{}: {error}", snapshot.display()))?;
+    publish_source(output, &read_snapshot(snapshot, render)?, &[snapshot])
+}
+
+fn publish_source(
+    output: &Path,
+    rendered: &str,
+    snapshots: &[&Path],
+) -> Result<WriteOutcome, String> {
     if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
     }
+    // Resolve after creating the parent: a previously missing `out/../` could otherwise
+    // turn an apparently new output into an alias for an input at commit time.
+    match output.canonicalize() {
+        Ok(destination) => {
+            for snapshot in snapshots {
+                let input = snapshot.canonicalize().map_err(|error| {
+                    format!("cannot resolve snapshot {}: {error}", snapshot.display())
+                })?;
+                if destination == input {
+                    return Err("snapshot and Rust output must be different files".into());
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("cannot resolve output {}: {error}", output.display())),
+    }
     atomic::write_if_changed(output, rendered.as_bytes())
 }
 
+/// Dispatch the editor-independent `cargo xtask content` command.
 pub fn content(arguments: Vec<String>) -> Result<(), String> {
     let (status, output) = match arguments.as_slice() {
         [category, snapshot, output] if category == "gameplay-tags" => {
@@ -83,12 +129,15 @@ pub fn content(arguments: Vec<String>) -> Result<(), String> {
         [category, snapshot, output] if category == "collision" => {
             (generate_collision(Path::new(snapshot), Path::new(output))?, output)
         }
+        [category, directory, output] if category == "catalogs" => {
+            (generate_catalogs(Path::new(directory), Path::new(output))?, output)
+        }
         [snapshot, output] => {
             (generate_primary_assets(Path::new(snapshot), Path::new(output))?, output)
         }
         _ => {
             return Err(format!(
-                "usage:\n  {PRIMARY_ASSETS_USAGE}\n  {GAMEPLAY_TAGS_USAGE}\n  {STRING_TABLES_USAGE}\n  {COLLISION_USAGE}"
+                "usage:\n  {PRIMARY_ASSETS_USAGE}\n  {GAMEPLAY_TAGS_USAGE}\n  {STRING_TABLES_USAGE}\n  {COLLISION_USAGE}\n  {CATALOGS_USAGE}"
             ));
         }
     };
@@ -189,7 +238,8 @@ pub fn render_primary_assets(input: &str) -> Result<String, String> {
     Ok(output)
 }
 
-fn render_gameplay_tags(input: &str) -> Result<String, String> {
+/// Render a registered tag tree already read by the caller.
+pub fn render_gameplay_tags(input: &str) -> Result<String, String> {
     let lines = snapshot_rows(input, GAMEPLAY_TAGS_HEADER, "rureal-gameplay-tags v1")?;
     let mut tags = BTreeMap::new();
     for (offset, row) in lines.enumerate() {

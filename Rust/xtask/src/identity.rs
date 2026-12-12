@@ -34,6 +34,23 @@ pub struct BuildIdentity {
 }
 
 impl BuildIdentity {
+    /// UE 5.8 的架构名用于 Intermediate 和 UBT 收据，不是 Rust triple 的前缀。
+    pub fn ue_arch(&self) -> &str {
+        match self.arch.as_str() {
+            "x86_64" => "x64",
+            other => other,
+        }
+    }
+
+    /// 与 RsPaths 和发布矩阵一致；保留已有 Win64/x64 部署根。
+    pub fn runtime_relative(&self) -> String {
+        let mut path = format!("Binaries/Rust/{}", self.platform);
+        if self.arch == "arm64" && matches!(self.platform.as_str(), "Win64" | "Mac") {
+            path.push_str("/arm64");
+        }
+        path
+    }
+
     /// 序列化为稳定字段名的 JSON 对象。
     pub fn to_value(&self) -> Value {
         let mut map = serde_json::Map::new();
@@ -89,41 +106,77 @@ impl SchemaInfo {
 
 /// 根据命令行/环境解析一份显式构建身份。
 pub fn resolve(options: &StageOptions, module: &str) -> Result<BuildIdentity, String> {
-    let triple = options.target_triple.clone().map(|value| value.trim().to_string());
-    let triple = triple.filter(|value| !value.is_empty());
-
-    let platform = match (&options.platform, &triple) {
-        (Some(platform), Some(triple)) => {
-            let normalized = normalize_platform(platform)?;
-            let from_triple = platform_from_triple(triple).ok_or_else(|| {
-                format!("cannot determine a UE platform from target triple '{triple}'")
-            })?;
-            if normalized != from_triple {
-                return Err(format!(
-                    "--platform {platform} conflicts with --target-triple {triple} ({from_triple})"
-                ));
-            }
-            normalized
+    let triple = options.target_triple.as_deref();
+    let explicit_platform = options.platform.as_deref().map(normalize_platform).transpose()?;
+    let explicit_arch = options.architecture.as_deref().map(normalize_arch).transpose()?;
+    let (platform, arch, triple) = if let Some(triple) = triple {
+        let &(platform, arch, triple) = TARGETS
+            .iter()
+            .find(|entry| entry.2 == triple)
+            .ok_or_else(|| format!("unsupported UE Rust target triple '{triple}'"))?;
+        if explicit_platform.as_deref().is_some_and(|value| value != platform)
+            || explicit_arch.is_some_and(|value| value != arch)
+        {
+            return Err(format!(
+                "--target-triple {triple} conflicts with requested platform/architecture; expected {platform}/{arch}"
+            ));
         }
-        (Some(platform), None) => normalize_platform(platform)?,
-        (None, Some(triple)) => platform_from_triple(triple).ok_or_else(|| {
-            format!("cannot determine a UE platform from target triple '{triple}'")
-        })?,
-        (None, None) => host_platform()?,
+        (platform.to_owned(), arch.to_owned(), triple)
+    } else {
+        // 仅无平台参数的本机手动入口允许取宿主值。显式 UE 目标不能猜多架构平台。
+        let (platform, arch) = match explicit_platform {
+            None => (host_platform()?, explicit_arch.unwrap_or_else(host_arch)),
+            Some(platform) => {
+                let arch = match (platform.as_str(), explicit_arch) {
+                    (_, Some(arch)) => arch,
+                    ("Linux", None) => "x86_64",
+                    ("LinuxArm64", None) => "arm64",
+                    _ => {
+                        return Err(format!(
+                            "--platform {platform} needs --architecture, --target-triple or --ubt-metadata"
+                        ));
+                    }
+                };
+                (platform, arch)
+            }
+        };
+        let triple = triple_for(&platform, arch)?;
+        (platform, arch.to_string(), triple)
     };
-
-    let arch = triple.as_deref().map_or_else(|| host_arch().to_string(), arch_from_triple);
     let release = options.release();
-    let configuration = options.target_configuration.clone().unwrap_or_else(|| {
-        if release {
+    let configuration = canonical(
+        options.target_configuration.as_deref().unwrap_or(if release {
             "Shipping"
         } else {
             "Development"
-        }
-        .to_string()
-    });
-    let target_type =
-        options.target_type.clone().or_else(|| options.editor().then(|| "Editor".to_string()));
+        }),
+        &["Debug", "DebugGame", "Development", "Shipping", "Test"],
+        "configuration",
+    )?;
+    let kind = canonical(
+        options.target_type.as_deref().unwrap_or(if options.editor {
+            "Editor"
+        } else {
+            "Game"
+        }),
+        &["Editor", "Game", "Client", "Server"],
+        "target type",
+    )?;
+    if options.editor && kind != "Editor" {
+        return Err(format!("--editor conflicts with --target-type {kind}"));
+    }
+    if release != matches!(configuration.as_str(), "Shipping" | "Test") {
+        return Err(format!("--release conflicts with --configuration {configuration}"));
+    }
+    if kind == "Editor" && release {
+        return Err(format!("unsupported UE Editor configuration: {configuration}"));
+    }
+    if let Some(name) = options.target_name.as_deref()
+        && (name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+    {
+        return Err(format!("invalid UE target name: {name:?}"));
+    }
+    let target_type = Some(kind);
     let profile = if release {
         "release"
     } else {
@@ -148,7 +201,7 @@ pub fn resolve(options: &StageOptions, module: &str) -> Result<BuildIdentity, St
         features,
         schema_hash: None,
         profile,
-        target_triple: triple,
+        target_triple: Some(triple.to_owned()),
     })
 }
 
@@ -242,7 +295,15 @@ pub fn verify_corpus_identity(
 
     if let Some(identity) = value.get("identity") {
         verify_field(identity, "platform", Some(&requested.platform))?;
-        verify_field(identity, "arch", Some(&requested.arch))?;
+        if let Some(arch) = identity.get("arch") {
+            let arch = arch.as_str().ok_or("schema identity arch must be a string")?;
+            if normalize_arch(arch)? != requested.arch {
+                return Err(format!(
+                    "schema identity mismatch for arch: {arch} vs {}",
+                    requested.arch
+                ));
+            }
+        }
         verify_field(identity, "configuration", Some(&requested.configuration))?;
         verify_field(identity, "targetName", requested.target_name.as_deref())?;
         verify_field(identity, "targetType", requested.target_type.as_deref())?;
@@ -300,24 +361,56 @@ pub fn normalize_platform(value: &str) -> Result<String, String> {
             "Mac"
         } else if trimmed.eq_ignore_ascii_case("linux") {
             "Linux"
+        } else if trimmed.eq_ignore_ascii_case("linuxarm64") {
+            "LinuxArm64"
         } else {
-            return Err(format!("unsupported platform '{value}'; expected Win64, Mac or Linux"));
+            return Err(format!(
+                "unsupported platform '{value}'; expected Win64, Mac, Linux or LinuxArm64"
+            ));
         };
     Ok(normalized.to_string())
 }
 
-/// 从 Rust target triple 推导 UE 平台。
-pub fn platform_from_triple(triple: &str) -> Option<String> {
-    let lower = triple.to_ascii_lowercase();
-    if lower.contains("windows") || lower.contains("msvc") || lower.contains("mingw") {
-        Some("Win64".to_string())
-    } else if lower.contains("darwin") || lower.contains("apple") {
-        Some("Mac".to_string())
-    } else if lower.contains("linux") {
-        Some("Linux".to_string())
-    } else {
-        None
+/// 仅列出具备部署约定的单架构目标，不代表已通过发布验收。
+const TARGETS: &[(&str, &str, &str)] = &[
+    ("Win64", "x86_64", "x86_64-pc-windows-msvc"),
+    ("Win64", "arm64", "aarch64-pc-windows-msvc"),
+    ("Mac", "x86_64", "x86_64-apple-darwin"),
+    ("Mac", "arm64", "aarch64-apple-darwin"),
+    ("Linux", "x86_64", "x86_64-unknown-linux-gnu"),
+    ("LinuxArm64", "arm64", "aarch64-unknown-linux-gnu"),
+];
+
+fn canonical(value: &str, choices: &[&str], field: &str) -> Result<String, String> {
+    choices
+        .iter()
+        .find(|choice| choice.eq_ignore_ascii_case(value))
+        .map(|choice| (*choice).to_string())
+        .ok_or_else(|| format!("unsupported {field} '{value}'"))
+}
+
+/// 拒绝 universal、ARM64EC 和未知架构，不能把多个 slice 当作第一个 slice 投放。
+pub fn normalize_arch(value: &str) -> Result<&'static str, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "x64" | "amd64" | "x86_64" => Ok("x86_64"),
+        "arm64" | "aarch64" => Ok("arm64"),
+        _ => Err(format!("unsupported architecture '{value}'; expected a single x64 or arm64")),
     }
+}
+
+pub fn triple_for(platform: &str, arch: &str) -> Result<&'static str, String> {
+    TARGETS
+        .iter()
+        .find(|entry| entry.0 == platform && entry.1 == arch)
+        .map(|entry| entry.2)
+        .ok_or_else(|| {
+            format!("unsupported UE target {platform}/{arch}; use LinuxArm64 for Linux ARM64")
+        })
+}
+
+/// 精确匹配目标 ABI；apple-ios、Android、musl 等不能借用桌面平台身份。
+pub fn platform_from_triple(triple: &str) -> Option<String> {
+    TARGETS.iter().find(|entry| entry.2 == triple).map(|entry| entry.0.to_owned())
 }
 
 /// 从 Rust target triple 推导架构名。
@@ -339,6 +432,8 @@ pub fn host_platform() -> Result<String, String> {
         Ok("Win64".to_string())
     } else if cfg!(target_os = "macos") {
         Ok("Mac".to_string())
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Ok("LinuxArm64".to_string())
     } else if cfg!(target_os = "linux") {
         Ok("Linux".to_string())
     } else {

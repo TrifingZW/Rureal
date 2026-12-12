@@ -7,6 +7,12 @@ namespace Rureal.Automation.BuildCommands;
 /// </summary>
 [Help("Builds and stages the project's Rureal Rust modules using cargo xtask.")]
 [Help("Project=<Path>", "The Unreal project root directory.")]
+[Help("Target=<Name>", "UE target name.")]
+[Help("TargetType=<Type>", "Editor, Game, Client or Server.")]
+[Help("Configuration=<Config>", "UE configuration.")]
+[Help("Platform=<Name>", "UE target platform.")]
+[Help("Architecture=<Name>", "Single UE architecture: x64 or arm64.")]
+[Help("TargetTriple=<Triple>", "Exact Rust target triple.")]
 [Help("Release", "Build with the release cargo profile.")]
 [Help("Offline", "Pass --offline to cargo.")]
 [Help("Versioned", "Stage a versioned dylib and point the manifest at it.")]

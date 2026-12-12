@@ -1,49 +1,84 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
 using AutomationTool;
 
 namespace Rureal.Automation.BuildCommands;
 
-/// <summary>暂存用于打包目标的 Rureal Rust 动态库与清单。</summary>
-[Help("Stages Rureal Rust dynamic libraries and manifests for packaged targets.")]
-[Help("Project=<Path>", "The Unreal project root directory.")]
-[Help("Release", "Stage the release cargo profile.")]
+/// <summary>与 UBT、手动投放、热重载共用 xtask 的构建身份和收据处理。</summary>
+[Help("Stages Rureal Rust dynamic libraries and manifests for a single UE target.")]
+[Help("Project=<Path>", "Project directory or .uproject.")]
+[Help("Target=<Name>", "UE target name; defaults to the conventional project name and type suffix.")]
+[Help("TargetType=<Type>", "Editor, Game (default), Client or Server.")]
+[Help("Configuration=<Config>", "UE configuration; Shipping/Test select release.")]
+[Help("Platform=<Name>", "UE target platform: Win64, Mac, Linux or LinuxArm64.")]
+[Help("Architecture=<Name>", "Single UE target architecture: x64 or arm64.")]
+[Help("TargetTriple=<Triple>", "Exact Rust target triple, checked against the UE target.")]
+[Help("Release", "Select Shipping if no configuration is supplied.")]
 [Help("Offline", "Pass --offline to cargo.")]
-[Help("Versioned", "Stage a versioned dylib and point the manifest at it.")]
-[Help("Editor", "Build with RUREAL_WITH_EDITOR=1 for editor-only script code.")]
+[Help("Versioned", "Content-addressed staging is always enabled by UAT.")]
+[Help("Editor", "Shorthand for -TargetType=Editor.")]
 [Help("Features=<List>", "Forward a comma-separated cargo feature list.")]
 [Help("Dependencies=<List>", "Comma-separated Rureal module dependencies.")]
 [Help("NotUnloadable", "Mark the module as requiring a process restart to reload.")]
 [Help("Unloadable", "Force the module back to unloadable.")]
-[Help("Package=<Name>", "Optional script crate to stage; defaults to the project template crate.")]
+[Help("Package=<Name>", "Optional script crate to stage.")]
 [Help("Manifest=<Path>", "Optional standalone plugin crate manifest.")]
+[Help("LoadOrder", "Emit the matching load order after staging.")]
 public class StageRureal : BuildCommand
 {
+    protected virtual bool LoadOrderOnly => false;
+
     public override void ExecuteBuild()
     {
-        string ProjectRoot = RustStage.NormalizeProjectRoot(ParseRequiredStringParam("Project"));
-        string Package = ParseParamValue("Package", string.Empty);
-        string Manifest = ParseParamValue("Manifest", string.Empty);
-        string Features = ParseParamValue("Features", string.Empty);
-        string Dependencies = ParseParamValue("Dependencies", string.Empty);
-        bool Release = ParseParam("Release");
-        bool Offline = ParseParam("Offline");
-        bool Versioned = ParseParam("Versioned");
-        bool Editor = ParseParam("Editor");
-        bool NotUnloadable = ParseParam("NotUnloadable");
-        bool Unloadable = ParseParam("Unloadable");
+        string Project = RustStage.NormalizeProjectRoot(ParseRequiredStringParam("Project"));
+        List<string> Arguments = ["xtask", "stage", "--project", Project];
+        void Option(string Name, string Flag, bool IsPath = false)
+        {
+            string Value = ParseParamValue(Name, string.Empty);
+            if (!string.IsNullOrWhiteSpace(Value))
+            {
+                Arguments.Add(Flag);
+                Arguments.Add(IsPath ? Path.GetFullPath(Value) : Value);
+            }
+        }
 
-        RustProcess.Run(
-            RustStage.GetPluginRustDirectory(ProjectRoot),
-            RustStage.BuildArguments(
-                ProjectRoot,
-                Package,
-                Manifest,
-                Release,
-                Offline,
-                Versioned,
-                Editor,
-                Features,
-                Dependencies,
-                NotUnloadable,
-                Unloadable));
+        Option("Target", "--target");
+        Option("TargetType", "--target-type");
+        Option("Configuration", "--configuration");
+        Option("Platform", "--platform");
+        Option("Architecture", "--architecture");
+        Option("TargetTriple", "--target-triple");
+        if (ParseParam("Editor")) Arguments.Add("--editor");
+        if (ParseParam("Release")) Arguments.Add("--release");
+        if (LoadOrderOnly)
+        {
+            Arguments.Add("--load-order-only");
+            Option("Output", "--load-order-output", true);
+        }
+        else
+        {
+            Arguments.Add("--versioned");
+            Option("Package", "--package");
+            Option("Manifest", "--manifest", true);
+            Option("Features", "--features");
+            Option("UeBuildId", "--ue-build-id");
+            Option("SchemaHash", "--schema-hash");
+            if (ParseParam("Offline")) Arguments.Add("--offline");
+            if (ParseParam("LoadOrder")) Arguments.Add("--load-order");
+            if (ParseParam("NotUnloadable") && ParseParam("Unloadable"))
+            {
+                throw new AutomationException("Do not combine -NotUnloadable with -Unloadable.");
+            }
+            if (ParseParam("NotUnloadable")) Arguments.Add("--not-unloadable");
+            if (ParseParam("Unloadable")) Arguments.Add("--unloadable");
+            foreach (string Dependency in ParseParamValue("Dependencies", string.Empty).Split(
+                         ',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                Arguments.Add("--dependency");
+                Arguments.Add(Dependency);
+            }
+        }
+        RustProcess.Run(RustStage.GetPluginRustDirectory(Project), Arguments);
     }
 }

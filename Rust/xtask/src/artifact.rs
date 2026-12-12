@@ -10,6 +10,7 @@ use std::process::{Child, Command, Stdio};
 
 use serde_json::Value;
 
+use crate::identity::{self, BuildIdentity};
 use crate::options::StageOptions;
 
 /// 选择产物时需要的期望值。
@@ -35,6 +36,7 @@ pub fn build(
     options: &StageOptions,
     project_root: &Path,
     reflection_dir: &Path,
+    identity: &BuildIdentity,
     expectation: &ArtifactExpectation<'_>,
 ) -> Result<BuiltArtifact, String> {
     let mut command = Command::new("cargo");
@@ -63,8 +65,23 @@ pub fn build(
     if options.offline {
         command.arg("--offline");
     }
-    if let Some(triple) = expectation.target_triple {
-        command.arg("--target").arg(triple);
+    let triple = expectation.target_triple.ok_or("stage requires a resolved target triple")?;
+    let target = identity.target_name.as_deref().ok_or("stage requires a UE target name")?;
+    let kind = identity.target_type.as_deref().ok_or("stage requires a UE target type")?;
+    // 相同 triple/profile 下 Editor 与 Game/Client/Server 也不能互相覆盖 Cargo 输出。
+    let output = project_root
+        .join("Intermediate/Rureal/Cargo")
+        .join(target)
+        .join(kind)
+        .join(&identity.configuration);
+    command.arg("--target").arg(triple).arg("--target-dir").arg(output);
+    command.env("RUREAL_TARGET_NAME", target);
+    command.env("RUREAL_TARGET_TYPE", kind);
+    command.env("RUREAL_TARGET_CONFIGURATION", &identity.configuration);
+    command.env("RUREAL_TARGET_PLATFORM", &identity.platform);
+    command.env("RUREAL_TARGET_ARCH", &identity.arch);
+    if let Some(build_id) = &identity.ue_build_id {
+        command.env("RUREAL_UE_BUILD_ID", build_id);
     }
     if let Some(features) = &options.features {
         command.arg("--features").arg(features);
@@ -220,13 +237,9 @@ fn artifact_matches(
     expectation: &ArtifactExpectation<'_>,
 ) -> Result<Option<BuiltArtifact>, String> {
     let profile = artifact.get("profile");
-    let debug_assertions = profile
-        .and_then(|profile| profile.get("debug_assertions"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let is_test =
-        profile.and_then(|profile| profile.get("test")).and_then(Value::as_bool).unwrap_or(false);
-    if is_test || debug_assertions != !expectation.release {
+    let debug_assertions = profile.and_then(|p| p.get("debug_assertions")).and_then(Value::as_bool);
+    let is_test = profile.and_then(|p| p.get("test")).and_then(Value::as_bool);
+    if is_test != Some(false) || debug_assertions != Some(!expectation.release) {
         return Ok(None);
     }
 
@@ -246,12 +259,7 @@ fn artifact_matches(
     };
     let paths = paths.iter().filter_map(Value::as_str).map(PathBuf::from).collect::<Vec<_>>();
 
-    if let Some(triple) = expectation.target_triple
-        && !paths.iter().any(|path| path_contains_component(path, triple))
-    {
-        return Ok(None);
-    }
-
+    // 只看动态库自己的直接父目录。不能用同一消息里 PDB/import library 的路径证明 triple。
     let Some(library_path) = select_library_path(&paths, expectation.preferred_file_name) else {
         return Ok(None);
     };
@@ -264,6 +272,21 @@ fn artifact_matches(
         .and_then(|name| name.to_str())
         .ok_or_else(|| format!("invalid library file name: {}", library_path.display()))?
         .to_string();
+
+    if let Some(triple) = expectation.target_triple {
+        let platform = identity::platform_from_triple(triple)
+            .ok_or_else(|| format!("unsupported target triple: {triple}"))?;
+        let profile = if expectation.release {
+            "release"
+        } else {
+            "debug"
+        };
+        if file_name != crate::stage::library_file_name_for(&platform, expectation.package)
+            || !library_path.ends_with(Path::new(triple).join(profile).join(&file_name))
+        {
+            return Ok(None);
+        }
+    }
 
     Ok(Some(BuiltArtifact {
         library_path,
@@ -291,8 +314,51 @@ fn is_dynamic_library(path: &Path) -> bool {
         .is_some_and(|extension| matches!(extension, "dll" | "dylib" | "so"))
 }
 
-fn path_contains_component(path: &Path, component: &str) -> bool {
-    path.components().any(|part| part.as_os_str().to_str() == Some(component))
+/// 检查即将哈希、投放的同一份字节，而非仅相信扩展名或 Cargo 输出目录。
+/// 仅支持小端 64 位单架构动态库；不把 universal Mach-O 或 ARM64EC 当成 ARM64。
+pub fn verify_library(bytes: &[u8], identity: &BuildIdentity) -> Result<(), String> {
+    fn word(bytes: &[u8], offset: usize) -> Option<u16> {
+        Some(u16::from_le_bytes(bytes.get(offset..offset + 2)?.try_into().ok()?))
+    }
+    fn dword(bytes: &[u8], offset: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?))
+    }
+    let (pe, elf, macho) = match identity.arch.as_str() {
+        "x86_64" => (0x8664, 62, 0x0100_0007),
+        "arm64" => (0xaa64, 183, 0x0100_000c),
+        other => return Err(format!("unsupported library architecture: {other}")),
+    };
+    let matches = match identity.platform.as_str() {
+        "Win64" => {
+            bytes.starts_with(b"MZ")
+                && dword(bytes, 0x3c).and_then(|offset| bytes.get(offset as usize..)).is_some_and(
+                    |header| {
+                        header.starts_with(b"PE\0\0")
+                            && word(header, 4) == Some(pe)
+                            && word(header, 22).is_some_and(|flags| flags & 0x2000 != 0)
+                            && word(header, 24) == Some(0x20b)
+                    },
+                )
+        }
+        "Linux" | "LinuxArm64" => {
+            bytes.starts_with(b"\x7fELF\x02\x01")
+                && word(bytes, 16) == Some(3)
+                && word(bytes, 18) == Some(elf)
+        }
+        "Mac" => {
+            dword(bytes, 0) == Some(0xfeed_facf)
+                && dword(bytes, 4) == Some(macho)
+                && dword(bytes, 12) == Some(6)
+        }
+        _ => false,
+    };
+    if !matches {
+        return Err(format!(
+            "dynamic library header does not match {}/{}",
+            identity.platform, identity.arch
+        ));
+    }
+    Ok(())
 }
 
 fn features_contain(resolved: &[String], requested: &[String]) -> bool {

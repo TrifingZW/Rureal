@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    Collects M5-05 cold-start evidence for one already packaged Win64 RurealTemplate Game.
+    Collects M5-05 cold-start evidence for a native UE 5.8 Game, Client or Server archive.
 .DESCRIPTION
     Supply a passing Cook/Package report or the unpacked Windows archive directory,
     plus a new output directory outside the archive. The game runs from a copy with
@@ -16,10 +16,39 @@ param(
     [Parameter(Mandatory, Position = 2)] [string] $OutputDirectory,
     [Parameter(Position = 3)] [ValidateRange(1, 600)] [int] $TimeoutSeconds = 90,
     [Parameter()] [string] $PackagedContentProbeRunId,
-    [Parameter()] [ValidateSet('baseline', 'rename', 'delete')] [string] $PackagedContentProbePhase
+    [Parameter()] [ValidateSet('baseline', 'rename', 'delete')] [string] $PackagedContentProbePhase,
+    [ValidateSet('Win64', 'Mac', 'Linux', 'LinuxArm64')] [string] $Platform = 'Win64',
+    [ValidateSet('x86_64', 'arm64')] [string] $Architecture = 'x86_64',
+    [ValidateSet('Game', 'Client', 'Server')] [string] $TargetType = 'Game',
+    [string] $ProjectName = 'RurealTemplate',
+    [string] $Module = 'rureal_template'
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'RurealReleaseTargetMatrix.ps1')
+. (Join-Path $PSScriptRoot 'RurealReleaseTargetDeployment.ps1')
+$Spec = Get-RurealReleaseTarget $ProjectName $Platform $Architecture $TargetType $Configuration $Module
+$Configuration = $Spec.configuration
+$ReleaseHost = Get-RurealReleaseHost
+
+function Get-LoadedReleaseLibrary([Diagnostics.Process] $Running, [string] $Expected) {
+    # Observe this launch only. A directory entry or a log mentioning a path is not a mapping.
+    if ($IsWindows) {
+        foreach ($Image in $Running.Modules) {
+            if ($Image.FileName -eq $Expected) { return $Image.FileName }
+        }
+    } elseif ($IsLinux) {
+        foreach ($Line in [IO.File]::ReadLines("/proc/$($Running.Id)/maps")) {
+            if ($Line -cmatch '^\S+\s+..x.\s+\S+\s+\S+\s+\d+\s+(/.*)$' -and $Matches[1] -ceq $Expected) {
+                return $Matches[1]
+            }
+        }
+    } elseif ($IsMacOS) {
+        $Images = @(& /usr/sbin/lsof -nP -a -p $Running.Id -d txt -Fn 2>$null)
+        if ($LASTEXITCODE -eq 0 -and "n$Expected" -cin $Images) { return $Expected }
+    }
+    return $null
+}
 
 function Resolve-FileSystemPath([string] $Path) {
     $Provider = $null
@@ -71,7 +100,7 @@ if ($PSCmdlet.ParameterSetName -eq 'PackageReport') {
     $PackageReport = Resolve-FileSystemPath $PackageReport
     $PackageDirectory = [IO.Path]::GetDirectoryName($PackageReport)
     # Derive the source from the runner's fixed output layout, not from JSON paths.
-    $ArchiveDirectory = Join-Path (Join-Path $PackageDirectory 'archive') 'Windows'
+    $ArchiveDirectory = Join-Path (Join-Path $PackageDirectory 'archive') $Spec.archiveName
 } else {
     $ArchiveDirectory = Resolve-FileSystemPath $ArchiveDirectory
 }
@@ -91,13 +120,9 @@ if (Test-Path -LiteralPath $OutputDirectory) {
 }
 $null = [IO.Directory]::CreateDirectory($OutputDirectory)
 
-$Project = 'RurealTemplate'
-$Module = 'rureal_template'
 $WorkingArchive = Join-Path $OutputDirectory 'archive'
-$GameDirectory = Join-Path $WorkingArchive $Project
-$RuntimeDirectory = Join-Path $GameDirectory 'Binaries/Rust/Win64'
-$ProjectSavedDirectory = Join-Path $GameDirectory 'Saved'
-$EntryProbe = Join-Path $ProjectSavedDirectory 'RurealLoadProbe.txt'
+$EntryProbe = $null
+$EscapedModule = [regex]::Escape($Module)
 # The fixture uses ProjectDir()/Saved; the host uses ProjectSavedDir(), which
 # otherwise defaults to the user profile for an installed build (including Shipping).
 $UserDirectory = Join-Path $OutputDirectory 'user'
@@ -109,9 +134,13 @@ $ContentProbeRequested = [bool] ($PackagedContentProbeRunId -or $PackagedContent
 $ReportPath = Join-Path $OutputDirectory 'startup-evidence.json'
 $Report = [ordered] @{
     archiveDirectory = $ArchiveDirectory
-    target = $Project
-    targetType = 'Game'
-    platform = 'Win64'
+    target = $Spec.target
+    targetType = $Spec.targetType
+    platform = $Spec.platform
+    architecture = $Spec.architecture
+    targetTriple = $Spec.targetTriple
+    module = $Module
+    projectName = $ProjectName
     configuration = $Configuration
     buildStatus = 'NotRun'
     cookPackage = 'NotRun'
@@ -146,9 +175,13 @@ $Report = [ordered] @{
 
 $Process = $null
 try {
-    if (-not $IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
-        throw 'This runner requires x64 PowerShell on Windows.'
+    if ($ReleaseHost.targetPlatform -ne $Platform -or $ReleaseHost.architecture -ne $Architecture) {
+        throw "Cold start requires native $Platform/$Architecture PowerShell."
     }
+    if ($IsMacOS -and -not (Test-Path -LiteralPath '/usr/sbin/lsof' -PathType Leaf)) {
+        throw 'Mac cold start requires lsof to observe the loaded image.'
+    }
+    if ($ContentProbeRequested -and $TargetType -ne 'Game') { throw 'The content probe is Game-only.' }
     if ($PackagedContentProbePhase -and -not $PackagedContentProbeRunId) {
         throw 'PackagedContentProbePhase requires PackagedContentProbeRunId.'
     }
@@ -180,11 +213,14 @@ try {
         $Package = [Text.Encoding]::UTF8.GetString($ReportBytes).TrimStart([char] 0xFEFF) |
             ConvertFrom-Json -AsHashtable
         if ($Package -isnot [System.Collections.IDictionary] -or 'Passed' -cne $Package.cookPackage -or
-            0 -ne $Package.uatExitCode -or $Project -ne $Package.target -or 'Game' -ne $Package.targetType -or
-            'Win64' -ne $Package.platform -or $Configuration -ne $Package.configuration) {
-            throw "Expected a passing Cook/Package report for $Project Win64 $Configuration Game."
+            $null -eq $Package.uatExitCode -or 0 -ne $Package.uatExitCode -or
+            $Spec.target -cne $Package.target -or $Spec.targetType -cne $Package.targetType -or
+            $Spec.platform -cne $Package.platform -or $Spec.architecture -cne $Package.architecture -or
+            $Spec.targetTriple -cne $Package.targetTriple -or $Module -cne $Package.module -or
+            $Configuration -cne $Package.configuration) {
+            throw "Expected a passing Cook/Package report for $($Spec.key)."
         }
-        if ($ArchiveDirectory -ne $Package.archiveDirectory) {
+        if ($ArchiveDirectory -cne $Package.archiveDirectory) {
             throw "The package report must identify its adjacent archive at $ArchiveDirectory."
         }
         foreach ($Digest in @('executableSha256', 'manifestSha256', 'librarySha256')) {
@@ -199,52 +235,34 @@ try {
             throw 'The package report ioStoreInventory must be an array.'
         }
     }
-    $ExecutableName = if ($Configuration -eq 'Shipping') { "$Project-Win64-Shipping.exe" } else { "$Project.exe" }
-    $Executable = Join-Path $GameDirectory "Binaries/Win64/$ExecutableName"
-    if (-not (Test-Path -LiteralPath (Join-Path $ArchiveDirectory "$Project/Binaries/Win64/$ExecutableName") -PathType Leaf)) {
-        throw "Expected $Project/Binaries/Win64/$ExecutableName under the Windows archive directory."
-    }
-    $PaksDirectory = Join-Path $ArchiveDirectory "$Project/Content/Paks"
+    $Source = Get-RurealReleaseArchiveLayout $ArchiveDirectory $Spec
+    $null = Get-RurealReleaseFile $Source.executable
+    $PaksDirectory = Join-Path $Source.project 'Content/Paks'
     if (-not (Test-Path -LiteralPath $PaksDirectory -PathType Container)) {
         throw "Packaged content directory not found: $PaksDirectory"
     }
 
-    Copy-ArchiveTree $ArchiveDirectory $WorkingArchive (Join-Path $ArchiveDirectory "$Project/Saved")
+    Copy-ArchiveTree $ArchiveDirectory $WorkingArchive (Join-Path $Source.project 'Saved')
+    $Layout = Get-RurealReleaseArchiveLayout $WorkingArchive $Spec
+    $GameDirectory = $Layout.project
+    $Executable = $Layout.executable
+    $ProjectSavedDirectory = Join-Path $GameDirectory 'Saved'
+    $EntryProbe = Join-Path $ProjectSavedDirectory 'RurealLoadProbe.txt'
     if (Test-Path -LiteralPath $ProjectSavedDirectory) {
         throw "The copied project Saved path must not exist before launch: $ProjectSavedDirectory"
     }
     if (Test-Path -LiteralPath $UserDirectory) {
         throw "The Unreal user directory must not exist before launch: $UserDirectory"
     }
-    $Manifests = @(Get-ChildItem -LiteralPath $RuntimeDirectory -File -Force -Filter '*RurealLoad.json')
-    $ExpectedNames = @("$Module.$Configuration.Game.RurealLoad.json", "$Module.RurealLoad.json")
-    $Manifests = @($Manifests | Where-Object { $_.Name -in $ExpectedNames })
-    if ($Manifests.Count -ne 1) {
-        throw "Expected exactly one $Module load manifest for $Configuration Game in the copied Win64 runtime directory."
-    }
-    $Report.manifest = [IO.Path]::GetRelativePath($OutputDirectory, $Manifests[0].FullName)
-    $Report.manifestSha256 = (Get-FileHash -LiteralPath $Manifests[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-    $Manifest = Get-Content -LiteralPath $Manifests[0].FullName -Raw | ConvertFrom-Json -AsHashtable
-    $Identity = $Manifest.identity
-    $Report.manifestIdentity = $Identity
-    $Profile = if ($Configuration -eq 'Shipping') { 'release' } else { 'debug' }
-    if ($Manifest.schemaVersion -ne 2 -or $Manifest.name -cne $Module -or
-        $Identity.module -cne $Module -or $Identity.targetName -ne $Project -or
-        $Identity.targetType -ne 'Game' -or $Identity.platform -ne 'Win64' -or
-        $Identity.arch -ne 'x86_64' -or $Identity.configuration -ne $Configuration -or $Identity.profile -ne $Profile) {
-        throw "Manifest does not identify $Module for $Project Win64 x86_64 $Configuration Game ($Profile)."
-    }
-    if ($Manifest.library -isnot [string] -or $Manifest.library -cnotmatch '^rureal_template-[0-9a-f]{16}\.dll$' -or
-        $Manifest.libraryHash -isnot [string] -or $Manifest.libraryHash -cnotmatch '^sha256:[0-9a-f]{64}$') {
-        throw 'Expected a versioned fixture DLL basename and its declared SHA-256 in the manifest.'
-    }
-    $LibraryPath = Join-Path $RuntimeDirectory $Manifest.library
+    $Deployment = Get-RurealReleaseDeployment $GameDirectory $Spec -Archive
+    $LibraryPath = $Deployment.library
+    $Report.manifestIdentity = $Deployment.manifestIdentity
+    $Report.manifest = [IO.Path]::GetRelativePath($OutputDirectory, $Deployment.manifest)
+    $Report.manifestSha256 = $Deployment.manifestSha256
     $Report.library = [IO.Path]::GetRelativePath($OutputDirectory, $LibraryPath)
-    $Report.librarySha256 = (Get-FileHash -LiteralPath $LibraryPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($Manifest.libraryHash -cne "sha256:$($Report.librarySha256)") {
-        throw 'The staged DLL does not match its manifest SHA-256.'
-    }
+    $Report.librarySha256 = $Deployment.librarySha256
     $Report.executable = [IO.Path]::GetRelativePath($OutputDirectory, $Executable)
+    $Report.executableSha256 = Get-RurealReleaseDigest $Executable
 
     if ($PSCmdlet.ParameterSetName -eq 'PackageReport') {
         foreach ($Artifact in @('executable', 'manifest', 'library')) {
@@ -252,14 +270,13 @@ try {
             $RelativePath = [IO.Path]::GetRelativePath($WorkingArchive, $CopiedPath)
             $SourcePath = Join-Path $ArchiveDirectory $RelativePath
             $PackagePath = [IO.Path]::GetRelativePath($PackageDirectory, $SourcePath)
-            if ($PackagePath -ne $Package[$Artifact]) {
+            if ($PackagePath -cne $Package[$Artifact]) {
                 throw "The copied $Artifact path does not match the package report."
             }
         }
         if ($Report.manifestSha256 -cne $Package.manifestSha256 -or $Report.librarySha256 -cne $Package.librarySha256) {
             throw 'The copied manifest or DLL SHA-256 does not match the package report.'
         }
-        $Report.executableSha256 = (Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($Report.executableSha256 -cne $Package.executableSha256) {
             throw 'The copied executable SHA-256 does not match the package report.'
         }
@@ -347,13 +364,13 @@ try {
             throw 'The host startup receipt reports failed script class registration.'
         }
         # pending is the number attempted in that batch, not the remaining queue length.
-        if ($Entry -cmatch '\Aentry crate=rureal_template version=\S+ engine=5\.8\.\S+\r?\n\z' -and
+        if ($Entry -cmatch ('\Aentry crate=' + $EscapedModule + ' version=\S+ engine=5\.8\.\S+\r?\n\z') -and
             $Startup -cmatch '(?m)^engine-loop-init-complete\r?$' -and
-            $Startup -cmatch '(?m)^script classes: pending=\d+ failed=0 modules=1 \[rureal_template\]\r?$') {
+            $Startup -cmatch ('(?m)^script classes: pending=[1-9]\d* failed=0 modules=1 \[' + $EscapedModule + '\]\r?$')) {
             try {
-                $LoadedLibrary = $Process.Modules | Where-Object { $_.FileName -eq $LibraryPath } | Select-Object -First 1
-                if ($LoadedLibrary) {
-                    $Report.loadedLibraryPath = $LoadedLibrary.FileName
+                $LoadedLibrary = Get-LoadedReleaseLibrary $Process $LibraryPath
+                if ($LoadedLibrary -and -not $Process.HasExited) {
+                    $Report.loadedLibraryPath = $LoadedLibrary
                     if (-not $ContentProbeReceipt -or $Report.contentProbe -eq 'Passed') {
                         $Report.coldStart = 'Passed'
                         break
@@ -366,7 +383,7 @@ try {
         Start-Sleep -Milliseconds 200
     } while ($Clock.Elapsed.TotalSeconds -lt $TimeoutSeconds)
     if ($Report.coldStart -ne 'Passed') {
-        $Reason = "Timed out after $TimeoutSeconds seconds without matching fresh receipts and the loaded DLL."
+        $Reason = "Timed out after $TimeoutSeconds seconds without matching fresh receipts and the mapped library for $($Spec.key)."
         if ($ContentProbeReceipt -and $Report.contentProbe -ne 'Passed') {
             $Reason += " The packaged content probe receipt at $ContentProbeReceipt did not report the expected PASS line."
         }

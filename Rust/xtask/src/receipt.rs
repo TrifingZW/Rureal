@@ -1,8 +1,8 @@
 //! UBT 目标收据修补。
 //!
-//! `RuntimeDependencies` 通配符在 UBT 写收据时展开，而 Rust 库由 post-build
-//! 投放才生成。投放完成后把当前模块的清单与库补进收据，并移除同一模块的
-//! 旧版本条目，使打包阶段既不缺新文件，也不会引用已清理的旧文件。
+//! UE 5.8 的 PostBuild 脚本和 TargetMetadata.json 同目录；后者指向本次构建
+//! 唯一的 `.target`。前者的输入用绝对路径和数值枚举，最终收据用变量和枚举名。
+//! 不枚举其它目标，也不从相邻收据的修改时间猜测架构。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::atomic;
-use crate::identity::BuildIdentity;
+use crate::identity::{self, BuildIdentity};
+use crate::options::StageOptions;
 
 pub struct ReceiptUpdate<'a> {
     pub project_root: &'a Path,
@@ -20,31 +21,60 @@ pub struct ReceiptUpdate<'a> {
     pub library_file: &'a str,
 }
 
-/// 当前构建可能使用的收据路径；不存在的路径由调用方跳过。
+fn read(path: &Path) -> Result<Value, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("cannot read target receipt {}: {error}", path.display()))?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|error| format!("invalid target receipt {}: {error}", path.display()))
+}
+
+fn metadata_arch(root: &Value) -> Result<&'static str, String> {
+    let arches = root
+        .pointer("/Receipt/Architectures/Architectures")
+        .and_then(Value::as_array)
+        .ok_or("missing Receipt.Architectures.Architectures")?;
+    let [arch] = arches.as_slice() else {
+        return Err(
+            "Rureal requires a single UE architecture; specify -Architecture=x64 or arm64".into()
+        );
+    };
+    identity::normalize_arch(arch.as_str().ok_or("invalid UE architecture")?)
+}
+
+/// 仅将 UBT 实际生成的架构补入选项；调用方的显式值必须一致。
+pub(crate) fn bind_ubt_architecture(options: &mut StageOptions) -> Result<(), String> {
+    if let Some(path) = &options.ubt_metadata {
+        let arch = metadata_arch(&read(path)?)?;
+        if let Some(value) = &options.architecture
+            && identity::normalize_arch(value)? != arch
+        {
+            return Err(format!("--architecture {value} conflicts with UBT {arch}"));
+        }
+        options.architecture = Some(arch.to_owned());
+    }
+    Ok(())
+}
+
+/// 与 UE 5.8 TargetReceipt.GetDefaultPath 对齐。非 x64 的 Win64 即使是
+/// Development 也附带平台、配置与紧邻配置的架构后缀。
 pub fn receipt_paths(project_root: &Path, identity: &BuildIdentity) -> Vec<PathBuf> {
     let Some(target) = identity.target_name.as_deref() else {
         return Vec::new();
     };
     let platform = &identity.platform;
     let configuration = &identity.configuration;
-    let target_type = identity.target_type.as_deref().unwrap_or("Game");
-
-    let mut paths = Vec::new();
-    let binaries = project_root.join("Binaries").join(platform);
-    if target_type.eq_ignore_ascii_case("Editor") {
-        paths.push(binaries.join(format!("{target}.target")));
+    let arch = identity.ue_arch();
+    let suffix = if platform == "Win64" && arch != "x64" {
+        arch
     } else {
-        if configuration.eq_ignore_ascii_case("Development") {
-            paths.push(binaries.join(format!("{target}.target")));
-        }
-        paths.push(binaries.join(format!("{target}-{platform}-{configuration}.target")));
-    }
-
-    let arch = match identity.arch.as_str() {
-        "x86_64" => "x64",
-        "aarch64" | "arm64" => "arm64",
-        other => other,
+        ""
     };
+    let file = if configuration == "Development" && suffix.is_empty() {
+        format!("{target}.target")
+    } else {
+        format!("{target}-{platform}-{configuration}{suffix}.target")
+    };
+    let mut paths = vec![project_root.join("Binaries").join(platform).join(file)];
     paths.push(
         project_root
             .join("Intermediate")
@@ -58,27 +88,120 @@ pub fn receipt_paths(project_root: &Path, identity: &BuildIdentity) -> Vec<PathB
     paths
 }
 
-/// 修补所有存在的收据；返回实际更新的文件数。
+fn same_file(left: &Path, right: &Path) -> bool {
+    matches!((left.canonicalize(), right.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// 先检查两份身份，再做任何投放。手动构建可以没有 UBT 收据，但绝不能改写错误的目标。
+pub(crate) fn bind_receipts(
+    project_root: &Path,
+    identity: &mut BuildIdentity,
+    metadata: Option<&Path>,
+) -> Result<(), String> {
+    let paths = receipt_paths(project_root, identity);
+    let [target_path, metadata_path] = paths.as_slice() else {
+        return Err("target name is required to bind UBT receipts".into());
+    };
+    if let Some(path) = metadata
+        && (!same_file(path, metadata_path) || !target_path.is_file())
+    {
+        return Err(format!(
+            "expected UBT metadata {} and receipt {}",
+            metadata_path.display(),
+            target_path.display()
+        ));
+    }
+    if !target_path.is_file() && !metadata_path.is_file() && metadata.is_none() {
+        return Ok(());
+    }
+    let target = read(target_path)?;
+    validate(&target, identity, false).map_err(|e| format!("{}: {e}", target_path.display()))?;
+    if let Some(build_id) =
+        target.pointer("/Version/BuildId").and_then(Value::as_str).filter(|id| !id.is_empty())
+    {
+        if identity.ue_build_id.as_deref().is_some_and(|expected| expected != build_id) {
+            return Err(format!("UE build id conflicts with {}", target_path.display()));
+        }
+        identity.ue_build_id = Some(build_id.to_owned());
+    } else if metadata.is_some() {
+        return Err(format!("missing Version.BuildId in {}", target_path.display()));
+    }
+    if metadata_path.is_file() {
+        let root = read(metadata_path)?;
+        validate(&root, identity, true).map_err(|e| format!("{}: {e}", metadata_path.display()))?;
+        if !root["ReceiptFile"].as_str().is_some_and(|path| same_file(Path::new(path), target_path))
+        {
+            return Err(format!(
+                "{} does not point to {}",
+                metadata_path.display(),
+                target_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate(root: &Value, identity: &BuildIdentity, metadata: bool) -> Result<(), String> {
+    let data = if metadata {
+        &root["Receipt"]
+    } else {
+        root
+    };
+    let arch = if metadata {
+        metadata_arch(root)?
+    } else {
+        identity::normalize_arch(data["Architecture"].as_str().ok_or("missing Architecture")?)?
+    };
+    // WriteMetadataMode 使用 System.Text.Json；TargetType 没有 JsonStringEnumConverter。
+    let target_type = if metadata && data["TargetType"].is_number() {
+        match data["TargetType"].as_u64() {
+            Some(0) => Some("Game"),
+            Some(1) => Some("Editor"),
+            Some(2) => Some("Client"),
+            Some(3) => Some("Server"),
+            _ => None,
+        }
+    } else {
+        data["TargetType"].as_str()
+    };
+    if arch != identity.arch
+        || target_type != identity.target_type.as_deref()
+        || data["TargetName"].as_str() != identity.target_name.as_deref()
+        || data["Platform"].as_str() != Some(identity.platform.as_str())
+        || data["Configuration"].as_str() != Some(identity.configuration.as_str())
+    {
+        return Err("UBT receipt identity mismatch".into());
+    }
+    if !data["RuntimeDependencies"].is_array() {
+        return Err("missing RuntimeDependencies array".into());
+    }
+    Ok(())
+}
+
+/// 先准备全部更新，再按元数据、最终收据顺序原子替换。无变化时不改变 mtime。
 pub fn update(update: &ReceiptUpdate<'_>) -> Result<usize, String> {
-    let mut updated = 0usize;
-    for path in receipt_paths(update.project_root, update.identity) {
-        if !path.exists() {
+    let mut pending = Vec::new();
+    for path in receipt_paths(update.project_root, update.identity).into_iter().rev() {
+        if !path.try_exists().map_err(|error| error.to_string())? {
             continue;
         }
-        let text = fs::read_to_string(&path)
-            .map_err(|error| format!("cannot read target receipt {}: {error}", path.display()))?;
-        let mut root: Value = serde_json::from_str(&text)
-            .map_err(|error| format!("invalid target receipt {}: {error}", path.display()))?;
-
-        let receipt = root.get_mut("Receipt");
-        if let Some(receipt) = receipt {
-            patch_dependencies(receipt, update)?;
+        let mut root = read(&path)?;
+        let metadata = path.ends_with("TargetMetadata.json");
+        validate(&root, update.identity, metadata)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let receipt = if metadata {
+            &mut root["Receipt"]
         } else {
-            patch_dependencies(&mut root, update)?;
-        }
+            &mut root
+        };
+        patch_dependencies(receipt, update, metadata)?;
         let mut rendered = serde_json::to_string_pretty(&root)
             .map_err(|error| format!("cannot render target receipt {}: {error}", path.display()))?;
         rendered.push('\n');
+        pending.push((path, rendered));
+    }
+    let mut updated = 0;
+    for (path, rendered) in pending {
         if atomic::write_if_changed(&path, rendered.as_bytes())? == atomic::WriteOutcome::Changed {
             updated += 1;
         }
@@ -86,7 +209,11 @@ pub fn update(update: &ReceiptUpdate<'_>) -> Result<usize, String> {
     Ok(updated)
 }
 
-fn patch_dependencies(receipt: &mut Value, update: &ReceiptUpdate<'_>) -> Result<(), String> {
+fn patch_dependencies(
+    receipt: &mut Value,
+    update: &ReceiptUpdate<'_>,
+    metadata: bool,
+) -> Result<(), String> {
     let dependencies = receipt
         .get_mut("RuntimeDependencies")
         .and_then(Value::as_array_mut)
@@ -99,41 +226,48 @@ fn patch_dependencies(receipt: &mut Value, update: &ReceiptUpdate<'_>) -> Result
             .is_none_or(|path| !is_package_runtime_file(path, update.package))
     });
 
-    let runtime = format!("$(ProjectDir)/Binaries/Rust/{}", update.identity.platform);
-    dependencies.push(json!({
-        "Path": format!("{runtime}/{}", update.manifest_file),
-        "Type": "NonUFS",
-    }));
-    dependencies.push(json!({
-        "Path": format!("{runtime}/{}", update.library_file),
-        "Type": "NonUFS",
-    }));
+    let runtime = update.identity.runtime_relative();
+    for file in [update.manifest_file, update.library_file] {
+        dependencies.push(if metadata {
+            // FileReferenceJsonConverter 读取绝对路径；StagedFileType.NonUFS = 1。
+            json!({"Path": update.project_root.join(&runtime).join(file), "Type": 1})
+        } else {
+            json!({"Path": format!("$(ProjectDir)/{runtime}/{file}"), "Type": "NonUFS"})
+        });
+    }
     Ok(())
 }
 
 /// 匹配 `<package>.RurealLoad.json`、`<package>.<identity>.RurealLoad.json`、
-/// `<package>.dll` 与 `<package>-<content hash>.dll`。
+/// 以及按 Cargo 规则规范化后的 DLL、dylib 和 so（包括 16 位内容哈希）。
 fn is_package_runtime_file(path: &str, package: &str) -> bool {
     let normalized = path.replace('\\', "/");
     let Some(index) = normalized.rfind("/Binaries/Rust/") else {
         return false;
     };
-    let Some((_, name)) = normalized[index + "/Binaries/Rust/".len()..].split_once('/') else {
-        return false;
+    let parts: Vec<_> = normalized[index + "/Binaries/Rust/".len()..].split('/').collect();
+    let (platform, name) = match parts.as_slice() {
+        [platform, name] | [platform, "arm64", name] => (*platform, *name),
+        _ => return false,
     };
-
-    if name == format!("{package}.dll") {
+    if !matches!(platform, "Win64" | "Mac" | "Linux" | "LinuxArm64") {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix(package).and_then(|rest| rest.strip_prefix('.'))
+        && (rest == "RurealLoad.json" || rest.ends_with(".RurealLoad.json"))
+    {
         return true;
     }
-    if let Some(rest) = name.strip_prefix(package).and_then(|rest| rest.strip_prefix('-'))
-        && let Some(hash) = rest.strip_suffix(".dll")
-    {
-        return hash.len() == 16 && hash.chars().all(|character| character.is_ascii_hexdigit());
-    }
-    if let Some(rest) = name.strip_prefix(package).and_then(|rest| rest.strip_prefix('.')) {
-        return rest.ends_with("RurealLoad.json");
-    }
-    false
+    let library = crate::stage::library_file_name_for(platform, package);
+    let Some((stem, ext)) = library.rsplit_once('.') else {
+        return false;
+    };
+    name == library
+        || name
+            .strip_prefix(stem)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .and_then(|rest| rest.strip_suffix(&format!(".{ext}")))
+            .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
 #[cfg(test)]
@@ -207,6 +341,41 @@ mod tests {
     }
 
     #[test]
+    fn arm64_receipts_and_unix_names_do_not_alias_neighbors() {
+        let mut value = identity();
+        value.target_name = Some("ExampleServer".into());
+        value.target_type = Some("Server".into());
+        value.arch = "arm64".into();
+        value.configuration = "Development".into();
+        let paths = receipt_paths(Path::new("fixture"), &value);
+        assert!(paths[0].ends_with("Win64/ExampleServer-Win64-Developmentarm64.target"));
+        assert!(paths[1].ends_with("Win64/arm64/ExampleServer/Development/TargetMetadata.json"));
+        for (platform, extension) in [("Mac/arm64", "dylib"), ("LinuxArm64", "so")] {
+            let prefix = format!("$(ProjectDir)/Binaries/Rust/{platform}/libsample_mod");
+            assert!(is_package_runtime_file(
+                &format!("{prefix}-0123456789abcdef.{extension}"),
+                "sample-mod"
+            ));
+            assert!(is_package_runtime_file(&format!("{prefix}.{extension}"), "sample-mod"));
+            assert!(!is_package_runtime_file(&format!("{prefix}_extra.{extension}"), "sample-mod"));
+        }
+    }
+
+    #[test]
+    fn metadata_uses_native_enums_and_refuses_multiarch_or_wrong_role() {
+        let mut metadata = json!({ "Receipt": {
+            "Architectures": { "Architectures": ["x64"] }, "TargetType": 0,
+            "Platform": "Win64", "Configuration": "Shipping", "TargetName": "RurealTemplate",
+            "RuntimeDependencies": []
+        }});
+        validate(&metadata, &identity(), true).expect("UE 5.8 metadata");
+        metadata["Receipt"]["TargetType"] = json!(2);
+        assert!(validate(&metadata, &identity(), true).is_err());
+        metadata["Receipt"]["Architectures"]["Architectures"] = json!(["x64", "arm64"]);
+        assert!(metadata_arch(&metadata).is_err());
+    }
+
+    #[test]
     fn patching_replaces_the_current_package_and_keeps_others() {
         let mut root = json!({
             "RuntimeDependencies": [
@@ -223,7 +392,7 @@ mod tests {
             manifest_file: "rureal_template.Shipping.Game.RurealLoad.json",
             library_file: "rureal_template-fedcba9876543210.dll",
         };
-        patch_dependencies(&mut root, &update).expect("patch");
+        patch_dependencies(&mut root, &update, false).expect("patch");
         let dependencies = root["RuntimeDependencies"].as_array().expect("array");
         assert_eq!(dependencies.len(), 3);
         assert!(dependencies.iter().any(|entry| entry["Path"]

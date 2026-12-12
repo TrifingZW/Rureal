@@ -26,12 +26,9 @@ public class GenerateRustProject : BuildCommand
                 throw new AutomationException("Provide exactly one of -Module=<name>, -Plugin=<name> or -Game=<name>.");
             }
 
-            string Arguments = "xtask new --project \"" + ProjectRoot + "\"";
-            Arguments += string.IsNullOrWhiteSpace(Module)
-                ? " --plugin \"" + Plugin + "\""
-                : " --module \"" + Module + "\"";
-
-            RustProcess.Run(RustStage.GetPluginRustDirectory(ProjectRoot), Arguments);
+            bool IsPlugin = string.IsNullOrWhiteSpace(Module);
+            RustProcess.Run(RustStage.GetPluginRustDirectory(ProjectRoot),
+                ["xtask", "new", "--project", ProjectRoot, IsPlugin ? "--plugin" : "--module", IsPlugin ? Plugin : Module]);
             return;
         }
 
@@ -41,7 +38,7 @@ public class GenerateRustProject : BuildCommand
         }
 
         string Destination = ParseParamValue("Destination", Directory.GetCurrentDirectory());
-        string GameArguments = "xtask new --game \"" + Game + "\" --destination \"" + Destination + "\"";
-        RustProcess.Run(RustStage.GetPluginRustDirectory(ProjectRoot), GameArguments);
+        RustProcess.Run(RustStage.GetPluginRustDirectory(ProjectRoot),
+            ["xtask", "new", "--game", Game, "--destination", Path.GetFullPath(Destination)]);
     }
 }

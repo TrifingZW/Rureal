@@ -222,13 +222,151 @@ fn identity_uses_target_triple_instead_of_host_platform() {
     .expect("parse options");
 
     let identity = identity::resolve(&options, "mymod").expect("identity");
-    assert_eq!(identity.platform, "Linux");
+    // UE 5.8 的 Linux/arm64 收据和运行时根均使用独立的 LinuxArm64 平台。
+    assert_eq!(identity.platform, "LinuxArm64");
     assert_eq!(identity.arch, "arm64");
     assert_eq!(identity.profile, "release");
     assert_eq!(identity.configuration, "Shipping");
     assert_eq!(identity.target_name.as_deref(), Some("MyGame"));
     assert_eq!(identity.target_type.as_deref(), Some("Game"));
     assert_eq!(identity.target_triple.as_deref(), Some("aarch64-unknown-linux-gnu"));
+}
+
+fn release_options(platform: &str, arch: &str, kind: &str) -> StageOptions {
+    StageOptions::parse(
+        [
+            "--platform",
+            platform,
+            "--architecture",
+            arch,
+            "--target-type",
+            kind,
+            "--target",
+            "Fixture",
+            "--configuration",
+            "Shipping",
+            "--versioned",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+    )
+    .expect("stage options")
+}
+
+#[test]
+fn desktop_targets_select_exact_abi_and_runtime_root() {
+    for (platform, arch, triple, folder, library) in [
+        ("Win64", "x64", "x86_64-pc-windows-msvc", "Win64", "sample_mod.dll"),
+        ("Win64", "arm64", "aarch64-pc-windows-msvc", "Win64/arm64", "sample_mod.dll"),
+        ("Mac", "x86_64", "x86_64-apple-darwin", "Mac", "libsample_mod.dylib"),
+        ("Mac", "aarch64", "aarch64-apple-darwin", "Mac/arm64", "libsample_mod.dylib"),
+        ("Linux", "x64", "x86_64-unknown-linux-gnu", "Linux", "libsample_mod.so"),
+        ("LinuxArm64", "arm64", "aarch64-unknown-linux-gnu", "LinuxArm64", "libsample_mod.so"),
+    ] {
+        for kind in ["Game", "Client", "Server"] {
+            let options = release_options(platform, arch, kind);
+            let id = identity::resolve(&options, "sample-mod").expect("resolved target");
+            assert_eq!(id.target_triple.as_deref(), Some(triple));
+            assert_eq!(id.runtime_relative(), format!("Binaries/Rust/{folder}"));
+            assert_eq!(id.profile, "release");
+            assert_eq!(id.to_value()["targetType"], kind);
+            assert_eq!(stage::library_file_name_for(platform, "sample-mod"), library);
+        }
+    }
+    let local = identity::resolve(&StageOptions::parse(vec![]).unwrap(), "local").unwrap();
+    assert_eq!(local.to_value()["targetType"], "Game");
+    assert!(local.target_triple.is_some());
+}
+
+#[test]
+fn rejects_ambiguous_architecture_wrong_abi_and_unbuildable_editor() {
+    for (platform, arch) in
+        [("Linux", "arm64"), ("LinuxArm64", "x64"), ("Win64", "arm64ec"), ("Mac", "arm64+x64")]
+    {
+        assert!(identity::resolve(&release_options(platform, arch, "Client"), "sample").is_err());
+    }
+    let mut options = release_options("Mac", "arm64", "Server");
+    options.architecture = None;
+    assert!(identity::resolve(&options, "sample").is_err());
+    for triple in [
+        "aarch64-apple-ios",
+        "aarch64-linux-android",
+        "x86_64-unknown-linux-musl",
+        "x86_64-pc-windows-gnu",
+    ] {
+        assert!(identity::platform_from_triple(triple).is_none());
+    }
+    options.architecture = Some("arm64".into());
+    options.target_triple = Some("x86_64-apple-darwin".into());
+    assert!(identity::resolve(&options, "sample").is_err());
+    assert!(identity::resolve(&release_options("Win64", "x64", "Editor"), "sample").is_err());
+    let mut options = release_options("Win64", "x64", "Server");
+    options.editor = true;
+    assert!(identity::resolve(&options, "sample").is_err());
+}
+
+#[test]
+fn artifact_needs_the_library_itself_in_the_target_profile_directory() {
+    let dir = TempDir::new("wrong-triple");
+    let triple = "aarch64-unknown-linux-gnu";
+    let profile = dir.path().join(triple).join("release");
+    fs::create_dir_all(&profile).unwrap();
+    let wanted = profile.join("libsample.so");
+    let host = dir.path().join("libsample.so");
+    let sidecar = profile.join("sample.pdb");
+    let wrong = profile.join("sample.dll");
+    for file in [&wanted, &host, &sidecar, &wrong] {
+        fs::write(file, b"fixture").unwrap();
+    }
+    let expectation = ArtifactExpectation {
+        package: "sample",
+        preferred_file_name: Some("libsample.so"),
+        features: &[],
+        release: true,
+        target_triple: Some(triple),
+    };
+    let select = |library: &Path| {
+        artifact::select(
+            &[json!({
+                "reason": "compiler-artifact", "target": { "kind": ["cdylib"], "name": "sample" },
+                "profile": {"debug_assertions": false, "test": false}, "features": [],
+                "filenames": [library, sidecar]
+            })],
+            &expectation,
+        )
+    };
+    assert!(select(&host).is_err());
+    assert!(select(&wrong).is_err());
+    assert_eq!(select(&wanted).unwrap().library_path, wanted);
+}
+
+#[test]
+fn library_header_must_match_the_requested_machine_and_dynamic_library_kind() {
+    let mut pe = vec![0; 128];
+    pe[..2].copy_from_slice(b"MZ");
+    pe[60] = 64;
+    pe[64..70].copy_from_slice(b"PE\0\0\x64\x86");
+    pe[86..90].copy_from_slice(b"\0\x20\x0b\x02");
+    let elf = b"\x7fELF\x02\x01\0\0\0\0\0\0\0\0\0\0\x03\0\xb7\0";
+    let macho = b"\xcf\xfa\xed\xfe\x0c\0\0\x01\0\0\0\0\x06\0\0\0";
+    for (platform, arch, bytes) in [
+        ("Win64", "x64", pe.as_slice()),
+        ("LinuxArm64", "arm64", elf.as_slice()),
+        ("Mac", "arm64", macho.as_slice()),
+    ] {
+        let mut id =
+            identity::resolve(&release_options(platform, arch, "Client"), "fixture").unwrap();
+        artifact::verify_library(bytes, &id).unwrap();
+        assert!(artifact::verify_library(&bytes[..5], &id).is_err());
+        id.arch = if arch == "x64" {
+            "arm64"
+        } else {
+            "x86_64"
+        }
+        .into();
+        assert!(artifact::verify_library(bytes, &id).is_err());
+    }
 }
 
 #[test]

@@ -1,10 +1,25 @@
-# Win64 Game Cook/Package evidence (M5-05)
+# UE 5.8 Cook/Package evidence (M5-05)
 
 [Invoke-Win64CookPackageEvidence.ps1](Invoke-Win64CookPackageEvidence.ps1)
-uses UE 5.8's `RunUAT.bat BuildCookRun` for one RurealTemplate Win64 Game
-configuration. It uses the fixture's existing `-cook -allmaps -build -stage
--pak -archive` workflow with an explicit Game target and client configuration.
-It does not launch the packaged Game.
+keeps the Win64/x86_64 Game defaults. The [platform entry](Invoke-RurealReleaseTarget.ps1)
+selects this collector with `-CookPackageOnly`. Use `-Platform`, `-Architecture`,
+`-TargetType`, `-Configuration` and optionally `-Module` for the **same prebuilt
+row**. Supply a host Editor capable of cooking the requested platform. This
+collector runs `BuildCookRun -cook -allmaps -nobuild -stage -pak -archive` via
+the host's `RunUAT.bat` or `RunUAT.sh`; it never launches the packaged process.
+
+| TargetType | UAT arguments in addition to `-target` and `-platform` | Archive suffix |
+| --- | --- | --- |
+| Game | `-clientconfig`, `-clientarchitecture` | none |
+| Client | `-client`, `-clientconfig`, `-clientarchitecture` | `Client` |
+| Server | `-server -noclient`, `-serverplatform`, `-serverconfig`, `-serverarchitecture` | `Server` |
+
+The archive base name is `Windows`, `Mac`, `Linux` or `LinuxArm64`. For
+example, the Server archive for Linux ARM64 is `archive/LinuxArm64Server`.
+The project directory still uses the `.uproject` basename, not the role
+suffix. The Mac collector expects a single runnable root `.app` with the
+project under `Contents/UE`. These are collector conventions, not evidence
+of a working SDK, signing setup or certified target.
 
 ## Run a package row
 
@@ -45,19 +60,22 @@ script exit unsuccessfully. An unusable output directory can prevent report
 creation.
 
 `cookPackage: Passed` requires a zero UAT exit code, a nonempty captured log,
-and the expected `archive/Windows/RurealTemplate` layout: the configuration's
-inner Game executable, nonempty `.pak` output, and exactly one schema 2 fixture
-load manifest in `Binaries/Rust/Win64`. The manifest must identify the Win64
-x86_64 Game row (`debug` for Development, `release` for Shipping), and its
-versioned DLL must match the declared SHA-256. The report records the absolute
-`archiveDirectory` on pass, plus `executableSha256`, `manifestSha256` and
-`librarySha256` for the archived inner executable, manifest and DLL.
+the selected inner executable and nonempty `.pak` output. Before UAT, the
+collector records `buildDeployment` from the project receipt and on-disk
+Rust files. It requires a single dependency-free script with exactly two
+Rust `NonUFS` dependencies. The archive's `Binaries/Rust` tree must contain
+only its configuration/role-specific schema 2 manifest and versioned library.
+The manifest must match the target name, type, configuration, platform,
+architecture, Rust triple, UE BuildId, module, profile and schema hash. Both
+archived hashes must equal the original deployment. The report records the
+absolute `archiveDirectory` on pass, plus `executableSha256`, `manifestSha256`
+and `librarySha256` for the archived files.
 The `executable`, `manifest`, `library` and `pakFiles` paths remain relative to
 the evidence output directory. The `pakInventory` and `ioStoreInventory` arrays
 record every `.pak` file and every IoStore `.utoc` or `.ucas` file, respectively,
-under `RurealTemplate/Content/Paks`, including subdirectories. Each inventoried
-file must be nonempty and is recorded as `{path, sha256}`. Both arrays use
-`/`-separated paths relative to `archive/Windows`, sorted in ordinal order.
+under the archived project's `Content/Paks`, including subdirectories. Each
+inventoried file must be nonempty and is recorded as `{path, sha256}`. Both
+arrays use `/`-separated paths relative to the selected archive, sorted in ordinal order.
 The runner still requires at least one `.pak` file and does not change UAT's
 packaging options to force IoStore. `ioStoreInventory` is empty when no IoStore
 files are present in that subtree. This checks file presence and bytes, not
@@ -68,7 +86,9 @@ IoStore pairing or validity, the rest of the archive, or what the Game loads.
 After a package pass, give the [packaged startup runner](Win64PackagedStartupEvidence.md)
 the `cook-package-evidence.json` file, the same configuration, and another new
 output directory. Keep the report and archive at their original paths: report
-mode checks that the recorded archive path matches the adjacent `archive/Windows`.
+mode checks that the recorded archive path matches the adjacent target archive.
+For a non-default target, also pass `-ProjectName`, `-TargetType`, `-Platform`,
+`-Architecture` and `-Module` to the startup collector.
 
 ```powershell
 & '.\Plugins\Rureal\Build\Scripts\Invoke-Win64PackagedStartupEvidence.ps1' `
@@ -92,7 +112,7 @@ see [its doc](Win64PackagedStartupEvidence.md). Conversely, the package report
 leaves `coldStart`, `contentProbe` and the standalone `ubtMatrix` as `NotRun`,
 and `cleanBuildVerified` as `false`. Keep separate evidence from the [UBT
 runner](Invoke-Win64ReleaseEvidence.ps1) where those checks are required.
-Editor, Client, Server, Mac, Linux and Arm64 are outside this package runner's
-scope. The [release pipeline runner](Win64ReleasePipelineEvidence.md) invokes
-this runner for both Game configurations after a clean-input UBT matrix, then
-collects the matching startup evidence.
+The [release pipeline runner](Win64ReleasePipelineEvidence.md) invokes this
+collector for both configurations of one selected role. Editor packaging is
+out of scope. Client, Server, Mac, Linux and ARM64 are unverified; adding an
+entry point does not change their declared `NotRun` status.

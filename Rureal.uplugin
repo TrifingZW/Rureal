@@ -54,16 +54,21 @@
   ],
   "SupportedTargetPlatforms": [
     "Win64",
+    "Mac",
+    "Linux",
+    "LinuxArm64"
   ],
   "PostBuildSteps": {
     "Win64": [
-      "if exist \"$(ProjectDir)\\Rust\\Cargo.toml\" (cd /d \"$(PluginDir)\\Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\")",
+      "if not exist \"$(ProjectDir)\\Rust\\Cargo.toml\" exit /b 0",
+      "cd /d \"$(PluginDir)\\Rust\" || exit /b 1",
+      "cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\" --ubt-metadata \"%~dp0TargetMetadata.json\" || exit /b 1"
     ],
     "Mac": [
-      "if [ -f \"$(ProjectDir)/Rust/Cargo.toml\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\"; fi",
+      "if [ -f \"$(ProjectDir)/Rust/Cargo.toml\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\" --ubt-metadata \"${0%/*}/TargetMetadata.json\"; fi"
     ],
     "Linux": [
-      "if [ -f \"$(ProjectDir)/Rust/Cargo.toml\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\"; fi",
+      "if [ -f \"$(ProjectDir)/Rust/Cargo.toml\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\" --ubt-metadata \"${0%/*}/TargetMetadata.json\"; fi"
     ],
   },
 }

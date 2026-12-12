@@ -1,7 +1,7 @@
 //! `check` 命令：对脚本 crate 做离线静态诊断。
 //!
 //! 该命令不替代 rustc，只检查 Rureal 宏层面的常见错误：反射名称前缀、重复
-//! 注册、`with_validation` 伙伴方法、已排除的 `custom_replication` 以及不支持的
+//! 注册、RPC 输入及 `with_validation` 伙伴方法、`custom_replication` 实例适配器以及不支持的
 //! 映射键与属性整值写入类型。诊断基于语法树而不是逐行文本猜测。
 //!
 //! 反射名称与访问器检查先收集所有扫描文件，再逐项诊断；因此同一 crate 内跨
@@ -36,6 +36,7 @@ struct AttributeInfo {
     /// Delegate property entries parsed from `#[uclass]`; empty for other macros.
     delegates: Vec<rules::DelegateSpec>,
     single_delegates: Vec<rules::DelegateSpec>,
+    custom_replication: bool,
 }
 
 pub fn check(arguments: Vec<String>) -> Result<(), String> {
@@ -213,6 +214,7 @@ fn inspect_items_with_functions(
         let mut property_owner = None;
         let mut class_delegates = Vec::new();
         let mut class_single_delegates = Vec::new();
+        let mut custom_replication = false;
         for attribute in attributes {
             let info = match classify_attribute(attribute, item) {
                 Ok(info) => info,
@@ -237,6 +239,7 @@ fn inspect_items_with_functions(
             if info.kind == "uclass" {
                 class_delegates = info.delegates;
                 class_single_delegates = info.single_delegates;
+                custom_replication = info.custom_replication;
             }
             names.insert(
                 rules::ReflectionScope::Type,
@@ -259,6 +262,7 @@ fn inspect_items_with_functions(
                     owner,
                     &class_delegates,
                     &class_single_delegates,
+                    custom_replication,
                 )
             } else {
                 rules::properties(&structure.fields, owner)
@@ -475,7 +479,7 @@ fn classify_attribute(attribute: &Attribute, item: &Item) -> syn::Result<Option<
         return Ok(None);
     };
 
-    let (name, delegates, single_delegates) = if kind == "uclass" {
+    let (name, delegates, single_delegates, custom_replication) = if kind == "uclass" {
         let Item::Struct(item) = item else {
             return Err(syn::Error::new(item.span(), "expected a script struct"));
         };
@@ -486,11 +490,12 @@ fn classify_attribute(attribute: &Attribute, item: &Item) -> syn::Result<Option<
         let name = rules::class_declaration(
             item,
             options.name.as_ref(),
+            options.base.as_ref(),
             options.custom_replication,
             attribute.span(),
         )?
         .0;
-        (name, options.delegates, options.single_delegates)
+        (name, options.delegates, options.single_delegates, options.custom_replication)
     } else {
         // Like the macros, reject a wrong item kind before interpreting options.
         let (ident, prefix) = match (kind, item) {
@@ -513,7 +518,7 @@ fn classify_attribute(attribute: &Attribute, item: &Item) -> syn::Result<Option<
         };
         let name =
             rules::type_identity(ident, options.name.as_ref(), options.path.as_ref(), prefix)?.0;
-        (name, Vec::new(), Vec::new())
+        (name, Vec::new(), Vec::new(), false)
     };
 
     Ok(Some(AttributeInfo {
@@ -522,6 +527,7 @@ fn classify_attribute(attribute: &Attribute, item: &Item) -> syn::Result<Option<
         line: attribute.span().start().line.max(1),
         delegates,
         single_delegates,
+        custom_replication,
     }))
 }
 
@@ -845,7 +851,7 @@ struct Valid {}
 
         assert!(names.is_empty());
         assert_eq!(findings.len(), 1);
-        assert!(findings[0].message.contains("custom_replication is not supported"));
+        assert!(findings[0].message.contains("custom_replication requires base"));
     }
 
     #[test]
@@ -863,6 +869,88 @@ struct Valid {}
         };
         let err = inspect_signatures(&duplicate, attributes_of(&duplicate)[0]).unwrap_err();
         assert!(err.to_string().contains("duplicate reflected function"));
+    }
+
+    #[test]
+    fn custom_replication_requires_the_actor_hook_and_a_bounded_replicated_subsequence() {
+        for (options, fields, expected) in [
+            ("", "#[uproperty(replicated, lifetime = \"Custom\")] v: i32", "requires #[uclass"),
+            ("custom_replication, base = \"/Script/Engine.Actor\"", "", "requires base"),
+            (
+                "custom_replication, base = \"/Script/Rureal.RsReplicationActor\"",
+                "",
+                "at least one",
+            ),
+            (
+                "custom_replication, base = \"/Script/Rureal.RsReplicationActor\"",
+                "#[uproperty(lifetime_condition = \"COND_Custom\")] v: i32",
+                "requires replicated",
+            ),
+        ] {
+            let source =
+                syn::parse_file(&format!("#[uclass({options})] struct AProbe {{ {fields} }}"))
+                    .unwrap();
+            let mut findings = Vec::new();
+            inspect_items(
+                Path::new("probe.rs"),
+                &source.items,
+                &mut ReflectionNames::default(),
+                &mut findings,
+            );
+            assert_eq!(findings.len(), 1);
+            assert!(findings[0].message.contains(expected), "{}", findings[0].message);
+        }
+        for count in [32, 33] {
+            let fields = (0..count)
+                .map(|i| format!("#[uproperty(replicated, lifetime = \"Custom\")] value_{i}: i32,"))
+                .collect::<String>();
+            let source = syn::parse_file(&format!(
+                "#[uclass(custom_replication, base = \"/Script/Rureal.RsReplicationActor\")] struct AProbe {{ #[uproperty(replicated)] ordinary: i32, {fields} }}"
+            )).unwrap();
+            let mut findings = Vec::new();
+            inspect_items(
+                Path::new("probe.rs"),
+                &source.items,
+                &mut ReflectionNames::default(),
+                &mut findings,
+            );
+            if count == 32 {
+                assert!(findings.is_empty());
+            } else {
+                assert_eq!(findings.len(), 1);
+                assert!(findings[0].message.contains("at most 32"));
+            }
+        }
+    }
+
+    #[test]
+    fn declared_rpc_checks_merged_modes_and_input_only_slots() {
+        for (options, method, expected) in [
+            ("server", "fn send(&self) -> i32 { 1 }", "return values"),
+            ("client", "fn send(&self, value: &mut i32) {}", "inputs only"),
+            ("multicast", "fn send(&mut self, #[out] value: &mut String) {}", "inputs only"),
+            ("server", "#[ufunction(client)] fn send(&self) {}", "at most one"),
+            ("server", "#[ufunction(implementable)] fn send(&self) {}", "events or pure"),
+            ("server", "fn send(&self, value: Option<i32>) {}", "unsupported network RPC input"),
+            ("server", "fn send(&self, value: RsArray<UObj>) {}", "unsupported network RPC input"),
+            ("server", "fn send(&self, value: &RsArray<&str>) {}", "unsupported network RPC input"),
+            ("reliable", "fn send(&self) {}", "requires an RPC mode"),
+        ] {
+            let item: Item =
+                syn::parse_str(&format!("#[ufunction({options})] impl AProbe {{ {method} }}"))
+                    .unwrap();
+            let error = inspect_signatures(&item, attributes_of(&item)[0]).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        let item: Item = syn::parse_quote! {
+            #[ufunction(reliable)]
+            impl AProbe {
+                #[ufunction(client)] fn send(&self, label: &str, flag: bool) {}
+                #[ufunction(multicast)] fn signal(&self) -> () {}
+                #[ufunction(server)] fn submit(&mut self, values: &RsArray<u64>) {}
+            }
+        };
+        inspect_signatures(&item, attributes_of(&item)[0]).unwrap();
     }
 
     #[test]

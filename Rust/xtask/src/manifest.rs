@@ -99,6 +99,16 @@ pub fn parse_metadata(text: &str) -> Result<ManifestMetadata, String> {
     dependencies.sort();
     dependencies.dedup();
 
+    let identity = root
+        .get("identity")
+        .map(|value| {
+            identity_from_value(value)
+                .ok_or_else(|| "incomplete or invalid manifest identity".to_string())
+        })
+        .transpose()?;
+    if schema_version == MANIFEST_SCHEMA_VERSION && identity.is_none() {
+        return Err("schema 2 manifest is missing identity".to_string());
+    }
     Ok(ManifestMetadata {
         schema_version,
         name: root.get("name").and_then(Value::as_str).map(str::to_string),
@@ -106,8 +116,24 @@ pub fn parse_metadata(text: &str) -> Result<ManifestMetadata, String> {
         priority: root.get("priority").and_then(Value::as_i64).unwrap_or(100),
         unloadable: root.get("unloadable").and_then(Value::as_bool),
         dependencies,
-        identity: root.get("identity").and_then(identity_from_value),
+        identity,
     })
+}
+
+impl ManifestMetadata {
+    /// 配置、类型与架构相同仍可能是另一个项目目标。加载顺序不接收缺身份的旧清单。
+    pub fn belongs_to(&self, requested: &BuildIdentity) -> bool {
+        self.identity.as_ref().is_some_and(|candidate| {
+            candidate.platform == requested.platform
+                && candidate.arch == requested.arch
+                && candidate.configuration == requested.configuration
+                && candidate.profile == requested.profile
+                && candidate.target_name == requested.target_name
+                && candidate.target_type == requested.target_type
+                && candidate.target_triple == requested.target_triple
+                && self.name.as_ref() == Some(&candidate.module)
+        })
+    }
 }
 
 /// 内容寻址的版本化库名，保证相同内容重跑得到同一文件名。
@@ -230,22 +256,18 @@ fn identity_from_value(value: &Value) -> Option<BuildIdentity> {
     Some(BuildIdentity {
         ue_build_id: value.get("ueBuildId").and_then(Value::as_str).map(str::to_string),
         platform: value.get("platform").and_then(Value::as_str)?.to_string(),
-        arch: value.get("arch").and_then(Value::as_str).unwrap_or("unknown").to_string(),
+        arch: crate::identity::normalize_arch(value.get("arch")?.as_str()?).ok()?.to_string(),
         target_name: value.get("targetName").and_then(Value::as_str).map(str::to_string),
         target_type: value.get("targetType").and_then(Value::as_str).map(str::to_string),
-        configuration: value
-            .get("configuration")
-            .and_then(Value::as_str)
-            .unwrap_or("Development")
-            .to_string(),
-        module: value.get("module").and_then(Value::as_str).unwrap_or_default().to_string(),
+        configuration: value.get("configuration")?.as_str()?.to_string(),
+        module: value.get("module")?.as_str()?.to_string(),
         features: value
             .get("features")
             .and_then(Value::as_array)
             .map(|features| features.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_default(),
         schema_hash: value.get("schemaHash").and_then(Value::as_str).map(str::to_string),
-        profile: value.get("profile").and_then(Value::as_str).unwrap_or("debug").to_string(),
+        profile: value.get("profile")?.as_str()?.to_string(),
         target_triple: value.get("targetTriple").and_then(Value::as_str).map(str::to_string),
     })
 }

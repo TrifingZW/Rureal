@@ -24,7 +24,7 @@
     Optional Engine directory containing Build/Build.version. When supplied, the
     precheck checks the engine platform directory.
 .PARAMETER Platform
-    Requested UE platform: Win64, Mac or Linux. Defaults to Win64.
+    Requested UE platform: Win64, Mac, Linux or LinuxArm64. Defaults to Win64.
 .PARAMETER Architecture
     Requested architecture: x86_64 or arm64. Defaults to x86_64.
 .PARAMETER TargetTypes
@@ -65,22 +65,10 @@ function Resolve-FileSystemPath([string] $Path) {
 }
 
 function Get-HostIdentity {
-    $HostPlatform = if ($IsWindows) { 'Win64' }
-        elseif ($IsMacOS) { 'Mac' }
-        elseif ($IsLinux) { 'Linux' }
-        else { 'Unknown' }
-    $HostArchitecture = switch ([Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture) {
-        'X64' { 'x86_64' }
-        'Arm64' { 'arm64' }
-        'X86' { 'x86' }
-        default { 'unknown' }
-    }
-    return [ordered] @{
-        platform = $HostPlatform
-        architecture = $HostArchitecture
-        nativePlatform = $Platform -eq $HostPlatform
-        nativeArchitecture = $Architecture -eq $HostArchitecture
-    }
+    $Info = Get-RurealReleaseHost
+    $Info.nativePlatform = $Platform -eq $Info.targetPlatform
+    $Info.nativeArchitecture = $Architecture -eq $Info.architecture
+    return $Info
 }
 
 function Get-EnginePlatformDirectoryName([string] $TargetPlatform) {
@@ -88,6 +76,7 @@ function Get-EnginePlatformDirectoryName([string] $TargetPlatform) {
         'Win64' { return 'Windows' }
         'Mac' { return 'Mac' }
         'Linux' { return 'Linux' }
+        'LinuxArm64' { return 'Linux' }
         default { return $TargetPlatform }
     }
 }
@@ -100,30 +89,11 @@ function Get-ObservedTargets([string] $ProjectPath) {
     }
     $Targets = @()
     foreach ($File in @(Get-ChildItem -LiteralPath $SourceDirectory -File -Filter '*.Target.cs')) {
-        $Text = [IO.File]::ReadAllText($File.FullName)
-        $TargetType = $null
-        if ($Text -match 'Type\s*=\s*TargetType\.(Editor|Game|Client|Server)\b') {
-            $TargetType = $Matches[1]
-        }
-        $Name = $File.Name -replace '\.Target\.cs$', ''
-        $Targets += [ordered] @{
-            name = $Name
-            targetType = $TargetType
-            file = [IO.Path]::GetRelativePath($ProjectDirectory, $File.FullName).Replace('\', '/')
-        }
+        $Targets += Get-RurealTargetDefinition $File
     }
     return @($Targets)
 }
 
-function Get-ExpectedTargetName([string] $ProjectName, [string] $RequestedTargetType) {
-    switch ($RequestedTargetType) {
-        'Editor' { return "${ProjectName}Editor" }
-        'Game' { return $ProjectName }
-        'Client' { return "${ProjectName}Client" }
-        'Server' { return "${ProjectName}Server" }
-        default { return $null }
-    }
-}
 
 function New-Check([string] $Name, [bool] $Passed, [string] $Detail) {
     [ordered] @{
@@ -153,11 +123,20 @@ if (-not $DeclarationOnly) {
         $EnginePlatformName = Get-EnginePlatformDirectoryName $Platform
         $PlatformDirectory = Join-Path $EngineRoot "Platforms/$EnginePlatformName"
         $RuntimeDirectory = Join-Path $EngineRoot "Source/Runtime/$EnginePlatformName"
+        $UbtDirectory = Join-Path $EngineRoot "Source/Programs/UnrealBuildTool/Platform/$EnginePlatformName"
+        $VersionPath = Join-Path $EngineRoot 'Build/Build.version'
+        $Version = if (Test-Path -LiteralPath $VersionPath -PathType Leaf) {
+            Get-Content -LiteralPath $VersionPath -Raw | ConvertFrom-Json
+        } else { $null }
         $EnginePlatformCheck = [ordered] @{
             name = $EnginePlatformName
             path = $PlatformDirectory
             exists = (Test-Path -LiteralPath $PlatformDirectory -PathType Container) -or
-                (Test-Path -LiteralPath $RuntimeDirectory -PathType Container)
+                (Test-Path -LiteralPath $RuntimeDirectory -PathType Container) -or
+                (Test-Path -LiteralPath $UbtDirectory -PathType Container)
+            ue58 = $Version.MajorVersion -eq 5 -and $Version.MinorVersion -eq 8
+            build = Test-Path -LiteralPath (Join-Path $EngineRoot $HostIdentity.build) -PathType Leaf
+            uat = Test-Path -LiteralPath (Join-Path $EngineRoot $HostIdentity.uat) -PathType Leaf
         }
     }
 }
@@ -189,33 +168,44 @@ if ($DeclarationOnly) {
                     $Checks.Add((New-Check 'enginePlatform' $EnginePlatformCheck.exists `
                         "Engine platform '$($EnginePlatformCheck.name)' at $($EnginePlatformCheck.path)."))
                 } else {
-                    $Checks.Add((New-Check 'enginePlatform' $true 'No EngineRoot supplied; engine platform was not inspected.'))
+                    $Checks.Add((New-Check 'enginePlatform' $false 'No EngineRoot supplied; engine platform was not inspected.'))
                 }
 
+                if ($EnginePlatformCheck) {
+                    $Checks.Add((New-Check 'engineVersion' $EnginePlatformCheck.ue58 'Requires UE 5.8 Build.version.'))
+                    $Checks.Add((New-Check 'buildLauncher' $EnginePlatformCheck.build "Expected $($HostIdentity.build)."))
+                    if ($TargetType -ne 'Editor') {
+                        $Checks.Add((New-Check 'uatLauncher' $EnginePlatformCheck.uat "Expected $($HostIdentity.uat)."))
+                    }
+                }
                 $Checks.Add((New-Check 'hostPlatform' $HostIdentity.nativePlatform `
                     "Host platform is $($HostIdentity.platform); requested $Platform."))
                 $Checks.Add((New-Check 'hostArchitecture' $HostIdentity.nativeArchitecture `
                     "Host architecture is $($HostIdentity.architecture); requested $Architecture."))
 
                 if ($ProjectName) {
-                    $ExpectedName = Get-ExpectedTargetName $ProjectName $TargetType
+                    $Root = Split-Path -Parent $Project
+                    foreach ($Relative in @('Rust/Cargo.toml', 'Plugins/Rureal/Rureal.uplugin', 'Plugins/Rureal/Rust/Cargo.toml')) {
+                        $Checks.Add((New-Check 'projectInput' (Test-Path -LiteralPath (Join-Path $Root $Relative) -PathType Leaf) "Expected $Relative."))
+                    }
+                    $ExpectedName = if ($TargetType -eq 'Game') { $ProjectName } else { "$ProjectName$TargetType" }
                     $CandidateTargets = @($ObservedTargets | Where-Object {
                         [string] $_.name -eq $ExpectedName -or
                         [string] $_.targetType -eq $TargetType
                     })
-                    $Exact = @($CandidateTargets | Where-Object { [string] $_.name -eq $ExpectedName })
+                    $Exact = @($CandidateTargets | Where-Object { $_.name -ceq $ExpectedName -and $_.targetType -eq $TargetType })
                     if ($Exact.Count -eq 1) {
                         $Checks.Add((New-Check 'targetDefinition' $true "Found $($Exact[0].file)."))
                     } elseif ($CandidateTargets.Count -gt 0) {
                         $Names = @($CandidateTargets | ForEach-Object { $_.name }) -join ', '
                         $Checks.Add((New-Check 'targetDefinition' $false `
-                            "A $TargetType target exists as '$Names', but this runner expects '$ExpectedName'."))
+                            "Expected '$ExpectedName.Target.cs' declaring TargetType.$TargetType; candidates: $Names."))
                     } else {
                         $Checks.Add((New-Check 'targetDefinition' $false `
                             "No '$ExpectedName.Target.cs' or other $TargetType target was found."))
                     }
                 } else {
-                    $Checks.Add((New-Check 'targetDefinition' $true 'No Project supplied; target definitions were not inspected.'))
+                    $Checks.Add((New-Check 'targetDefinition' $false 'No Project supplied; target definitions were not inspected.'))
                 }
 
                 $PrecheckStatus = 'Ready'
@@ -243,6 +233,10 @@ if ($DeclarationOnly) {
                     architecture = $Architecture
                     targetType = $TargetType
                     configuration = $Configuration
+                    ueArchitecture = $Declared.ueArchitecture
+                    targetTriple = $Declared.targetTriple
+                    runtimeRelative = $Declared.runtimeRelative
+                    archiveName = $Declared.archiveName
                     declaredStatus = if ($Declared) { $Declared.status } else { $null }
                     declaredReason = if ($Declared) { $Declared.reason } else { $null }
                     certification = if ($Declared) { $Declared.certification } else { $null }

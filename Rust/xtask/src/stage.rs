@@ -11,7 +11,7 @@ use crate::hash;
 use crate::identity;
 use crate::manifest::{self, LoadOrderEntry, Manifest, ManifestMetadata};
 use crate::options::{DEFAULT_PACKAGE, StageOptions};
-use crate::project::find_project_root;
+use crate::project::{default_target, find_project_root};
 use crate::receipt;
 
 pub use crate::manifest::MANIFEST_SCHEMA_VERSION;
@@ -22,9 +22,23 @@ const STALE_TEMP_AGE: Duration = Duration::from_secs(10 * 60);
 pub fn stage(options: &StageOptions) -> Result<(), String> {
     let project_root = resolve_project_root(options)?;
     let package = resolve_package(options);
-
-    let mut identity = identity::resolve(options, &package)?;
-    let reflection_dir = resolve_reflection_dir(&project_root)?;
+    manifest_component(&package, "package")?;
+    let mut options = options.clone();
+    receipt::bind_ubt_architecture(&mut options)?;
+    let mut identity = identity::resolve(&options, &package)?;
+    if identity.target_name.is_none() {
+        options.target_name = Some(default_target(
+            &project_root,
+            identity.target_type.as_deref().ok_or("missing UE target type")?,
+        )?);
+        identity = identity::resolve(&options, &package)?;
+    }
+    let runtime_dir = project_root.join(identity.runtime_relative());
+    if options.load_order_only {
+        return write_load_order(&runtime_dir, &identity, options.load_order_output.as_deref());
+    }
+    receipt::bind_receipts(&project_root, &mut identity, options.ubt_metadata.as_deref())?;
+    let reflection_dir = resolve_reflection_dir(&project_root, &identity)?;
     let schema = identity::collect_schema(&reflection_dir)?;
     identity::verify_corpus_identity(&reflection_dir, &identity, &schema)?;
     if let Some(expected) = &options.schema_hash {
@@ -32,16 +46,26 @@ pub fn stage(options: &StageOptions) -> Result<(), String> {
     }
     identity.schema_hash = Some(schema.hash.clone());
 
+    let file_name = library_file_name_for(&identity.platform, &package);
     let expectation = ArtifactExpectation {
         package: &package,
-        preferred_file_name: None,
+        preferred_file_name: Some(&file_name),
         features: &identity.features,
         release: options.release(),
         target_triple: identity.target_triple.as_deref(),
     };
-    let artifact = artifact::build(options, &project_root, &reflection_dir, &expectation)?;
-
-    let runtime_dir = project_root.join("Binaries").join("Rust").join(&identity.platform);
+    let artifact =
+        artifact::build(&options, &project_root, &reflection_dir, &identity, &expectation)?;
+    // Cargo 解析出的特性包含 default 和隐式特性，而不只是 CLI 上的请求子集。
+    identity.features = artifact.features;
+    identity.features.sort();
+    identity.features.dedup();
+    let current = identity::collect_schema(&reflection_dir)?;
+    if current != schema {
+        return Err("UHT corpus changed during cargo build; rebuild this UE target".into());
+    }
+    identity::verify_corpus_identity(&reflection_dir, &identity, &current)?;
+    receipt::bind_receipts(&project_root, &mut identity, options.ubt_metadata.as_deref())?;
     fs::create_dir_all(&runtime_dir)
         .map_err(|error| format!("failed to create {}: {error}", runtime_dir.display()))?;
 
@@ -53,20 +77,31 @@ pub fn stage(options: &StageOptions) -> Result<(), String> {
     let manifest_file_name = format!("{package}.{manifest_suffix}.RurealLoad.json");
     let manifest_path = runtime_dir.join(&manifest_file_name);
     let legacy_manifest_path = runtime_dir.join(format!("{package}.RurealLoad.json"));
-    let existing = read_existing_metadata(&manifest_path)
-        .or_else(|| read_existing_metadata(&legacy_manifest_path));
+    let existing = if let Some(existing) = read_existing_metadata(&manifest_path)? {
+        Some(existing)
+    } else {
+        read_existing_metadata(&legacy_manifest_path)?
+    };
     if let Some(previous) = existing.as_ref().and_then(|metadata| metadata.identity.as_ref())
-        && previous.arch != "unknown"
-        && previous.arch != identity.arch
+        && (previous.arch != identity.arch
+            || previous.platform != identity.platform
+            || previous.module != package
+            || previous.configuration != identity.configuration
+            || previous
+                .target_type
+                .as_ref()
+                .is_some_and(|kind| Some(kind) != identity.target_type.as_ref())
+            || previous
+                .target_name
+                .as_ref()
+                .is_some_and(|name| Some(name) != identity.target_name.as_ref()))
     {
         return Err(format!(
-            "refusing to overwrite {} for architecture '{}' with '{}'; use a separate runtime directory",
-            manifest_path.display(),
-            previous.arch,
-            identity.arch
+            "refusing to overwrite {} for another UE target; use a clean deployment",
+            manifest_path.display()
         ));
     }
-    let dependencies = resolve_dependencies(options, existing.as_ref())?;
+    let dependencies = resolve_dependencies(&options, existing.as_ref())?;
     let unloadable = options.unloadable_override.unwrap_or_else(|| {
         existing.as_ref().and_then(|metadata| metadata.unloadable).unwrap_or(true)
     });
@@ -74,9 +109,10 @@ pub fn stage(options: &StageOptions) -> Result<(), String> {
     let library_bytes = fs::read(&artifact.library_path).map_err(|error| {
         format!("failed to read built library {}: {error}", artifact.library_path.display())
     })?;
+    artifact::verify_library(&library_bytes, &identity)?;
     let library_hash = format!("sha256:{}", hash::digest_hex(&library_bytes));
 
-    let staged_name = if options.versioned {
+    let staged_name = if options.versioned || options.ubt_metadata.is_some() {
         manifest::versioned_library_name(&artifact.file_name, &library_hash)
     } else {
         artifact.file_name.clone()
@@ -90,7 +126,7 @@ pub fn stage(options: &StageOptions) -> Result<(), String> {
         name: package.clone(),
         library: staged_name.clone(),
         library_hash: Some(library_hash),
-        priority: 100,
+        priority: existing.as_ref().map_or(100, |metadata| metadata.priority),
         unloadable,
         dependencies,
         identity: Some(identity.clone()),
@@ -110,7 +146,7 @@ pub fn stage(options: &StageOptions) -> Result<(), String> {
     }
 
     if options.load_order {
-        write_load_order(&runtime_dir, &identity)?;
+        write_load_order(&runtime_dir, &identity, options.load_order_output.as_deref())?;
     }
 
     let receipts = receipt::update(&receipt::ReceiptUpdate {
@@ -280,7 +316,18 @@ pub fn prune_versioned_libraries(directory: &Path, library_name: &str, keep: usi
 
 fn resolve_project_root(options: &StageOptions) -> Result<PathBuf, String> {
     match &options.project_root {
-        Some(root) => Ok(root.clone()),
+        Some(root) => {
+            let root = std::path::absolute(root).map_err(|error| error.to_string())?;
+            if root.is_file()
+                && root.extension().is_some_and(|value| value.eq_ignore_ascii_case("uproject"))
+            {
+                return root.parent().map(Path::to_path_buf).ok_or("invalid .uproject path".into());
+            }
+            if !root.is_dir() {
+                return Err(format!("project directory not found: {}", root.display()));
+            }
+            Ok(root)
+        }
         None => find_project_root().ok_or_else(|| {
             "could not locate a project root containing a *.uproject file (pass --project)"
                 .to_string()
@@ -297,9 +344,12 @@ fn resolve_package(options: &StageOptions) -> String {
     }
 }
 
-fn resolve_reflection_dir(project_root: &Path) -> Result<PathBuf, String> {
+fn resolve_reflection_dir(
+    project_root: &Path,
+    identity: &identity::BuildIdentity,
+) -> Result<PathBuf, String> {
     if let Some(value) = env::var_os("RUREAL_REFLECTION_DIR").filter(|value| !value.is_empty()) {
-        let directory = PathBuf::from(value);
+        let directory = std::path::absolute(value).map_err(|error| error.to_string())?;
         if !directory.is_dir() {
             return Err(format!(
                 "RUREAL_REFLECTION_DIR is set to a missing directory: {}; refusing to fall back to another corpus",
@@ -309,7 +359,22 @@ fn resolve_reflection_dir(project_root: &Path) -> Result<PathBuf, String> {
         return Ok(directory);
     }
 
-    let directory = project_root.join("Intermediate").join("Rureal").join("Reflection");
+    let directory = project_root.join("Intermediate/Rureal/Reflection");
+    let targets = directory.join("Targets");
+    // 目标级发布一旦启用，缺当前目标不能退回共享目录。旧 Exporter 仍写共享目录，
+    // 只能串行使用；可通过 RUREAL_REFLECTION_DIR 显式绑定外部发布的语料。
+    if targets.try_exists().map_err(|error| error.to_string())? {
+        let corpus = targets
+            .join(&identity.platform)
+            .join(&identity.arch)
+            .join(identity.target_name.as_deref().ok_or("missing UE target name")?)
+            .join(&identity.configuration)
+            .join(identity.target_type.as_deref().ok_or("missing UE target type")?);
+        if !corpus.join(identity::SCHEMA_IDENTITY_FILE).is_file() {
+            return Err(format!("missing target-specific UHT identity under {}", corpus.display()));
+        }
+        return Ok(corpus);
+    }
     if !directory.is_dir() {
         return Err(format!(
             "UHT reflection corpus not found: {}; build the Unreal target first",
@@ -341,29 +406,37 @@ fn resolve_dependencies(
     Ok(dependencies)
 }
 
-fn read_existing_metadata(path: &Path) -> Option<ManifestMetadata> {
-    let text = fs::read_to_string(path).ok()?;
-    match manifest::parse_metadata(&text) {
-        Ok(metadata) => Some(metadata),
-        Err(error) => {
-            eprintln!("warning: ignoring existing manifest {}: {error}", path.display());
-            None
-        }
-    }
+fn read_existing_metadata(path: &Path) -> Result<Option<ManifestMetadata>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    manifest::parse_metadata(&text)
+        .map(Some)
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn write_load_order(runtime_dir: &Path, identity: &identity::BuildIdentity) -> Result<(), String> {
+fn write_load_order(
+    runtime_dir: &Path,
+    identity: &identity::BuildIdentity,
+    output: Option<&Path>,
+) -> Result<(), String> {
     let entries = fs::read_dir(runtime_dir)
         .map_err(|error| format!("cannot read {}: {error}", runtime_dir.display()))?;
 
-    let expected_target = identity.target_type.as_deref().unwrap_or("Game");
+    let suffix = format!(
+        ".{}.{}.RurealLoad.json",
+        identity.configuration,
+        identity.target_type.as_deref().ok_or("missing UE target type")?
+    );
     let mut modules = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for entry in entries {
+        let path = entry.map_err(|error| error.to_string())?.path();
         let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if !file_name.ends_with(".RurealLoad.json") {
+        if !file_name.ends_with(&suffix) {
             continue;
         }
 
@@ -371,21 +444,20 @@ fn write_load_order(runtime_dir: &Path, identity: &identity::BuildIdentity) -> R
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
         let metadata = manifest::parse_metadata(&text)
             .map_err(|error| format!("{}: {error}", path.display()))?;
-        if let Some(candidate) = &metadata.identity {
-            let same_configuration =
-                candidate.configuration.eq_ignore_ascii_case(&identity.configuration);
-            let same_target = candidate
-                .target_type
-                .as_deref()
-                .is_none_or(|target| target.eq_ignore_ascii_case(expected_target));
-            if !same_configuration || !same_target {
-                continue;
-            }
+        if !metadata.belongs_to(identity) {
+            return Err(format!("{}: incompatible UE target identity", path.display()));
         }
         let name =
             metadata.name.ok_or_else(|| format!("{}: missing module name", path.display()))?;
         let library =
             metadata.library.ok_or_else(|| format!("{}: missing library", path.display()))?;
+        if !is_valid_module_name(&name)
+            || file_name != format!("{name}{suffix}")
+            || library.contains(['/', '\\', ':'])
+            || !runtime_dir.join(&library).is_file()
+        {
+            return Err(format!("invalid module name or missing library in {}", path.display()));
+        }
         modules.push(LoadOrderEntry {
             name,
             library,
@@ -396,9 +468,12 @@ fn write_load_order(runtime_dir: &Path, identity: &identity::BuildIdentity) -> R
         });
     }
 
+    if modules.is_empty() {
+        return Err(format!("no matching *{suffix} in {}", runtime_dir.display()));
+    }
     let ordered = manifest::build_load_order(modules)?;
     let rendered = manifest::render_load_order(&identity.platform, &ordered)?;
-    let path = runtime_dir.join("RurealLoadOrder.json");
+    let path = output.map_or_else(|| runtime_dir.join("RurealLoadOrder.json"), Path::to_path_buf);
     atomic::write_if_changed(&path, rendered.as_bytes())?;
     println!("load order -> {} ({} module(s))", path.display(), ordered.len());
     Ok(())
@@ -434,6 +509,7 @@ pub fn ue_platform() -> Result<&'static str, String> {
     match identity::host_platform()?.as_str() {
         "Win64" => Ok("Win64"),
         "Mac" => Ok("Mac"),
+        "LinuxArm64" => Ok("LinuxArm64"),
         _ => Ok("Linux"),
     }
 }

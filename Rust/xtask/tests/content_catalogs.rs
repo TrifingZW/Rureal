@@ -213,6 +213,27 @@ fn collision_maps_distinct_query_spaces_and_replaces_removed_ids() {
     }
 }
 
+/// Config edits may change the mapping without changing a single Rust identifier.
+#[test]
+fn collision_remaps_a_surviving_name_and_can_retire_the_last_channel() {
+    let f = Fixture::new();
+    f.write(COLLISION, "channel\tSensor\t14\tobject\t6\nprofile\tSensor\n");
+    assert_eq!(f.run(generate_collision).unwrap(), Changed);
+    f.write(COLLISION, "channel\tSensor\t15\ttrace\t2\nprofile\tSensor\n");
+    assert_eq!(f.run(generate_collision).unwrap(), Changed);
+    let changed = f.source();
+    assert!(changed.contains("channel: 15, query: CollisionQuery::Trace(2)"));
+    assert!(!changed.contains("CollisionQuery::Object(6)"));
+    assert!(changed.contains("PROFILE_SENSOR"));
+    fs::write(&f.snapshot, [0xff, 0xfe]).unwrap();
+    assert!(f.run(generate_collision).unwrap_err().contains("cannot read"));
+    assert_eq!(f.source(), changed);
+    f.write(COLLISION, "");
+    assert_eq!(f.run(generate_collision).unwrap(), Changed);
+    assert!(!f.source().contains("SENSOR"));
+    assert_eq!(f.run(generate_collision).unwrap(), Unchanged);
+}
+
 #[test]
 fn collision_rejects_invalid_enum_slots_and_conflicts_without_overwriting() {
     let f = Fixture::new();

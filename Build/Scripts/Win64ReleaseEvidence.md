@@ -1,7 +1,9 @@
-# Win64 UBT release evidence (M5-05)
+# UE 5.8 UBT release evidence (M5-05)
 
-[Invoke-Win64ReleaseEvidence.ps1](Invoke-Win64ReleaseEvidence.ps1) collects a
-Win64 UBT build matrix for a UE 5.8 project on Windows. It builds the requested
+[Invoke-Win64ReleaseEvidence.ps1](Invoke-Win64ReleaseEvidence.ps1) retains its
+original name and defaults. It collects one explicit UE platform and architecture
+per run. [Invoke-RurealReleaseTarget.ps1](Invoke-RurealReleaseTarget.ps1) with
+`-BuildOnly` selects one role; the underlying UBT collector also accepts multiple
 target types (Editor and Game by default) in the Development and Shipping
 configurations and writes one `release-evidence.json` report. It also records the
 project and plugin output roots it observed before building, so a run can state
@@ -31,18 +33,22 @@ declaration and performs a non-building precheck. The current matrix is:
 | Win64 | x86_64 | Editor | Shipping | Unsupported | Unreal Engine does not support Editor Shipping |
 | Win64 | x86_64 | Game | Development | Passed | Win64 / UE 5.8 clean UBT, Cook/Package and cold-start evidence |
 | Win64 | x86_64 | Game | Shipping | Passed | Win64 / UE 5.8 clean UBT, Cook/Package and cold-start evidence |
-| Win64 | x86_64 | Client | Development/Shipping | NotRun | No Client target or evidence exists yet |
-| Win64 | x86_64 | Server | Development/Shipping | NotRun | No Server target or evidence exists yet |
+| Win64 | x86_64 | Client | Development/Shipping | NotRun | No reviewed Client evidence |
+| Win64 | x86_64 | Server | Development/Shipping | NotRun | No reviewed Server evidence |
 | Win64 | arm64 | Editor/Game/Client/Server | Development/Shipping | NotRun (Editor Shipping: Unsupported) | Arm64 was not built or launched |
-| Mac | arm64 | Editor/Game/Client/Server | Development/Shipping | NotRun (Editor Shipping: Unsupported) | Mac was not built or launched |
-| Linux | x86_64 | Editor/Game/Client/Server | Development/Shipping | NotRun (Editor Shipping: Unsupported) | Linux was not built or launched |
+| Mac | x86_64, arm64 | Editor/Game/Client/Server | Development/Shipping | NotRun (Editor Shipping: Unsupported) | No reviewed Mac evidence |
+| Linux | x86_64 | Editor/Game/Client/Server | Development/Shipping | NotRun (Editor Shipping: Unsupported) | No reviewed Linux evidence |
+| LinuxArm64 | arm64 | Editor/Game/Client/Server | Development/Shipping | NotRun (Editor Shipping: Unsupported) | No reviewed LinuxArm64 evidence |
 
-`NotRun` is a real status, not a pass. `Unsupported` means the current engine or
-toolchain cannot produce the row. Do not promote a row to `Passed` without
-collected build, Cook/Package and cold-start evidence. The plugin descriptor
-declares `SupportedTargetPlatforms: ["Win64"]`; the Mac and Linux staging
-branches in `Rureal.Build.cs` and the descriptor's `PostBuildSteps` remain as
-scaffolding but are not enabled or certified until the matrix says so.
+Descriptor eligibility, a target file and a successful precheck are not
+certification. Use `LinuxArm64` for UE's separate ARM64 Linux platform. Single
+slices only: `x86_64` passes `-Architecture=x64`, `arm64` passes
+`-Architecture=arm64`. Win64 and Mac place ARM64 scripts in
+`Binaries/Rust/<Platform>/arm64`; all other pairs use `Binaries/Rust/<Platform>`.
+Each module has a `<module>.<Configuration>.<TargetType>.RurealLoad.json` and
+a content-addressed `.dll`, `lib*.dylib` or `lib*.so`. UBT can keep other
+builds in that tree but this fixture's receipt must name only its exact pair
+of Rust NonUFS dependencies.
 
 ## Precheck other targets without building
 
@@ -94,11 +100,13 @@ not run multiple UBT jobs on the same checkout at once.
 `-SourceRevision` is an optional free-form provenance stamp, for example a VCS
 commit. The runner records it verbatim and does not validate it.
 
-`-Platform` and `-Architecture` record the target identity; the default
-`Win64`/`x86_64` is the only pair this runner executes. Any other pair is
-reported as `Blocked` with an explicit reason instead of being guessed. The UBT
-arguments carry `$Platform`; the report records `$Architecture` so a future
-platform port can wire the matching toolchain and UBT architecture argument.
+`-Platform` and `-Architecture` select the UBT target, not the build host.
+PowerShell 7 uses the host's `Build.bat`, `Mac/Build.sh` or `Linux/Build.sh`.
+The collector can request cross builds; UE, its SDK, the Rust target and linker
+must actually support them. The non-building precheck is for native readiness
+and does not establish availability of a cross compiler. Both project and
+plugin Rust workspaces are prerequisites. `-Module` selects the single fixture
+package (default `rureal_template`).
 
 `-TargetTypes` selects the UBT targets. The default is `Editor,Game`. Add
 `Client` and/or `Server` to attempt those builds once the project defines
@@ -112,8 +120,7 @@ until evidence is collected and reviewed.
 Before invoking UBT, the runner checks these roots without recursing:
 
 - project `Intermediate` and `Binaries`
-- plugin `Intermediate` and `Binaries` when `Rureal.uplugin` is present at the
-  plugin root inferred from this script's location
+- the selected project's `Plugins/Rureal/Intermediate` and `Plugins/Rureal/Binaries`
 
 Each root is recorded with `name`, `path`, `exists`, `entryCount`, `clean`, and
 an `error` when it could not be read. A root is clean when it is absent or has
@@ -122,9 +129,9 @@ unclean. The report records the observations under `cleanBuild`, including
 `observedAtUtc`, `inputsClean`, `roots`, and a `verified` flag. The legacy
 top-level `cleanBuildVerified` mirrors `cleanBuild.verified`.
 
-`cleanBuild.verified` is `true` only when every observed root was clean, the
-environment checks were not blocked, and all requested matrix rows passed or were
-`Unsupported`/`NotRun` by declaration. It is therefore evidence that this
+`cleanBuild.verified` requires all four clean roots, no blocked environment
+checks, and a pass for every requested buildable row. Only Editor Shipping can
+be `Unsupported`. It is evidence that this
 invocation started from the observed roots and completed the requested matrix,
 not proof that every other cache was empty. The runner does not delete project,
 plugin, engine or evidence files, and it does not observe the Engine,
@@ -143,12 +150,19 @@ detailed per-target rows, and three explicit status views.
 for the requested platform. Each row records `targetType`, `platform`,
 `architecture`, `configuration`, `target`, `status`, `reason`, the `evidence`
 log name, the exact `buildArguments`, the `exitCode`, the `buildLogSha256`, and
-the optional `sourceRevision`. A row is `Passed` when `Build.bat` exits zero and
-a nonempty log was captured; `Failed` when the invocation or log capture fails;
-`Blocked` when an environment check (Windows host, project file, UBT launcher,
-UE 5.8, or a non-Win64/x86_64 request) fails before any build; `Unsupported`
-for Editor Shipping. `targets` carries the same rows with the exact
-`buildArguments`, exit code, `buildLog`, and `buildLogSha256`.
+the optional `sourceRevision`. `Passed` requires a zero exit code, a nonempty
+hashed log, the expected schema 2 identity including target triple and UE
+BuildId, a matching versioned library hash, and the exact receipt entries.
+Missing prerequisites are `Blocked`; execution, deployment or capture errors
+are `Failed`. Editor Shipping has no execution evidence.
+
+`targets[].deployment` records the deployed manifest, its complete
+`manifestIdentity`, library, receipt, `runtimeDependencies`, and the three
+SHA-256 fields `manifestSha256`, `librarySha256`, `receiptSha256`. It is null
+for unbuilt rows. A standalone `-ReviewDirectory` must be a new sibling of the
+output directory. The pipeline always supplies it and captures the original
+Cargo output, receipt, deployment and reflection files before building the next
+row. See [M6-06 handoff](Win64ReleasePipelineEvidence.md#m6-06-handoff).
 
 `targetMatrix` is the full declaration from
 [RurealReleaseTargetMatrix.ps1](RurealReleaseTargetMatrix.ps1). It is the
@@ -158,12 +172,9 @@ executed a row. `matrix` records what this invocation actually did; a row can be
 is reviewed and the declaration and roadmap are updated.
 
 `outsideMatrix` reports every declared row this invocation did not execute. Each
-entry names its `dimension` (`TargetType`, `Platform`, or `Architecture`), keeps
-the declared `status` (`NotRun` or `Unsupported`), and carries no evidence:
-
-- `Client` and `Server` target types on Win64/x86_64
-- `Mac` and `Linux` platforms
-- `Arm64` architecture on Win64 and Mac
+entry separates historical `declaredStatus` from this run's `NotRun` or
+`Unsupported`, and carries no execution evidence. This includes skipped Game
+or Editor builds even when a previous Win64 run certified them.
 
 `NotRun` is a real status, not a pass. Do not read this report as cross-platform
 or all-target certification. A passing `matrix` covers only the requested

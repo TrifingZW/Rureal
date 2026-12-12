@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    Collects M5-05 Cook/Package evidence for one Win64 RurealTemplate Game on UE 5.8.
+    Collects M5-05 Cook/Package evidence for one previously built UE 5.8 target.
 .DESCRIPTION
     Pass EngineRoot as the Engine directory and OutputDirectory as a new directory.
     Runs UAT BuildCookRun and checks the archive without launching it. Does not
@@ -12,7 +12,11 @@ param(
     [Parameter(Mandatory)] [string] $Project,
     [Parameter(Mandatory)] [string] $EngineRoot,
     [Parameter(Mandatory)] [ValidateSet('Development', 'Shipping')] [string] $Configuration,
-    [Parameter(Mandatory)] [string] $OutputDirectory
+    [Parameter(Mandatory)] [string] $OutputDirectory,
+    [ValidateSet('Win64', 'Mac', 'Linux', 'LinuxArm64')] [string] $Platform = 'Win64',
+    [ValidateSet('x86_64', 'arm64')] [string] $Architecture = 'x86_64',
+    [ValidateSet('Game', 'Client', 'Server')] [string] $TargetType = 'Game',
+    [string] $Module = 'rureal_template'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,12 +57,18 @@ if (Test-Path -LiteralPath $OutputDirectory) {
 }
 $null = New-Item -ItemType Directory -Path $OutputDirectory
 
-$Target = 'RurealTemplate'
-$Module = 'rureal_template'
-$Profile = if ($Configuration -eq 'Shipping') { 'release' } else { 'debug' }
+. (Join-Path $PSScriptRoot 'RurealReleaseTargetMatrix.ps1')
+. (Join-Path $PSScriptRoot 'RurealReleaseTargetDeployment.ps1')
+$ReleaseHost = Get-RurealReleaseHost
+$ProjectName = [IO.Path]::GetFileNameWithoutExtension($Project)
+$Spec = Get-RurealReleaseTarget $ProjectName $Platform $Architecture $TargetType $Configuration $Module
+$Target = $Spec.target
+$Platform = $Spec.platform
+$TargetType = $Spec.targetType
+$Configuration = $Spec.configuration
 $StageRoot = Join-Path $OutputDirectory 'stage'
 $ArchiveRoot = Join-Path $OutputDirectory 'archive'
-$WindowsArchive = Join-Path $ArchiveRoot 'Windows'
+$TargetArchive = Join-Path $ArchiveRoot $Spec.archiveName
 $LogName = 'uat.log'
 $LogPath = Join-Path $OutputDirectory $LogName
 $ReportPath = Join-Path $OutputDirectory 'cook-package-evidence.json'
@@ -67,8 +77,13 @@ $Report = [ordered] @{
     engineRoot = $EngineRoot
     engineVersion = $null
     target = $Target
-    targetType = 'Game'
-    platform = 'Win64'
+    targetType = $TargetType
+    platform = $Platform
+    architecture = $Spec.architecture
+    targetTriple = $Spec.targetTriple
+    projectName = $ProjectName
+    module = $Module
+    buildDeployment = $null
     configuration = $Configuration
     uatLauncher = $null
     uatArguments = @()
@@ -94,25 +109,23 @@ $Report = [ordered] @{
 }
 
 try {
-    if (-not $IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
-        throw 'This runner requires x64 PowerShell on Windows.'
-    }
+    if ($ReleaseHost.platform -eq 'Unknown') { throw 'Unsupported UAT host.' }
     $Project = Resolve-FileSystemPath $Project
     $EngineRoot = Resolve-FileSystemPath $EngineRoot
     $Report.project = $Project
     $Report.engineRoot = $EngineRoot
-    $RunUAT = Join-Path $EngineRoot 'Build/BatchFiles/RunUAT.bat'
+    $RunUAT = Join-Path $EngineRoot $ReleaseHost.uat
     $Report.uatLauncher = $RunUAT
-    if ([IO.Path]::GetFileName($Project) -ne "$Target.uproject" -or
+    if ([IO.Path]::GetFileName($Project) -cne "$ProjectName.uproject" -or
         -not (Test-Path -LiteralPath $Project -PathType Leaf)) {
-        throw "Expected a $Target.uproject fixture: $Project"
+        throw "Expected a $ProjectName.uproject fixture: $Project"
     }
     if (-not (Test-Path -LiteralPath $RunUAT -PathType Leaf)) {
         throw "UAT launcher not found: $RunUAT"
     }
     # RunUAT.bat forwards these paths through cmd.exe; reject shell metacharacters.
     foreach ($Path in @($Project, $EngineRoot, $OutputDirectory)) {
-        if ($Path -match '[%!"^&|<>\r\n]') {
+        if ($IsWindows -and $Path -match '[%!"^&|<>\r\n]') {
             throw "Unsupported character in a RunUAT path: $Path"
         }
     }
@@ -122,26 +135,35 @@ try {
         throw "Expected UE 5.8; see $VersionPath."
     }
 
-    $UatArguments = @(
-        'BuildCookRun', "-project=$Project", "-target=$Target", '-platform=Win64',
-        "-clientconfig=$Configuration", '-cook', '-allmaps', '-nobuild', '-stage', '-pak', '-archive',
-        "-stagingdirectory=$StageRoot", "-archivedirectory=$ArchiveRoot", '-unattended', '-nop4', '-utf8output'
-    )
+    $Report.buildDeployment = Get-RurealReleaseDeployment (Split-Path -Parent $Project) $Spec
+    # UE 5.8 ProjectParams has separate ClientArchitecture and ServerArchitecture.
+    # Never rebuild the target inside UAT: this row must package the recorded UBT bytes.
+    $UatArguments = @('BuildCookRun', "-project=$Project", "-target=$Target", "-platform=$Platform")
+    if ($TargetType -eq 'Server') {
+        $UatArguments += @('-server', '-noclient', "-serverplatform=$Platform", "-serverconfig=$Configuration",
+            "-serverarchitecture=$($Spec.ueArchitecture)")
+    } else {
+        if ($TargetType -eq 'Client') { $UatArguments += '-client' }
+        $UatArguments += @("-clientconfig=$Configuration", "-clientarchitecture=$($Spec.ueArchitecture)")
+    }
+    $UatArguments += @('-cook', '-allmaps', '-nobuild', '-stage', '-pak', '-archive',
+        "-stagingdirectory=$StageRoot", "-archivedirectory=$ArchiveRoot", '-unattended', '-nop4', '-utf8output')
     $Report.uatArguments = $UatArguments
     $Report.cookPackage = 'Failed'
-    Write-Host "Cooking and packaging $Target Win64 $Configuration"
+    Write-Host "Cooking and packaging $Target $Platform $Architecture $Configuration"
     & $RunUAT @UatArguments 2>&1 | Tee-Object -FilePath $LogPath | Out-Host
     $Report.uatExitCode = $LASTEXITCODE
     if ($Report.uatExitCode -ne 0) {
-        throw "RunUAT.bat exited with code $($Report.uatExitCode)."
+        throw "$RunUAT exited with code $($Report.uatExitCode)."
     }
     if (-not (Test-Path -LiteralPath $LogPath -PathType Leaf) -or (Get-Item -LiteralPath $LogPath).Length -eq 0) {
         throw 'UAT reported success, but no output was captured.'
     }
 
-    $GameDirectory = Join-Path $WindowsArchive $Target
-    $BinaryDirectory = Join-Path $GameDirectory 'Binaries/Win64'
-    $RuntimeDirectory = Join-Path $GameDirectory 'Binaries/Rust/Win64'
+    $Layout = Get-RurealReleaseArchiveLayout $TargetArchive $Spec
+    $GameDirectory = $Layout.project
+    $BinaryDirectory = Split-Path -Parent $Layout.executable
+    $RuntimeDirectory = Join-Path $GameDirectory $Spec.runtimeRelative
     $PaksDirectory = Join-Path $GameDirectory 'Content/Paks'
     foreach ($Directory in @($BinaryDirectory, $RuntimeDirectory, $PaksDirectory)) {
         Assert-NoReparseAncestor $Directory
@@ -151,22 +173,21 @@ try {
     }
 
     # Check the same inner executable and runtime identity consumed by the startup runner.
-    $ExecutableName = if ($Configuration -eq 'Shipping') { "$Target-Win64-Shipping.exe" } else { "$Target.exe" }
-    $Executable = Get-ArchiveFile (Join-Path $BinaryDirectory $ExecutableName)
+    $Executable = Get-ArchiveFile $Layout.executable
     $Report.executable = [IO.Path]::GetRelativePath($OutputDirectory, $Executable.FullName)
     $Report.executableSha256 = (Get-FileHash -LiteralPath $Executable.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     $InventoryExtensions = [ordered] @{ pakInventory = @('.pak'); ioStoreInventory = @('.utoc', '.ucas') }
     $ContentFiles = @(Get-ChildItem -LiteralPath $PaksDirectory -File -Force -Recurse)
     foreach ($Inventory in $InventoryExtensions.Keys) {
         [string[]] $Paths = @($ContentFiles | Where-Object Extension -In $InventoryExtensions[$Inventory] |
-            ForEach-Object { [IO.Path]::GetRelativePath($WindowsArchive, $_.FullName).Replace('\', '/') })
+            ForEach-Object { [IO.Path]::GetRelativePath($TargetArchive, $_.FullName).Replace('\', '/') })
         if ($Inventory -eq 'pakInventory' -and $Paths.Count -eq 0) {
             throw "No .pak files in $PaksDirectory."
         }
         [Array]::Sort($Paths, [StringComparer]::Ordinal)
         $Report[$Inventory] = @(
             foreach ($Path in $Paths) {
-                $FullPath = Join-Path $WindowsArchive $Path
+                $FullPath = Join-Path $TargetArchive $Path
                 Assert-NoReparseAncestor ([IO.Path]::GetDirectoryName($FullPath))
                 $File = Get-ArchiveFile $FullPath
                 [ordered] @{
@@ -178,40 +199,21 @@ try {
     }
     $Report.pakFiles = @(
         foreach ($Pak in $Report.pakInventory) {
-            [IO.Path]::GetRelativePath($OutputDirectory, (Join-Path $WindowsArchive $Pak.path))
+            [IO.Path]::GetRelativePath($OutputDirectory, (Join-Path $TargetArchive $Pak.path))
         }
     )
 
-    $Manifests = @(Get-ChildItem -LiteralPath $RuntimeDirectory -File -Force -Filter '*RurealLoad.json')
-    $ExpectedNames = @("$Module.$Configuration.Game.RurealLoad.json", "$Module.RurealLoad.json")
-    $Manifests = @($Manifests | Where-Object { $_.Name -in $ExpectedNames })
-    if ($Manifests.Count -ne 1) {
-        throw "Expected exactly one $Module load manifest for $Configuration Game in the archived Win64 runtime directory."
+    $Deployment = Get-RurealReleaseDeployment $GameDirectory $Spec -Archive
+    foreach ($File in @('manifest', 'library')) {
+        $Report[$File] = [IO.Path]::GetRelativePath($OutputDirectory, $Deployment[$File])
+        $Digest = "${File}Sha256"
+        $Report[$Digest] = $Deployment[$Digest]
+        if ($Deployment[$Digest] -cne $Report.buildDeployment[$Digest]) {
+            throw "Archived $File differs from the UBT deployment for $($Spec.key)."
+        }
     }
-    $ManifestFile = Get-ArchiveFile $Manifests[0].FullName
-    $Report.manifest = [IO.Path]::GetRelativePath($OutputDirectory, $ManifestFile.FullName)
-    $Report.manifestSha256 = (Get-FileHash -LiteralPath $ManifestFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-    $Manifest = Get-Content -LiteralPath $ManifestFile.FullName -Raw | ConvertFrom-Json -AsHashtable
-    $Identity = $Manifest.identity
-    $Report.manifestIdentity = $Identity
-    if ($Manifest.schemaVersion -ne 2 -or $Manifest.name -cne $Module -or
-        $Identity.module -cne $Module -or $Identity.targetName -ne $Target -or
-        $Identity.targetType -ne 'Game' -or $Identity.platform -ne 'Win64' -or
-        $Identity.arch -ne 'x86_64' -or $Identity.configuration -ne $Configuration -or $Identity.profile -ne $Profile) {
-        throw "Manifest does not identify $Module for $Target Win64 x86_64 $Configuration Game ($Profile)."
-    }
-    if ($Manifest.library -isnot [string] -or $Manifest.library -cnotmatch '\Arureal_template-[0-9a-f]{16}\.dll\z' -or
-        $Manifest.libraryHash -isnot [string] -or $Manifest.libraryHash -cnotmatch '\Asha256:[0-9a-f]{64}\z') {
-        throw 'Expected a versioned fixture DLL basename and its declared SHA-256 in the manifest.'
-    }
-    $Library = Get-ArchiveFile (Join-Path $RuntimeDirectory $Manifest.library)
-    $Report.library = [IO.Path]::GetRelativePath($OutputDirectory, $Library.FullName)
-    $Report.librarySha256 = (Get-FileHash -LiteralPath $Library.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($Manifest.libraryHash -cne "sha256:$($Report.librarySha256)") {
-        throw 'The archived DLL does not match its manifest SHA-256.'
-    }
-
-    $Report.archiveDirectory = $WindowsArchive
+    $Report.manifestIdentity = $Deployment.manifestIdentity
+    $Report.archiveDirectory = $TargetArchive
     $Report.cookPackage = 'Passed'
 } catch {
     $Report.reason = $_.Exception.Message

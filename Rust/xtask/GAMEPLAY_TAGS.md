@@ -1,4 +1,4 @@
-# Gameplay Tag snapshot (M5-04)
+# Gameplay Tag and collision snapshots (M5-04)
 
 1. After loading the relevant tag sources in the Unreal Editor, run `rureal.ExportGameplayTagSnapshot` in the console. Check the editor log for success; a failed export leaves any previous snapshot in place. The command waits for startup native tag registration and exports the manager's current tag tree, including implicit parents and tags loaded from configuration, data tables, and native code. Redirect aliases are not exported as separate entries. Re-export after changing tag sources and refreshing the tag tree.
 2. From the plugin's Rust workspace, run `cargo xtask content gameplay-tags <path-to-GameplayTags.tsv> <path-to-gameplay_tags.rs>`. The snapshot is at `Intermediate/Rureal/Content/GameplayTags.tsv` under the project root. No Unreal process is involved in this Cargo step.
@@ -23,10 +23,32 @@ Include the result at module scope with `include!(concat!(env!("OUT_DIR"), "/gam
 
 The snapshot is UTF-8 without a BOM, with header `rureal-gameplay-tags<TAB>1` and one `tag<TAB>full-tag-name` record per tag. It ends with LF. The generator validates the record structure; the exporter also validates names against the editor's tag settings. Constants use `TAG_` plus ASCII uppercase letters and digits, with all other characters replaced by `_`. Name collisions (including duplicates and case-only differences) fail generation with a line number and both names. Generation replaces the whole module so removed tags do not leave stale constants. Both steps skip writes when the output is unchanged.
 
-When validation resumes:
+## Collision and joint publication
 
-1. Run `cargo test -p xtask --test content` in the plugin Rust workspace.
-2. Build the editor module and export a fixture with config, native, data-table, and implicit parent tags. Run the export twice and compare timestamps. Rename, add, and delete tags, then re-export and regenerate. Confirm a pair such as `Quest.First-Quest` and `Quest_First_Quest` fails Rust generation without replacing the output.
-3. Compile a crate using the generated `GameplayTagId` constants, cook/package the project, and check `is_registered()` on those expected to be available in the target.
+Run `rureal.ExportCollisionSnapshot` after reloading the project's collision settings. The editor exports `Intermediate/Rureal/Content/Collision.tsv` with header `rureal-collision<TAB>1` and records `channel<TAB>name<TAB>slot<TAB>object|trace<TAB>query` or `profile<TAB>name`. Only query-mapped channels are included. Channel slots and zero-based query indices are distinct, and object/trace query spaces are independent. Names are not Rust enum ordinals. A `CollisionProfileId` carries the name, not an embedded copy of the profile's responses.
 
-For a source-only fixture that captures a disposable project's configured tag, runs this generator twice, and records SHA-256 hashes for the snapshot and generated module, see [`Build/RurealContentCatalogFixture.md`](../../../../Build/RurealContentCatalogFixture.md). The fixture also captures the collision channels and profiles from the same project. It does not compile, cook, package, or verify runtime registration.
+- `cargo xtask content collision <Collision.tsv> <collision.rs>` emits `collision::CHANNEL_<NAME>` (`CollisionChannel { name, channel, query }`, with `CollisionQuery::Object(u8)` or `::Trace(u8)`) and `collision::PROFILE_<NAME>` (`CollisionProfileId`, access the name via `.0`). `generate_collision` is the single-file build-script entry point.
+- `cargo xtask content catalogs <directory> <catalogs.rs>` validates **both** `GameplayTags.tsv` and `Collision.tsv` before publishing a single include file. This does not launch UE, refresh a registry, or make two independent editor exports transactional. Only pass a frozen directory from the same successful capture. Never include the joint file and the individual modules at the same scope.
+- `render_gameplay_tags` and `render_collision` accept already-read snapshot text. A failure does not authorize falling back to stale output. Each exporter now rejects a normalized Rust name collision **before** replacing its own snapshot. A conflict in either input also prevents joint Rust publication. UE registrations already merged by the engine are not recoverable here.
+
+Example `build.rs` for joint consumers (use a path build-dependency on `Rust/xtask`):
+
+```rust
+use std::{env, path::PathBuf};
+
+fn main() {
+    println!("cargo:rerun-if-env-changed=RUREAL_CATALOG_SNAPSHOTS");
+    let dir = PathBuf::from(env::var_os("RUREAL_CATALOG_SNAPSHOTS").expect("capture directory"));
+    for name in ["GameplayTags.tsv", "Collision.tsv"] {
+        println!("cargo:rerun-if-changed={}", dir.join(name).display());
+    }
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("catalogs.rs");
+    xtask::content::generate_catalogs(&dir, &output).expect("valid, complete catalog capture");
+}
+```
+
+Use `include!(concat!(env!("OUT_DIR"), "/catalogs.rs"));`. Regenerate for the settings used by the intended Cook. A channel rename can reuse a slot; deletion can change query indices of surviving names.
+
+## Reproducible fixture (source, not a pass report)
+
+From the plugin Rust workspace the host suites are `cargo test -p xtask --test content --test content_catalogs --test content_catalog_compile`. For real editor data see the [plugin-local Win64 fixture](../../Build/Scripts/RurealContentCatalogFixture.md). It provisions a disposable UE 5.8 host, checks baseline/add/rename/delete and independent normalized Tag/channel/profile conflicts, verifies unchanged writes and failed publication, and compiles a [typed consumer](tests/content_catalog_consumer.rs). With `-Cook`, the plan emitted from the actual Rust constants is checked against live UE registries in each packaged Game. This tests configured tags and implicit parents, not all native and data-table tag sources or a packaged Rust module.

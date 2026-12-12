@@ -1,30 +1,27 @@
-# Win64 release pipeline evidence orchestration (M5-05)
+# UE 5.8 release pipeline evidence (M5-05)
 
-[Invoke-Win64ReleasePipelineEvidence.ps1](Invoke-Win64ReleasePipelineEvidence.ps1)
-composes the existing Win64 runners for one reproducible clean-input release
-run on UE 5.8:
+[Invoke-RurealReleaseTarget.ps1](Invoke-RurealReleaseTarget.ps1) is the explicit
+platform entry point. It uses the same collectors as the historical Win64
+commands. [Invoke-Win64ReleasePipelineEvidence.ps1](Invoke-Win64ReleasePipelineEvidence.ps1)
+remains callable with Win64/x86_64 and Game defaults. One pipeline invocation
+covers one project, platform, architecture, script module and packaged role:
 
-1. [Win64 UBT release evidence](Win64ReleaseEvidence.md) for the Editor and Game
-   targets in Development and Shipping.
-2. [Win64 Game Cook/Package evidence](Win64CookPackageEvidence.md) for the Game
-   target in Development and Shipping.
-3. [Win64 packaged Game startup evidence](Win64PackagedStartupEvidence.md) for
-   each passing Game Cook/Package row, linked through its
-   `cook-package-evidence.json`.
+1. [UBT](Win64ReleaseEvidence.md) builds Editor Development and the selected
+   Game, Client or Server in Development and Shipping. Editor Shipping is
+   recorded as `Unsupported` without a build, log or deployment.
+2. [Cook/Package](Win64CookPackageEvidence.md) uses the matching prebuilt
+   target for each configuration, including its exact Rust NonUFS pair.
+3. [Cold start](Win64PackagedStartupEvidence.md) runs a copy of each passing
+   archive on a matching native host. The process must map the expected
+   library and produce fresh entry and host receipts.
 
-It adds orchestration and an aggregate report only. It does not clean, build,
-cook or launch anything itself, and it does not extend the claims of the child
-reports. The aggregate report records explicit per-row provenance and composes
-Game Development/Shipping startup fail-closed: a child report that is missing,
-does not identify the requested row, does not match its report digest, or does
-not agree with its Cook/Package input becomes `Failed` rather than `Passed`.
-
-Only Win64 / UE 5.8 / x86_64 Editor Development and Game Development/Shipping
-are certified. Editor Shipping is `Unsupported`. Client, Server, Mac, Linux and
-Arm64 are `NotRun` unless a later evidence run actually exercises them. The
-pipeline includes the full declaration from `RurealReleaseTargetMatrix.ps1` in
-`targetMatrix` and derives `outsideScope` from it instead of from hard-coded
-labels.
+The composer checks child identities, logs, deployment hashes and prerequisite
+reports. Missing or inconsistent evidence cannot produce a pass. It never
+changes certification. The reviewed historical Win64/x86_64 UE 5.8 baseline is
+Editor Development UBT and Game Development/Shipping UBT, Cook/Package and
+cold start only. Client, Server, Mac, Linux, LinuxArm64 and Win64 arm64 remain
+`NotRun` except for the unsupported Editor Shipping combination. The full
+historical declaration is `targetMatrix`, separate from this run's results.
 
 ## Reproducible clean inputs
 
@@ -33,7 +30,8 @@ running downstream rows it requires all of the following:
 
 - The UBT runner observed the project and plugin `Intermediate` and `Binaries`
   roots as clean before building.
-- The matching `<Platform>` Game build row is `Passed`.
+- Editor Development and the selected runtime build row are `Passed`, and
+  the build report passed the composer's provenance checks.
 - The output root is new and outside the project, plugin and engine directories.
 
 Use a clean fixture checkout when those roots must be empty. If the observed
@@ -42,11 +40,11 @@ row `Blocked` and does not run them. The UBT runner may still be invoked to reco
 the dirty roots and build rows, but no downstream row is claimed.
 
 `cleanBuild.verified` remains the UBT runner's stricter flag: it requires every
-requested Editor/Game Development/Shipping row to pass (Editor Shipping is
-accepted only as `Unsupported`) as well as clean observed roots. A pipeline can
-therefore have `cleanBuild.verified: false` while still collecting a Cook/Package
-row for a Game configuration whose build row passed and whose observed inputs were
-clean. In that case the overall `result` is not `Passed`.
+requested buildable row to pass (Editor Shipping is accepted only as
+`Unsupported`) as well as clean observed roots. An isolated failure of one
+runtime configuration can leave the other eligible for evidence collection,
+provided the Editor build passed, all provenance checks succeeded, and inputs
+were clean. In that case the overall `result` is not `Passed`.
 The pipeline also forces `cleanBuild.verified` to `false` when its own provenance
 checks reject the build report or the composed build status is not `Passed`; the
 child-reported value remains in `cleanBuild.reportedVerified`. A build report
@@ -70,11 +68,70 @@ root, pass the `.uproject`, the `Engine` directory, and a new output directory:
 the UBT runner. The output directory must not already exist. Do not run multiple
 UBT or UAT jobs on the same checkout at once.
 
-`-Platform` and `-Architecture` default to `Win64` and `x86_64`. The composed
-Cook/Package and cold-start child runners only read a Win64/x86_64 archive, so
-any other pair keeps those rows `Unsupported` with an explicit reason and does
-not launch them. The build matrix itself records the requested identity; this
-pipeline does not implement a full platform port.
+## Explicit target entry
+
+Use PowerShell 7 and the [declared pairs](Win64ReleaseEvidence.md). Pass
+`-Platform`, `-Architecture` and `-TargetType` explicitly. Examples below
+illustrate inputs, not evidence. `$project` is an absolute `.uproject` path,
+`$engine` the UE 5.8 `Engine` directory, `$revision` the reviewed revision,
+and each output variable a different new directory outside the checkout and
+engine. The fixture must have the appropriate `Source/*.Target.cs`, a project
+`Rust/Cargo.toml`, the Rureal plugin, a dependency-free script module with
+startup probes, a UE build supporting the requested target, Rust target and
+linker. Target definitions alone are insufficient. Use `-Module` when the Cargo
+package differs from `rureal_template`.
+
+```powershell
+$run = './Plugins/Rureal/Build/Scripts/Invoke-RurealReleaseTarget.ps1'
+# Full native pipeline: Editor Development, then Server Development and Shipping.
+& $run -Project $project -EngineRoot $engine -OutputDirectory $pipelineOut `
+    -Platform Linux -Architecture x86_64 -TargetType Server -SourceRevision $revision
+# Separate actions do not compose or certify a clean pipeline.
+& $run -Project $project -EngineRoot $engine -OutputDirectory $buildOut `
+    -Platform Win64 -Architecture arm64 -TargetType Client -BuildOnly
+& $run -Project $project -EngineRoot $engine -OutputDirectory $packageOut `
+    -Platform Win64 -Architecture arm64 -TargetType Client -CookPackageOnly -Configuration Shipping
+& $run -ProjectName RurealTemplate -OutputDirectory $startupOut `
+    -Platform Win64 -Architecture arm64 -TargetType Client -Configuration Shipping `
+    -PackageReport (Join-Path $packageOut 'cook-package-evidence.json')
+```
+
+`-BuildOnly` covers one role and both configurations (also accepts Editor).
+`-CookPackageOnly` needs an existing matching deployment and a usable host
+Editor. `-PackageReport` starts the corresponding archive on the native host;
+provide the actual project name and keep the package report and adjacent archive
+at their original paths. The full pipeline requests Editor on the same target
+pair, so a cross toolchain without that Editor cannot complete it. Non-native
+cold start is `Blocked`, not a success inferred from archive contents. Use one
+clean checkout per full pipeline, and never run two jobs on the same checkout.
+
+## M6-06 handoff
+
+The v3 composer retains `build/release-evidence.json`. For each successful
+build, `targets[].deployment` contains `manifestIdentity` (including
+`ueBuildId`, `targetTriple`, `schemaHash` and `features`), `manifestSha256`,
+`librarySha256`, `receiptSha256`, the source paths and `runtimeDependencies`.
+The composer compares this object with a per-target capture and includes it
+in `buildMatrix[].provenance.deployment`. Treat `buildStatus` as authoritative:
+a failed capture can leave partial files but never a passing row.
+
+Before the next UBT invocation, the build child freezes the receipt, manifest,
+versioned library, raw reflection shards and **independent** unversioned Cargo
+output in `review/<TargetType>-<Configuration>/`. The capture uses xtask's
+`Intermediate/Rureal/Cargo/<Target>/<TargetType>/<Configuration>/<triple>/<profile>/`
+output. It does not derive Cargo bytes from the deployed file. `Reflection/`
+includes `RurealSchema.json` when published. An explicit
+`RUREAL_REFLECTION_DIR` must be absolute; otherwise the target-specific corpus
+is used when `Reflection/Targets` is present, or the shared corpus for the
+serial legacy exporter. Hash checks cannot establish missing exporter identity.
+
+For the [offline M6-06 reader](RurealReleaseReviewPipeline.ps1) use the full
+**RurealTemplate / rureal_template, Win64/x86_64, Game** run with a nonempty
+`-SourceRevision`. Keep the original directory and add the independent review
+inputs described in [Interop-Alignment](../../Docs/Interop-Alignment.zh-CN.md).
+The pipeline does not generate `release-review.json`, review decisions, ABI or
+behavior logs, or declaration/generated/marshal evidence. Historical reports
+without these deployment fields and frozen files require fresh collection.
 
 ## Packaged content probe (opt-in)
 
@@ -114,6 +171,14 @@ logs/
   cook-package-Shipping.log
   cold-start-Development.log
   cold-start-Shipping.log
+review/
+  Editor-Development/
+  <TargetType>-Development/
+  <TargetType>-Shipping/
+    Binaries/<Platform>/<receipt>
+    Binaries/Rust/<platform layout>/<manifest and versioned library>
+    Reflection/
+    release/<Cargo library>
 build/
   release-evidence.json
   <Platform>-<Target>-<Configuration>.log
@@ -152,16 +217,16 @@ are `Blocked` or `Failed`.
   `reportedVerified`, `observedAtUtc`, the child `report` path and SHA-256, the
   observed `roots`, `provenanceProblems`, plus a top-level `cleanBuildVerified`
   alias for `cleanBuild.verified`.
-- `buildMatrix`, one explicit row for each Editor/Game Development/Shipping
-  combination. Each row carries its status, reason, log path, and a
+- `buildMatrix`, one explicit row for each Editor and selected runtime target
+  in Development/Shipping. Each row carries its status, reason, log path, and a
   `provenance` object with the report path and SHA-256, source revision, build
   arguments, exit code, log SHA-256, clean-input observation, and verification
   problems.
-- `rows`, one explicit row for each Game configuration and step:
+- `rows`, one explicit row for each runtime configuration and step:
   `cookPackage` and `coldStart` for Development and Shipping.
-- `outsideScope`, with the declared `NotRun`/`Unsupported` entries for Client,
-  Server, Mac, Linux, Arm64 and Editor Cook/Package/cold-start that this run did
-  not execute. Each entry keeps its declared status and reason.
+- `outsideScope`, with `NotRun` for omitted combinations even if previously
+  certified, `Unsupported` for Editor Shipping, and an explicit Editor
+  Cook/Package and cold-start exclusion. `declaredStatus` is historical only.
 - `result` and `reason`.
 
 Every Cook/Package and cold-start row carries `status`, `reason`, `report` and
@@ -192,8 +257,7 @@ Statuses are:
 - `Failed`: the child action ran, or its evidence was present, but it did not
   meet the evidence requirements, including a provenance or digest mismatch.
 - `Blocked`: a prerequisite or prior row did not pass, so the action was not run.
-- `Unsupported`: the composed child runners do not implement the requested target
-  identity (for example a non-Win64/x86_64 Cook/Package or cold start).
+- `Unsupported`: the engine does not support Editor Shipping.
 - `NotRun`: the row is outside this pipeline's scope.
 
 `result` is `Passed` only when the clean build is `Passed` and every
@@ -205,13 +269,11 @@ The script exits unsuccessfully unless `result` is `Passed`.
 ## Limits
 
 Keep the aggregate report beside the child reports and logs. A pipeline pass
-covers only this Win64 / UE 5.8 / x86_64 Editor/Game UBT matrix, the two Win64
-Game Cook/Package rows, and the startup of those two archives. It does not clean
-or authenticate inputs, cover Client, Server, Mac, Linux, Arm64, Editor
-Cook/Package or Editor cold start, other engine versions, content or network
-behavior, or graceful shutdown. `outsideScope` records the unexecuted rows with
-their declared `NotRun`/`Unsupported` status; it is not a pass list and must not
-be read as cross-platform support. When the packaged content probe is requested,
+covers only the requested pair, Editor build and selected packaged role. It
+does not clean or authenticate inputs, cover Editor Cook/Package or Editor
+cold start, other roles, platforms, architectures, engine versions, network
+behavior or graceful shutdown. `outsideScope` is not a pass list. When the
+packaged content probe is requested for Game,
 a cold-start pass also covers the probe's own queries for the selected phase; the
 pipeline still does not build the probe fixture, select capture inputs, or prove
 that the Cook archive contains the expected retired or replacement packages.

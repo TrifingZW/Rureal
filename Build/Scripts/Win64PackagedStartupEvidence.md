@@ -1,8 +1,11 @@
-# Win64 packaged Game startup evidence (M5-05)
+# Native packaged startup evidence (M5-05)
 
 [Invoke-Win64PackagedStartupEvidence.ps1](Invoke-Win64PackagedStartupEvidence.ps1)
-collects startup evidence for one already packaged UE 5.8 RurealTemplate Win64
-Game. It is a companion to the [UBT runner](Invoke-Win64ReleaseEvidence.ps1),
+retains the Win64/x86_64 RurealTemplate Game defaults. For other archives use
+`-Platform`, `-Architecture`, `-ProjectName`, `-TargetType` and `-Module` for the
+same row as the Cook/Package collector. The [platform entry](Invoke-RurealReleaseTarget.ps1)
+selects linked startup with `-PackageReport`. The collector is a companion to
+the [UBT runner](Invoke-Win64ReleaseEvidence.ps1),
 not a replacement for it. It does not run UBT, UAT, Cook, or Package. It
 requests the packaged content probe only when both
 `-PackagedContentProbeRunId` and `-PackagedContentProbePhase` are supplied, and
@@ -21,18 +24,19 @@ From the RurealTemplate project root, in x64 PowerShell 7 on Windows:
 ```
 
 Use a passing report from the [Cook/Package runner](Win64CookPackageEvidence.md)
-for the same Win64 Game configuration. Keep the report and its adjacent
-`archive/Windows` at their original paths. Before launch, the runner verifies
+for the same platform, architecture, project, role, module and configuration.
+Keep the report and its adjacent `archive/<archiveName>` at their original paths.
+Before launch, the runner verifies
 that the report names that archive, that the copied executable, manifest and
 DLL paths correspond to the reported paths, and that all three files match
 their reported SHA-256 digests. It also compares every `.pak`, `.utoc`, and
 `.ucas` file under the copied `RurealTemplate/Content/Paks` subtree, including
 subdirectories, by archive-relative path and SHA-256. Missing, renamed, changed,
 empty, or extra files with those extensions in that subtree block launch.
-Reports without the required digests or `pakInventory` cannot be used in report
-mode. A legacy report without `ioStoreInventory` can still be used if the copy
-contains no `.utoc` or `.ucas` files in that subtree. If it does, recollect
-Cook/Package evidence or use the archive directly for unlinked startup.
+Reports without the target identity, required digests or `pakInventory` cannot
+be used in report mode. A missing `ioStoreInventory` is accepted only if the
+copy contains no `.utoc` or `.ucas` files in that subtree. An archive lacking
+the current manifest identity must be rebuilt, not relabelled.
 
 ## Start from an archive directly
 
@@ -46,22 +50,21 @@ without linking it to a package report:
     -OutputDirectory 'D:\Evidence\RurealTemplate-Shipping-startup-001'
 ```
 
-Pass the unpacked `Windows` directory that directly contains the
-`RurealTemplate` subdirectory, not the archive's parent or its top-level
-bootstrap executable. Use `-Configuration Development` for a Development
-archive and a different new output directory. The runner expects the standard
-inner Game executable (`RurealTemplate.exe` or
-`RurealTemplate-Win64-Shipping.exe`) and staged `Content/Paks` directory. It
-accepts a single schema 2 `rureal_template` load manifest, either with the
-configuration-specific filename or the older unsuffixed filename. In both
-input modes its declared identity must match the requested Win64 x86_64 Game
-row and Cargo profile (`debug` for Development, `release` for Shipping).
+Pass the unpacked target archive (`Windows` in this example), not the archive's
+parent or a bootstrap executable. Use `-Configuration Development` for a
+Development archive and a different new output directory. Both input modes
+require the matching inner executable, a `Content/Paks` directory and exactly
+one dependency-free script pair in the Rust deployment tree. The schema 2
+manifest must be named `<module>.<Configuration>.<TargetType>.RurealLoad.json`.
+An unsuffixed manifest, another role's manifest or a stale library blocks launch.
+See [Cook/Package layouts](Win64CookPackageEvidence.md) for non-default targets.
 
 The output directory must not already exist or be inside the source archive.
 Allow space for a full copy. The runner leaves the source archive untouched,
 rejects reparse points in the copied tree and in the archive/output paths,
-and copies everything except `RurealTemplate/Saved`. It starts the copied
-inner Game executable with `-nullrhi -unattended -nosplash`, a fresh absolute
+and copies everything except the archived project's `Saved` directory. This
+also rejects symlinked Mac framework bundles. The runner starts the copied
+inner executable with `-nullrhi -unattended -nosplash`, a fresh absolute
 log path, and `-userdir` pointing at the new output directory's `user` subdirectory.
 UE 5.8 can otherwise put `ProjectSavedDir()` in the Windows user profile for
 installed builds, including desktop Shipping. The host receipt uses that UE
@@ -70,8 +73,16 @@ Neither location is inherited from a previous run. Close other instances of the
 fixture and do not modify
 either tree while collecting evidence. `-TimeoutSeconds` bounds startup
 observation (default 90 seconds); copying the archive is not timed. The
-runner stops only the Game process it launched if it is still running and
-retains the copy and receipts, including on failure.
+runner stops only the process it launched if it is still running and retains
+the copy and receipts, including on failure.
+
+The PowerShell process must match the requested platform and architecture.
+Windows inspects the launched PID's loaded modules, Linux checks executable
+mappings in `/proc/<pid>/maps`, and Mac checks the PID's mapped text files via
+`/usr/sbin/lsof`. Missing access, a mismatched image path or absent receipts
+cannot pass. These paths are unverified outside the historical Win64/x86_64
+Game run. Server and Client archives need the same fixture receipt protocol;
+this runner does not test connectivity or replication.
 
 ## Request the packaged content probe
 
@@ -129,21 +140,21 @@ a report from being written.
 
 A `Passed` startup requires all of the following:
 
-- The staged DLL matches the SHA-256 in the selected manifest, and the actual
-  Game process has that exact DLL path loaded. The host filters identified
+- The staged library matches the SHA-256 in the selected manifest, and the
+  launched process has that exact path mapped. The host filters identified
   manifests by the executable's configuration and target type; the runner
   does not infer either from an archive name or require UE logging in Shipping.
-- Fresh `archive/RurealTemplate/Saved/RurealLoadProbe.txt` shows the fixture
-  Rust entry ran on UE 5.8. This receipt does not identify a DLL path by itself.
+- Fresh `<copied project>/Saved/RurealLoadProbe.txt` shows the selected Rust
+  crate entry ran on UE 5.8. This receipt does not identify an image by itself.
 - Fresh `user/Saved/Rureal/Startup.txt` reaches engine-loop initialization,
-  reports the single `rureal_template` module and a batch of
-  three classes with zero failures, and contains no failed registration batch.
-  `pending=3` is the number attempted in that batch, not the number left over.
+  reports the selected module alone and at least one nonempty script-class
+  registration batch with zero failures, and contains no failed batch.
+  `pending` counts attempts in a batch, not the number left over.
 - If the probe was requested, `user/Saved/Rureal/PackagedContentProbe/<run ID>.txt`
   contains exactly the expected `PASS:` line for `-PackagedContentProbePhase`.
 
 A staged file, log, or zero exit code alone is not a pass. A pass covers only
-startup of the supplied Game archive and, when requested, the packaged content
+startup of the supplied archive and, when requested for Game, the packaged content
 probe's own queries, not clean build provenance, Cook/Package, other asset
 queries, graceful shutdown, Editor, other targets, or other platforms.
 `buildStatus` and `cookPackage` remain `NotRun`, and `contentProbe` remains

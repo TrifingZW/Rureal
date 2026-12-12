@@ -66,6 +66,14 @@ Build/*/**
 # Don't ignore icon files in Build
 !Build/**/*.ico
 
+# Only the benchmark fixture sources are tracked, never Cargo or managed build output.
+!Build/Fixtures/
+!Build/Fixtures/Benchmark/
+Build/Fixtures/Benchmark/**
+!Build/Fixtures/Benchmark/Cargo.toml
+!Build/Fixtures/Benchmark/lib.rs
+!Build/Fixtures/Benchmark/RurealSharpBenchmarkActor.cs
+
 # Built data for maps
 *_BuiltData.uasset
 
@@ -79,13 +87,13 @@ Plugins/**/Intermediate/*
 # Cache files for the editor to use
 DerivedDataCache/*
 
-# UAT automation script modules: Build/Scripts contains source (*.cs, *.csproj, *.props)
-# and must be tracked. Only its generated C# build output is ignored.
+# UAT automation scripts and benchmark tooling are source; exclude their build output and caches.
 !Build/Scripts/
 !Build/Scripts/**
 Build/Scripts/bin/
 Build/Scripts/obj/
 Build/Scripts/Intermediate/
+Build/Scripts/**/__pycache__/
 
 # UAT/UBT script-module build records
 Intermediate/ScriptModules/
