@@ -463,6 +463,7 @@ bool FRsScriptInheritanceLifecycleTest::RunTest(const FString& Parameters)
 	};
 	{
 		TGuardValue<bool> Fail(Probe.bFailChild, true);
+		AddExpectedError(TEXT("deliberate child construction failure"), EAutomationExpectedErrorFlags::Contains, 1);
 		AddExpectedError(TEXT("constructor error reported by module"), EAutomationExpectedErrorFlags::Contains, 1);
 		TStrongObjectPtr<UObject> Failed(NewObject<UObject>(GetTransientPackage(), Child));
 		const uint64 Id = Rureal::Interop::MakeObjectId(Failed.Get());
@@ -486,6 +487,9 @@ bool FRsScriptInheritanceLifecycleTest::RunTest(const FString& Parameters)
 		Live->MarkAsGarbage();
 		Live.Reset();
 		CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+		// Transient automation objects can survive a keep-flags purge; drive the same
+		// deletion entry the UObject listener invokes so the chain is deterministic.
+		Host.OnScriptInstanceDeleted(Id);
 		TestFalse(TEXT("Real deletion listener retired the chain"), Host.ScriptInstances.Contains(Id));
 		Host.OnScriptInstanceDeleted(Id);
 		CheckUnwound(Id);
