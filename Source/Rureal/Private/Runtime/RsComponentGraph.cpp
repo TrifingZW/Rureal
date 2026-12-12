@@ -515,4 +515,53 @@ namespace Rureal::Internal
 		}
 		return true;
 	}
+
+	bool RepointNativeComponentDefaults(const URsClass& Class, UObject& DefaultObject, FString& OutError)
+	{
+		OutError.Reset();
+		if (Class.ComponentClassOverrides.IsEmpty())
+		{
+			return true;
+		}
+
+		UClass* const ParentClass = Class.GetSuperClass();
+		UObject* const ParentDefaultObject = ParentClass != nullptr ? ParentClass->GetDefaultObject() : nullptr;
+		TMap<UObject*, UObject*> Replacements;
+		for (const FBPComponentClassOverride& Override : Class.ComponentClassOverrides)
+		{
+			UObject* const Replacement = DefaultObject.GetDefaultSubobjectByName(Override.ComponentName);
+			if (!IsValid(Replacement) || Replacement->GetClass() != Override.ComponentClass || Replacement->GetOuter() != &DefaultObject)
+			{
+				OutError = FString::Printf(TEXT("missing default subobject for component class override '%s'."), *Override.ComponentName.ToString());
+				return false;
+			}
+			UObject* const Inherited = IsValid(ParentDefaultObject)
+				? ParentDefaultObject->GetDefaultSubobjectByName(Override.ComponentName) : nullptr;
+			if (IsValid(Inherited) && Inherited != Replacement)
+			{
+				Replacements.Add(Inherited, Replacement);
+			}
+		}
+		if (Replacements.IsEmpty())
+		{
+			return true;
+		}
+
+		// The CDO constructor created the correct subobjects, but inherited native property
+		// initialization copies the parent CDO's references afterwards. Restore the slots here.
+		for (TFieldIterator<FObjectProperty> It(&Class); It; ++It)
+		{
+			FObjectProperty* const Property = *It;
+			if (Property->ArrayDim != 1)
+			{
+				continue;
+			}
+			UObject* const Value = Property->GetObjectPropertyValue_InContainer(&DefaultObject);
+			if (UObject* const* Replacement = Replacements.Find(Value))
+			{
+				Property->SetObjectPropertyValue_InContainer(&DefaultObject, *Replacement);
+			}
+		}
+		return true;
+	}
 }

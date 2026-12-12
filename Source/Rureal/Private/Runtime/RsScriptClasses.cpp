@@ -1935,6 +1935,12 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 
 	NewClass->SetUpRuntimeReplicationData();
 	NewClass->UpdateCustomPropertyListForPostConstruction();
+	// Repoint only after the instance delta list is built: the list must keep excluding the
+	// CDO's native component slots so instances retain their constructor-created subobjects.
+	if (!Rureal::Internal::RepointNativeComponentDefaults(*NewClass, *ClassDefaultObject, ComponentError))
+	{
+		return Fail(*ComponentError);
+	}
 
 	NewClass->AddToRoot();
 	ScriptClasses.Add(FName(*ClassName), NewClass);

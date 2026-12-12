@@ -22,4 +22,11 @@ namespace Rureal::Internal
 
 	/** Refuse publication if the native constructor did not actually create the requested subobject class. */
 	bool CheckComponentDefaults(const URsClass& Class, UObject* DefaultObject, FString& OutError);
+
+	/**
+	 * Repoint default-object object properties at this class's own override subobjects.
+	 * CDO property initialization copies inherited native slots from the parent CDO, so the
+	 * constructor-created subobjects exist but the reflected property values do not reference them.
+	 */
+	bool RepointNativeComponentDefaults(const URsClass& Class, UObject& DefaultObject, FString& OutError);
 }
