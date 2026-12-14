@@ -70,5 +70,8 @@
     "Linux": [
       "if [ -f \"$(ProjectDir)/Rust/Cargo.toml\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\" --ubt-metadata \"${0%/*}/TargetMetadata.json\"; fi"
     ],
+    "LinuxArm64": [
+      "if [ -f \"$(ProjectDir)/Rust/Cargo.toml\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\" --ubt-metadata \"${0%/*}/TargetMetadata.json\"; fi"
+    ],
   },
 }

@@ -4,9 +4,10 @@
 //! 生成相同的调用。
 //!
 //! **M6-03 实验，默认关闭。** 在进程启动前设置 `RUREAL_FRAME_REUSE=1`
-//! 启用有界布局缓存和调用局部的编组优化；支持该实验的 UE 宿主独立读取同一
-//! 开关。两端都只使用现有 V1 绑定。用 [`frame_reuse_stats`] 观察 Rust 命中，
-//! UE 计划与帧的实际命中需在宿主侧另取快照。
+//! 启用固定槽位布局缓存和调用局部的编组优化；支持该实验的 UE 宿主独立读取同一
+//! 开关。未启用时仍使用旧式布局缓存，但它也固定容量，并按反射绑定身份与世代
+//! 校验命中，不会无界增长。两端都只使用现有 V1 绑定。用 [`frame_reuse_stats`]
+//! 观察 Rust 命中，UE 计划与帧的实际命中需在宿主侧另取快照。
 
 use core::any::TypeId;
 use core::ffi::{c_char, c_void};
@@ -31,6 +32,7 @@ mod reuse;
 #[cfg(test)]
 mod reuse_tests;
 
+pub use marshal::{MarshalStats, stats as marshal_stats};
 pub use reuse::{FrameReuseStats, frame_reuse_stats};
 
 /// [`FunctionLayout`] 记录的最大命名参数数量。
@@ -325,12 +327,55 @@ pub struct FunctionLayout {
 unsafe impl Send for FunctionLayout {}
 unsafe impl Sync for FunctionLayout {}
 
+/// 未启用帧复用时的旧式布局缓存容量上界。
+const MAX_LEGACY_LAYOUTS: usize = 256;
+
+/// 旧缓存条目同时固定反射绑定身份与布局世代；命中前两者都必须匹配。
+#[derive(Clone, Copy)]
+struct LegacyEntry {
+    identity: usize,
+    layout: FunctionLayout,
+}
+
 type LayoutKey = (String, String, Vec<String>, Vec<u8>);
-type LayoutCache = Mutex<BTreeMap<LayoutKey, FunctionLayout>>;
+type LayoutCache = Mutex<BTreeMap<LayoutKey, LegacyEntry>>;
 
 fn layout_cache() -> &'static LayoutCache {
     static CACHE: OnceLock<LayoutCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// 只在反射绑定身份与布局世代同时匹配时返回缓存布局。
+fn legacy_cache_get(
+    cache: &BTreeMap<LayoutKey, LegacyEntry>,
+    identity: usize,
+    generation: u64,
+    key: &LayoutKey,
+) -> Option<FunctionLayout> {
+    let entry = cache.get(key)?;
+    (entry.identity == identity && entry.layout.generation == generation).then_some(entry.layout)
+}
+
+/// 固定容量内保留多个绑定身份或世代的条目；命中时按两者过滤，容量满时整体清空。
+///
+/// 不做偏序清理：其它身份或世代的条目不会被本次写入误删，但它们永远不会被
+/// 当作命中返回。这里不保存任何 UE 对象地址，也不延长缓存的生存期。
+fn legacy_cache_put(
+    cache: &mut BTreeMap<LayoutKey, LegacyEntry>,
+    identity: usize,
+    key: LayoutKey,
+    layout: FunctionLayout,
+) {
+    if cache.len() >= MAX_LEGACY_LAYOUTS && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(
+        key,
+        LegacyEntry {
+            identity,
+            layout,
+        },
+    );
 }
 
 fn layout_key(class: &str, function: &str, names: &[&str], directions: &[u8]) -> LayoutKey {
@@ -484,11 +529,15 @@ impl FunctionLayout {
         );
         let legacy_key = (!reuse::enabled())
             .then(|| layout_key(class_path, function_name, param_names, directions));
+        let identity = ptr::from_ref(reflection).addr();
         let cached = match &legacy_key {
-            Some(key) => layout_cache().lock().ok().and_then(|cache| cache.get(key).copied()),
+            Some(key) => layout_cache()
+                .lock()
+                .ok()
+                .and_then(|cache| legacy_cache_get(&cache, identity, generation, key)),
             None => query.lookup(),
         };
-        if let Some(layout) = cached.filter(|layout| layout.generation == generation) {
+        if let Some(layout) = cached {
             return Some(layout);
         }
 
@@ -515,7 +564,7 @@ impl FunctionLayout {
         };
         if let Some(key) = legacy_key {
             if let Ok(mut cache) = layout_cache().lock() {
-                cache.insert(key, layout);
+                legacy_cache_put(&mut cache, identity, key, layout);
             }
         } else {
             query.insert(layout);
@@ -1715,6 +1764,180 @@ impl CallBuffer {
         }
     }
 
+    /// 一次调整数组长度并批量写入数值元素。
+    ///
+    /// 与逐元素调用不同，这里只在调整长度后取一次帧快照；宿主仍逐项校验
+    /// 存活帧、槽位和元素类型。任一项失败即停止，不提交后续元素，也不回滚
+    /// 已写入项；调用方必须放弃本帧。`values` 只在本调用期间被读取，不会被
+    /// 借出或保存，因此不对宿主存储做零拷贝借用。
+    #[must_use]
+    pub fn set_param_array_numbers(&mut self, index: usize, kind: u32, values: &[f64]) -> bool {
+        let (Ok(slot), Ok(count)) = (i32::try_from(index), i32::try_from(values.len())) else {
+            return false;
+        };
+        if !self.container_matches(slot, (sys::SCRIPT_TYPE_ARRAY, kind, 0))
+            || !self.resize_param_array(index, count)
+        {
+            return false;
+        }
+        let Some((reflection, params, function)) = self.param_call() else {
+            return false;
+        };
+        values.iter().enumerate().all(|(entry, value)| {
+            // SAFETY: `param_call` checked this frame; the host revalidates the
+            // live slot and element type for every entry.
+            unsafe {
+                (reflection.set_param_array_number)(
+                    params,
+                    function,
+                    slot,
+                    entry as i32,
+                    kind,
+                    *value,
+                )
+            }
+        }) && self.is_current()
+    }
+
+    /// 一次调整数组长度并批量写入整数位载荷。
+    ///
+    /// 校验与失败语义同 [`Self::set_param_array_numbers`]。
+    #[must_use]
+    pub fn set_param_array_bits_bulk(&mut self, index: usize, kind: u32, values: &[u64]) -> bool {
+        let (Ok(slot), Ok(count)) = (i32::try_from(index), i32::try_from(values.len())) else {
+            return false;
+        };
+        if !self.container_matches(slot, (sys::SCRIPT_TYPE_ARRAY, kind, 0))
+            || !self.resize_param_array(index, count)
+        {
+            return false;
+        }
+        let Some((reflection, params, function)) = self.param_call() else {
+            return false;
+        };
+        values.iter().enumerate().all(|(entry, value)| {
+            // SAFETY: Same live-frame and per-entry host validation as the scalar setter.
+            unsafe {
+                (reflection.set_param_array_bits)(
+                    params,
+                    function,
+                    slot,
+                    entry as i32,
+                    kind,
+                    *value,
+                )
+            }
+        }) && self.is_current()
+    }
+
+    /// 一次调整数组长度并批量写入对象 ID。
+    ///
+    /// `kind` 必须是实际元素类型（对象、类、接口或相应弱引用）；宿主在调用时
+    /// 解析并拒绝失效或类型不符的对象。失败语义同 [`Self::set_param_array_numbers`]。
+    #[must_use]
+    pub fn set_param_array_objects(&mut self, index: usize, kind: u32, values: &[u64]) -> bool {
+        let (Ok(slot), Ok(count)) = (i32::try_from(index), i32::try_from(values.len())) else {
+            return false;
+        };
+        if !self.container_matches(slot, (sys::SCRIPT_TYPE_ARRAY, kind, 0))
+            || !self.resize_param_array(index, count)
+        {
+            return false;
+        }
+        let Some((reflection, params, function)) = self.param_call() else {
+            return false;
+        };
+        values.iter().enumerate().all(|(entry, value)| {
+            // SAFETY: Same live-frame and per-entry host validation as the scalar setter.
+            unsafe {
+                (reflection.set_param_array_object)(params, function, slot, entry as i32, *value)
+            }
+        }) && self.is_current()
+    }
+
+    /// 把数组数值元素读入调用方提供的连续存储，不新建 `Vec`。
+    ///
+    /// 返回实际读取的元素数；`None` 表示槽位不匹配、帧已失效、宿主读取失败
+    /// 或 `out` 容量不足。容量不足时不截断，也不会用默认值填补剩余元素；
+    /// 调用方必须把 `None` 当作失败而不是空数组。输出切片只在本调用期间被
+    /// 写入，不持有宿主元素地址。
+    #[must_use]
+    pub fn param_array_numbers_into(
+        &self,
+        index: usize,
+        kind: u32,
+        out: &mut [f64],
+    ) -> Option<usize> {
+        let slot = i32::try_from(index).ok()?;
+        if !self.container_matches(slot, (sys::SCRIPT_TYPE_ARRAY, kind, 0)) {
+            return None;
+        }
+        let (reflection, params, function) = self.param_call()?;
+        let length = unsafe { (reflection.get_param_array_length)(params, function, slot) };
+        let count = usize::try_from(length).ok()?;
+        if count > out.len() {
+            return None;
+        }
+        for (entry, value) in out.iter_mut().take(count).enumerate() {
+            // SAFETY: The host resolves the indexed array entry on the live frame.
+            *value = unsafe {
+                (reflection.get_param_array_number)(params, function, slot, entry as i32, kind)
+            };
+        }
+        self.is_current().then_some(count)
+    }
+
+    /// 把数组整数位载荷读入调用方提供的连续存储。语义同
+    /// [`Self::param_array_numbers_into`]。
+    #[must_use]
+    pub fn param_array_bits_into(&self, index: usize, kind: u32, out: &mut [u64]) -> Option<usize> {
+        let slot = i32::try_from(index).ok()?;
+        if !self.container_matches(slot, (sys::SCRIPT_TYPE_ARRAY, kind, 0)) {
+            return None;
+        }
+        let (reflection, params, function) = self.param_call()?;
+        let length = unsafe { (reflection.get_param_array_length)(params, function, slot) };
+        let count = usize::try_from(length).ok()?;
+        if count > out.len() {
+            return None;
+        }
+        for (entry, value) in out.iter_mut().take(count).enumerate() {
+            // SAFETY: The host resolves the indexed array entry on the live frame.
+            *value = unsafe {
+                (reflection.get_param_array_bits)(params, function, slot, entry as i32, kind)
+            };
+        }
+        self.is_current().then_some(count)
+    }
+
+    /// 把数组对象 ID 读入调用方提供的连续存储。语义同
+    /// [`Self::param_array_numbers_into`]，但不会解析或保留对象。
+    #[must_use]
+    pub fn param_array_objects_into(
+        &self,
+        index: usize,
+        kind: u32,
+        out: &mut [u64],
+    ) -> Option<usize> {
+        let slot = i32::try_from(index).ok()?;
+        if !self.container_matches(slot, (sys::SCRIPT_TYPE_ARRAY, kind, 0)) {
+            return None;
+        }
+        let (reflection, params, function) = self.param_call()?;
+        let length = unsafe { (reflection.get_param_array_length)(params, function, slot) };
+        let count = usize::try_from(length).ok()?;
+        if count > out.len() {
+            return None;
+        }
+        for (entry, value) in out.iter_mut().take(count).enumerate() {
+            // SAFETY: The host resolves the indexed array entry on the live frame.
+            *value = unsafe {
+                (reflection.get_param_array_object)(params, function, slot, entry as i32)
+            };
+        }
+        self.is_current().then_some(count)
+    }
+
     /// 读取容器参数元素字符串。
     fn param_container_string(
         &self,
@@ -2836,6 +3059,107 @@ mod tests {
         assert!(frame.raw_params().is_none());
         assert!(!frame.write_i32(0, 42));
         assert_eq!(frame.read_i32(0), None);
+    }
+
+    /// 事件与 RPC 入口各自需要宿主路由；缺路由或布局不符时不得退回其他入口。
+    #[test]
+    fn event_and_rpc_entries_require_their_host_route_and_a_matching_layout() {
+        use binds::delegate_test_support::with_reflection;
+        use core::cell::Cell;
+        use std::sync::LazyLock;
+
+        thread_local! {
+            static DISPATCHES: Cell<usize> = const { Cell::new(0) };
+        }
+        unsafe extern "C" fn on_game_thread() -> bool {
+            true
+        }
+        unsafe extern "C" fn current_generation() -> u64 {
+            1
+        }
+        unsafe extern "C" fn dispatch(
+            _: *mut c_void,
+            _: *mut c_void,
+            _: *mut u8,
+            _: *mut u8,
+        ) -> bool {
+            DISPATCHES.with(|count| count.set(count.get() + 1));
+            true
+        }
+        static NO_ROUTES: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+            let mut reflection = ReflectionBinds::unused_for_test();
+            reflection.is_game_thread = on_game_thread;
+            reflection.get_reflection_generation = current_generation;
+            reflection
+        });
+        static ROUTES: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+            let mut reflection = ReflectionBinds::unused_for_test();
+            reflection.is_game_thread = on_game_thread;
+            reflection.get_reflection_generation = current_generation;
+            reflection.invoke_event = Some(dispatch);
+            reflection.invoke_rpc = Some(dispatch);
+            reflection
+        });
+
+        let layout = test_layout();
+        let mut storage = [0u64; 1];
+        let mut frame = core::mem::ManuallyDrop::new(CallBuffer {
+            function: layout.function,
+            generation: layout.generation,
+            shape: layout.shape,
+            params: ptr::NonNull::from(&mut storage).cast(),
+            id: NonZeroU64::MIN,
+            class_name: "<test>",
+            function_name: "<test>",
+            release: unexpected_release,
+            live: mock_frame_live,
+            slot_width: no_slots,
+            _game_thread_only: PhantomData,
+        });
+        LIVE_FRAME.set(Some((
+            frame.id.get(),
+            frame.base_const().cast(),
+            frame.function.cast_const(),
+        )));
+
+        // 1) 缺少宿主 `InvokeEvent`/`InvokeRpc` 时直接失败，不借用实例或静态入口。
+        with_reflection(&NO_ROUTES, || {
+            assert!(!frame.invoke_event(ObjectPtr::null(), &layout));
+            assert!(!frame.invoke_rpc(ObjectPtr::null(), &layout));
+        });
+        assert_eq!(DISPATCHES.with(|count| count.get()), 0);
+
+        // 2) 返回槽、函数身份或世代不符时必须在分派前失败。
+        let stale = [
+            FunctionLayout {
+                shape: FrameShape {
+                    return_offset: -1,
+                    ..layout.shape
+                },
+                ..layout
+            },
+            FunctionLayout {
+                function: ptr::dangling_mut::<u16>().cast(),
+                ..layout
+            },
+            FunctionLayout {
+                generation: layout.generation + 1,
+                ..layout
+            },
+        ];
+        with_reflection(&ROUTES, || {
+            for wrong in &stale {
+                assert!(!frame.invoke_event(ObjectPtr::null(), wrong));
+                assert!(!frame.invoke_rpc(ObjectPtr::null(), wrong));
+            }
+            assert_eq!(DISPATCHES.with(|count| count.get()), 0);
+            // 3) 路由与布局都匹配时各分派一次，并按各自入口报告成功。
+            assert!(frame.invoke_event(ObjectPtr::null(), &layout));
+            assert!(frame.invoke_rpc(ObjectPtr::null(), &layout));
+        });
+        assert_eq!(DISPATCHES.with(|count| count.get()), 2);
+        assert_eq!(DISPATCHES.with(Cell::get), 2);
+        LIVE_FRAME.set(None);
     }
 
     #[test]

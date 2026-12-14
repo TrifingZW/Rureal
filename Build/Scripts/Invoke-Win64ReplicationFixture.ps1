@@ -11,6 +11,9 @@ param(
     [Parameter(Mandatory)] [string] $EditorExecutable,
     [Parameter(Mandatory)] [string] $FixtureDll,
     [string] $PluginDirectory = (Join-Path $PSScriptRoot "../.."),
+    [Parameter(Mandatory)]
+    [ValidateSet("Delivery", "Validation", "Conditions", "Loss", "Disconnect", "ComponentSubobjects", "DeclaredRpc")]
+    [string] $Scenario,
     [ValidateRange(1024, 65535)] [int] $Port = 17777,
     [ValidateRange(10, 3600)] [int] $TimeoutSeconds = 360
 )
@@ -119,7 +122,7 @@ function Start-Peer([string] $Label, [string] $Mode) {
         "-ddc=RurealIsolatedDDC -NoZenAutoLaunch -forcelogflush -nosteam -MULTIHOME=127.0.0.1"
         "-userdir={0}{1}{0}" -f $Q, (Join-Path $Root "User")
         "-abslog={0}{1}{0}" -f $Q, $Log
-        "-RurealNetworkFixture=$RunId -RurealReplicationAuto -ExecCmds=rureal.ReplicationFixture"
+        "-RurealNetworkFixture=$RunId -RurealNetworkScenario=$Scenario -RurealReplicationAuto -ExecCmds=rureal.ReplicationFixture"
     ) -join " "
     $Info = [Diagnostics.ProcessStartInfo]::new($EditorExecutable, $Arguments)
     $Info.WorkingDirectory = $Root
@@ -130,8 +133,33 @@ function Start-Peer([string] $Label, [string] $Mode) {
     $Report.peers[$Label] = [ordered]@{ pid = $Process.Id; log = $Log; arguments = $Arguments; exitCode = $null }
 }
 
-# The endpoint reports deltas in multicast A/B, singlecast A/B order. Phase 1
-# intentionally mutates only the server; identical transcripts are not valid.
+# The fixture emits one scenario per process. Receipts are paired by probe and step;
+# a client check string is only evidence when the server logged the identical detail.
+$ScenarioSteps = @{
+    Delivery = 2; Validation = 2; Conditions = 5; Loss = 2; Disconnect = 2; ComponentSubobjects = 2; DeclaredRpc = 2
+}
+
+function Get-CheckMap([string] $Check) {
+    $Map = @{}
+    foreach ($Token in $Check.Split(";")) {
+        $Pair = $Token.Split("=", 2)
+        if ($Pair.Count -eq 1) {
+            if ($Map.ContainsKey($Token)) { throw "Malformed fixture check token: $Token" }
+            $Map[$Token] = ""
+            continue
+        }
+        if ($Map.ContainsKey($Pair[0])) { throw "Malformed fixture check token: $Token" }
+        $Map[$Pair[0]] = $Pair[1]
+    }
+    return $Map
+}
+
+function Assert-CheckValue([hashtable] $Map, [string] $Key, [string] $Expected, [string] $Context) {
+    if (!$Map.ContainsKey($Key) -or $Map[$Key] -cne $Expected) {
+        throw "$Context expected $Key=$Expected, observed $($Map[$Key])"
+    }
+}
+
 function Read-PeerEvidence([string] $Label) {
     $Peer = $Report.peers[$Label]
     $Deployment = $Report.deployments[$Label]
@@ -142,16 +170,22 @@ function Read-PeerEvidence([string] $Label) {
     $LoadPattern = $LogPrefix + "Rureal module loaded: " + [regex]::Escape($ModuleName) + " \((.+)\)\.\s*$"
     $IsServer = $Label -ceq "Server"
     $Role = if ($IsServer) { "Server" } else { "Client" }
-    $ProcessId = $Peer.pid
     $Lower = $Role.ToLowerInvariant()
-    $Rows = @{}
-    $Identity = @{}
-    $LocalActorIds = @{}
+    $ProcessId = $Peer.pid
+    $Local = @{}
+    $Receipt = @{}
+    $Remote = @{}
+    $Pass = $null
     $Owner = 0
     $Loaded = $false
     $Ready = $false
-    $Passed = $false
-    $Pattern = "^(LOCAL|REMOTE) probe=([12]) ticket=([1-6]) (run=([a-f0-9]{32}) pid=([1-9][0-9]*) role=(Server|Client) actor=(\S+) id=([1-9][0-9]*) phase=([0-5]) passed=1 owner=([1-9][0-9]*) single=([1-9][0-9]*) a=([1-9][0-9]*) b=([1-9][0-9]*) .+ delta=([01],[01],[01],[01]))$"
+    $Steps = $ScenarioSteps[$Scenario]
+    $ReadyPattern = '^READY role=' + $Lower + ' scenario=' + [regex]::Escape($Scenario) + ' run=' + $RunId + ' pid=' + $ProcessId + '$'
+    $LocalPattern = '^LOCAL role=' + $Lower + ' probe=([0-9]+) step=([0-9]+) check=(\S+)$'
+    $DetailPattern = '^run=([0-9a-f]{32}) pid=([1-9][0-9]*) role=Client actor=(\S+) id=([1-9][0-9]*) phase=([0-9]+) passed=1 check=(\S+) delta=([01],[01],[01],[01])$'
+    $ReceiptPattern = '^RECEIPT role=client probe=([12]) step=([0-9]+) detail=(.*)$'
+    $RemotePattern = '^REMOTE probe=([12]) step=([0-9]+) detail=(.*)$'
+    $PassPattern = '^PASS role=' + $Lower + ' scenario=' + [regex]::Escape($Scenario) + ' checks=([0-9]+) run=' + $RunId + ' pid=' + $ProcessId + '(.*)$'
     foreach ($Line in [IO.File]::ReadLines($Peer.log)) {
         if ($Line -cmatch ($LogPrefix + "Rureal module loaded: ")) {
             $Record = [regex]::Match($Line, $LoadPattern)
@@ -168,64 +202,287 @@ function Read-PeerEvidence([string] $Label) {
         }
         if ($Line -cnotmatch $Marker) { continue }
         $Event = ($Line -creplace $Marker, "").TrimEnd()
-        if (!$Loaded -or $Passed) { throw "Out-of-order fixture event in $Label : $Event" }
-        if ($Event -ceq "READY role=$Lower run=$RunId pid=$ProcessId") {
+        if (!$Loaded -or $Pass) { throw "Out-of-order fixture event in $Label : $Event" }
+        if ($Event -cmatch $ReadyPattern) {
             if ($Ready) { throw "Duplicate READY in $Label" }
             $Ready = $true
             continue
         }
         if (!$Ready) { throw "Missing or wrong READY in $Label" }
-        if ($Event -ceq "PASS role=$Lower owner=$Owner rounds=3 receipts=6 run=$RunId pid=$ProcessId") {
-            $Passed = $true
+        if ($Event -cmatch $PassPattern) {
+            $Pass = [ordered]@{ checks = [int]$Matches[1]; extra = $Matches[2] }
             continue
         }
-        if ($Event -cnotmatch $Pattern) { throw "Malformed fixture event in $Label : $Event" }
-        $Fields = $Matches
-        $Kind, $Probe, $Ticket, $Detail = $Fields[1], [int]$Fields[2], [int]$Fields[3], $Fields[4]
-        $Phase = $Ticket - 1
-        $Local = $Kind -ceq "LOCAL"
-        $ExpectedRole = if ($Local) { $Role } else { "Client" }
-        $Key = "$Kind/$Probe/$Ticket"
-        if ($Fields[5] -cne $RunId -or $Fields[7] -cne $ExpectedRole -or [int]$Fields[10] -ne $Phase -or
-            ($Local -and [long]$Fields[6] -ne $ProcessId) -or (!$Local -and !$IsServer) -or
-            $Rows.ContainsKey($Key) -or ($Phase -gt 0 -and !$Rows.ContainsKey("$Kind/$Probe/$Phase")) -or
-            (!$Local -and !$Rows.ContainsKey("LOCAL/$Probe/$Ticket"))) {
-            throw "Foreign, duplicate or out-of-order receipt in $Label : $Event"
+        if ($Event -cmatch $LocalPattern) {
+            $Probe, $Step, $Check = [int]$Matches[1], [int]$Matches[2], $Matches[3]
+            $Key = "$Probe/$Step"
+            if ($Local.ContainsKey($Key)) { throw "Duplicate LOCAL check in $Label : $Key" }
+            $null = Get-CheckMap $Check
+            $Local[$Key] = $Check
+            continue
         }
-        if (!$IsServer) {
-            if ($Owner -ne 0 -and $Owner -ne $Probe) { throw "Owner changed in $Label" }
+        if ($Event -cmatch $ReceiptPattern) {
+            if ($IsServer) { throw "Client receipt in the server log: $Event" }
+            $Probe, $Step, $Detail = [int]$Matches[1], [int]$Matches[2], $Matches[3]
+            if ($Receipt.ContainsKey($Step)) { throw "Duplicate receipt step in $Label : $Step" }
+            $Record = [regex]::Match($Detail, $DetailPattern)
+            if (!$Record.Success -or [int]$Record.Groups[5].Value -ne ($Step - 1) -or
+                [long]$Record.Groups[2].Value -ne $ProcessId -or $Record.Groups[1].Value -cne $RunId) {
+                throw "Malformed or foreign receipt in $Label : $Detail"
+            }
+            $Receipt[$Step] = $Detail
+            if ($Owner -ne 0 -and $Owner -ne $Probe) { throw "Client receipts changed probe in $Label" }
             $Owner = $Probe
+            continue
         }
-        $Endpoint = "$Kind/$Probe"
-        $Stable = $Fields[6,8,9,11,12,13,14] -join "/"
-        if ($Phase -eq 0) {
-            $Identity[$Endpoint] = $Stable
-            if ($Local) { $LocalActorIds[$Probe] = $Fields[9] }
+        if ($Event -cmatch $RemotePattern) {
+            if (!$IsServer) { throw "Remote receipt outside the server log: $Event" }
+            $Probe, $Step, $Detail = [int]$Matches[1], [int]$Matches[2], $Matches[3]
+            $Key = "$Probe/$Step"
+            if ($Remote.ContainsKey($Key)) { throw "Duplicate REMOTE receipt in $Label : $Key" }
+            if (![regex]::IsMatch($Detail, $DetailPattern)) { throw "Malformed REMOTE receipt in $Label : $Detail" }
+            $Remote[$Key] = $Detail
+            continue
         }
-        $Delta = if ($Phase -ge 4) { "0,0,0,0" }
-            elseif ($ExpectedRole -ceq "Server" -and $Phase -ge 1) { "0,1,0,1" }
-            elseif ($ExpectedRole -ceq "Client" -and $Phase -ge 2) { "1,0,0,1" }
-            else { "1,1,1,0" }
-        if ($Stable -cne $Identity[$Endpoint] -or $Fields[15] -cne $Delta) {
-            throw "Endpoint changed or wrong delegate delta in $Label : $Event"
-        }
-        $Rows[$Key] = $Detail
+        throw "Malformed fixture event in $Label : $Event"
     }
-    $Expected = if ($IsServer) { 24 } else { 6 }
-    if (!$Passed -or $Rows.Count -ne $Expected -or
-        ($IsServer -and $LocalActorIds[1] -ceq $LocalActorIds[2])) {
-        throw "Incomplete or aliased endpoint evidence in $Label"
+    if (!$Pass -or !$Ready) { throw "Missing READY or PASS in $Label" }
+    if (!$IsServer) {
+        if ($Receipt.Count -eq 0) { throw "No client receipt in $Label" }
+        if ($Local.Keys.Count -eq 0) { throw "No client check in $Label" }
+        $ExpectedLocal = if ($Scenario -ceq "Disconnect" -and $Owner -eq 2) { 1 } else { $Steps }
+        # A connection whose WithValidation receipt is rejected stops after its one valid step-1 receipt.
+        if ($Scenario -ceq "Validation" -and $Owner -eq 1) { $ExpectedLocal = 1 }
+        if ($Receipt.Count -ne $ExpectedLocal) { throw "Unexpected receipt count in $Label" }
+        if ($Scenario -ceq "Validation" -and $Owner -eq 1 -and $Receipt.ContainsKey(2)) {
+            throw "Rejected client sent a receipt after the validation failure in $Label"
+        }
+        foreach ($Step in 1..$Receipt.Count) {
+            if (!$Receipt.ContainsKey($Step)) { throw "Client steps are not contiguous in $Label" }
+            if (!$Local.ContainsKey("$Owner/$Step")) { throw "Client check is missing step $Step in $Label" }
+        }
+        foreach ($Key in $Local.Keys) {
+            if ($Key -cnotmatch "^$Owner/[0-9]+$") { throw "Client check uses a foreign probe in $Label : $Key" }
+        }
     }
     $Peer["owner"] = $Owner
-    return $Rows
+    return [ordered]@{
+        label = $Label; role = $Lower; owner = $Owner; local = $Local; receipt = $Receipt; remote = $Remote; pass = $Pass
+    }
+}
+
+function Assert-ScenarioEvidence([hashtable] $Clients, [hashtable] $Server) {
+    $Steps = $ScenarioSteps[$Scenario]
+    $ExpectedServerRemote = if ($Scenario -ceq "Disconnect" -or $Scenario -ceq "Validation") { 3 } else { 2 * $Steps }
+    if ($Server.remote.Count -ne $ExpectedServerRemote) {
+        throw "Server expected $ExpectedServerRemote paired receipts, observed $($Server.remote.Count)"
+    }
+    foreach ($Label in $Clients.Keys) {
+        $Evidence = $Clients[$Label]
+        $Owner = $Evidence.owner
+        $ExpectedClientChecks = $Evidence.receipt.Count
+        if ($Scenario -ceq "Disconnect" -and $Owner -eq 2) { ++$ExpectedClientChecks }
+        if ($Scenario -ceq "Validation" -and $Owner -eq 1) { ++$ExpectedClientChecks }
+        if ($Evidence.pass.checks -ne $ExpectedClientChecks) {
+            throw "Client $Label reported $($Evidence.pass.checks) checks, expected $ExpectedClientChecks"
+        }
+        foreach ($Step in $Evidence.receipt.Keys) {
+            $Key = "$Owner/$Step"
+            if (!$Server.remote.ContainsKey($Key)) { throw "Server is missing probe $Owner step $Step" }
+            if (![string]::Equals($Evidence.receipt[$Step], $Server.remote[$Key], [StringComparison]::Ordinal)) {
+                throw "Receipt mismatch for probe $Owner step $Step"
+            }
+        }
+        foreach ($Step in 1..($Evidence.receipt.Count)) {
+            $Check = $Evidence.local["$Owner/$Step"]
+            if (!$Check) { throw "Client $Label is missing step $Step" }
+            $Map = Get-CheckMap $Check
+            switch ($Scenario) {
+                "Delivery" { Assert-DeliveryCheck $Map $Owner $Step "$Label step $Step" }
+                "Loss" { Assert-LossCheck $Map $Owner $Step "$Label step $Step" }
+                "DeclaredRpc" { Assert-DeclaredRpcCheck $Map $Owner $Step "$Label step $Step" }
+                "Validation" {
+                    if ($Step -eq 1) {
+                        Assert-CheckValue $Map "owner" ([string]$Owner) "$Label step 1"
+                        Assert-CheckValue $Map "valid" "1" "$Label step 1"
+                        $Invalid = if ($Owner -eq 1) { "sent" } else { "none" }
+                        Assert-CheckValue $Map "invalid" $Invalid "$Label step 1"
+                    } else {
+                        Assert-CheckValue $Map "survivor" "1" "$Label step 2"
+                        Assert-CheckValue $Map "c2" "1" "$Label step 2"
+                        Assert-CheckValue $Map "m2" "1" "$Label step 2"
+                        Assert-CheckValue $Map "p2" "201" "$Label step 2"
+                    }
+                }
+                "Conditions" { Assert-ConditionsCheck $Map $Owner $Step "$Label step $Step" }
+                "ComponentSubobjects" {
+                    $Token = if ($Step -eq 1) { 1 } else { 2 }
+                    Assert-CheckValue $Map "sub1" ([string](100 + $Token)) "$Label step $Step"
+                    Assert-CheckValue $Map "sub2" ([string](200 + $Token)) "$Label step $Step"
+                }
+                "Disconnect" {
+                    if ($Owner -eq 2) {
+                        if (!$Evidence.pass.extra.Contains("disconnected=1 reason=RUREAL_DISCONNECT_$RunId")) {
+                            throw "Disconnected client did not report the expected reason"
+                        }
+                    } elseif ($Step -eq 2) {
+                        Assert-CheckValue $Map "survivor" "1" "$Label step 2"
+                    }
+                }
+            }
+        }
+        if ($Scenario -ceq "Validation" -and $Owner -eq 1) {
+            $Disconnect = $Evidence.local["1/2"]
+            if (!$Disconnect) { throw "Rejected client $Label did not record its step 2 disconnect evidence" }
+            $Map = Get-CheckMap $Disconnect
+            Assert-CheckValue $Map "disconnected" "1" "$Label step 2"
+            Assert-CheckValue $Map "reason" "validation" "$Label step 2"
+            if (!$Evidence.pass.extra.Contains("disconnected=1 reason=validation")) {
+                throw "Rejected client $Label did not report the validation disconnect"
+            }
+        }
+    }
+    if ($Scenario -ceq "Validation") {
+        if ($Server.local.Count -ne 4) { throw "Server recorded $($Server.local.Count) local checks, expected 4" }
+        foreach ($Key in "1/1", "2/1", "2/2", "0/2") {
+            if (!$Server.local.ContainsKey($Key)) { throw "Server is missing its local check $Key" }
+        }
+        foreach ($Key in $Server.remote.Keys) {
+            if ($Key -cnotin @("1/1", "2/1", "2/2")) { throw "Server paired an unexpected receipt $Key" }
+        }
+    } else {
+        foreach ($Probe in 1, 2) {
+            for ($Step = 1; $Step -le $Steps; $Step++) {
+                if (!$Server.local.ContainsKey("$Probe/$Step")) {
+                    throw "Server is missing its local check for probe $Probe step $Step"
+                }
+            }
+        }
+    }
+    if ($Scenario -ceq "Validation") {
+        $RejectedFirst = Get-CheckMap $Server.local["1/1"]
+        Assert-CheckValue $RejectedFirst "receipts" "1" "Server probe 1 step 1"
+        Assert-CheckValue $RejectedFirst "payload" "101" "Server probe 1 step 1"
+        Assert-CheckValue $RejectedFirst "invalid" "0" "Server probe 1 step 1"
+        $SurvivorFirst = Get-CheckMap $Server.local["2/1"]
+        Assert-CheckValue $SurvivorFirst "receipts" "1" "Server probe 2 step 1"
+        Assert-CheckValue $SurvivorFirst "payload" "201" "Server probe 2 step 1"
+        Assert-CheckValue $SurvivorFirst "invalid" "0" "Server probe 2 step 1"
+        $SurvivorSecond = Get-CheckMap $Server.local["2/2"]
+        Assert-CheckValue $SurvivorSecond "receipts" "2" "Server probe 2 step 2"
+        Assert-CheckValue $SurvivorSecond "payload" "202" "Server probe 2 step 2"
+        Assert-CheckValue $SurvivorSecond "multicast" "1" "Server probe 2 step 2"
+        Assert-CheckValue $SurvivorSecond "mcastPayload" "201" "Server probe 2 step 2"
+        Assert-CheckValue $SurvivorSecond "invalid" "0" "Server probe 2 step 2"
+        $Rejection = Get-CheckMap $Server.local["0/2"]
+        Assert-CheckValue $Rejection "rejected" "1" "Server rejection evidence"
+        Assert-CheckValue $Rejection "invalid_receipts" "1" "Server rejection evidence"
+        Assert-CheckValue $Rejection "survivor" "1" "Server rejection evidence"
+        $ServerLog = [IO.File]::ReadAllText($Report.peers.Server.log)
+        if ($ServerLog -cnotmatch [regex]::Escape("Rureal RPC 'Receipt' failed validation")) {
+            throw "Server log does not record the rejected WithValidation receipt"
+        }
+        if ($ServerLog -cnotmatch [regex]::Escape("ObjectReplicatorReceivedBunchFail")) {
+            throw "Server log does not record UE closing the rejected connection"
+        }
+        if ($ServerLog -cmatch [regex]::Escape("validation;probe=1;receipts=2")) {
+            throw "The rejected probe recorded a second receipt"
+        }
+        if (!$Server.pass.extra.Contains("rejected=1 invalid_receipts=1 survivor=1")) {
+            throw "Server did not report the rejection evidence"
+        }
+        $RejectedClient = @($Clients.Values | Where-Object { $_.owner -eq 1 })
+        if ($RejectedClient.Count -ne 1) { throw "Expected exactly one rejected client" }
+        $ClientLog = [IO.File]::ReadAllText($Report.peers[$RejectedClient[0].label].log)
+        if ($ClientLog -cnotmatch [regex]::Escape("ObjectReplicatorReceivedBunchFail") -or
+            $ClientLog -cnotmatch [regex]::Escape("ConnectionLost")) {
+            throw "Rejected client did not observe the UE connection close"
+        }
+    }
+    $ExpectedServerChecks = if ($Scenario -ceq "Disconnect" -or $Scenario -ceq "Validation") { 4 } else { 2 * $Steps }
+    if ($Server.pass.checks -ne $ExpectedServerChecks) {
+        throw "Server reported $($Server.pass.checks) checks, expected $ExpectedServerChecks"
+    }
+    if ($Scenario -ceq "Disconnect") {
+        $Disconnected = @($Clients.Values | Where-Object { $_.owner -eq 2 })
+        if ($Disconnected.Count -ne 1 -or !$Disconnected[0].pass.extra.Contains("disconnected=1")) {
+            throw "Expected exactly one disconnected client"
+        }
+        $Log = $Report.peers[$Disconnected[0].label].log
+        $ClientLog = [IO.File]::ReadAllText($Log)
+        if ($ClientLog -cnotmatch [regex]::Escape("NMT_CloseReason") -or
+            $ClientLog -cnotmatch [regex]::Escape("RUREAL_DISCONNECT_$RunId")) {
+            throw "Client log does not contain the explicit close reason"
+        }
+        if (!$Server.pass.extra.Contains("closed=1 remaining=1 reason=RUREAL_DISCONNECT_$RunId")) {
+            throw "Server did not report the explicit close result"
+        }
+    }
+    if ($Scenario -ceq "Loss") {
+        $Text = [IO.File]::ReadAllText($Report.peers.Server.log)
+        if ($Text -cnotmatch [regex]::Escape("check=loss;window=1;pktloss=100") -or
+            $Text -cnotmatch [regex]::Escape("check=loss;reset=1;pktloss=0")) {
+            throw "Loss scenario did not open and close the emulated loss window"
+        }
+    }
+}
+
+function Assert-DeliveryCheck([hashtable] $Map, [int] $Owner, [int] $Step, [string] $Context) {
+    if ($Step -eq 1) {
+        Assert-CheckValue $Map "owner" ([string]$Owner) $Context
+        foreach ($Key in "c1", "c2", "m1", "m2") { Assert-CheckValue $Map $Key "0" $Context }
+        return
+    }
+    $C1 = if ($Owner -eq 1) { "1" } else { "0" }
+    $C2 = if ($Owner -eq 2) { "1" } else { "0" }
+    Assert-CheckValue $Map "c1" $C1 $Context
+    Assert-CheckValue $Map "c2" $C2 $Context
+    foreach ($Key in "m1", "m2") { Assert-CheckValue $Map $Key "1" $Context }
+    Assert-CheckValue $Map "p1" "101" $Context
+    Assert-CheckValue $Map "p2" "201" $Context
+}
+
+function Assert-LossCheck([hashtable] $Map, [int] $Owner, [int] $Step, [string] $Context) {
+    Assert-DeliveryCheck $Map $Owner $Step $Context
+    if ($Step -eq 2) { Assert-CheckValue $Map "pktloss" "1" $Context }
+}
+
+function Assert-DeclaredRpcCheck([hashtable] $Map, [int] $Owner, [int] $Step, [string] $Context) {
+    foreach ($Key in "rpc", "reliable", "input_only") {
+        $Expected = if ($Key -eq "rpc") { "ReceiveOwner" } else { "1" }
+        Assert-CheckValue $Map $Key $Expected $Context
+    }
+    Assert-DeliveryCheck $Map $Owner $Step $Context
+}
+
+function Assert-ConditionsCheck([hashtable] $Map, [int] $Owner, [int] $Step, [string] $Context) {
+    $Round = [Math]::Min([int][Math]::Floor(($Step + 1) / 2), 3)
+    $OwnerToken = if ($Step -eq 4) { 9 } else { 0 }
+    $First1 = if ($Round -ge 1) { 1000 + 10 + 1 } else { 0 }
+    $Second1 = if ($Round -ge 2) { 1000 + 20 + 2 } else { 0 }
+    $First2 = if ($Round -ge 2) { 2000 + 20 + 1 } else { 0 }
+    $Second2 = if ($Round -ge 1) { 2000 + 10 + 2 } else { 0 }
+    $Token = if ($OwnerToken -gt 0) { $OwnerToken } else { $Round }
+    $Owner1 = if ($Owner -eq 1) { 100 + $Token } else { 0 }
+    $Owner2 = if ($Owner -eq 2) { 200 + $Token } else { 0 }
+    Assert-CheckValue $Map "round" ([string]$Round) $Context
+    Assert-CheckValue $Map "f1" ([string]$First1) $Context
+    Assert-CheckValue $Map "s1" ([string]$Second1) $Context
+    Assert-CheckValue $Map "n1" ([string]($(if ($First1 -ne 0) { 1 } else { 0 }))) $Context
+    Assert-CheckValue $Map "f2" ([string]$First2) $Context
+    Assert-CheckValue $Map "s2" ([string]$Second2) $Context
+    Assert-CheckValue $Map "n2" ([string]($(if ($Second2 -ne 0) { 1 } else { 0 }))) $Context
+    Assert-CheckValue $Map "o1" ([string]$Owner1) $Context
+    Assert-CheckValue $Map "o2" ([string]$Owner2) $Context
 }
 
 function Wait-Fixture([string] $Stage) {
-    $Ready = $Marker + "READY role=server run=$RunId pid=" + $Processes.Server.Id + "\s*$"
+    $Ready = $Marker + "READY role=server scenario=" + [regex]::Escape($Scenario) + " run=$RunId pid=" + $Processes.Server.Id + "\s*$"
     while ($Clock.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
         foreach ($Label in $Processes.Keys) {
             $Child = $Processes[$Label]
-            if ($Child.HasExited -and ($Child.ExitCode -ne 0 -or ($Label -eq "Server" -and $Stage -ne "Release"))) {
+            $UnexpectedServerExit = $Label -eq "Server" -and $Stage -eq "Listen"
+            if ($Child.HasExited -and ($Child.ExitCode -ne 0 -or $UnexpectedServerExit)) {
                 throw ("Unexpected exit of $Label at $Stage with code {0}" -f $Child.ExitCode)
             }
         }
@@ -295,7 +552,7 @@ Write-Host "Evidence: $RunDir"
 $Processes = @{}
 $Projects = @{}
 $Report = [ordered]@{
-    schemaVersion = 1; run = $RunId; status = "Failed"; error = $null
+    schemaVersion = 2; run = $RunId; scenario = $Scenario; status = "Failed"; error = $null
     editor = $EditorExecutable; plugin = $PluginDirectory; buildId = $PluginInfo.BuildId
     fixture = $FixtureDll; sha256 = $Digest; deployments = @{}
     manifestIdentity = [ordered]@{
@@ -319,24 +576,22 @@ try {
     Wait-Fixture Clients
     $Clients = @{}
     foreach ($Label in "ClientA", "ClientB") {
-        $Rows = Read-PeerEvidence $Label
-        $Probe = $Report.peers[$Label].owner
+        $Evidence = Read-PeerEvidence $Label
+        $Probe = $Evidence.owner
         if ($Probe -notin 1,2 -or $Clients.ContainsKey($Probe)) { throw "Expected distinct owners" }
-        $Clients[$Probe] = $Rows
+        $Clients[$Probe] = $Evidence
     }
-    [IO.File]::WriteAllText((Join-Path $Projects.Server "$RunId.release"), $RunId)
     Wait-Fixture Release
     $Server = Read-PeerEvidence Server
-    foreach ($Ticket in 1..6) {
-        foreach ($Probe in 1,2) {
-            $Client = $Clients[$Probe]["LOCAL/$Probe/$Ticket"]
-            $Remote = $Server["REMOTE/$Probe/$Ticket"]
-            if (!$Client -or !$Remote -or ![string]::Equals($Client, $Remote, [StringComparison]::Ordinal)) {
-                throw "RPC receipt mismatch for probe $Probe ticket $Ticket"
-            }
+    if ($Server.remote.Count -eq 0) { throw "Server recorded no client receipts" }
+    Assert-ScenarioEvidence $Clients $Server
+    foreach ($Probe in $Clients.Keys) {
+        $Evidence = $Clients[$Probe]
+        foreach ($Step in $Evidence.receipt.Keys) {
             $Report.pairs += [ordered]@{
-                probe = $Probe; phase = $Ticket - 1; ticket = $Ticket
-                client = $Client; received = $Remote; server = $Server["LOCAL/$Probe/$Ticket"]
+                probe = $Probe; step = $Step
+                client = $Evidence.receipt[$Step]; received = $Server.remote["$Probe/$Step"]
+                local = $Evidence.local["$Probe/$Step"]
             }
         }
     }
@@ -361,4 +616,4 @@ try {
     $Report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $RunDir "result.json")
 }
 if ($Report.status -ne "Passed") { throw $Report.error }
-Write-Host "Passed: $RunId (three peers, two replicated actors, twelve paired delegate receipts)"
+Write-Host "Passed: $RunId ($Scenario, three peers, two replicated probes, paired scenario receipts)"

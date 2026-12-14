@@ -37,6 +37,28 @@ function Get-CatalogHash([string] $Path) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+function Reset-CatalogSnapshot([string] $Root) {
+    # A fresh capture must be produced by the exporter, not inherited from an earlier run.
+    if (Test-Path -LiteralPath $Root) { Remove-Item -LiteralPath $Root -Recurse -Force }
+    if (Test-Path -LiteralPath $Root) { throw "Could not remove the old capture: $Root" }
+    # ProjectIntermediateDir follows the Editor user directory, which is new for every phase.
+    $Content = Split-Path -Parent $Root
+    foreach ($Name in 'GameplayTags.tsv', 'Collision.tsv') {
+        $Default = Join-Path $Content $Name
+        if (Test-Path -LiteralPath $Default) { Remove-Item -LiteralPath $Default -Force }
+    }
+}
+
+function Assert-CatalogDefaultSnapshotsAbsent([string] $Root) {
+    $Content = Split-Path -Parent $Root
+    foreach ($Name in 'GameplayTags.tsv', 'Collision.tsv') {
+        $Default = Join-Path $Content $Name
+        if (Test-Path -LiteralPath $Default) {
+            throw "An explicit catalog capture must not write the default snapshot: $Default"
+        }
+    }
+}
+
 function Copy-CatalogSource([string] $Source, [string] $Destination) {
     $Item = Get-Item -LiteralPath $Source -Force
     if ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked source: $Source" }
@@ -100,10 +122,12 @@ function Invoke-CatalogTool([string] $Log, [string[]] $Arguments, [switch] $Reje
 function Invoke-CatalogEditor([string] $Directory, [string] $Conflict, [System.Collections.IDictionary] $Case) {
     $Capture = [guid]::NewGuid().ToString('N')
     $Case.capture = $Capture
-    $Root = Join-Path $HostRoot "Intermediate/Rureal/Content/Catalog/$Capture"
     $Log = Join-Path $Directory 'editor.log'
     $User = Join-Path $Directory 'editor-user'
-    if (Test-Path -LiteralPath $Root) { throw "Stale capture: $Root" }
+    $Root = Join-Path $User "Intermediate/Rureal/Content/Catalog/$Capture"
+    Reset-CatalogSnapshot $Root
+    $Started = [DateTime]::UtcNow
+    $Case.captureStartedUtc = $Started.ToString('o')
     $Switches = @(
         '"{0}"' -f $Project
         '-unattended -nullrhi -nosplash -nop4 -NoLiveCoding -NoCompile -NoHotReload -NoCrashReportClient -forcelogflush'
@@ -132,13 +156,19 @@ function Invoke-CatalogEditor([string] $Directory, [string] $Conflict, [System.C
         $Process.Dispose()
     }
     Assert-CatalogAutomation $Log
+    Assert-CatalogDefaultSnapshotsAbsent $Root
     foreach ($File in 'GameplayTags.tsv', 'Collision.tsv') {
         $Source = Join-Path $Root $File
         if ($Conflict) {
-            if ((Get-CatalogHash $Source) -cne (Get-CatalogHash (Join-Path $LastGood $File))) {
+            if ((Get-CatalogHash $Source) -cne (Get-CatalogHash (Join-Path $LastGood $File)) -or
+                [IO.File]::GetLastWriteTimeUtc($Source) -ne [IO.File]::GetLastWriteTimeUtc((Join-Path $LastGood $File))) {
                 throw "A failed editor export replaced $Source"
             }
             $Source = Join-Path $Root "Rejected/$File"
+        } elseif ([IO.File]::GetCreationTimeUtc($Source) -lt $Started.AddSeconds(-1)) {
+            throw "The catalog snapshot was not created by this Editor run: $Source"
+        } elseif ([IO.File]::GetLastWriteTimeUtc($Source) -ne [datetime]::new(2000, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)) {
+            throw "The second catalog export did not preserve the sentinel timestamp: $Source"
         }
         [IO.File]::Copy($Source, (Join-Path $Directory $File))
     }
@@ -211,6 +241,17 @@ function New-CatalogQueryPlan([string] $Directory, [string] $Phase) {
     return $Plan
 }
 
+function Set-CatalogPlanField([string] $Plan, [int] $RowIndex, [int] $FieldIndex, [string] $Value) {
+    # Plan layout: phase + state:tag:object:slot:query:trace:slot:query:profile rows.
+    $Rows = $Plan.Split('+')
+    if ($RowIndex -lt 0 -or $RowIndex -ge $Rows.Count) { throw "Plan row out of range: $RowIndex" }
+    $Fields = $Rows[$RowIndex].Split(':')
+    if ($FieldIndex -lt 0 -or $FieldIndex -ge $Fields.Count) { throw "Plan field out of range: $FieldIndex" }
+    $Fields[$FieldIndex] = $Value
+    $Rows[$RowIndex] = $Fields -join ':'
+    return $Rows -join '+'
+}
+
 function Invoke-CookedCatalog([string] $Directory, [string] $Plan, [System.Collections.IDictionary] $Case) {
     $Case.cook = 'Failed'
     $Archive = Join-Path $Directory 'archive'
@@ -235,17 +276,62 @@ function Invoke-CookedCatalog([string] $Directory, [string] $Plan, [System.Colle
     $Case.cook = 'Passed'
     Invoke-CatalogGame $Exe $Directory $Plan $Case
     if ($Plan.StartsWith('rename+', [StringComparison]::Ordinal)) {
-        # New is still present. A probe that ignores retirements must not pass this control.
-        $Control = Join-Path $Directory 'retirement-control'
-        $null = [IO.Directory]::CreateDirectory($Control)
-        $Case.control = [ordered] @{}
-        $WrongPlan = $Plan.Replace('rename+', 'delete+').Replace('+live:Rureal.Catalog.New:', '+retired:Rureal.Catalog.New:')
-        Invoke-CatalogGame $Exe $Control $WrongPlan $Case.control -ExpectRetirementFailure
+        # Keep 44 as the historical retirement control and add 40-43 for the parser,
+        # tag, channel and profile branches. Each one is a separate fresh Game run.
+        $Case.controls = [ordered] @{}
+        $Plans = [ordered] @{
+            '40' = [ordered] @{
+                plan = (@($Plan.Split('+')[0], $Plan.Split('+')[1]) -join '+')
+                row = 0
+            }
+            '41' = [ordered] @{
+                plan = Set-CatalogPlanField $Plan 1 1 'Rureal.Catalog.Missing'
+                row = 1
+            }
+            '42' = [ordered] @{
+                plan = Set-CatalogPlanField $Plan 1 2 'RurealCatalogMissingObject'
+                row = 1
+            }
+            '43' = [ordered] @{
+                plan = Set-CatalogPlanField $Plan 1 8 'RurealCatalogMissingProfile'
+                row = 1
+            }
+            '44' = [ordered] @{
+                plan = $Plan.Replace('rename+', 'delete+').Replace('+live:Rureal.Catalog.New:', '+retired:Rureal.Catalog.New:')
+                row = 4
+            }
+        }
+        foreach ($Code in $Plans.Keys) {
+            $ControlDirectory = if ($Code -eq '44') {
+                Join-Path $Directory 'retirement-control'
+            } else {
+                Join-Path $Directory "failure-$Code"
+            }
+            $null = [IO.Directory]::CreateDirectory($ControlDirectory)
+            $Control = [ordered] @{
+                status = 'Failed'; probe = 'Failed'; expectedCode = [int] $Code
+                expectedRow = $Plans[$Code].row; plan = $Plans[$Code].plan
+            }
+            $Case.controls[$Code] = $Control
+            Invoke-CatalogGame $Exe $ControlDirectory $Plans[$Code].plan $Control `
+                -ExpectFailureCode ([int] $Code) -ExpectFailureRow $Plans[$Code].row
+        }
+        # Preserve the documented cases.rename.control.probe field for the retirement control.
+        $Case.control = $Case.controls['44']
     }
 }
 
 function Invoke-CatalogGame([string] $Exe, [string] $Directory, [string] $Plan,
-    [System.Collections.IDictionary] $Case, [switch] $ExpectRetirementFailure) {
+    [System.Collections.IDictionary] $Case, [switch] $ExpectRetirementFailure,
+    [int] $ExpectFailureCode = 0, [int] $ExpectFailureRow = 0) {
+    if ($ExpectFailureCode -ne 0 -and ($ExpectFailureCode -lt 40 -or $ExpectFailureCode -gt 44)) {
+        throw "Unexpected catalog failure code: $ExpectFailureCode"
+    }
+    if ($ExpectFailureCode -ne 0 -and ($ExpectFailureRow -lt 0 -or $ExpectFailureRow -gt 4)) {
+        throw "Unexpected catalog failure row: $ExpectFailureRow"
+    }
+    $ExpectFailure = $ExpectRetirementFailure -or $ExpectFailureCode -ne 0
+    $Case.status = 'Failed'
     $Case.probe = 'Failed'
     $Run = [guid]::NewGuid().ToString('N')
     $Case.probeRunId = $Run
@@ -272,14 +358,20 @@ function Invoke-CatalogGame([string] $Exe, [string] $Directory, [string] $Plan,
         $Copy = Join-Path $Directory 'receipt.txt'
         [IO.File]::Copy($Receipt, $Copy)
         $Text = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($Copy))
-        $Expected = if ($ExpectRetirementFailure) { "FAIL: catalog-v1 $Run 44 row=4`n" }
+        if ($ExpectFailure) {
+            $Case.expectedFailureCode = if ($ExpectFailureCode -ne 0) { $ExpectFailureCode } else { 44 }
+            $Case.expectedFailureRow = if ($ExpectFailureCode -ne 0) { $ExpectFailureRow } else { 4 }
+        }
+        $Expected = if ($ExpectFailureCode -ne 0) { "FAIL: catalog-v1 $Run $ExpectFailureCode row=$ExpectFailureRow`n" }
+                    elseif ($ExpectRetirementFailure) { "FAIL: catalog-v1 $Run 44 row=4`n" }
                     else { "PASS: catalog-v1 $Run $Configuration $Plan`n" }
         if (!$Text.Equals($Expected, [StringComparison]::Ordinal)) { throw "Wrong cooked catalog receipt: $Text" }
     } finally {
         Stop-CatalogProcess $Process
         $Process.Dispose()
     }
-    $Case.probe = if ($ExpectRetirementFailure) { 'RejectedAsExpected' } else { 'Passed' }
+    $Case.status = 'Passed'
+    $Case.probe = if ($ExpectFailure) { 'RejectedAsExpected' } else { 'Passed' }
 }
 
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
@@ -287,6 +379,12 @@ if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchite
 }
 $Plugin = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $EngineRoot = (Get-Item -LiteralPath $EngineRoot -Force).FullName
+# Accept the UE installation root as well as its Engine directory.
+$InstalledEngine = Join-Path $EngineRoot 'Engine'
+if (!(Test-Path -LiteralPath (Join-Path $EngineRoot 'Build/Build.version')) -and
+    (Test-Path -LiteralPath (Join-Path $InstalledEngine 'Build/Build.version'))) {
+    $EngineRoot = $InstalledEngine
+}
 $OutputDirectory = [IO.Path]::TrimEndingDirectorySeparator($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory))
 Assert-CatalogPath $OutputDirectory
 Assert-CatalogPath $Plugin
@@ -333,7 +431,7 @@ try {
         Copy-CatalogSource (Join-Path $Plugin $Name) (Join-Path $LocalPlugin $Name)
     }
     $Report.consumerSourceSha256 = Get-CatalogHash (Join-Path $Rust 'xtask/tests/content_catalog_consumer.rs')
-    $Tests = @('cargo', 'test', '-p', 'xtask', '--test', 'content', '--test', 'content_catalogs', '--test', 'content_catalog_compile')
+    $Tests = @('cargo', 'test', '--locked', '-p', 'xtask', '--test', 'content', '--test', 'content_catalogs', '--test', 'content_catalog_compile')
     $TestText = Invoke-CatalogTool (Join-Path $OutputDirectory 'host-tests.log') $Tests
     if ([regex]::Matches($TestText, '(?m)^test result: ok\. [1-9][0-9]* passed; 0 failed;').Count -ne 3) {
         throw 'Expected three nonempty passing host test suites in host-tests.log.'
@@ -368,9 +466,7 @@ try {
             if ($Cook) { Invoke-CookedCatalog $Directory $Case.plan $Case }
         }
         foreach ($Ini in 'DefaultEngine.ini', 'DefaultGameplayTags.ini') {
-            if ((Get-CatalogHash (Join-Path $Directory $Ini)) -cne (Get-CatalogHash (Join-Path $Config $Ini))) {
-                throw "Fixture configuration drifted during ${Name}: $Ini"
-            }
+            Assert-CatalogConfigPreserved (Join-Path $Directory $Ini) (Join-Path $Config $Ini)
         }
         $Case.status = 'Passed'
         if (!$Conflict) { $LastGood = $Directory }
@@ -383,6 +479,9 @@ try {
     # Include raw inputs, modules, compiler/Editor/UAT logs and exact receipts, even on failure.
     $Folders = @($OutputDirectory) + @($Report.cases.Keys | ForEach-Object { Join-Path $OutputDirectory $_ })
     $Folders += Join-Path $OutputDirectory 'rename/retirement-control'
+    foreach ($Code in 40..43) {
+        $Folders += Join-Path $OutputDirectory "rename/failure-$Code"
+    }
     foreach ($Folder in $Folders) {
         if (![IO.Directory]::Exists($Folder)) { continue }
         foreach ($File in Get-ChildItem -LiteralPath $Folder -File) {
@@ -397,3 +496,5 @@ try {
     [IO.File]::WriteAllText("$Path.sha256", (Get-CatalogHash $Path) + "  catalog-evidence.json`n")
     Write-Host "Evidence: $Path"
 }
+# The evidence write is the success signal; a thrown failure above still exits nonzero.
+exit 0

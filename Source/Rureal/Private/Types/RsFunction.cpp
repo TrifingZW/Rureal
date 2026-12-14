@@ -60,6 +60,12 @@ bool URsFunction::MatchesReflectedSignature(const UFunction* Signature, const UF
 	{
 		return false;
 	}
+	// 委托签名函数共享同一参数帧，但没有可分派的函数体；绑定或覆盖它会再次进入
+	// 委托声明本身，因此任何目标匹配都必须排除它，而不只依赖各调用点的准入集合。
+	if (Target->HasAnyFunctionFlags(FUNC_Delegate | FUNC_MulticastDelegate))
+	{
+		return false;
+	}
 	// UE 的一般兼容性允许忽略部分标记。这里共享同一参数帧，必须额外核对
 	// 返回、纯 out、inout 和 const ref 的方向以及实际偏移，不比较参数名称。
 	constexpr EPropertyFlags Direction = CPF_ReturnParm | CPF_OutParm | CPF_ReferenceParm | CPF_ConstParm;
@@ -108,15 +114,26 @@ bool URsFunction::InvokeParent(UObject* Receiver, FName FunctionName)
 	{
 		return false;
 	}
-	UClass* Super = Current->Declaration->GetOwnerClass()->GetSuperClass();
+	// 始终从当前跳板的声明类向上查找；同名目标只能是已记录的 Super，
+	// 不能借同名更远祖先或重新从最派生接收者开始绕过覆盖关系。
+	UClass* Owner = Current->Declaration->GetOwnerClass();
+	UClass* Super = Owner != nullptr ? Owner->GetSuperClass() : nullptr;
 	if (Super == nullptr)
 	{
 		return false;
 	}
 	UFunction* Parent = Super->FindFunctionByName(FunctionName);
+	// 网络与委托标志位彼此独立：只检查 FUNC_Net/FUNC_Delegate 会放过
+	// NetServer、NetClient、NetMulticast、NetReliable、NetValidate 以及多播委托签名。
+	// 这里与 CompileScriptClass 的准入集合保持一致，确保无参入口不会成为
+	// 绕过完整调用帧或 RPC/委托路径的通道。
+	constexpr EFunctionFlags RejectedTargetFlags = FUNC_Static | FUNC_Private | FUNC_Delegate | FUNC_MulticastDelegate
+		| FUNC_Net | FUNC_NetServer | FUNC_NetClient | FUNC_NetMulticast
+		| FUNC_NetReliable | FUNC_NetValidate | FUNC_NetRequest | FUNC_NetResponse;
 	if (!IsValid(Parent) || Parent->NumParms != 0 || Parent->ParmsSize != 0
-		|| Parent->HasAnyFunctionFlags(FUNC_Static | FUNC_Private | FUNC_Net | FUNC_Delegate)
-		|| !Parent->HasAnyFunctionFlags(FUNC_Native) || Parent->GetOwnerClass() == nullptr || !Receiver->IsA(Parent->GetOwnerClass())
+		|| Parent->HasAnyFunctionFlags(RejectedTargetFlags)
+		|| !Parent->HasAnyFunctionFlags(FUNC_Native) || Parent->GetOwnerClass() == nullptr
+		|| !Receiver->IsA(Parent->GetOwnerClass())
 		|| (FunctionName == Current->Declaration->GetFName() && Parent != Current->Declaration->GetSuperFunction()))
 	{
 		return false;
@@ -377,10 +394,13 @@ bool URsFunction::DispatchRust(UObject* ObjectToInvokeOn, FFrame& Stack, uint8* 
 		}
 		if (Validated != 0)
 		{
-			const FString Reason = FString::Printf(
+			// UE stores the pointer, not a copy. Keep the diagnostic buffer alive after
+			// the thunk returns; a later validation replaces it on the same game thread.
+			static FString LastRpcFailureReason;
+			LastRpcFailureReason = FString::Printf(
 				TEXT("Rureal RPC '%s' failed validation."),
 				*Function->GetName());
-			RPC_ValidateFailed(*Reason);
+			RPC_ValidateFailed(*LastRpcFailureReason);
 			return false;
 		}
 	}

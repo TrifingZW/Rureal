@@ -265,6 +265,7 @@ void FRurealEditorModule::StartupModule()
 				if (RegisteredClass != nullptr)
 				{
 					FBlueprintActionDatabase::Get().RefreshClassActions(RegisteredClass);
+					RurealRefreshPlacementMode();
 				}
 			});
 	}

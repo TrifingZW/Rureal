@@ -6,7 +6,9 @@
 #include "Engine/Blueprint.h"
 #include "Engine/World.h"
 #include "HAL/FileManager.h"
+#include "HAL/PlatformMisc.h"
 #include "HAL/PlatformProcess.h"
+#include "Interop/RsInterop.h"
 #include "Misc/App.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
@@ -30,7 +32,8 @@ namespace Rureal::Benchmark
 		constexpr const TCHAR* Header = TEXT("identity\tworkload\timplementation\tphase\tsamples\titerations\tp50_ns\tp95_ns\tallocs_per_call\tbytes_copied_per_call\tstatus\treason");
 		constexpr const TCHAR* SharpUnavailable = TEXT("no equivalent UnrealSharp benchmark fixture supplied");
 		constexpr const TCHAR* BlueprintUnavailable = TEXT("no equivalent Blueprint benchmark fixture supplied");
-		constexpr const TCHAR* FastPathUnavailable = TEXT("no matched and independently observable Rureal fast path");
+		constexpr const TCHAR* FastPathUnavailable = TEXT("RustFastPath has no UE or UnrealSharp peer; fastpath::read_actor is covered by Rust route tests, not a ProcessEvent workload");
+		constexpr const TCHAR* AllocationUnavailable = TEXT("per-call allocation/copy counters unavailable: no whole-call ProcessEvent probe can be attributed under the current ABI");
 
 		struct FScenario
 		{
@@ -55,7 +58,7 @@ namespace Rureal::Benchmark
 				{EWorkload::Int32Out, GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, WriteOutI32),
 					TEXT("i32_out"), TEXT("int32 out"), true, true},
 				{EWorkload::StringIdentity, GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BenchmarkString),
-					TEXT("fstring_identity"), TEXT("FString identity"), true, false},
+					TEXT("fstring_identity"), TEXT("FString identity"), true, true},
 				{EWorkload::StringOut, GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BenchmarkStringOut),
 					TEXT("fstring_out"), TEXT("FString out"), false, true},
 				{EWorkload::Mixed, GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BenchmarkMixed),
@@ -193,15 +196,22 @@ namespace Rureal::Benchmark
 				Markdown = TEXT("# Rureal Script Stack Benchmark\n\n");
 				Markdown += FString::Printf(TEXT("- Engine: %s\n- Identity: `%s`\n"), *FEngineVersion::Current().ToString(), *Identity);
 				Markdown += FString::Printf(TEXT("- Samples: %d × %d iterations (warmup %d)\n"), SampleCount, Iterations, Warmup);
+				const FString FrameReuse = FPlatformMisc::GetEnvironmentVariable(TEXT("RUREAL_FRAME_REUSE"));
+				Markdown += FString::Printf(TEXT("- Frame reuse opt-in (`RUREAL_FRAME_REUSE`): %s. A cache or reuse hit is not a timing result.\n"),
+					FrameReuse.IsEmpty() ? TEXT("off") : *FrameReuse);
 				Markdown += TEXT("- Hot: warm `ProcessEvent` including thunk/VM and body. Nearest-rank P50/P95 and range of sample means, ns/call. Actor spawn, layout, frame setup, probes and checks excluded.\n");
 				Markdown += FString::Printf(TEXT("- `BenchmarkNoop()` is empty; `BenchmarkValue(%d)` returns its input. `BumpI32` carries the incremented reference across calls starting at %d per sample; `WriteOutI32` writes 0x%04X to a fresh pure out slot.\n"), Input, Input, uint32(OutMarker));
 				Markdown += FString::Printf(TEXT("- `BenchmarkString` (return) and `BenchmarkStringOut` (pure out) echo alternating by-value `%s` and `%s`; `BenchmarkStrings` reverses both with an empty middle element in one array ref.\n"), StringInputs[0], StringInputs[1]);
 				Markdown += TEXT("- `BenchmarkMixed`: XOR input into ref, complement into out, XOR input with out for return. `BenchmarkMatrix`: identity on 16 distinct doubles.\n");
 				Markdown += FString::Printf(TEXT("- `BenchmarkBatch`: increment all %d int32 elements in one array ref. One iteration is one whole batch, not one element.\n"), BatchSize);
 				Markdown += TEXT("- Cold: first function lookup and fresh checked slot layout per case in this run (1 × 1). Already loaded classes; not a cache flush, process startup, JIT or first-call timing.\n");
-				Markdown += TEXT("- Allocation and copy counters are not instrumented (blank TSV cells, not zero). Build/package cost and matching toolchain optimization profiles require separate evidence. N/A is not a pass.\n\n");
-				Markdown += TEXT("## Hot dispatch\n\n| Scenario | P50 ns/op | P95 ns/op | Note |\n|---|---:|---:|---|\n");
-				Cold = TEXT("\n## Cold layout resolution\n\n| Scenario | P50 ns/op | P95 ns/op | Note |\n|---|---:|---:|---|\n");
+				Markdown += TEXT("- Record UE Build ID, compiler options, Cargo profile/features, C# configuration/JIT, DLL revisions and deployment receipts separately; this report does not prove matching optimization levels.\n");
+				Markdown += TEXT("- Coverage: `noop`/`i32_identity`/`i32_ref`/`i32_out`/`i32_mixed` are small frames; `fstring_identity`/`fstring_out` cover return and pure out strings; `matrix_identity` is a 16-double value struct; `string_array_ref`/`batch_i32_ref_64` are container refs. Each pair has a cold and a hot phase. K2 has five expressible graphs (`noop`, `i32_identity`, `i32_out`, `fstring_identity`, `fstring_out`); `fstring_identity` uses the Blueprint event `BenchmarkString(const FString&)`, so its reference parameter is an approximate K2 expression, not byte-equivalent to native by-value `BenchmarkString(FString)`.\n");
+				Markdown += TEXT("- Allocation and copy counters are not written into the TSV (blank cells with a per-row unavailable reason, not zero). UE/Core has no safe per-call allocator hook for one `ProcessEvent`; replacing `GMalloc`, reading process-level memory deltas, or reusing `MarshalStats` would be unattributable or would omit host `URsFunction::InvokeRust_Params`, UE and CLR allocations.\n");
+				Markdown += TEXT("- Build/package cost and matching toolchain optimization profiles require separate evidence. N/A is not a pass.\n");
+				Markdown += TEXT("- `RustFastPath` rows stay N/A: there is no equivalent UnrealSharp/Blueprint/UE peer, and `fastpath::read_actor` is exercised by Rust route tests (default `Reflected`; `PreferDirect`/`DirectOnly` are explicit; fallbacks are accounted as reflected, not direct hits).\n\n");
+				Markdown += TEXT("## Hot dispatch\n\n| Scenario | P50 ns/op | P95 ns/op | Allocs/call | Bytes/call | Note |\n|---|---:|---:|---:|---:|---|\n");
+				Cold = TEXT("\n## Cold layout resolution\n\n| Scenario | P50 ns/op | P95 ns/op | Allocs/call | Bytes/call | Note |\n|---|---:|---:|---:|---:|---|\n");
 			}
 
 			bool Add(const FScenario& Scenario, const FFixture& Fixture, const FResult& Result, bool bCold)
@@ -227,15 +237,15 @@ namespace Rureal::Benchmark
 				}
 				if (Reason)
 				{
-					Table += FString::Printf(TEXT("| %s | N/A | N/A | %s |\n"), *Title, Reason);
+					Table += FString::Printf(TEXT("| %s | N/A | N/A | N/A | N/A | %s |\n"), *Title, Reason);
 					Tsv += FString::Printf(TEXT("\t\t\t\t\t\tNotRun\t%s\n"), Reason);
 					return false;
 				}
 				const FString Note = bCold ? Scenario.FunctionName.ToString() : FString::Printf(TEXT("%s; range %.2f–%.2f"),
 					Fixture.Thunk, Result.HotSamples[0], Result.HotSamples.Last());
-				Table += FString::Printf(TEXT("| %s | %s | %s | %s |\n"), *Title, *P50, *P95, *Note);
-				Tsv += FString::Printf(TEXT("%d\t%d\t%s\t%s\t\t\tMeasured\t\n"),
-					bCold ? 1 : SampleCount, bCold ? 1 : Iterations, *P50, *P95);
+				Table += FString::Printf(TEXT("| %s | %s | %s | N/A | N/A | %s |\n"), *Title, *P50, *P95, *Note);
+				Tsv += FString::Printf(TEXT("%d\t%d\t%s\t%s\t\t\tMeasured\t%s\n"),
+					bCold ? 1 : SampleCount, bCold ? 1 : Iterations, *P50, *P95, AllocationUnavailable);
 				return true;
 			}
 
@@ -354,6 +364,9 @@ namespace Rureal::Benchmark
 				UE_LOG(LogRurealEditor, Error, TEXT("Stack benchmark: incomplete or invalid machine/build identity."));
 				return false;
 			}
+			// 直绑计数只用于确认本轮没有在通用行里偷带快路命中；不存在快路夹具。
+			const uint64 FastPathHitsBefore = Rureal::Interop::GetFastPathHits();
+			const uint64 FastPathAttemptsBefore = Rureal::Interop::GetFastPathAttempts();
 			FReport Report(Identity);
 			FFixture Fixtures[] = {
 				{EImplementation::Native, TEXT("Native"), TEXT("Native C++"), TEXT("native UFUNCTION thunk"),
@@ -432,6 +445,24 @@ namespace Rureal::Benchmark
 				}
 			}
 			Report.Markdown += Report.Cold;
+			const uint64 FastPathHits = Rureal::Interop::GetFastPathHits() - FastPathHitsBefore;
+			const uint64 FastPathAttempts = Rureal::Interop::GetFastPathAttempts() - FastPathAttemptsBefore;
+			const bool bFastPathObserved = FastPathHits != 0 || FastPathAttempts != 0;
+			Report.Markdown += FString::Printf(
+				TEXT("\n## Fast-path route evidence\n\n- Direct hits during capture: %llu; attempts: %llu.\n")
+				TEXT("- No generated direct binding is measured here, so generic and fast-path cost are not compared; an un-attributed hit invalidates this run rather than being folded into a generic row.\n"),
+				static_cast<unsigned long long>(FastPathHits), static_cast<unsigned long long>(FastPathAttempts));
+			if (bFastPathObserved)
+			{
+				UE_LOG(LogRurealEditor, Error,
+					TEXT("Stack benchmark: observed un-attributed fast-path activity (%llu hit(s), %llu attempt(s)); no fast-path row can claim it."),
+					static_cast<unsigned long long>(FastPathHits), static_cast<unsigned long long>(FastPathAttempts));
+				if (Test)
+				{
+					Test->AddError(TEXT("Fast-path counters changed without a fast-path workload; generic rows cannot claim that activity."));
+				}
+				Report.Markdown += TEXT("- **Invalid capture:** direct fast-path activity was observed outside a fast-path row.\n");
+			}
 			if (!Publish(MarkdownPath, Report.Markdown) || !Publish(TsvPath, Report.Tsv))
 			{
 				UE_LOG(LogRurealEditor, Error, TEXT("Stack benchmark: report publication failed."));
@@ -446,7 +477,7 @@ namespace Rureal::Benchmark
 					FFileHelper::LoadFileToString(Tsv, *TsvPath) && Tsv == Report.Tsv);
 				Test->AddInfo(TEXT("Optional NotRun rows are not coverage. See Benchmark.tsv; this checks dispatch, not the performance budget."));
 			}
-			return true;
+			return !bFastPathObserved;
 		}
 	}
 }
@@ -489,7 +520,7 @@ bool FRsBenchmarkAutomationTest::RunTest(const FString& Parameters)
 		TestFalse(TEXT("unique case and phase"), Keys.Contains(Key));
 		Keys.Add(Key);
 		const bool bCold = Fields[3] == TEXT("cold");
-		TestTrue(Key, !Fields[0].IsEmpty() && (bCold || Fields[3] == TEXT("hot")) && Fields[8].IsEmpty() && Fields[9].IsEmpty());
+		TestTrue(Key, !Fields[0].IsEmpty() && (bCold || Fields[3] == TEXT("hot")));
 		if (Fields[10] == TEXT("NotRun"))
 		{
 			TestTrue(Key, Fields[4].IsEmpty() && Fields[5].IsEmpty() && Fields[6].IsEmpty() && Fields[7].IsEmpty() && !Fields[11].IsEmpty());
@@ -498,7 +529,12 @@ bool FRsBenchmarkAutomationTest::RunTest(const FString& Parameters)
 		{
 			const double P50 = FCString::Atod(*Fields[6]);
 			const double P95 = FCString::Atod(*Fields[7]);
-			TestTrue(Key, Fields[10] == TEXT("Measured") && Fields[11].IsEmpty()
+			const bool bCountersBlank = Fields[8].IsEmpty() && Fields[9].IsEmpty();
+			const bool bCountersNumeric = !Fields[8].IsEmpty() && !Fields[9].IsEmpty()
+				&& Fields[8].IsNumeric() && Fields[9].IsNumeric()
+				&& FCString::Atoi64(*Fields[8]) >= 0 && FCString::Atoi64(*Fields[9]) >= 0;
+			const bool bCountersValid = bCountersBlank ? !Fields[11].IsEmpty() : bCountersNumeric;
+			TestTrue(Key, Fields[10] == TEXT("Measured") && bCountersValid
 				&& Fields[4] == FString::FromInt(bCold ? 1 : SampleCount) && Fields[5] == FString::FromInt(bCold ? 1 : Iterations)
 				&& P50 > 0 && P95 >= P50 && FMath::IsFinite(P95) && (!bCold || P50 == P95));
 		}

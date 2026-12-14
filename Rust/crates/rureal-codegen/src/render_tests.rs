@@ -1,7 +1,7 @@
 //! 渲染层回归测试：命名、属性、枚举、容器、委托与入口。
 
 use super::*;
-use crate::model::{CallSpace, EnumUnderlying, EnumVariant};
+use crate::model::{EnumUnderlying, EnumVariant, FUNC_NET_VALIDATE};
 
 fn class(name: &str, path: &str) -> ClassDef {
     ClassDef {
@@ -1576,6 +1576,195 @@ fn function_entry_kinds_are_preserved_and_unsupported_entries_isolated() {
     assert!(generated.contains("call.invoke_instance(self.raw(), layout)"));
 }
 
+#[test]
+fn full_and_default_entries_share_the_receiver_and_dispatch_once() {
+    for (name, kind, flags, invoke) in [
+        ("Plain", FunctionKind::Normal, FUNC_NATIVE, "invoke_instance(self.raw(), layout)"),
+        ("Pure", FunctionKind::BlueprintPure, FUNC_NATIVE | FUNC_STATIC, "invoke_static(layout)"),
+        ("StaticProbe", FunctionKind::Static, FUNC_NATIVE, "invoke_static(layout)"),
+        ("Defaults", FunctionKind::Cdo, 0, "invoke_static(layout)"),
+        ("Hook", FunctionKind::BlueprintEvent, 0, "invoke_event(self.raw(), layout)"),
+        (
+            "Notify",
+            FunctionKind::Normal,
+            FUNC_NATIVE | FUNC_EVENT,
+            "invoke_event(self.raw(), layout)",
+        ),
+    ] {
+        let mut fixture = class("UTest", "/Script/Test.UTest");
+        let count = ParamDef {
+            default: Some(DefaultValue::Integer(7)),
+            ..param("Count", TypeRef::Int32, ParamDirection::ConstRef)
+        };
+        fixture.functions.push(FunctionDef {
+            flags,
+            ..function(name, kind, vec![count])
+        });
+        let generated = render(&[fixture], &[], &[]).unwrap();
+        let method = snake_case(name);
+        let (params, receiver, first) = if invoke.starts_with("invoke_static") {
+            ("", "Self::", "")
+        } else {
+            ("&self", "self.", "&self, ")
+        };
+        let header = format!("pub fn {method}({first}count: &i32) -> Option<()> {{");
+        let (_, rest) = generated.split_once(&header).unwrap_or_else(|| panic!("missing {header}"));
+        let (body, _) = rest.split_once("\n    }\n").unwrap();
+        let (before_frame, _) = body.split_once("CallBuffer::new(layout)?").unwrap();
+        assert!(before_frame.contains("if layout.return_offset() != -1"));
+        assert!(body.contains(&format!("if !call.{invoke} {{")), "{body}");
+        assert_eq!(generated.matches("call.invoke_").count(), 1, "{name}");
+        assert!(generated.contains(&format!(
+            "pub fn {method}_with_defaults({params}) -> Option<()> {{\n        {receiver}{method}(&7_i32)\n    }}"
+        )));
+    }
+}
+
+#[test]
+fn directions_drive_layout_writes_and_return_before_writeback() {
+    let mut fixture = class("UTest", "/Script/Test.UTest");
+    let probe = crate::parse::parse_function(
+        &serde_json::json!({
+            "name": "Probe", "flags": FUNC_NATIVE,
+            "params": [
+                {"name": "CallResult", "type": {"kind": "int32"}},
+                {"name": "Input", "type": {"kind": "int32"}, "out": true, "ref": true, "const": true},
+                {"name": "Output", "type": {"kind": "int32"}, "out": true},
+                {"name": "State", "type": {"kind": "int32"}, "ref": true, "default": 8},
+                {"name": "Label", "type": {"kind": "string"}, "ref": true, "const": true, "default": "ok"}
+            ],
+            "return": {"kind": "bool"}
+        }),
+        "test",
+    )
+    .unwrap();
+    fixture.functions.push(probe);
+    let generated = render(&[fixture], &[], &[]).unwrap();
+    assert!(generated.contains(
+        r#""Probe", &["CallResult", "Input", "Output", "State", "Label"], &[0, 3, 1, 2, 3])"#
+    ));
+    let (_, rest) = generated.split_once("pub fn probe(").unwrap();
+    let (body, _) = rest.split_once("\n    }\n").unwrap();
+    let (inputs, outputs) = body.split_once("call.invoke_instance(self.raw(), layout)").unwrap();
+    let (layout, writes) = inputs.split_once("CallBuffer::new(layout)?").unwrap();
+    assert!(layout.contains("if layout.return_offset() < 0"));
+    assert!(writes.contains("call.write_i32(layout.offset(0), call_result)"));
+    assert!(writes.contains("call.write_i32(layout.offset(1), *input)"));
+    assert!(!writes.contains("layout.offset(2)"));
+    assert!(writes.contains("call.write_i32(layout.offset(3), *state)"));
+    assert!(writes.contains("call.set_string(layout.offset(4), label)"));
+    let (guard, publish) = outputs.split_once("call.read_bool(layout.return_offset())?").unwrap();
+    assert!(guard.contains("if !call.return_readable(layout)"));
+    assert_eq!(outputs.matches("call.read_i32(").count(), 2);
+    assert!(publish.contains("*output = call.read_i32(layout.offset(2))?;"));
+    assert!(publish.contains("*state = call.read_i32(layout.offset(3))?;"));
+    assert!(publish.trim_end().ends_with("Some(call_result_2)"));
+    assert!(generated.contains(concat!(
+        "pub fn probe_with_defaults(&self, call_result: i32, input: &i32, ",
+        "output: &mut i32, state: &mut i32) -> Option<bool> {\n",
+        "        self.probe(call_result, input, output, state, \"ok\")"
+    )));
+}
+
+#[test]
+fn inconsistent_routes_never_fall_back_to_a_local_entry() {
+    let server = FUNC_NATIVE | FUNC_NET | FUNC_NET_SERVER;
+    for (kind, flags, callspace, reason) in [
+        (FunctionKind::Normal, FUNC_NATIVE, CallSpace::Client, R_RPC_CALLSPACE),
+        (FunctionKind::Rpc, server, CallSpace::Local, R_RPC_CALLSPACE),
+        (FunctionKind::BlueprintEvent, server, CallSpace::Client, R_RPC_CALLSPACE),
+        (FunctionKind::Static, server, CallSpace::Server, R_RPC_CALLSPACE),
+        (FunctionKind::Rpc, server | FUNC_STATIC, CallSpace::Server, R_RPC_CALLSPACE),
+        (FunctionKind::Cdo, FUNC_EVENT, CallSpace::Local, R_BLUEPRINT_EVENT),
+        (FunctionKind::CustomThunk, server, CallSpace::Server, R_CUSTOM_THUNK),
+        (FunctionKind::Wildcard, server, CallSpace::Server, R_WILDCARD),
+        (FunctionKind::Native, FUNC_NATIVE, CallSpace::Local, R_NATIVE_FUNCTION),
+    ] {
+        let probe = FunctionDef {
+            flags,
+            callspace,
+            ..function("Probe", kind, vec![])
+        };
+        let error = function_entry(&probe).err().expect("must reject ambiguous dispatch");
+        assert!(error.starts_with(reason), "{error}");
+    }
+}
+
+#[test]
+fn static_and_returning_rpcs_stay_on_the_network_route() {
+    let server = FUNC_NATIVE | FUNC_NET | FUNC_NET_SERVER;
+    let static_rpc = FunctionDef {
+        flags: server | FUNC_STATIC,
+        callspace: CallSpace::Server,
+        ..function("StaticRpc", FunctionKind::Rpc, Vec::new())
+    };
+    let error = function_entry(&static_rpc).err().expect("a static RPC has no InvokeRpc target");
+    assert!(error.starts_with(R_RPC_CALLSPACE), "{error}");
+    assert!(error.contains("rpc-static"), "{error}");
+
+    let returning = FunctionDef {
+        flags: server,
+        callspace: CallSpace::Server,
+        output: Some(TypeRef::Int32),
+        ..function("ReturningRpc", FunctionKind::Rpc, Vec::new())
+    };
+    let error = function_entry(&returning).err().expect("an RPC cannot publish a return value");
+    assert!(error.starts_with(R_RPC_CALLSPACE), "{error}");
+    assert!(error.contains("rpc-sync-return"), "{error}");
+}
+
+/// `rpc_entry` 只接受与声明 callspace 一致的唯一网络目标，并按完整身份记录排除原因。
+#[test]
+fn rpc_targets_must_match_the_declared_callspace() {
+    let server = FUNC_NATIVE | FUNC_NET | FUNC_NET_SERVER;
+    for (flags, callspace, reason) in [
+        (server, CallSpace::Client, "rpc-flags"),
+        (server | FUNC_NET_CLIENT, CallSpace::Server, "rpc-flags"),
+        (FUNC_NATIVE | FUNC_NET | FUNC_NET_REQUEST, CallSpace::Server, "rpc-service"),
+    ] {
+        let mut fixture = class("UTest", "/Script/Test.UTest");
+        fixture.functions = vec![FunctionDef {
+            flags,
+            callspace,
+            ..function("Send", FunctionKind::Rpc, Vec::new())
+        }];
+        let (generated, stats) = render_with_stats(&[fixture], &[], &[]).unwrap();
+        assert_eq!(stats.functions, 0);
+        assert!(stats.typed_thunk_adapters.is_empty());
+        assert_eq!(stats.rpc_exclusions.len(), 1);
+        let exclusion = &stats.rpc_exclusions[0];
+        assert!(exclusion.starts_with("/Script/Test.UTest::Send: rpc-callspace:"), "{exclusion}");
+        assert!(exclusion.contains(reason), "{exclusion}");
+        assert!(!generated.contains("fn send("));
+    }
+}
+
+/// `WithValidation` 在 UE 5.8 中记为发送函数上的 `FUNC_NetValidate`；只有单独反射的
+/// `_Validate` 回调不是可发送入口。
+#[test]
+fn validation_flag_keeps_the_sender_and_excludes_only_the_callback() {
+    let validated = FUNC_NATIVE | FUNC_NET | FUNC_NET_SERVER | FUNC_NET_VALIDATE;
+    let sender = FunctionDef {
+        flags: validated,
+        callspace: CallSpace::Server,
+        params: vec![param("Value", TypeRef::Int32, ParamDirection::In)],
+        ..function("ServerRestartPlayer", FunctionKind::Rpc, Vec::new())
+    };
+    assert!(matches!(function_entry(&sender), Ok(Entry::Rpc)));
+
+    let callback = FunctionDef {
+        flags: validated,
+        callspace: CallSpace::Server,
+        output: Some(TypeRef::Bool),
+        params: vec![param("Value", TypeRef::Int32, ParamDirection::In)],
+        ..function("ServerRestartPlayer_Validate", FunctionKind::Rpc, Vec::new())
+    };
+    let error = function_entry(&callback).err().expect("reflected validate callback");
+    assert!(error.starts_with(R_RPC_CALLSPACE), "{error}");
+    assert!(error.contains("rpc-validate"), "{error}");
+    assert!(!error.contains("rpc-flags"), "{error}");
+}
+
 /// A concrete reflected signature is not a contract for a custom thunk, and a
 /// metadata hint is enough to reject even when its properties look concrete.
 #[test]
@@ -1629,6 +1818,81 @@ fn concrete_thunk_and_wildcard_signatures_never_become_ordinary_frames() {
     let mut determined = function("DeterminedOutput", FunctionKind::Normal, concrete());
     determined.metadata.insert("DeterminesOutputType".to_string(), "Value".to_string());
     assert!(function_entry(&determined).is_ok());
+}
+
+#[test]
+fn a_default_does_not_bypass_typed_thunk_validation() {
+    let mut fixture = class("UTest", "/Script/Test.UTest");
+    let count = ParamDef {
+        default: Some(DefaultValue::Integer(1)),
+        ..param("Count", TypeRef::Int32, ParamDirection::In)
+    };
+    fixture.functions.push(FunctionDef {
+        flags: FUNC_NATIVE | FUNC_STATIC,
+        metadata: BTreeMap::from([(
+            "RurealTypedThunk".into(),
+            "/Script/Engine.KismetArrayLibrary::Array_Add".into(),
+        )]),
+        output: Some(TypeRef::Int32),
+        ..function("ArrayAddInt", FunctionKind::Static, vec![count])
+    });
+    fixture.functions.push(function("Keep", FunctionKind::Normal, vec![]));
+
+    let (generated, stats) = render_with_stats(&[fixture], &[], &[]).unwrap();
+    assert_eq!(stats.functions, 1);
+    assert!(stats.typed_thunk_adapters.is_empty());
+    assert!(generated.contains("pub fn keep(&self)"));
+    assert!(!generated.contains("ArrayAddInt"));
+    assert!(!generated.contains("array_add_int"));
+}
+
+/// 适配器准入即使绕过解析层也必须是本地静态原生入口。
+#[test]
+fn typed_thunk_adapters_require_a_local_static_native_entry() {
+    let library = class("URsTypedThunkLibrary", "/Script/Rureal.RsTypedThunkLibrary");
+    let adapter = FunctionDef {
+        flags: FUNC_NATIVE | FUNC_STATIC,
+        metadata: BTreeMap::from([(
+            "RurealTypedThunk".into(),
+            "/Script/Engine.KismetArrayLibrary::Array_Add".into(),
+        )]),
+        ..function("ArrayAddInt", FunctionKind::Static, Vec::new())
+    };
+    for (label, candidate) in [
+        (
+            "remote callspace",
+            FunctionDef {
+                callspace: CallSpace::Server,
+                ..adapter.clone()
+            },
+        ),
+        (
+            "instance entry",
+            FunctionDef {
+                kind: FunctionKind::Normal,
+                ..adapter.clone()
+            },
+        ),
+        (
+            "missing native",
+            FunctionDef {
+                flags: FUNC_STATIC,
+                ..adapter.clone()
+            },
+        ),
+        (
+            "missing static flag",
+            FunctionDef {
+                flags: FUNC_NATIVE,
+                ..adapter.clone()
+            },
+        ),
+    ] {
+        let error = crate::typed_thunk::validate(&library, &candidate)
+            .err()
+            .unwrap_or_else(|| panic!("{label} must be rejected"));
+        assert!(error.contains("local static native"), "{label}: {error}");
+    }
 }
 
 #[test]
@@ -1700,6 +1964,30 @@ fn does_not_generate_default_wrappers_around_out_parameters() {
 }
 
 #[test]
+fn conflicting_cpp_defaults_keep_the_parameter_but_not_the_known_suffix_explicit() {
+    let mut fixture = class("UTest", "/Script/Test.UTest");
+    fixture.functions.push(
+        crate::parse::parse_function(
+            &serde_json::json!({
+                "name": "Configure",
+                "params": [
+                    {"name": "Count", "type": {"kind": "int32"}},
+                    {"name": "Scale", "type": {"kind": "float"}}
+                ],
+                "metadata": {"CPP_Default_Count": "1", "cpp_default_COUNT": "2",
+                             "CPP_Default_Scale": "1.500e+0"}
+            }),
+            "test",
+        )
+        .unwrap(),
+    );
+    let generated = render(&[fixture], &[], &[]).unwrap();
+    assert!(generated.contains(r#"UHT default for "Scale": CPP_Default "1.500e+0"."#));
+    assert!(generated.contains("pub fn configure_with_defaults(&self, count: i32)"));
+    assert!(generated.contains("self.configure(count, 1.5_f32)"));
+}
+
+#[test]
 fn defaults_are_checked_against_the_parameter_type() {
     let ctx = empty_context();
     for (ty, default) in [
@@ -1714,6 +2002,11 @@ fn defaults_are_checked_against_the_parameter_type() {
         (TypeRef::Double, DefaultValue::Integer((1_i64 << 53) + 1)),
         (TypeRef::Float, DefaultValue::Integer((1_i64 << 24) + 1)),
         (TypeRef::Float, DefaultValue::Float(f64::MAX)),
+        (TypeRef::Float, DefaultValue::Float(16_777_217.0)),
+        (TypeRef::Float, DefaultValue::Cpp("1.6777217e7".into())),
+        (TypeRef::Float, DefaultValue::Cpp("1e-60".into())),
+        (TypeRef::Double, DefaultValue::Cpp("9007199254740993.0".into())),
+        (TypeRef::Double, DefaultValue::Cpp("-1e-500".into())),
         (TypeRef::Float, DefaultValue::String("1.5".into())),
         (TypeRef::String, DefaultValue::Null),
         (TypeRef::Text, DefaultValue::String("localized".into())),
@@ -1728,6 +2021,10 @@ fn defaults_are_checked_against_the_parameter_type() {
         default_expr(&TypeRef::Int32, &DefaultValue::Cpp("-12".into()), &ctx).as_deref(),
         Some("-12_i32")
     );
+    for (text, expected) in [("0.100000", "0.1_f32"), ("-0.0e-3", "-0.0_f32")] {
+        let value = DefaultValue::Cpp(text.into());
+        assert_eq!(default_expr(&TypeRef::Float, &value, &ctx).as_deref(), Some(expected));
+    }
     assert_eq!(default_expr(&TypeRef::Int32, &DefaultValue::Cpp("1 << 3".into()), &ctx), None);
 }
 

@@ -14,7 +14,7 @@ param(
     [string] $FixtureDll,
     [string] $UnloadFixtureDll,
     [ValidateNotNullOrEmpty()]
-    [ValidateSet('IdleArray', 'OwnedClassQueueCancellation', 'OwnedClassQueueSuccess', 'OwnedClassEntryRollback', 'ScriptModuleUnload')]
+    [ValidateSet('IdleArray', 'OwnedClassQueueCancellation', 'OwnedClassQueueSuccess', 'OwnedClassEntryRollback', 'ScriptModuleUnload', 'Reload')]
     [string[]] $Case = @('IdleArray', 'OwnedClassQueueCancellation', 'OwnedClassQueueSuccess', 'OwnedClassEntryRollback'),
     [ValidateRange(1, 3600)] [int] $TimeoutSeconds = 180
 )
@@ -63,7 +63,7 @@ function Stop-FixtureProcess([Diagnostics.Process] $Process) {
     }
 }
 
-function Assert-TestSuccess([string] $LogPath, [string] $TestPath, [bool] $RequireDllUnload) {
+function Assert-TestSuccess([string] $LogPath, [string] $TestPath, [bool] $RequireDllUnload, [bool] $RequireDllReload) {
     $null = Get-RegularFile $LogPath
     $LogPrefix = '^(?:\[[^\]]*\]\s*)*'
     $ControllerPrefix = $LogPrefix + 'LogAutomationController: (?:[A-Za-z]+: )?'
@@ -96,6 +96,24 @@ function Assert-TestSuccess([string] $LogPath, [string] $TestPath, [bool] $Requi
         if ($UnloadRecords.Count -ne 1 -or $UnloadRecords[0].LineNumber -le $Starts[0].LineNumber -or
             $UnloadRecords[0].LineNumber -ge $Completions[0].LineNumber) {
             throw "Expected one in-test Windows DLL absence record for $TestPath. See $LogPath"
+        }
+    }
+
+    if ($RequireDllReload) {
+        $ReloadPattern = $LogPrefix + 'LogRureal: (?:Display: )?Script module reload fixture: DLL reloaded and class re-registered\.\s*$'
+        $SecondUnloadPattern = $LogPrefix + 'LogRureal: (?:Display: )?Script module reload fixture: Windows loader confirmed DLL absent after second shutdown\.\s*$'
+        $ReloadRecords = @(Select-String -LiteralPath $LogPath -Pattern $ReloadPattern -CaseSensitive)
+        if ($ReloadRecords.Count -ne 1 -or $ReloadRecords[0].LineNumber -le $Starts[0].LineNumber -or
+            $ReloadRecords[0].LineNumber -ge $Completions[0].LineNumber) {
+            throw "Expected one in-test DLL reload and class re-registration record for $TestPath. See $LogPath"
+        }
+        $SecondUnloadRecords = @(Select-String -LiteralPath $LogPath -Pattern $SecondUnloadPattern -CaseSensitive)
+        if ($SecondUnloadRecords.Count -ne 1 -or $SecondUnloadRecords[0].LineNumber -le $Starts[0].LineNumber -or
+            $SecondUnloadRecords[0].LineNumber -ge $Completions[0].LineNumber) {
+            throw "Expected one in-test Windows DLL absence record after the second shutdown for $TestPath. See $LogPath"
+        }
+        if ($ReloadRecords[0].LineNumber -ge $SecondUnloadRecords[0].LineNumber) {
+            throw "Expected DLL reload evidence before the second DLL absence record for $TestPath. See $LogPath"
         }
     }
 }
@@ -147,9 +165,9 @@ if ($Cases | Where-Object { $_ -like 'OwnedClass*' }) {
 
 $UnloadModuleName = 'rureal_callback_unload_fixture'
 $UnloadLibraryName = "$UnloadModuleName.dll"
-if ('ScriptModuleUnload' -in $Cases) {
+if ('ScriptModuleUnload' -in $Cases -or 'Reload' -in $Cases) {
     if (!$UnloadFixtureDll) {
-        throw 'UnloadFixtureDll is required for ScriptModuleUnload.'
+        throw 'UnloadFixtureDll is required for ScriptModuleUnload and Reload.'
     }
     $UnloadFixtureDll = Get-RegularFile $UnloadFixtureDll
     if ([IO.Path]::GetFileName($UnloadFixtureDll) -ne $UnloadLibraryName) {
@@ -171,12 +189,18 @@ $CaseDirectoryNames = @{
     OwnedClassQueueSuccess = 'qs'
     OwnedClassEntryRollback = 'er'
     ScriptModuleUnload = 'su'
+    Reload = 'rl'
 }
 $Failed = @()
 foreach ($SelectedCase in $Cases) {
     $IsFrameCase = $SelectedCase -eq 'IdleArray'
     $IsUnloadCase = $SelectedCase -eq 'ScriptModuleUnload'
-    if ($IsUnloadCase) {
+    $IsReloadCase = $SelectedCase -eq 'Reload'
+    $IsUnloadFixtureCase = $IsUnloadCase -or $IsReloadCase
+    if ($IsReloadCase) {
+        $ProjectName = 'RurealScriptModuleUnloadFixture'
+        $TestPath = 'Rureal.Isolated.ScriptModuleUnload.Reload'
+    } elseif ($IsUnloadCase) {
         $ProjectName = 'RurealScriptModuleUnloadFixture'
         $TestPath = 'Rureal.Isolated.ScriptModuleUnload.Shutdown'
     } elseif ($IsFrameCase) {
@@ -201,15 +225,18 @@ foreach ($SelectedCase in $Cases) {
         editor = $EditorExecutable
         plugin = $Plugin.FullName
         buildId = $PluginManifest.BuildId
-        fixtureDll = if ($IsUnloadCase) { $UnloadFixtureDll } elseif (!$IsFrameCase) { $FixtureDll }
+        fixtureDll = if ($IsUnloadFixtureCase) { $UnloadFixtureDll } elseif (!$IsFrameCase) { $FixtureDll }
         timeoutSeconds = $TimeoutSeconds
         arguments = $null
         processId = $null
         exitCode = $null
         error = $null
     }
-    if ($IsUnloadCase) {
+    if ($IsUnloadFixtureCase) {
         $Result['dllUnloadEvidence'] = $null
+    }
+    if ($IsReloadCase) {
+        $Result['dllReloadEvidence'] = $null
     }
     $null = [IO.Directory]::CreateDirectory($CaseDirectory)
     $Process = $null
@@ -260,7 +287,7 @@ Local=(Type=FileSystem, ReadOnly=false, Path=%GAMEDIR%D)
             '-ExecCmds="Automation RunTests {0}"' -f $TestPath
             '-TestExit="Automation Test Queue Empty"'
         )
-        if ($IsUnloadCase) {
+        if ($IsUnloadFixtureCase) {
             $null = [IO.Directory]::CreateDirectory($RuntimeDirectory)
             [IO.File]::Copy($UnloadFixtureDll, (Join-Path $RuntimeDirectory $UnloadLibraryName))
             @{
@@ -297,9 +324,13 @@ Local=(Type=FileSystem, ReadOnly=false, Path=%GAMEDIR%D)
         if ($Result.exitCode -ne 0) {
             throw "Editor exited with code $($Result.exitCode)."
         }
-        Assert-TestSuccess $LogPath $TestPath $IsUnloadCase
+        Assert-TestSuccess $LogPath $TestPath $IsUnloadCase $IsReloadCase
         if ($IsUnloadCase) {
             $Result.dllUnloadEvidence = 'WindowsLoader'
+        }
+        if ($IsReloadCase) {
+            $Result.dllUnloadEvidence = 'WindowsLoaderSecondShutdown'
+            $Result.dllReloadEvidence = 'WindowsLoaderReload'
         }
         $Result.status = 'Passed'
     } catch {

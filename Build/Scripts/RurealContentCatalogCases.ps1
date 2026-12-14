@@ -118,6 +118,18 @@ function Get-ExpectedCatalogPlan([string] $Phase, [hashtable] $History) {
     return $Rows -join '+'
 }
 
+function Assert-CatalogConfigPreserved([string] $Expected, [string] $Actual) {
+    # The Editor may append unrelated plugin sections; every fixture-authored line must survive in order.
+    $Lines = [IO.File]::ReadAllLines($Actual)
+    $Index = 0
+    foreach ($Line in [IO.File]::ReadAllLines($Expected)) {
+        if ($Line -ceq '') { continue }
+        while ($Index -lt $Lines.Count -and $Lines[$Index] -cne $Line) { $Index++ }
+        if ($Index -eq $Lines.Count) { throw "Fixture configuration drifted: $Line" }
+        $Index++
+    }
+}
+
 function Assert-CatalogAutomation([string] $Log) {
     $Test = 'Rureal.ContentSnapshotCatalogExport'
     $Prefix = '^(?:\[[^\]]*\]\s*)*LogAutomationController: (?:[A-Za-z]+: )?Test '

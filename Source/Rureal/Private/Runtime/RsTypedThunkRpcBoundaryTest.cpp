@@ -48,9 +48,11 @@ bool FRsTypedThunkRpcBoundaryTest::RunTest(const FString& Parameters)
 	TStrongObjectPtr<URsDelegateTestListener> Probe(NewObject<URsDelegateTestListener>());
 	int32 CallspaceQueries = 0;
 	Probe->OnRpcProbeCallspace.BindLambda([&CallspaceQueries] { ++CallspaceQueries; });
-	const auto CheckDispatch = [&](const TCHAR* Label, EFunctionFlags Flags, EPropertyFlags SlotFlags, bool bExpected)
+	const auto CheckDispatch = [&](const TCHAR* Label, EFunctionFlags Flags, EPropertyFlags SlotFlags, bool bExpected,
+		const TCHAR* FunctionName = nullptr)
 	{
-		TStrongObjectPtr<UFunction> Function(NewObject<UFunction>(Probe->GetClass()));
+		const FName Name = FunctionName != nullptr ? FName(FunctionName) : FName(NAME_None);
+		TStrongObjectPtr<UFunction> Function(NewObject<UFunction>(Probe->GetClass(), Name));
 		Function->FunctionFlags = Flags;
 		auto* Slot = new FIntProperty(Function.Get(), TEXT("Payload"));
 		Slot->SetPropertyFlags(CPF_Parm | SlotFlags);
@@ -77,6 +79,7 @@ bool FRsTypedThunkRpcBoundaryTest::RunTest(const FString& Parameters)
 		const TCHAR* Label;
 		EFunctionFlags Flags;
 		EPropertyFlags SlotFlags;
+		const TCHAR* Name = nullptr;
 	};
 	const FRejectedRpc Rejected[] = {
 		{TEXT("No native network entry"), FUNC_Net | FUNC_Event | FUNC_NetServer, CPF_None},
@@ -94,14 +97,16 @@ bool FRsTypedThunkRpcBoundaryTest::RunTest(const FString& Parameters)
 		{TEXT("Static RPC"), NativeServer | FUNC_Static, CPF_None},
 		{TEXT("Delegate"), NativeClient | FUNC_Delegate, CPF_None},
 		{TEXT("Multicast delegate"), NativeMulticast | FUNC_MulticastDelegate, CPF_None},
-		{TEXT("Service request"), NativeServer | FUNC_NetRequest, CPF_None},
-		{TEXT("Service response"), NativeClient | FUNC_NetResponse, CPF_None},
+		{TEXT("Service request"), FUNC_Native | FUNC_Net | FUNC_NetReliable | FUNC_NetRequest, CPF_None},
+		{TEXT("Service response"), FUNC_Native | FUNC_Net | FUNC_NetReliable | FUNC_NetResponse, CPF_None},
+		// UE 5.8 UHT 把 FUNC_NetValidate 设在发送函数上；只有单独反射的 `_Validate` 回调不是入口。
+		{TEXT("Network validator"), NativeServer | FUNC_NetValidate, CPF_None, TEXT("ServerRestartPlayer_Validate")},
 	};
 	AddExpectedMessagePlain(TEXT("Rureal RPC call rejected unsupported dispatch"), ELogVerbosity::Warning,
 		EAutomationExpectedMessageFlags::Contains, UE_ARRAY_COUNT(Rejected));
 	for (const FRejectedRpc& Case : Rejected)
 	{
-		CheckDispatch(Case.Label, Case.Flags, Case.SlotFlags, false);
+		CheckDispatch(Case.Label, Case.Flags, Case.SlotFlags, false, Case.Name);
 	}
 	TestEqual(TEXT("Rejected before callspace selection"), CallspaceQueries, 0);
 	TestEqual(TEXT("No local fallback"), Probe->RpcProbeLocalDispatches, 0);

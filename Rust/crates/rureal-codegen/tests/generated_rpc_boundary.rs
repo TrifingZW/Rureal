@@ -7,7 +7,8 @@
 //! instance/event frame that would silently become a local call.
 //!
 //! Accepted native RPC inputs keep using `CallBuffer::invoke_rpc`, which hands
-//! callspace selection to the host.
+//! callspace selection to the host. `WithValidation` marks the sender itself;
+//! only a separately reflected `_Validate` callback is excluded.
 
 use std::fs;
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ use serde_json::json;
 
 // Unreal EFunctionFlags as serialized by the exporter.
 const FUNC_NET: u32 = 0x0000_0040;
+const FUNC_NET_RELIABLE: u32 = 0x0000_0080;
 const FUNC_NET_REQUEST: u32 = 0x0000_0100;
 const FUNC_NATIVE: u32 = 0x0000_0400;
 const FUNC_NET_RESPONSE: u32 = 0x0000_1000;
@@ -26,6 +28,8 @@ const FUNC_NET_MULTICAST: u32 = 0x0000_4000;
 const FUNC_NET_SERVER: u32 = 0x0020_0000;
 const FUNC_HAS_OUT_PARMS: u32 = 0x0040_0000;
 const FUNC_NET_CLIENT: u32 = 0x0100_0000;
+const FUNC_BLUEPRINT_EVENT: u32 = 0x0800_0000;
+const FUNC_NET_VALIDATE: u32 = 0x8000_0000;
 
 struct ScratchDirectory(PathBuf);
 
@@ -73,13 +77,14 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
                 },
                 {
                     "name": "SendMulticast",
-                    "flags": native_multicast,
+                    "flags": native_multicast | FUNC_EVENT,
+                    "metadata": {"CPP_Default_Count": "3"},
                     "params": [
                         {"name": "Count", "type": {"kind": "int32"}},
                         {
                             "name": "Label",
                             "type": {"kind": "string"},
-                            "direction": "const_ref"
+                            "direction": "const_ref", "default": "ready"
                         }
                     ]
                 },
@@ -110,6 +115,12 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
                     "params": [{"name": "Both", "type": {"kind": "int32"}, "direction": "inout"}]
                 },
 
+                // ReferenceParm alone is writable, even without CPF_OutParm or FUNC_HasOutParms.
+                {
+                    "name": "RejectsRefOnly", "flags": native_client | FUNC_EVENT,
+                    "params": [{"name": "Counter", "type": {"kind": "int32"},
+                        "out": false, "ref": true, "const": false}]
+                },
                 // A regular function may label this ConstRef, but UE 5.8 rejects
                 // the explicit OutParm flag on replicated arguments.
                 {
@@ -118,6 +129,22 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
                         "out": true, "ref": true, "const": true, "direction": "const_ref"}]
                 },
                 {"name": "StaleOutFlag", "flags": native_server | FUNC_HAS_OUT_PARMS, "params": []},
+                // `WithValidation` sets FUNC_NetValidate on the sender itself, so an
+                // otherwise valid native RPC keeps its dispatch entry.
+                {
+                    "name": "SendValidated",
+                    "flags": native_server | FUNC_NET_RELIABLE | FUNC_NET_VALIDATE,
+                    "params": [{"name": "Value", "type": {"kind": "int32"}}]
+                },
+                // A separately reflected `_Validate` callback is invoked by the network
+                // layer; its otherwise valid sender signature must not become a second
+                // dispatch entry for the same callspace.
+                {
+                    "name": "RejectsValidate_Validate",
+                    "flags": native_server | FUNC_NET_VALIDATE,
+                    "params": [{"name": "Value", "type": {"kind": "int32"}}],
+                    "return": {"kind": "bool"}
+                },
                 // Non-native RPCs: no native callspace entry exists, so even an
                 // input-only signature must be rejected rather than invoked.
                 {
@@ -160,10 +187,37 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
                     ],
                     "return": {"kind": "bool"}
                 },
-                // Service protocols are not Server/Client/Multicast calls, even if a
-                // snapshot also supplies an ordinary RPC target.
-                {"name": "ServiceRequest", "flags": native_server | FUNC_NET_REQUEST, "params": []},
-                {"name": "ServiceResponse", "flags": native_client | FUNC_NET_RESPONSE, "params": []},
+                {
+                    "name": "NoNativeRef", "kind": "blueprint_event",
+                    "flags": FUNC_NET | FUNC_NET_SERVER | FUNC_BLUEPRINT_EVENT,
+                    "params": [
+                        {"name": "Counter", "type": {"kind": "int32"}, "ref": true},
+                        {"name": "Delta", "type": {"kind": "int32"}, "default": 1}
+                    ]
+                },
+                // A second exclusion must not hide the network and output failures.
+                {
+                    "name": "NoNativeMarked", "flags": FUNC_NET | FUNC_NET_CLIENT | FUNC_HAS_OUT_PARMS,
+                    "metadata": {"CustomThunk": "", "CPP_Default_Amount": "2"},
+                    "params": [
+                        {"name": "Label", "type": {"kind": "string"}, "out": true, "const": true},
+                        {"name": "Amount", "type": {"kind": "int32"}}
+                    ],
+                    "return": {"kind": "bool"}
+                },
+                // UHT marks service requests as Net|NetReliable|NetRequest custom thunks
+                // without a Server/Client/Multicast target.
+                {
+                    "name": "ServiceRequest",
+                    "kind": "custom_thunk",
+                    "flags": FUNC_NATIVE | FUNC_NET | FUNC_NET_RELIABLE | FUNC_NET_REQUEST,
+                    "params": []
+                },
+                {
+                    "name": "ServiceResponse",
+                    "flags": FUNC_NATIVE | FUNC_NET | FUNC_NET_RELIABLE | FUNC_NET_RESPONSE,
+                    "params": []
+                },
                 {"name": "MissingTarget", "flags": FUNC_NET | FUNC_NATIVE, "params": []},
                 {"name": "MissingNet", "flags": FUNC_NATIVE | FUNC_NET_SERVER, "params": []},
                 // The explicit kind alone must not select a local entry either,
@@ -193,10 +247,13 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
     let source = fs::read_to_string(output).expect("read generated RPC boundary bindings");
 
     // Every accepted entry keeps its typed signature and the RPC dispatch path.
+    // `SendValidated` is the control for `RejectsValidate_Validate`: the same
+    // native server signature without a `_Validate` name keeps its sender.
     let accepted = [
         ("send_inputs(&self, value: i32)", "call.invoke_rpc(self.raw(), layout)"),
         ("send_const_ref(&self, label: &str)", "call.invoke_rpc(self.raw(), layout)"),
         ("send_multicast(&self, count: i32, label: &str)", "call.invoke_rpc(self.raw(), layout)"),
+        ("send_validated(&self, value: i32)", "call.invoke_rpc(self.raw(), layout)"),
         ("read_local(&self, value: i32)", "call.invoke_instance(self.raw(), layout)"),
     ];
     let accepted_count = accepted.len();
@@ -220,9 +277,18 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
         }
     }
 
+    // The layout is rendered through the shared formatter, so compare normalized
+    // whitespace instead of assuming a single physical line.
+    let compact = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(compact.contains(r#""SendMulticast", &["Count", "Label"], &[0, 3],"#));
+    assert!(source.contains(concat!(
+        "pub fn send_multicast_with_defaults(&self) -> Option<()> {\n",
+        "        self.send_multicast(3_i32, \"ready\")\n    }"
+    )));
+
     // Only the accepted RPCs use the RPC entry, and no rejected member was
     // downgraded to an ordinary instance or event frame.
-    assert_eq!(source.matches("call.invoke_rpc(self.raw(), layout)").count(), 3);
+    assert_eq!(source.matches("call.invoke_rpc(self.raw(), layout)").count(), 4);
     assert_eq!(source.matches("call.invoke_instance(self.raw(), layout)").count(), 1);
     assert_eq!(source.matches("call.invoke_event(self.raw(), layout)").count(), 0);
     assert!(!source.contains("call.invoke_static(layout)"));
@@ -232,14 +298,18 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
         ("RejectsReturn", "rejects_return"),
         ("RejectsOut", "rejects_out"),
         ("RejectsInOut", "rejects_in_out"),
+        ("RejectsRefOnly", "rejects_ref_only"),
         ("ConstOutFlag", "const_out_flag"),
         ("StaleOutFlag", "stale_out_flag"),
+        ("RejectsValidate_Validate", "rejects_validate_validate"),
         ("NoNativeInputs", "no_native_inputs"),
         ("NoNativeReturn", "no_native_return"),
         ("NoNativeOut", "no_native_out"),
         ("NoNativeMulticastOut", "no_native_multicast_out"),
         ("NoNativeEventRpc", "no_native_event_rpc"),
         ("NoNativeMixed", "no_native_mixed"),
+        ("NoNativeRef", "no_native_ref"),
+        ("NoNativeMarked", "no_native_marked"),
         ("ServiceRequest", "service_request"),
         ("ServiceResponse", "service_response"),
         ("MissingTarget", "missing_target"),
@@ -251,6 +321,7 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
     for (reflected, method) in REJECTED {
         assert!(!source.contains(reflected), "rejected {reflected} leaked into generated bindings");
         assert!(!source.contains(&format!("fn {method}(")), "unexpected wrapper for {reflected}");
+        assert!(!source.contains(&format!("fn {method}_with_defaults(")));
     }
 
     // The report distinguishes the host constraint from the UE synchronous-output rule.
@@ -262,8 +333,22 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
     assert!(exclusion("RejectsReturn").contains("rpc-sync-return"));
     assert!(exclusion("RejectsOut").contains("rpc-sync-out: Out 'Out'"));
     assert!(exclusion("RejectsInOut").contains("rpc-sync-inout: InOut 'Both'"));
+    for name in ["RejectsRefOnly", "NoNativeRef"] {
+        assert!(exclusion(name).contains("rpc-sync-inout: InOut 'Counter'"));
+    }
+    assert!(exclusion("NoNativeRef").contains("rpc-non-native"));
+    for reason in
+        ["rpc-non-native", "rpc-sync-return", "CPF_OutParm on 'Label'", "FUNC_HasOutParms"]
+    {
+        assert!(exclusion("NoNativeMarked").contains(reason), "missing {reason}");
+    }
     assert!(exclusion("ConstOutFlag").contains("CPF_OutParm on 'Payload'"));
     assert!(exclusion("StaleOutFlag").contains("FUNC_HasOutParms"));
+    let validate = exclusion("RejectsValidate_Validate");
+    assert!(validate.contains("rpc-validate"), "{validate}");
+    assert!(validate.contains("'RejectsValidate_Validate'"), "{validate}");
+    assert!(validate.contains("rpc-sync-return"), "{validate}");
+    assert!(!validate.contains("rpc-flags"), "{validate}");
     assert!(exclusion("NoNativeInputs").contains("rpc-non-native"));
     assert!(!exclusion("NoNativeInputs").contains("rpc-sync-"));
     for reason in
@@ -274,9 +359,10 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
     for name in ["ServiceRequest", "ServiceResponse"] {
         assert!(exclusion(name).contains("rpc-service"));
     }
-    for name in ["KindOnlyNative", "MissingNet", "MissingTarget"] {
+    for name in ["KindOnlyNative", "MissingNet", "MissingTarget", "KindOnlyReturn"] {
         assert!(exclusion(name).contains("rpc-flags"));
     }
+    assert!(exclusion("KindOnlyReturn").contains("rpc-sync-return"));
 
     // Only the accepted entries acquire layouts.
     assert_eq!(source.matches("FunctionLayout::resolve_with_directions(").count(), accepted_count);
@@ -284,4 +370,5 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
     assert_eq!(report.structs, 0);
     assert_eq!(report.enums, 0);
     assert_eq!(report.functions, accepted_count);
+    assert!(report.typed_thunk_adapters.is_empty());
 }

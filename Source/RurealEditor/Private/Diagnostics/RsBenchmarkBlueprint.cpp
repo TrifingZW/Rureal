@@ -25,7 +25,7 @@ namespace Rureal::Benchmark
 			{
 				return false;
 			}
-			if (Workload == EWorkload::Int32Identity)
+			if (Workload == EWorkload::Int32Identity || Workload == EWorkload::StringIdentity)
 			{
 				// 仅从父事件继承签名。自建名为 ReturnValue 的引脚可能只是纯 out。
 				FBlueprintEditorUtils::AddFunctionGraph<UClass>(Blueprint, Graph, false, ARsBenchmarkBlueprintBase::StaticClass());
@@ -69,6 +69,9 @@ namespace Rureal::Benchmark
 			case EWorkload::Int32Identity:
 				return Connect(Entry->FindPin(TEXT("Value"), EGPD_Output),
 					Result->FindPin(UEdGraphSchema_K2::PN_ReturnValue, EGPD_Input));
+			case EWorkload::StringIdentity:
+				return Connect(Entry->FindPin(TEXT("Value"), EGPD_Output),
+					Result->FindPin(UEdGraphSchema_K2::PN_ReturnValue, EGPD_Input));
 			case EWorkload::Int32Out:
 			{
 				Type.PinCategory = UEdGraphSchema_K2::PC_Int;
@@ -100,6 +103,7 @@ namespace Rureal::Benchmark
 			Parent, GetTransientPackage(), Name, BPTYPE_Normal));
 		if (!Blueprint.Get()
 			|| !AddGraph(Blueprint.Get(), GET_FUNCTION_NAME_CHECKED(ARsBenchmarkBlueprintBase, BenchmarkValue), EWorkload::Int32Identity)
+			|| !AddGraph(Blueprint.Get(), GET_FUNCTION_NAME_CHECKED(ARsBenchmarkBlueprintBase, BenchmarkString), EWorkload::StringIdentity)
 			|| !AddGraph(Blueprint.Get(), GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BenchmarkNoop), EWorkload::Noop)
 			|| !AddGraph(Blueprint.Get(), GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, WriteOutI32), EWorkload::Int32Out)
 			|| !AddGraph(Blueprint.Get(), GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BenchmarkStringOut), EWorkload::StringOut))

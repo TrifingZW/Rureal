@@ -3,6 +3,10 @@
 //! 新代码使用 [`read_actor`] 并保留对象 ID 的序列号。默认只走宿主的通用原生实例帧。
 //! 只有缺少直绑或宿主明确报告**尚未派发**时才允许等价回退；失败、代际变化和未知
 //! 返回码一律终止。反射入口也必须具备同一套签名和接收者检查，不能退回裸指针 ABI。
+//!
+//! 任何性能调整都不得移除下列检查：游戏线程/关闭门、非零反射代际、带序列号的
+//! 有效对象 ID、宿主对象解析、完整函数/槽签名、调用前后代际复核。回退只能走向
+//! 同一语义的受检反射入口，不能在失败后重试或改走未检查的本地调用。
 
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -48,6 +52,26 @@ pub enum Route {
     FallbackInapplicable,
 }
 
+impl Route {
+    /// 只有该路由计为直绑命中；回退到反射不算快路。
+    #[must_use]
+    pub const fn is_direct(self) -> bool {
+        matches!(self, Self::Direct)
+    }
+
+    /// 通用受检反射入口，包括显式选择与派发前回退。
+    #[must_use]
+    pub const fn is_reflected(self) -> bool {
+        matches!(self, Self::Reflected | Self::FallbackMissing | Self::FallbackInapplicable)
+    }
+
+    /// 只有直绑在未派发前不可用时才允许回退；失败和代际变化不属于回退。
+    #[must_use]
+    pub const fn is_fallback(self) -> bool {
+        matches!(self, Self::FallbackMissing | Self::FallbackInapplicable)
+    }
+}
+
 /// 成功读取的值与来源；不以默认值表示失败。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Read<T> {
@@ -88,6 +112,20 @@ pub struct Stats {
     pub misses: u64,
     pub reflected: u64,
     pub fallbacks: u64,
+}
+
+impl Stats {
+    /// 同一模块内两个快照的差。计数器只在成功后累加，不回绕也不清零；
+    /// 基准必须在计时区间外取快照，不能把命中数换算成耗时。
+    #[must_use]
+    pub const fn saturating_since(self, earlier: Self) -> Self {
+        Self {
+            hits: self.hits.saturating_sub(earlier.hits),
+            misses: self.misses.saturating_sub(earlier.misses),
+            reflected: self.reflected.saturating_sub(earlier.reflected),
+            fallbacks: self.fallbacks.saturating_sub(earlier.fallbacks),
+        }
+    }
 }
 
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -313,6 +351,42 @@ mod tests {
     }
 
     #[test]
+    fn route_and_stats_helpers_keep_fast_path_and_reflection_separate() {
+        assert_eq!(Mode::default(), Mode::Reflected);
+        assert!(Route::Direct.is_direct());
+        assert!(!Route::Reflected.is_direct());
+        assert!(!Route::FallbackMissing.is_direct());
+        assert!(!Route::FallbackInapplicable.is_direct());
+        assert!(Route::Reflected.is_reflected());
+        assert!(Route::FallbackMissing.is_fallback());
+        assert!(Route::FallbackInapplicable.is_fallback());
+        assert!(!Route::Direct.is_reflected());
+
+        let earlier = Stats {
+            hits: 5,
+            misses: 7,
+            reflected: 11,
+            fallbacks: 2,
+        };
+        let later = Stats {
+            hits: 8,
+            misses: 7,
+            reflected: 13,
+            fallbacks: 3,
+        };
+        assert_eq!(
+            later.saturating_since(earlier),
+            Stats {
+                hits: 3,
+                misses: 0,
+                reflected: 2,
+                fallbacks: 1,
+            }
+        );
+        assert_eq!(earlier.saturating_since(later).hits, 0);
+    }
+
+    #[test]
     fn wrong_thread_and_zero_generation_never_resolve_a_reader() {
         unsafe extern "C" fn worker() -> bool {
             false
@@ -378,6 +452,45 @@ mod tests {
     }
 
     #[test]
+    fn fastpath_workload_separates_reflected_direct_and_fallback_routes() {
+        with_reflection(&HOST, || {
+            const READS: usize = 32;
+            STAMP_NOW.set(STAMP);
+            for _ in 0..READS {
+                let read = read_with(ID, STAMP, Mode::Reflected, |direct| {
+                    assert!(!direct, "Reflected must not resolve a direct key");
+                    Some(success)
+                })
+                .expect("reflected workload succeeds");
+                assert_eq!(read.route, Route::Reflected);
+            }
+            for _ in 0..READS {
+                let read = read_with(ID, STAMP, Mode::PreferDirect, |direct| {
+                    assert!(direct, "PreferDirect must try the direct key first");
+                    Some(success)
+                })
+                .expect("direct workload succeeds");
+                assert_eq!(read.route, Route::Direct);
+            }
+            for _ in 0..READS {
+                let mut resolutions = 0;
+                let read = read_with(ID, STAMP, Mode::PreferDirect, |direct| {
+                    resolutions += 1;
+                    if direct {
+                        None
+                    } else {
+                        Some(success)
+                    }
+                })
+                .expect("fallback workload succeeds");
+                // 一次直绑缺键后只走同一语义的反射入口，不回重试直绑。
+                assert_eq!((read.route, resolutions), (Route::FallbackMissing, 2));
+                assert!(read.route.is_reflected() && !read.route.is_direct());
+            }
+        });
+    }
+
+    #[test]
     fn no_retry_or_publication_after_failure_or_invalidation() {
         with_reflection(&HOST, || {
             let cases: [(Reader, ReadError); 3] = [
@@ -419,6 +532,14 @@ mod tests {
                     None
                 }),
                 Err(ReadError::MissingBinding(Route::Direct))
+            );
+            // DirectOnly also rejects an inapplicable receiver instead of using the reflected path.
+            assert_eq!(
+                read_with(ID, STAMP, Mode::DirectOnly, |fast| {
+                    assert!(fast);
+                    Some(status::<0>)
+                }),
+                Err(ReadError::Inapplicable)
             );
             assert_eq!(
                 read_with(ID, STAMP, Mode::PreferDirect, |_| None),

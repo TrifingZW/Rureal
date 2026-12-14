@@ -63,7 +63,7 @@ namespace Bind_RsScript::NativeDelegates
 	static bool MatchesTarget(const FProperty* Property, UObject* Target, FName Name)
 	{
 		UFunction* Function = Target->FindFunction(Name);
-		if (!IsValid(Function) || Function->HasAnyFunctionFlags(FUNC_Static | FUNC_Delegate)
+		if (!IsValid(Function) || Function->HasAnyFunctionFlags(FUNC_Static | FUNC_Delegate | FUNC_MulticastDelegate)
 			|| !URsFunction::MatchesReflectedSignature(GetDelegateSignatureFunction(Property), Function))
 		{
 			return false;
@@ -173,12 +173,25 @@ namespace Bind_RsScript::NativeDelegates
 			return false;
 		}
 		UObject* Owner = nullptr;
-		FDelegateProperty* Single = CastField<FDelegateProperty>(ResolveProperty(OwnerId, PropertyName, true, Owner));
+		FProperty* Property = ResolveProperty(OwnerId, PropertyName, true, Owner);
+		// A multicast (inline or sparse) property is not one writable singlecast slot.
+		// Exclude it explicitly instead of relying on the reflected property hierarchy;
+		// unbinding multicast storage as a single FScriptDelegate would corrupt its list.
+		if (Property == nullptr || CastField<FMulticastDelegateProperty>(Property) != nullptr)
+		{
+			return false;
+		}
+		FDelegateProperty* Single = CastField<FDelegateProperty>(Property);
 		if (Single == nullptr)
 		{
 			return false;
 		}
-		Single->GetPropertyValuePtr(Single->ContainerPtrToValuePtr<uint8>(Owner))->Unbind();
+		FScriptDelegate* Value = Single->GetPropertyValuePtr(Single->ContainerPtrToValuePtr<uint8>(Owner));
+		if (Value == nullptr)
+		{
+			return false;
+		}
+		Value->Unbind();
 		return true;
 	}
 

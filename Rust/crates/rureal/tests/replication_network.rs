@@ -182,16 +182,48 @@ mod tests {
                 descriptor.flags,
                 SCRIPT_FUNCTION_CALLABLE | SCRIPT_FUNCTION_RELIABLE | mode | validation
             );
+            // RPCs keep their native receiver entry but are never lowered to events.
+            assert_eq!(descriptor.flags & SCRIPT_FUNCTION_EVENT, 0);
+            assert!(descriptor.invoke.is_some());
             assert_eq!(descriptor.validate.is_some(), validated);
             assert_eq!(descriptor.param_count, count);
             // SAFETY: The descriptor count covers the static parameter array.
             let params = unsafe { core::slice::from_raw_parts(descriptor.params, count as usize) };
+            assert!(params.iter().all(|param| {
+                param.flags & (SCRIPT_PARAM_OUT | SCRIPT_PARAM_RETURN | SCRIPT_PARAM_REFERENCE) == 0
+            }));
             assert_eq!(params[0].flags, 0);
             if count == 2 {
                 assert_eq!(params[1].flags, SCRIPT_PARAM_CONST);
                 assert_eq!(params[1].kind, SCRIPT_TYPE_STRING);
             }
         }
+        // Generated `rpc_*` call-site helpers are Rust-only and never reflected again.
+        for shard in shards {
+            // SAFETY: The descriptor owns a static NUL-terminated name.
+            let name = unsafe { CStr::from_ptr(shard.descriptor.name) }.to_bytes();
+            assert!(!name.starts_with(b"rpc_"));
+        }
+    }
+
+    #[test]
+    fn custom_replication_descriptor_is_instance_scoped_and_intentional() {
+        let class = rureal::core::registry::collect_classes()
+            .into_iter()
+            .map(|class| class.descriptor)
+            .find(|descriptor| {
+                // SAFETY: The generated descriptor owns a static NUL-terminated name.
+                unsafe { CStr::from_ptr(descriptor.class_name) }.to_bytes()
+                    == NetworkProbe::NAME.as_bytes()
+            })
+            .expect("the network probe is registered");
+        assert!(class.get_custom_replication_state.is_some());
+        assert_eq!(
+            class.feature_flags & SCRIPT_CLASS_FEATURE_DECLARED_INSTANCE_STATE,
+            SCRIPT_CLASS_FEATURE_DECLARED_INSTANCE_STATE
+        );
+        assert!(class.create_instance.is_some());
+        assert!(class.destroy_instance.is_some());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 #include "GameFramework/Pawn.h"
 #include "Interop/RsInterop.h"
+#include "Kismet/KismetStringLibrary.h"
 #include "Misc/App.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/CommandLine.h"
@@ -10,10 +11,13 @@
 #include "Runtime/RsObjectId.h"
 #include "Runtime/RsRuntimeHost.h"
 #include "Rureal.h"
+#include "RsKeyedBinding.h"
 #include "Types/RsClass.h"
+#include "Types/RsFunction.h"
 #include "UObject/Class.h"
 #include "UObject/Package.h"
 #include "UObject/Script.h"
+#include "UObject/ScriptDelegates.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/StructOnScope.h"
 #include "UObject/UnrealType.h"
@@ -754,6 +758,349 @@ bool FRsGeneratedReferenceDirectionDelegateTest::RunTest(const FString& Paramete
 		EAutomationExpectedErrorFlags::Contains, 1);
 	TestTrue(TEXT("A stale sparse direction is rejected before dispatch"), InvokeProbe(10));
 	TestEqual(TEXT("Rejected sparse direction did not invoke the listener"), Listener->SparseReferenceCount, 1);
+	return true;
+}
+
+namespace
+{
+	using FKeyedDelegatePair = bool (RUREAL_KEYED_CC *)(uint64, const ANSICHAR*, uint64, const ANSICHAR*);
+	using FKeyedDelegateBroadcast = bool (RUREAL_KEYED_CC *)(uint64, const ANSICHAR*, uint8*);
+
+	template <typename T>
+	T ResolveKeyedDelegateOperation(const ANSICHAR* Key)
+	{
+		return reinterpret_cast<T>(FRsBindsRegistry::GetBoundFunction("Bind_RsScript", Key,
+			GetRurealFunctionSize(static_cast<T>(nullptr))));
+	}
+
+	/** The four published Bind_RsScript keys, resolved through the registry. */
+	struct FKeyedDelegateApi
+	{
+		FKeyedDelegatePair Add = ResolveKeyedDelegateOperation<FKeyedDelegatePair>(
+			"Bind_RsScript_AddDelegate_v1_bool_u64_utf8_u64_utf8_c64");
+		FKeyedDelegatePair Remove = ResolveKeyedDelegateOperation<FKeyedDelegatePair>(
+			"Bind_RsScript_RemoveDelegate_v1_bool_u64_utf8_u64_utf8_c64");
+		FKeyedDelegatePair Contains = ResolveKeyedDelegateOperation<FKeyedDelegatePair>(
+			"Bind_RsScript_ContainsDelegate_v1_bool_u64_utf8_u64_utf8_c64");
+		FKeyedDelegateBroadcast Broadcast = ResolveKeyedDelegateOperation<FKeyedDelegateBroadcast>(
+			"Bind_RsScript_BroadcastDelegate_v1_bool_u64_utf8_bytes_c64");
+	};
+
+	/** Transient class plus owner used to probe one reflected delegate signature. */
+	struct FSignatureProbe
+	{
+		TStrongObjectPtr<URsClass> Class;
+		TStrongObjectPtr<UObject> Owner;
+		FDelegateProperty* Property = nullptr;
+		uint64 OwnerId = 0;
+
+		uint8* Data() const
+		{
+			return Property != nullptr ? Property->ContainerPtrToValuePtr<uint8>(Owner.Get()) : nullptr;
+		}
+	};
+
+	/** Links a singlecast delegate property to an arbitrary reflected signature. */
+	FSignatureProbe CreateSignatureProbe(UFunction* Signature, const TCHAR* PropertyName, bool bReadOnly = false)
+	{
+		UClass* const BaseClass = UObject::StaticClass();
+		FSignatureProbe Probe;
+		Probe.Class = TStrongObjectPtr<URsClass>(NewObject<URsClass>(GetTransientPackage(), NAME_None, RF_Transient));
+		Probe.Class->SetSuperStruct(BaseClass);
+		Probe.Class->ClassFlags = CLASS_Transient;
+		Probe.Class->ClassWithin = BaseClass->ClassWithin;
+		Probe.Property = new FDelegateProperty(Probe.Class.Get(), FName(PropertyName));
+		Probe.Property->SignatureFunction = Signature;
+		if (bReadOnly)
+		{
+			Probe.Property->SetPropertyFlags(CPF_BlueprintReadOnly);
+		}
+		Probe.Class->AddCppProperty(Probe.Property);
+		Probe.Class->Bind();
+		Probe.Class->StaticLink(true);
+		Probe.Class->AssembleReferenceTokenStream();
+		Probe.Class->GetDefaultObject();
+		Probe.Class->UpdateCustomPropertyListForPostConstruction();
+		Probe.Owner = TStrongObjectPtr<UObject>(
+			NewObject<UObject>(GetTransientPackage(), Probe.Class.Get(), NAME_None, RF_Transient));
+		Probe.OwnerId = Rureal::Interop::MakeObjectId(Probe.Owner.Get());
+		return Probe;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsNativeDelegateSignatureTest, "Rureal.Interop.NativeDelegateSignature",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+/** Admission is decided by the property's reflected signature before any storage changes. */
+bool FRsNativeDelegateSignatureTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const FKeyedDelegateApi Api;
+	if (!TestTrue(TEXT("Resolve the published Add operation"), Api.Add != nullptr)
+		|| !TestTrue(TEXT("Resolve the published Remove operation"), Api.Remove != nullptr)
+		|| !TestTrue(TEXT("Resolve the published Contains operation"), Api.Contains != nullptr))
+	{
+		return false;
+	}
+
+	UClass* const ActorClass = AActor::StaticClass();
+	UObject* const ActorTarget = ActorClass->GetDefaultObject();
+	UFunction* const Location = ActorClass->FindFunctionByName(TEXT("K2_GetActorLocation"));
+	UFunction* const Rotation = ActorClass->FindFunctionByName(TEXT("K2_GetActorRotation"));
+	if (!TestNotNull(TEXT("Actor location fixture"), Location)
+		|| !TestNotNull(TEXT("Actor rotation fixture"), Rotation)
+		|| !TestNotNull(TEXT("Actor binding target"), ActorTarget))
+	{
+		return false;
+	}
+
+	FSignatureProbe Probe = CreateSignatureProbe(Location, TEXT("SignatureFixture"));
+	const uint64 TargetId = Rureal::Interop::MakeObjectId(ActorTarget);
+	if (!TestTrue(TEXT("Probe owner and target have live ids"), Probe.OwnerId != 0 && TargetId != 0))
+	{
+		return false;
+	}
+
+	TestTrue(TEXT("A signature-compatible native function binds"),
+		Api.Add(Probe.OwnerId, "SignatureFixture", TargetId, "K2_GetActorLocation"));
+	TestTrue(TEXT("The admitted pair is present"),
+		Api.Contains(Probe.OwnerId, "SignatureFixture", TargetId, "K2_GetActorLocation"));
+	TestFalse(TEXT("An incompatible return type is rejected before binding"),
+		Api.Add(Probe.OwnerId, "SignatureFixture", TargetId, "K2_GetActorRotation"));
+	TestFalse(TEXT("An unknown target function is rejected"),
+		Api.Add(Probe.OwnerId, "SignatureFixture", TargetId, "RurealMissingDelegateTarget"));
+	TestFalse(TEXT("A zero target is rejected"),
+		Api.Add(Probe.OwnerId, "SignatureFixture", 0, "K2_GetActorLocation"));
+	TestFalse(TEXT("An id without a live serial does not identify a UObject target"),
+		Api.Add(Probe.OwnerId, "SignatureFixture", TargetId & 0xffffffffull, "K2_GetActorLocation"));
+	TestTrue(TEXT("Rejected binds kept the original pair"),
+		Api.Contains(Probe.OwnerId, "SignatureFixture", TargetId, "K2_GetActorLocation"));
+
+	// A static function whose reflected signature matches the property's is still rejected.
+	UClass* const StringClass = UKismetStringLibrary::StaticClass();
+	UObject* const StringTarget = StringClass->GetDefaultObject();
+	UFunction* const Concat = StringClass->FindFunctionByName(
+		GET_FUNCTION_NAME_CHECKED(UKismetStringLibrary, Concat_StrStr));
+	if (!TestNotNull(TEXT("Static string fixture"), Concat)
+		|| !TestNotNull(TEXT("Static string target"), StringTarget))
+	{
+		return false;
+	}
+	FSignatureProbe StaticProbe = CreateSignatureProbe(Concat, TEXT("StaticFixture"));
+	TestFalse(TEXT("A static target function is rejected"),
+		Api.Add(StaticProbe.OwnerId, "StaticFixture",
+			Rureal::Interop::MakeObjectId(StringTarget), "Concat_StrStr"));
+
+	// 参数形状相同但类型不同的目标同样必须在写入存储前被拒绝。
+	const FMulticastDelegateProperty* const ContainerProperty = FindFProperty<FMulticastDelegateProperty>(
+		URsDelegateTestListener::StaticClass(), TEXT("ContainerNotify"));
+	TStrongObjectPtr<URsDelegateTestListener> ContainerTarget(NewObject<URsDelegateTestListener>());
+	if (!TestNotNull(TEXT("Container signature fixture"), ContainerProperty)
+		|| !TestNotNull(TEXT("Container signature function"), ContainerProperty->SignatureFunction.Get())
+		|| !TestNotNull(TEXT("Container binding target"), ContainerTarget.Get()))
+	{
+		return false;
+	}
+	FSignatureProbe ContainerProbe = CreateSignatureProbe(
+		ContainerProperty->SignatureFunction, TEXT("ContainerFixture"));
+	const uint64 ContainerTargetId = Rureal::Interop::MakeObjectId(ContainerTarget.Get());
+	TestTrue(TEXT("A parameter-compatible target binds"),
+		Api.Add(ContainerProbe.OwnerId, "ContainerFixture", ContainerTargetId, "OnLabels"));
+	TestFalse(TEXT("A different parameter type is rejected before binding"),
+		Api.Add(ContainerProbe.OwnerId, "ContainerFixture", ContainerTargetId, "OnTest"));
+	TestTrue(TEXT("The rejected parameter target kept the original pair"),
+		Api.Contains(ContainerProbe.OwnerId, "ContainerFixture", ContainerTargetId, "OnLabels"));
+	// 委托签名函数与属性共享参数帧，但没有可分派的函数体，不能成为绑定目标。
+	TestFalse(TEXT("A delegate signature function is never a target"),
+		URsFunction::MatchesReflectedSignature(
+			ContainerProperty->SignatureFunction, ContainerProperty->SignatureFunction));
+	TestTrue(TEXT("Removing the parameter-compatible pair succeeds"),
+		Api.Remove(ContainerProbe.OwnerId, "ContainerFixture", ContainerTargetId, "OnLabels"));
+
+	// A writable, non-delegate property has no bindable signature.
+	TStrongObjectPtr<URsDelegateTestListener> Listener(NewObject<URsDelegateTestListener>());
+	TestFalse(TEXT("A non-delegate property is rejected"),
+		Api.Add(Rureal::Interop::MakeObjectId(Listener.Get()), "ReplacementObject", TargetId,
+			"K2_GetActorLocation"));
+
+	TestTrue(TEXT("Removing the exact admitted pair succeeds"),
+		Api.Remove(Probe.OwnerId, "SignatureFixture", TargetId, "K2_GetActorLocation"));
+	TestFalse(TEXT("The removed pair is no longer present"),
+		Api.Contains(Probe.OwnerId, "SignatureFixture", TargetId, "K2_GetActorLocation"));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsNativeDelegateRemovalTest, "Rureal.Interop.NativeDelegateRemoval",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+/** Removal accepts only the exact bound pair, and the clear sentinel is singlecast-only. */
+bool FRsNativeDelegateRemovalTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const FKeyedDelegateApi Api;
+	if (!TestTrue(TEXT("Resolve the published Add operation"), Api.Add != nullptr)
+		|| !TestTrue(TEXT("Resolve the published Remove operation"), Api.Remove != nullptr)
+		|| !TestTrue(TEXT("Resolve the published Contains operation"), Api.Contains != nullptr)
+		|| !TestTrue(TEXT("Resolve the published Broadcast operation"), Api.Broadcast != nullptr))
+	{
+		return false;
+	}
+
+	TStrongObjectPtr<URsDelegateTestListener> First(NewObject<URsDelegateTestListener>());
+	TStrongObjectPtr<URsDelegateTestListener> Second(NewObject<URsDelegateTestListener>());
+	TStrongObjectPtr<URsReferenceDelegateTestOwner> SingleOwner(NewObject<URsReferenceDelegateTestOwner>());
+	TStrongObjectPtr<URsReferenceMulticastTestOwner> MultiOwner(NewObject<URsReferenceMulticastTestOwner>());
+	const uint64 FirstId = Rureal::Interop::MakeObjectId(First.Get());
+	const uint64 SecondId = Rureal::Interop::MakeObjectId(Second.Get());
+	const uint64 SingleId = Rureal::Interop::MakeObjectId(SingleOwner.Get());
+	const uint64 MultiId = Rureal::Interop::MakeObjectId(MultiOwner.Get());
+
+	const FDelegateProperty* SingleProperty = FindFProperty<FDelegateProperty>(
+		URsReferenceDelegateTestOwner::StaticClass(), TEXT("ReferenceQuery"));
+	const FMulticastDelegateProperty* MulticastProperty = FindFProperty<FMulticastDelegateProperty>(
+		URsReferenceMulticastTestOwner::StaticClass(), TEXT("InValueNotify"));
+	if (!TestNotNull(TEXT("Singlecast signature fixture"), SingleProperty)
+		|| !TestNotNull(TEXT("Multicast signature fixture"), MulticastProperty)
+		|| !TestNotNull(TEXT("Singlecast reflected signature"), SingleProperty->SignatureFunction.Get())
+		|| !TestNotNull(TEXT("Multicast reflected signature"), MulticastProperty->SignatureFunction.Get()))
+	{
+		return false;
+	}
+
+	// Singlecast: only the exact object/function pair may be removed.
+	if (!TestTrue(TEXT("Bind the singlecast pair"),
+			Api.Add(SingleId, "ReferenceQuery", FirstId, "OnReferences"))
+		|| !TestTrue(TEXT("Binding the same singlecast pair again is idempotent"),
+			Api.Add(SingleId, "ReferenceQuery", FirstId, "OnReferences")))
+	{
+		return false;
+	}
+	FStructOnScope SingleFrame(SingleProperty->SignatureFunction);
+	const int32 SingleBefore = First->ReferenceCount;
+	if (!TestTrue(TEXT("Broadcast the singlecast pair"),
+		Api.Broadcast(SingleId, "ReferenceQuery", SingleFrame.GetStructMemory())))
+	{
+		return false;
+	}
+	TestEqual(TEXT("Duplicate singlecast binding dispatched once"), First->ReferenceCount - SingleBefore, 1);
+	TestFalse(TEXT("A compatible sibling function on the same object does not remove the pair"),
+		Api.Remove(SingleId, "ReferenceQuery", FirstId, "OnMulticastReferences"));
+	TestTrue(TEXT("The original singlecast pair survived the function mismatch"),
+		Api.Contains(SingleId, "ReferenceQuery", FirstId, "OnReferences"));
+	TestFalse(TEXT("The same function on another object does not remove the pair"),
+		Api.Remove(SingleId, "ReferenceQuery", SecondId, "OnReferences"));
+	TestTrue(TEXT("The original singlecast pair survived the object mismatch"),
+		Api.Contains(SingleId, "ReferenceQuery", FirstId, "OnReferences"));
+	TestFalse(TEXT("A zero target with a name is not the clear sentinel"),
+		Api.Remove(SingleId, "ReferenceQuery", 0, "OnReferences"));
+	TestFalse(TEXT("A null name is not the clear sentinel"),
+		Api.Remove(SingleId, "ReferenceQuery", 0, nullptr));
+	TestTrue(TEXT("Rejected sentinels preserved the singlecast pair"),
+		Api.Contains(SingleId, "ReferenceQuery", FirstId, "OnReferences"));
+	TestTrue(TEXT("Removing the exact singlecast pair succeeds"),
+		Api.Remove(SingleId, "ReferenceQuery", FirstId, "OnReferences"));
+	TestFalse(TEXT("The exact singlecast pair is gone"),
+		Api.Contains(SingleId, "ReferenceQuery", FirstId, "OnReferences"));
+	TestTrue(TEXT("The clear sentinel succeeds on an empty writable singlecast"),
+		Api.Remove(SingleId, "ReferenceQuery", 0, ""));
+	TestTrue(TEXT("The clear sentinel is idempotent on an empty singlecast"),
+		Api.Remove(SingleId, "ReferenceQuery", 0, ""));
+	TestFalse(TEXT("A non-delegate property rejects the clear sentinel"),
+		Api.Remove(Rureal::Interop::MakeObjectId(First.Get()), "ReplacementObject", 0, ""));
+
+	// A read-only singlecast must reject the sentinel even when it holds a binding.
+	FSignatureProbe ReadOnlyProbe = CreateSignatureProbe(
+		SingleProperty->SignatureFunction, TEXT("ReadOnlyFixture"), true);
+	FScriptDelegate Seeded;
+	Seeded.BindUFunction(First.Get(), GET_FUNCTION_NAME_CHECKED(URsDelegateTestListener, OnReferences));
+	ReadOnlyProbe.Property->SetPropertyValue(ReadOnlyProbe.Data(), Seeded);
+	TestTrue(TEXT("The read-only singlecast was seeded directly"),
+		ReadOnlyProbe.Property->GetPropertyValuePtr(ReadOnlyProbe.Data())->IsBound());
+	TestFalse(TEXT("The clear sentinel rejects a read-only singlecast"),
+		Api.Remove(ReadOnlyProbe.OwnerId, "ReadOnlyFixture", 0, ""));
+	TestTrue(TEXT("The read-only singlecast binding was preserved"),
+		ReadOnlyProbe.Property->GetPropertyValuePtr(ReadOnlyProbe.Data())->IsBound());
+
+	// Multicast: an exact pair removes one entry, and the clear sentinel is rejected.
+	if (!TestTrue(TEXT("Bind the first multicast pair"),
+			Api.Add(MultiId, "InValueNotify", FirstId, "OnReferences"))
+		|| !TestTrue(TEXT("Binding the same multicast pair again is idempotent"),
+			Api.Add(MultiId, "InValueNotify", FirstId, "OnReferences"))
+		|| !TestTrue(TEXT("Bind a second multicast pair"),
+			Api.Add(MultiId, "InValueNotify", SecondId, "OnReferences")))
+	{
+		return false;
+	}
+	FStructOnScope MultiFrame(MulticastProperty->SignatureFunction);
+	const int32 MultiFirstBefore = First->ReferenceCount;
+	const int32 MultiSecondBefore = Second->ReferenceCount;
+	if (!TestTrue(TEXT("Broadcast the multicast pairs"),
+		Api.Broadcast(MultiId, "InValueNotify", MultiFrame.GetStructMemory())))
+	{
+		return false;
+	}
+	TestEqual(TEXT("Duplicate multicast binding dispatched once"), First->ReferenceCount - MultiFirstBefore, 1);
+	TestEqual(TEXT("The second multicast pair dispatched once"), Second->ReferenceCount - MultiSecondBefore, 1);
+	TestFalse(TEXT("An absent compatible pair on the multicast list cannot be removed"),
+		Api.Remove(MultiId, "InValueNotify", FirstId, "OnMulticastReferences"));
+	TestTrue(TEXT("Both multicast pairs survived the absent removal"),
+		Api.Contains(MultiId, "InValueNotify", FirstId, "OnReferences")
+		&& Api.Contains(MultiId, "InValueNotify", SecondId, "OnReferences"));
+	TestFalse(TEXT("The clear sentinel is rejected for a multicast delegate"),
+		Api.Remove(MultiId, "InValueNotify", 0, ""));
+	TestTrue(TEXT("The rejected sentinel preserved both multicast pairs"),
+		Api.Contains(MultiId, "InValueNotify", FirstId, "OnReferences")
+		&& Api.Contains(MultiId, "InValueNotify", SecondId, "OnReferences"));
+	TestTrue(TEXT("Removing the exact multicast pair succeeds"),
+		Api.Remove(MultiId, "InValueNotify", FirstId, "OnReferences"));
+	TestFalse(TEXT("Only the removed multicast pair is gone"),
+		Api.Contains(MultiId, "InValueNotify", FirstId, "OnReferences"));
+	TestTrue(TEXT("The sibling multicast pair remains"),
+		Api.Contains(MultiId, "InValueNotify", SecondId, "OnReferences"));
+	TestFalse(TEXT("A second removal of the same multicast pair fails"),
+		Api.Remove(MultiId, "InValueNotify", FirstId, "OnReferences"));
+	TestTrue(TEXT("Removing the last multicast pair succeeds"),
+		Api.Remove(MultiId, "InValueNotify", SecondId, "OnReferences"));
+
+	// Sparse delegates share the exact-pair contract, but never the singlecast clear
+	// sentinel: clearing sparse storage like one FScriptDelegate would corrupt it.
+	TStrongObjectPtr<URsReferenceSparseTestOwner> SparseOwner(NewObject<URsReferenceSparseTestOwner>());
+	const uint64 SparseId = Rureal::Interop::MakeObjectId(SparseOwner.Get());
+	const FMulticastDelegateProperty* SparseProperty = FindFProperty<FMulticastDelegateProperty>(
+		URsReferenceSparseTestOwner::StaticClass(), TEXT("SparseReferenceNotify"));
+	if (!TestNotNull(TEXT("Sparse signature fixture"), SparseProperty)
+		|| !TestNotNull(TEXT("Sparse reflected signature"), SparseProperty->SignatureFunction.Get()))
+	{
+		return false;
+	}
+	if (!TestTrue(TEXT("Bind the sparse pair"),
+			Api.Add(SparseId, "SparseReferenceNotify", FirstId, "OnReferences"))
+		|| !TestTrue(TEXT("Binding the same sparse pair again is idempotent"),
+			Api.Add(SparseId, "SparseReferenceNotify", FirstId, "OnReferences"))
+		|| !TestTrue(TEXT("Bind a second sparse pair"),
+			Api.Add(SparseId, "SparseReferenceNotify", SecondId, "OnReferences")))
+	{
+		return false;
+	}
+	TestFalse(TEXT("An absent compatible pair on the sparse list cannot be removed"),
+		Api.Remove(SparseId, "SparseReferenceNotify", FirstId, "OnMulticastReferences"));
+	TestFalse(TEXT("The clear sentinel is rejected for a sparse delegate"),
+		Api.Remove(SparseId, "SparseReferenceNotify", 0, ""));
+	TestFalse(TEXT("A zero target with a name is not accepted for sparse either"),
+		Api.Remove(SparseId, "SparseReferenceNotify", 0, "OnReferences"));
+	TestTrue(TEXT("The rejected removals preserved both sparse pairs"),
+		Api.Contains(SparseId, "SparseReferenceNotify", FirstId, "OnReferences")
+		&& Api.Contains(SparseId, "SparseReferenceNotify", SecondId, "OnReferences"));
+	TestTrue(TEXT("Removing the exact sparse pair succeeds"),
+		Api.Remove(SparseId, "SparseReferenceNotify", FirstId, "OnReferences"));
+	TestFalse(TEXT("Only the removed sparse pair is gone"),
+		Api.Contains(SparseId, "SparseReferenceNotify", FirstId, "OnReferences"));
+	TestTrue(TEXT("The sibling sparse pair remains"),
+		Api.Contains(SparseId, "SparseReferenceNotify", SecondId, "OnReferences"));
+	TestFalse(TEXT("A second removal of the same sparse pair fails"),
+		Api.Remove(SparseId, "SparseReferenceNotify", FirstId, "OnReferences"));
+	TestTrue(TEXT("Removing the last sparse pair succeeds"),
+		Api.Remove(SparseId, "SparseReferenceNotify", SecondId, "OnReferences"));
 	return true;
 }
 

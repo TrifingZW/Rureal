@@ -1,4 +1,18 @@
-//! Blueprint 多播委派属性的广播。
+//! Blueprint 单播、多播与稀疏委派属性的绑定、移除、包含与分派。
+//!
+//! 三类属性共用宿主发布键，但调用语义不同：
+//!
+//! - 单播 [`add`] 替换当前绑定；多播与稀疏 [`add`] 是幂等追加。
+//! - 多播与稀疏 [`remove`] 只移除完全匹配的对象/函数对，未命中时保留原绑定。
+//! - 单播 [`remove`] 接受宿主约定的无参清除哨兵 `(0, "")`；[`clear`] 是同一
+//!   契约的显式入口。部分哨兵（目标为 `0` 但函数名非空，或目标非 `0` 但函数名
+//!   为空）一律拒绝。
+//! - [`contains`] 只报告完全匹配的绑定；已清空的单播槽不包含任何目标。
+//!
+//! 绑定、移除与包含直接提交宿主的单次调用结果，失败不回滚已经发生的绑定变化。
+//! [`broadcast`] 与 [`execute`] 是原始分派入口；生成代码改用 [`execute_checked`]，
+//! 在写入实参和分派前核对参数方向、槽形状与返回槽。分派成功后由调用方暂存输出，
+//! 任一读取失败都只返回 `None` 而不发布部分结果；已经发生的 UE 回调副作用不回滚。
 
 use std::ffi::{CString, c_char, c_void};
 use std::mem::size_of;
@@ -7,7 +21,7 @@ use crate::binds::{self, OwnedSlotKind};
 use crate::engine::{CallBuffer, ObjectPtr};
 use rureal_sys::{PARAM_DIRECTION_INOUT, PARAM_DIRECTION_OUT};
 
-/// 传给多播委派的一个参数值。
+/// 传给委派的一个参数值，按生成器给出的反射顺序写入。
 #[derive(Clone, Copy, Debug)]
 pub enum Value<'a> {
     /// `int32` 值。
@@ -30,11 +44,16 @@ pub enum Value<'a> {
     InterfaceChecked(u64, &'a str),
 }
 
-/// 将 `target_id` 上的 `function_name` 绑定到具名多播委派。
+/// 将 `target_id` 上的 `function_name` 绑定到具名委派属性。
 ///
-/// 目标函数必须是反射 UFunction；脚本类函数天然满足该约束。
-/// 目标无效或属性缺失时返回 `false`；重复绑定由多播委派自动去重。
+/// 单播属性替换当前绑定；多播与稀疏属性幂等追加，重复绑定不会产生第二份。
+/// 目标函数必须是签名匹配的反射 UFunction；脚本类函数天然满足该约束。
+/// 空属性名、空目标、空函数名、属性缺失或签名不匹配时返回 `false`，失败不会
+/// 改动已有绑定。
 pub fn add(object_id: u64, delegate_name: &str, target_id: u64, function_name: &str) -> bool {
+    if delegate_name.is_empty() || !valid_binding_endpoint(target_id, function_name) {
+        return false;
+    }
     let Some(reflection) = binds::reflection() else {
         return false;
     };
@@ -47,8 +66,23 @@ pub fn add(object_id: u64, delegate_name: &str, target_id: u64, function_name: &
     unsafe { (reflection.add_delegate)(object_id, delegate.as_ptr(), target_id, function.as_ptr()) }
 }
 
-/// 从具名多播委派移除绑定。
+/// 从具名委派属性移除绑定。
+///
+/// 多播与稀疏属性只移除完全匹配的对象/函数对；未命中时返回 `false` 并保留原
+/// 绑定。单播属性既接受完全匹配的移除，也接受宿主约定的无参清除哨兵
+/// `(0, "")`；[`clear`] 是同一契约的显式入口。部分哨兵一律返回 `false`，不会
+/// 把多播列表误当成单个 `FScriptDelegate` 清除。
 pub fn remove(object_id: u64, delegate_name: &str, target_id: u64, function_name: &str) -> bool {
+    if delegate_name.is_empty() {
+        return false;
+    }
+    if target_id == 0 {
+        return function_name.is_empty() && clear(object_id, delegate_name);
+    }
+    if function_name.is_empty() {
+        return false;
+    }
+
     let Some(reflection) = binds::reflection() else {
         return false;
     };
@@ -63,8 +97,14 @@ pub fn remove(object_id: u64, delegate_name: &str, target_id: u64, function_name
     }
 }
 
-/// 具名多播委派是否已包含该绑定。
+/// 具名委派属性是否已包含该绑定。
+///
+/// 只报告完全匹配的对象/函数对；单播槽已清空或目标为空时返回 `false`。
+/// 空属性名、空目标与空函数名直接拒绝，不触发宿主查询。
 pub fn contains(object_id: u64, delegate_name: &str, target_id: u64, function_name: &str) -> bool {
+    if delegate_name.is_empty() || !valid_binding_endpoint(target_id, function_name) {
+        return false;
+    }
     let Some(reflection) = binds::reflection() else {
         return false;
     };
@@ -77,6 +117,30 @@ pub fn contains(object_id: u64, delegate_name: &str, target_id: u64, function_na
     unsafe {
         (reflection.contains_delegate)(object_id, delegate.as_ptr(), target_id, function.as_ptr())
     }
+}
+
+/// 清除具名单播委派属性的当前绑定。
+///
+/// 这是无参单播 `unbind_*` 使用的宿主哨兵 `(target 0, function "")`。槽已为空
+/// 时也返回 `true`；多播或稀疏属性、空属性名返回 `false`。
+pub fn clear(object_id: u64, delegate_name: &str) -> bool {
+    if delegate_name.is_empty() {
+        return false;
+    }
+    let Some(reflection) = binds::reflection() else {
+        return false;
+    };
+    let Ok(delegate) = CString::new(delegate_name) else {
+        return false;
+    };
+
+    // SAFETY: 属性名以 NUL 结尾且在调用期间有效；空函数名是宿主约定的清除哨兵。
+    unsafe { (reflection.remove_delegate)(object_id, delegate.as_ptr(), 0, c"".as_ptr()) }
+}
+
+/// 绑定与查询操作都要求真实的非零目标和非空函数名。
+fn valid_binding_endpoint(target_id: u64, function_name: &str) -> bool {
+    target_id != 0 && !function_name.is_empty()
 }
 
 /// 单播委派执行后的返回槽视图。
@@ -334,9 +398,11 @@ impl ReturnContainer<'_> {
     }
 }
 
-/// 在 `object_id` 上广播具名多播委派。
+/// 在 `object_id` 上广播具名多播或稀疏委派。
 ///
-/// 签名或属性缺失，或某个值无法写入参数缓冲区时返回 `false`。
+/// 参数按反射顺序写入。这是原始入口，不做方向与签名预检；生成的多播与稀疏
+/// 包装器改用 [`execute_checked`]。签名或属性缺失，或某个值无法写入参数缓冲区
+/// 时返回 `false`。分派失败不发布输出；已经发生的 UE 回调副作用不回滚。
 pub fn broadcast(object_id: u64, delegate_name: &str, values: &[Value<'_>]) -> bool {
     let Some(indexed) = index_values(values) else {
         return false;
@@ -345,6 +411,9 @@ pub fn broadcast(object_id: u64, delegate_name: &str, values: &[Value<'_>]) -> b
 }
 
 /// 在 `object_id` 上执行具名单播委派，并返回可读取返回槽的帧。
+///
+/// 这是原始入口，不做方向与槽预检；生成代码改用 [`execute_checked`]。返回
+/// `None` 表示签名缺失、实参写入失败或分派被拒绝，此时调用方不得发布输出。
 pub fn execute(object_id: u64, delegate_name: &str, values: &[Value<'_>]) -> Option<Frame> {
     let indexed = index_values(values)?;
     execute_indexed(object_id, delegate_name, &indexed)
@@ -359,6 +428,9 @@ fn index_values<'a>(values: &[Value<'a>]) -> Option<Vec<(i32, Value<'a>)>> {
 }
 
 /// 在 `object_id` 上执行具名单播委派，并按反射参数索引写入输入。
+///
+/// 与 [`execute`] 一样是原始入口，不做方向与签名预检；生成代码改用
+/// [`execute_checked`]。
 pub fn execute_indexed(
     object_id: u64,
     delegate_name: &str,
@@ -505,9 +577,11 @@ impl CheckedSignature<'_> {
     }
 }
 
-/// Dispatch a generated delegate only after matching its reflected parameter
-/// directions and supported slot shapes, including declared reference types.
-/// Generators emit a slot expectation for every parameter.
+/// 仅在核对反射参数方向、受支持槽形状与返回槽后分派生成的委派。
+///
+/// 生成器为每个参数发射槽预期；数量、方向或形状不一致时，在写入实参和分派前
+/// 返回 `None`，已分配的帧随返回值一起释放。成功返回的帧由调用方暂存输出，
+/// 任一读取失败都不得发布部分结果；分派已产生的副作用不回滚。
 #[doc(hidden)]
 pub fn execute_checked(
     object_id: u64,
@@ -1031,6 +1105,152 @@ mod tests {
                 assert_eq!(host.allocations, 0, "{label}: no frame allocation");
                 assert_eq!(host.dispatches, 0, "{label}: no dispatch");
             }
+        });
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum BindingCall {
+        Add {
+            target: u64,
+            function: String,
+        },
+        Remove {
+            target: u64,
+            function: String,
+        },
+        Contains {
+            target: u64,
+            function: String,
+        },
+    }
+
+    thread_local! {
+        static BINDING_CALLS: RefCell<Vec<BindingCall>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn record_binding(call: BindingCall) -> bool {
+        BINDING_CALLS.with_borrow_mut(|calls| calls.push(call));
+        true
+    }
+
+    fn binding_function(function: *const c_char) -> String {
+        if function.is_null() {
+            "<null>".into()
+        } else {
+            unsafe { CStr::from_ptr(function) }.to_string_lossy().into_owned()
+        }
+    }
+
+    unsafe extern "C" fn add_delegate(
+        _: u64,
+        _: *const c_char,
+        target: u64,
+        function: *const c_char,
+    ) -> bool {
+        record_binding(BindingCall::Add {
+            target,
+            function: binding_function(function),
+        })
+    }
+
+    unsafe extern "C" fn remove_delegate(
+        _: u64,
+        _: *const c_char,
+        target: u64,
+        function: *const c_char,
+    ) -> bool {
+        record_binding(BindingCall::Remove {
+            target,
+            function: binding_function(function),
+        })
+    }
+
+    unsafe extern "C" fn contains_delegate(
+        _: u64,
+        _: *const c_char,
+        target: u64,
+        function: *const c_char,
+    ) -> bool {
+        record_binding(BindingCall::Contains {
+            target,
+            function: binding_function(function),
+        })
+    }
+
+    #[test]
+    fn binding_operations_forward_pairs_and_singlecast_clear_sentinel() {
+        use delegate_test_support::{DelegateTestBinds, with_bindings};
+
+        static BINDS: LazyLock<DelegateTestBinds> = LazyLock::new(|| {
+            let mut reflection = binds::ReflectionBinds::unused_for_test();
+            reflection.add_delegate = add_delegate;
+            reflection.remove_delegate = remove_delegate;
+            reflection.contains_delegate = contains_delegate;
+            DelegateTestBinds {
+                reflection,
+                describe,
+                owned: OwnedCallFrameBinds {
+                    create,
+                    release,
+                    live,
+                    slot_width,
+                },
+                container_match,
+            }
+        });
+
+        with_bindings(&BINDS, || {
+            BINDING_CALLS.with_borrow_mut(|calls| calls.clear());
+
+            // Exact object/function pairs forward unchanged for every delegate kind.
+            assert!(add(OBJECT_ID, "OnSignal", 11, "OnPrimary"));
+            assert!(contains(OBJECT_ID, "OnSignal", 11, "OnPrimary"));
+            assert!(remove(OBJECT_ID, "OnSignal", 11, "OnPrimary"));
+
+            // The no-arg singlecast clear is the `(0, "")` sentinel; the explicit
+            // `clear` entry and the generated `remove(..., 0, "")` call agree.
+            assert!(clear(OBJECT_ID, "OnSignal"));
+            assert!(remove(OBJECT_ID, "OnSignal", 0, ""));
+
+            // Partial sentinels, empty endpoints and interior NULs are rejected
+            // before the host so no unintended binding changes can occur.
+            assert!(!add(OBJECT_ID, "OnSignal", 0, "OnPrimary"));
+            assert!(!add(OBJECT_ID, "OnSignal", 11, ""));
+            assert!(!contains(OBJECT_ID, "OnSignal", 0, "OnPrimary"));
+            assert!(!contains(OBJECT_ID, "OnSignal", 11, ""));
+            assert!(!remove(OBJECT_ID, "OnSignal", 0, "OnPrimary"));
+            assert!(!remove(OBJECT_ID, "OnSignal", 11, ""));
+            assert!(!clear(OBJECT_ID, ""));
+            assert!(!add(OBJECT_ID, "", 11, "OnPrimary"));
+            assert!(!add(OBJECT_ID, "On\0Signal", 11, "OnPrimary"));
+            assert!(!contains(OBJECT_ID, "On\0Signal", 11, "OnPrimary"));
+            assert!(!remove(OBJECT_ID, "On\0Signal", 11, "OnPrimary"));
+
+            assert_eq!(
+                BINDING_CALLS.with_borrow_mut(std::mem::take),
+                vec![
+                    BindingCall::Add {
+                        target: 11,
+                        function: "OnPrimary".into()
+                    },
+                    BindingCall::Contains {
+                        target: 11,
+                        function: "OnPrimary".into()
+                    },
+                    BindingCall::Remove {
+                        target: 11,
+                        function: "OnPrimary".into()
+                    },
+                    BindingCall::Remove {
+                        target: 0,
+                        function: String::new()
+                    },
+                    BindingCall::Remove {
+                        target: 0,
+                        function: String::new()
+                    },
+                ]
+            );
         });
     }
 }

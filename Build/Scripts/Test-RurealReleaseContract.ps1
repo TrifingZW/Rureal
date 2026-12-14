@@ -61,8 +61,9 @@ function Get-ReleaseGitPaths([string[]] $Arguments, [switch] $AllowNoMatch) {
 
 $Versions = Get-ReleaseVersions $ReadSource
 $StageOptions = & $ReadSource 'Rust/xtask/src/options.rs'
-foreach ($Document in @('README.md', 'README.zh-CN.md', 'Docs/Abi-Contract.zh-CN.md',
-        'Templates/Blank/README.md', 'Templates/RustOnly/README.md')) {
+$Declared = @('README.md', 'README.zh-CN.md', 'Docs/Abi-Contract.zh-CN.md',
+    'Templates/Blank/README.md', 'Templates/RustOnly/README.md')
+foreach ($Document in $Declared) {
     $Markdown = & $ReadSource $Document
     Assert-ReleaseDocument $Document $Markdown $Versions
     if ($Document -cne 'Docs/Abi-Contract.zh-CN.md') {
@@ -75,6 +76,12 @@ if ($Tracked -cnotcontains 'Rureal.uplugin') {
     throw "${Root}: missing Rureal.uplugin in Git index. Use the plugin checkout, not an empty gitlink/export."
 }
 foreach ($File in $Tracked) { Assert-ReleaseTrackedPath $File }
+# Reject a second version table in any other tracked document. The canonical
+# tables above still carry every key exactly once.
+foreach ($File in $Tracked) {
+    if ($File -cnotmatch '\.md$' -or $Declared -ccontains $File) { continue }
+    Assert-ReleaseDocumentMirror $File (& $ReadSource $File) $Versions
+}
 # Catch renamed bindings/catalogs in the index even if the working copy differs.
 $Generated = @(Get-ReleaseGitPaths -AllowNoMatch -Arguments @('grep', '--cached', '--no-color', '-I', '-l', '-z', '-E',
     '-e', $script:ReleaseGeneratedHeader, '--', '*.rs'))

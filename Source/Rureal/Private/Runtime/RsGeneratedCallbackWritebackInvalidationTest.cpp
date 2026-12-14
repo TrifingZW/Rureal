@@ -11,8 +11,8 @@
 
 namespace
 {
-	constexpr int32 CallerOutput = -31;
-	constexpr int32 CallerReturn = -47;
+	constexpr int32 WritebackCallerOutput = -31;
+	constexpr int32 WritebackCallerReturn = -47;
 	constexpr int32 RustOutput = 101;
 	constexpr int32 RustReturn = 102;
 
@@ -87,8 +87,8 @@ bool FRsGeneratedCallbackWritebackInvalidationTest::RunTest(const FString& Param
 	{
 		FStructOnScope Frame(Function);
 		uint8* Params = Frame.GetStructMemory();
-		Output->SetPropertyValue_InContainer(Params, CallerOutput);
-		Return->SetPropertyValue_InContainer(Params, CallerReturn);
+		Output->SetPropertyValue_InContainer(Params, WritebackCallerOutput);
+		Return->SetPropertyValue_InContainer(Params, WritebackCallerReturn);
 
 		FWritebackProbe Probe;
 		Probe.bInvalidate = bInvalidate;
@@ -105,9 +105,9 @@ bool FRsGeneratedCallbackWritebackInvalidationTest::RunTest(const FString& Param
 		TestTrue(Prefix + TEXT("generation moved only when requested"),
 			(Rureal::Script::GetReflectionGeneration() != Generation) == bInvalidate);
 		TestEqual(Prefix + TEXT("caller out parameter"), Output->GetPropertyValue_InContainer(Params),
-			bExpectPublished ? RustOutput : CallerOutput);
+			bExpectPublished ? RustOutput : WritebackCallerOutput);
 		TestEqual(Prefix + TEXT("caller return"), Return->GetPropertyValue_InContainer(Params),
-			bExpectPublished ? RustReturn : CallerReturn);
+			bExpectPublished ? RustReturn : WritebackCallerReturn);
 	};
 
 	// Stable generation keeps the existing contract: staged outputs are published.

@@ -13,6 +13,9 @@ class ARsBenchmarkBlueprintBase : public AActor
 public:
 	UFUNCTION(BlueprintImplementableEvent, Category = "Rureal|Benchmark")
 	int32 BenchmarkValue(int32 Value);
+
+	UFUNCTION(BlueprintImplementableEvent, Category = "Rureal|Benchmark")
+	FString BenchmarkString(const FString& Value);
 };
 
 /** ProcessEvent 的原生对照；蓝图不能继承这些实现冒充脚本分派。 */

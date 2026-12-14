@@ -118,7 +118,12 @@ fn collision_name(name: &str) -> bool {
 
 fn collision_index(index: &str) -> Option<u8> {
     // UE 5.8 has 64 usable channel slots and 64 slots per query enum; sentinels are not IDs.
-    if !index.bytes().all(|byte| byte.is_ascii_digit()) {
+    // Reject leading zeros so a hand-edited snapshot cannot disagree with the canonical
+    // exporter spelling that the editor and cooked probe both check.
+    if index.is_empty()
+        || (index.len() > 1 && index.starts_with('0'))
+        || !index.bytes().all(|byte| byte.is_ascii_digit())
+    {
         return None;
     }
     index.parse::<u8>().ok().filter(|&value| value < 64)
@@ -212,4 +217,62 @@ pub(super) fn render_collision(input: &str) -> Result<String, String> {
     }
     output.push_str("}\n");
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collision_slots_require_canonical_decimal() {
+        for slot in ["", "00", "01", "+1", "-1", "64", " 1", "1 "] {
+            let input = format!("rureal-collision\t1\nchannel\tA\t{slot}\tobject\t0\n");
+            let error = render_collision(&input).unwrap_err();
+            assert!(
+                error.contains("invalid collision channel index"),
+                "slot {slot:?} produced {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn object_and_trace_query_spaces_are_independent_but_each_is_unique() {
+        let shared = concat!(
+            "rureal-collision\t1\n",
+            "channel\tA\t1\tobject\t3\n",
+            "channel\tB\t2\ttrace\t3\n",
+        );
+        assert!(render_collision(shared).unwrap().contains("CHANNEL_B"));
+
+        let duplicate = concat!(
+            "rureal-collision\t1\n",
+            "channel\tA\t1\tobject\t3\n",
+            "channel\tB\t2\tobject\t3\n",
+        );
+        assert!(
+            render_collision(duplicate)
+                .unwrap_err()
+                .contains("duplicate collision channel or object query slot")
+        );
+    }
+
+    #[test]
+    fn string_table_keys_reject_empty_and_unknown_escapes() {
+        let empty = "rureal-string-tables\t1\nkey\t/Game/A.A\t\n";
+        assert!(render_string_tables(empty).unwrap_err().contains("invalid String Table key"));
+        let unknown = "rureal-string-tables\t1\nkey\t/Game/A.A\tBad\\q\n";
+        assert!(render_string_tables(unknown).unwrap_err().contains("invalid String Table key"));
+    }
+
+    #[test]
+    fn string_table_paths_must_be_top_level_object_paths() {
+        for path in ["/Game/A.A:Subobject", "/Game//A.A", "Game/A.A", "/Game/A"] {
+            let input = format!("rureal-string-tables\t1\ntable\t{path}\n");
+            let error = render_string_tables(&input).unwrap_err();
+            assert!(
+                error.contains("invalid String Table record or object path"),
+                "path {path:?} produced {error}"
+            );
+        }
+    }
 }

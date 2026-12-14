@@ -152,6 +152,31 @@ bool FRsContentSnapshotPublishTest::RunTest(const FString& Parameters)
 		{TEXT("channel\tA-B\t1\tobject\t0"), TEXT("channel\tA_B\t2\ttrace\t0")});
 	RejectCatalog(TEXT("rureal-collision\t1"), TEXT("PROFILE_A_B"), {TEXT("profile\tA-B"), TEXT("profile\tA_B")});
 
+	// The publication gate also rejects malformed or noncanonical rows. None of these
+	// must touch the last good snapshot, even though no Rust constant collides.
+	AddExpectedError(TEXT("Invalid catalog row"), EAutomationExpectedErrorFlags::Contains, 11);
+	const auto RejectInvalid = [&](const TCHAR* Schema, TArray<FString> Invalid)
+	{
+		TestFalse(TEXT("malformed catalog row blocks publication"),
+			RurealContentSnapshot::PublishCatalog(Output, Schema, Invalid));
+	};
+	RejectInvalid(TEXT("rureal-gameplay-tags\t1"), {TEXT("tag")});
+	RejectInvalid(TEXT("rureal-gameplay-tags\t1"), {TEXT("tag\t")});
+	RejectInvalid(TEXT("rureal-gameplay-tags\t1"), {TEXT("tag\tKeep\textra")});
+	RejectInvalid(TEXT("rureal-gameplay-tags\t1"), {TEXT("tag\t.Leading")});
+	RejectInvalid(TEXT("rureal-collision\t1"), {TEXT("channel\tA\t01\tobject\t0")});
+	RejectInvalid(TEXT("rureal-collision\t1"), {TEXT("channel\tA\t64\tobject\t0")});
+	RejectInvalid(TEXT("rureal-collision\t1"), {TEXT("channel\tA\t1\tsweep\t0")});
+	RejectInvalid(TEXT("rureal-collision\t1"),
+		{TEXT("channel\tA\t1\tobject\t0"), TEXT("channel\tB\t1\ttrace\t0")});
+	RejectInvalid(TEXT("rureal-collision\t1"),
+		{TEXT("channel\tA\t1\tobject\t0"), TEXT("channel\tB\t2\tobject\t0")});
+	RejectInvalid(TEXT("rureal-collision\t1"), {TEXT("profile")});
+	RejectInvalid(TEXT("rureal-collision\t1"), {TEXT("profile\t")});
+	TestTrue(TEXT("last good catalog remains readable after rejected rows"), FFileHelper::LoadFileToString(Text, *Output));
+	TestEqual(TEXT("malformed rows did not replace the catalog"), Text, LastGood);
+	TestEqual(TEXT("malformed rows did not touch the catalog"), Files.GetTimeStamp(*Output), Earlier);
+
 	AddExpectedError(TEXT("Could not create content snapshot directory"), EAutomationExpectedErrorFlags::Contains, 1);
 	const FString BlockedChild = FPaths::Combine(Output, TEXT("Child"), TEXT("Snapshot.tsv"));
 	TestFalse(TEXT("a file blocks parent creation"), RurealContentSnapshot::Publish(BlockedChild, Header, Rows));

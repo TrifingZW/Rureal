@@ -22,7 +22,7 @@ Rureal 以 [UnrealSharp](https://github.com/UnrealSharp/UnrealSharp)（Unreal �
 
 Rureal 以脚本类型为中心组织能力。
 
-**源码状态**：下述新增的继承、网络、适配器、帧复用、快路和投放路径在本次修订中尚未编译或运行，不扩大既有认证范围。
+**源码状态**：2026-12-14 已用本次修订重建 Win64 / UE 5.8 Development Editor，175 项自动化全部通过。项目当前只支持 Windows x64；Mac、Linux、LinuxArm64、Arm64 不在计划内。Win64 Client/Server 因安装版引擎不支持标为 `Unsupported`；其它 UE 版本仍为 `NotRun`。
 
 - **脚本类型**：支持从引擎类派生脚本类，并允许蓝图继续派生。Rust 类直接继承 Rust 类另有[限制](#限制)。脚本类可以声明属性、函数、默认组件、组件覆盖、复制规则、远程调用和生命周期行为，设计者可以在蓝图层调整默认值与组件配置。
 - **反射契约**：支持脚本结构体、枚举、接口和委托。结构体可用于字段级同步和按值调用；枚举可进入属性与函数签名；接口和委托可用于蓝图与 Rust 之间的契约表达。类型在编译期生成描述符，在模块加载时注册到引擎反射系统。
@@ -31,7 +31,7 @@ Rureal 以脚本类型为中心组织能力。
 - **调度与生命周期**：支持异步动作、延迟、计时器、静态变量和游戏线程调度。异步加载通过引擎流式加载系统完成，世界清理和模块卸载会回收相关回调与载荷，避免跨动态库边界悬挂。脚本任务由宿主跟踪；模块卸载会拒绝新任务、销毁排队载荷，并等待已开始的后台任务完成后再释放动态库。
 - **编辑器集成**：脚本类可参与蓝图编译，资产可打开对应脚本源码，类型和项目可通过向导创建，热重载可重新构建并加载脚本模块，诊断命令可转储脚本类型与宿主绑定。
 - **构建工具链**：引擎反射元数据导出、Rust 绑定生成、脚本模块构建与投放、按目标类型和构建配置选择运行档位。可选的编辑器快照可生成主资产、Gameplay Tags、资产型 String Tables 和碰撞通道及配置的 Rust 标识。Cargo 读取快照时无需启动引擎；生成的标识只描述快照内容，不保证任意内容已进入 Cook。生成结果不应进入源码版本库。
-- **验证体系**：Rust 单元测试、宏与类型系统测试、编辑器自动化、蓝图与 PIE 冒烟、调用栈基准。结论仅适用于实际执行的修订、目标和用例。
+- **验证体系**：Rust 单元测试、宏与类型系统测试、编辑器自动化、蓝图与 PIE 冒烟、调用栈基准。只读发布契约与三轮复核入口检查声明、已追踪产物和冻结证据，但不把目标提升为已认证。结论仅适用于实际执行的修订、目标和用例。
 
 ## 行为
 
@@ -63,7 +63,7 @@ Rureal 安装后会同时占用插件自身目录与项目级的脚本、构建�
 - 模板与资源：项目模板、插件模板、图标与插件内容。
 - 构建自动化：面向 Unreal 构建与打包流程的脚本源码。
 
-构建自动化源码属于插件源码；其编译产物和中间记录属于生成物。生成物不应进入版本库，清理后可由标准构建重新产生。
+构建自动化源码属于插件源码；其编译产物和中间记录属于生成物。生成物不应进入版本库，清理后可由标准构建重新产生。`Build/Scripts/` 下的发布契约与复核入口只读取源码和证据，不构建、不投放，也不认证目标。
 
 ## ABI 与反射快照升级
 
@@ -76,6 +76,8 @@ Rureal 安装后会同时占用插件自身目录与项目级的脚本、构建�
 | `reflection-ir` | `1` | 每个分片必须独立携带的 `irVersion` |
 
 **宿主、导出器和所有脚本 crate 必须一起升级。** 遇到 `ABI mismatch` 或 `descriptor ABI/size mismatch` 要重建并重新投放，不能只给 DLL 改名。遇到 `incompatible reflection snapshot` 要用同版 `RurealGlue` 重新导出；生产输入不接受 schema v1 或缺少当前 IR 的 v2。不要手改版本号。投放清单格式、绑定键版本和能力位均独立于上表。
+
+保留的过渡入口连同期限、移除证据与唯一替代入口列在 [ABI 契约的发布检查](Docs/Abi-Contract.zh-CN.md#发布检查)中，并在下一次宿主 ABI 破坏性发布前结束，不构成第二套版本声明。
 
 1. **停用并备份。** 关闭编辑器、游戏、watch/热重载和构建进程。备份源码、Cargo 清单与锁文件、资产、配置和回滚集。**投放前**逐目标记录平台、架构、配置、feature、模块依赖和卸载策略；`stage` 可能继承清单元数据并移除同包无身份旧清单 `<module>.RurealLoad.json`。
 2. **隔离失效产物。** 首选全新工作副本和独立 Cargo 目标目录。原地迁移时，只将确认归属的产物移出构建和加载路径：项目 `Intermediate/Rureal/Reflection/` 下的 `*.rureal.json` 分片及配套的 `RurealSchema.json`（如有）、相关 UE 宿主/导出器中间物与收据、Cargo `OUT_DIR` 绑定及可能存在的 `target/rureal/generated.rs` 检视副本。核对 `RUREAL_REFLECTION_DIR`、`CARGO_TARGET_DIR` 覆盖值。将 `Binaries/Rust/<Platform>/` 中失效的清单、顺序文件、库与相关收据**成组隔离**；不要整目录清空，保留其它目标、用户文件及仍被引用的库。
@@ -93,7 +95,9 @@ Rureal 安装后会同时占用插件自身目录与项目级的脚本、构建�
 
 `Binaries/Rust/` 下，x64 使用 `Win64/`、`Mac/` 或 `Linux/`；ARM64 使用 `Win64/arm64/`、`Mac/arm64/` 或独立 UE 平台 `LinuxArm64/`。一次构建只选一种架构。这些是[投放路径约定](Build/Scripts/Win64ReleaseEvidence.md)，不是新增认证目标。
 
-在插件根目录运行 `pwsh -NoProfile -File Build/Scripts/Test-RurealReleaseContract.ps1` 仅做源码和 Git 索引的只读检查，**不等于发布验收**。另见[发布检查](Docs/Abi-Contract.zh-CN.md#发布检查)与 [Win64 证据流水线](Build/Scripts/Win64ReleasePipelineEvidence.md)。
+在插件根目录运行 `pwsh -NoProfile -File Build/Scripts/Test-RurealReleaseContract.ps1` 仅做源码和 Git 索引的只读检查，**不等于发布验收**。成功时只输出一条 `Release declarations:` 摘要和 `Source/index precheck only` 提示；版本不符或缺少输入就直接失败。另见[发布检查](Docs/Abi-Contract.zh-CN.md#发布检查)与 [Win64 证据流水线](Build/Scripts/Win64ReleasePipelineEvidence.md)。
+
+发布复核是独立的证据步骤。[`Test-RurealReleaseReview.ps1`](Build/Scripts/Test-RurealReleaseReview.ps1) 从同一个冻结的 M5-05 流水线目录关联三轮：UHT 或宏声明到生成代码及宿主编组、真实 UE 行为失败到诊断与回滚、全清理构建到目标快照、ABI/描述符定义、Cargo 产物和打包清单。它还要求工作树只含预先批准的路径、每个对照差集条目有去向，并为已退役路径和临时开关提供移除证据。读取器只打开文件，不启动 Unreal、不运行 Cargo、不清理目录，也不执行报告里记录的命令。合成正反例与 `release-review.json` 的具体布局见[对齐快照](Docs/Interop-Alignment.zh-CN.md)。关联成立不等于 G3 或发布通过，不把目标提升为 `Passed`，也不更新路线图复选框。
 
 ## 限制
 
@@ -103,13 +107,13 @@ Rureal 仍在成长阶段，当前不适合被描述为 UnrealSharp 或 C++ 的�
 - **脚本继承**：新 `#[uclass]` 分片置 `DeclaredInstanceState`（`1 << 1`）。同 ABI 的旧分片未置位时仍可独立使用，不能作为 Rust 继承链的父层或子层，须一起重建父子模块。每层都要有成对的创建与销毁回调；Rust 父类必须是直接、已登记的原类。蓝图可继续派生，但不能夹在两层 Rust 之间。禁止遮蔽继承的属性或普通方法、覆盖 RPC；只允许覆盖反射签名匹配且可重写的事件。
 - **挂接与父调用**：同一存活 UObject ID 上，宿主从基类到派生类逐层创建独立 Rust 值，全链成功才发布挂接，逆序清理。方法借用其声明层的状态。实例分派期间，`invoke_parent` 在同一接收者上从当前声明类的父类向上查找，只能调用无参、无返回的 Rust 实例方法或已反射的原生蓝图事件，不能调用任意 C++ 虚函数。
 - **RPC**：脚本 Server、Client、NetMulticast 方法通过生成的 `T::rpc_<方法名>(&target, ...) -> bool` 发送；直接调用 Rust 方法体不发包。输入限于可编码的标量、字符串/名称、枚举、受检对象/类/接口引用及部分扁平 `RsArray`，不接受可变参数、出参或同步返回值。`InvokeRpc` 经 `ProcessEvent` 按 callspace 分派，`true` 仅表示宿主分派，不代表远端收到或校验通过。前向调用 UE RPC 仍要求合规的原生签名；结果另发响应 RPC。
-- **自定义复制**：仅直接继承原生 `/Script/Rureal.RsReplicationActor` 的脚本类可声明 `custom_replication`。实现无副作用的 `fn custom_replication_state(&self) -> u32`，第 0–31 位按声明顺序只计 `#[uproperty(replicated, lifetime = "Custom")]` 字段，按实例而非按连接查询。见[复制夹具说明](Build/Scripts/Win64ReplicationFixture.zh-CN.md)。
+- **自定义复制**：仅直接继承原生 `/Script/Rureal.RsReplicationActor` 的脚本类可声明 `custom_replication`。实现无副作用的 `fn custom_replication_state(&self) -> u32`，第 0–31 位按声明顺序只计 `#[uproperty(replicated, lifetime = "Custom")]` 字段，按实例而非按连接查询。原生 `URurealReplicatedObject` 基类提供 `DestroyObject`、`DestroyOnRemotePeers` 和 `TearOffOnRemotePeers`；远端变体要求服务器权威和已登记子对象，并会移除本端登记。见[复制夹具说明](Build/Scripts/Win64ReplicationFixture.zh-CN.md)。
 - **特殊 thunk**：原始 `CustomThunk` 和通配节点仍不进入普通帧。`RsTypedThunkLibrary` 提供七个具体入口：`ArrayAddInt`、`ArrayAddUniqueInt`、`ArrayAddUniqueString`、`ArrayFindInt`、`ArrayRemoveItemInt`、`MapFindIntString`、`SetContainsInt`。不推断任意引脚类型，也不改写原调用。
 - **FieldNotify**：动态类仍不能声明 `INotifyFieldValueChanged`，也不能把生成属性标为 `FieldNotify`。订阅的是独立的 `URsFieldNotifyAdapter`；每个适配器绑定一个蓝图可见、可写、非复制的脚本字段（`int32`、`int64`、`bool`、`FString` 或 `FName`）。只有 `int32` 另可走匹配的脚本 getter/setter 对。适配器写入并确认值变化后才通知，不拦截其它写入。
 - **结构体布局**：结构体镜像只覆盖经过验证的定长值类型。含引用、容器、位域或隐藏布局的结构体不会被按字节镜像，以避免内存错位；脚本结构体字段使用精确整数路径，不再经过 `f64` 中转。部分常用引擎能力仍需手写适配器。
 - **热重载**：没有托管运行时级别的原地补丁能力。存在存活脚本实例时，重载会排队等待实例销毁；标记为不可卸载的模块会阻止热重载；后台任务必须在模块释放前排空。这是安全取舍，不是完整的即时热更新。
-- **平台支持**：既有 Win64 / UE 5.8 证据覆盖 Editor Development、Game Development 与 Shipping，不等于本次迁移已经验收。Editor Shipping 因引擎不支持标为 `Unsupported`；Mac、Linux、Arm64、Client/Server、其它目标及其它 UE 版本均为 `NotRun`。
-- **模块与打包**：运行时依赖在加载清单中声明，由宿主排序，不能直接从 Cargo 依赖推断。既有 Game 夹具覆盖构建、Cook、Package 及打包后冷启动；每次发布仍需重新取证。Editor 打包仍为 `NotRun`。
+- **平台支持**：项目当前只支持 Windows x64。既有 Win64 / UE 5.8 证据覆盖 Editor Development、Game Development 与 Shipping。Editor Shipping 因引擎不支持标为 `Unsupported`；Win64 Client/Server 因安装版引擎分发限制标为 `Unsupported`；Editor Cook/Package 为 `NotApplicable`；其它 UE 版本仍为 `NotRun`；Mac、Linux、LinuxArm64、Arm64 为 `OutOfScope`。
+- **模块与打包**：运行时依赖在加载清单中声明，由宿主排序，不能直接从 Cargo 依赖推断。既有 Game 夹具覆盖构建、Cook、Package 及打包后冷启动；每次发布仍需重新取证。Editor 不是打包目标，其 Cook/Package 为 `NotApplicable`。
 - **帧复用**：默认关闭。启动前显式设置 `RUREAL_FRAME_REUSE=1` 才启用有界布局与计划缓存及符合条件的小帧存储复用。帧 ID 不复用。缓存命中不代表性能提升，见[采样说明](Build/Scripts/MeasureBenchmark.zh-CN.md)。
 - **Actor 读取**：生成调用不按方法名自动选快路。`fastpath::read_actor` 使用带序列号的 ID，默认走 `Reflected`。UE 5.8 可选直绑 v2 仅限位置、旋转、缩放和速度。`DirectOnly` 不回退；`PreferDirect` 仅在缺少直绑键或派发前明确不适用时，才可转到等价的受检反射入口。失败或代际变化不得重试。旧 ABI 6 指针键仅供存量 DLL 调用，地址不能证明此前未被复用。
 - **版本耦合**：Rureal 与引擎版本、反射元数据和动态库 ABI 存在耦合。升级引擎或改变构建配置时，需要重新生成反射与绑定，并重新验证脚本模块。

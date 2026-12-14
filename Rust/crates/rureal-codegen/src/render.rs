@@ -7,10 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::model::{
-    ClassDef, DefaultValue, DelegateKind, EnumDef, FUNC_DELEGATE, FUNC_EVENT, FUNC_HAS_OUT_PARMS,
-    FUNC_NATIVE, FUNC_NET, FUNC_NET_REQUEST, FUNC_NET_RESPONSE, FUNC_NET_TARGETS, FUNC_NETWORK,
-    FunctionDef, FunctionKind, ParamDef, ParamDirection, PropertyDef, StructDef, TypeName, TypeRef,
-    TypedThunkAdapter,
+    CallSpace, ClassDef, DefaultValue, DelegateKind, EnumDef, FUNC_DELEGATE, FUNC_EVENT,
+    FUNC_HAS_OUT_PARMS, FUNC_NATIVE, FUNC_NET, FUNC_NET_CLIENT, FUNC_NET_MULTICAST,
+    FUNC_NET_REQUEST, FUNC_NET_RESPONSE, FUNC_NET_SERVER, FUNC_NET_TARGETS, FUNC_NETWORK,
+    FUNC_STATIC, FunctionDef, FunctionKind, ParamDef, ParamDirection, PropertyDef, StructDef,
+    TypeName, TypeRef, TypedThunkAdapter,
 };
 use crate::names::{
     TypeNames, snake_case, strip_bool_prefix, strip_function_prefix, strip_type_prefix,
@@ -449,6 +450,12 @@ fn function_entry(function: &FunctionDef) -> Result<Entry, String> {
         "MapValueParam",
         "SetParam",
     ];
+    // 先记录网络语义上的拒绝；即使网络条件满足，仍须通过 thunk 和委托检查。
+    let network = function.kind == FunctionKind::Rpc
+        || function.flags & FUNC_NETWORK != 0
+        || function.callspace != CallSpace::Local;
+    let rpc = network.then(|| rpc_entry(function)).transpose()?;
+    let is_static = function.is_static() || function.flags & FUNC_STATIC != 0;
     let has_metadata =
         |key: &str| function.metadata.keys().any(|name| name.eq_ignore_ascii_case(key));
     let reason = if function.kind == FunctionKind::CustomThunk || has_metadata("CustomThunk") {
@@ -459,9 +466,12 @@ fn function_entry(function: &FunctionDef) -> Result<Entry, String> {
         format!("{R_WILDCARD}: requires an explicit typed adapter")
     } else if function.flags & FUNC_DELEGATE != 0 {
         format!("{R_DELEGATE_SIGNATURE}: not a callable reflected method")
-    } else if function.kind == FunctionKind::Rpc || function.flags & FUNC_NETWORK != 0 {
-        return rpc_entry(function);
+    } else if let Some(entry) = rpc {
+        return Ok(entry);
     } else if function.kind == FunctionKind::BlueprintEvent || function.flags & FUNC_EVENT != 0 {
+        if is_static {
+            return Err(format!("{R_BLUEPRINT_EVENT}: ProcessEvent requires an instance"));
+        }
         if function.output.is_some() {
             return Err(format!(
                 "{R_BLUEPRINT_EVENT}: event '{}' declares a return value that ProcessEvent cannot publish",
@@ -471,7 +481,7 @@ fn function_entry(function: &FunctionDef) -> Result<Entry, String> {
         return Ok(Entry::Event);
     } else if function.kind == FunctionKind::Native {
         format!("{R_NATIVE_FUNCTION}: the call buffer has no dedicated native entry")
-    } else if function.is_static() {
+    } else if is_static {
         return Ok(Entry::Static);
     } else {
         return Ok(Entry::Instance);
@@ -481,16 +491,32 @@ fn function_entry(function: &FunctionDef) -> Result<Entry, String> {
 
 /// UE 5.8 的 UhtFunction 与 UhtProperty.ValidateFunctionArgument 分别禁止普通复制函数
 /// 的返回值和可写参数。即使当前实例的 callspace 恰好为 Local，也不能承诺同步响应。
+/// `WithValidation` 把 `FUNC_NetValidate` 设在发送函数上；只有单独反射的 `_Validate`
+/// 回调不是可发送入口，发送函数本身仍按普通 RPC 准入。
 fn rpc_entry(function: &FunctionDef) -> Result<Entry, String> {
     let mut reasons = Vec::new();
+    if function.is_net_validate_callback() {
+        reasons.push(format!(
+            "rpc-validate: FUNC_NetValidate callback '{}' is a network validator, not a callable entry",
+            function.name
+        ));
+    }
+    let target = match function.callspace {
+        CallSpace::Local => 0,
+        CallSpace::Server => FUNC_NET_SERVER,
+        CallSpace::Client => FUNC_NET_CLIENT,
+        CallSpace::NetMulticast => FUNC_NET_MULTICAST,
+    };
     if function.flags & (FUNC_NET_REQUEST | FUNC_NET_RESPONSE) != 0 {
         reasons.push("rpc-service: NetRequest/NetResponse require a service protocol".to_owned());
     } else if function.flags & FUNC_NET == 0
-        || (function.flags & FUNC_NET_TARGETS).count_ones() != 1
+        || target == 0
+        || function.flags & FUNC_NET_TARGETS != target
     {
-        // UhtFunctionSpecifiers 同时设置 Net 与唯一目标；仅凭 kind 或 callspace 不足以发包。
-        reasons
-            .push("rpc-flags: expected FUNC_Net and one Server/Client/Multicast target".to_owned());
+        reasons.push("rpc-flags: expected FUNC_Net and one target matching callspace".to_owned());
+    }
+    if function.is_static() || function.flags & FUNC_STATIC != 0 {
+        reasons.push("rpc-static: InvokeRpc requires an instance".to_owned());
     }
     if function.flags & FUNC_NATIVE == 0 {
         reasons.push("rpc-non-native: host InvokeRpc requires FUNC_Native".to_owned());
@@ -498,7 +524,6 @@ fn rpc_entry(function: &FunctionDef) -> Result<Entry, String> {
     if function.output.is_some() {
         reasons.push("rpc-sync-return: no synchronous return value".to_owned());
     }
-    let before_params = reasons.len();
     for param in &function.params {
         match param.direction {
             ParamDirection::Out => reasons.push(format!("rpc-sync-out: Out '{}'", param.name)),
@@ -511,8 +536,8 @@ fn rpc_entry(function: &FunctionDef) -> Result<Entry, String> {
             ParamDirection::In | ParamDirection::ConstRef => {}
         }
     }
-    if function.flags & FUNC_HAS_OUT_PARMS != 0 && reasons.len() == before_params {
-        reasons.push("rpc-out-flag: FUNC_HasOutParms contradicts input-only parameters".to_owned());
+    if function.flags & FUNC_HAS_OUT_PARMS != 0 {
+        reasons.push("rpc-out-flag: FUNC_HasOutParms is not permitted".to_owned());
     }
     if reasons.is_empty() {
         return Ok(Entry::Rpc);
@@ -533,6 +558,31 @@ enum Entry {
     Event,
     /// 原生 RPC 经 `ProcessEvent` 的 callspace 逻辑分派。
     Rpc,
+}
+
+impl Entry {
+    fn takes_self(self) -> bool {
+        !matches!(self, Self::Static)
+    }
+
+    fn invocation(self) -> &'static str {
+        match self {
+            Self::Static => "call.invoke_static(layout)",
+            Self::Instance => "call.invoke_instance(self.raw(), layout)",
+            Self::Event => "call.invoke_event(self.raw(), layout)",
+            Self::Rpc => "call.invoke_rpc(self.raw(), layout)",
+        }
+    }
+
+    fn render_dispatch_doc(self, output: &mut String) {
+        match self {
+            Self::Static => output.push_str("    /// 入口：类默认对象（CDO）。\n"),
+            Self::Event => output.push_str("    /// 通过 `ProcessEvent` 分派事件。\n"),
+            Self::Rpc => output
+                .push_str("    /// `Some(())` 仅表示宿主接受分派，不保证远端送达、执行或响应。\n"),
+            Self::Instance => {}
+        }
+    }
 }
 
 /// 校验一个函数能否进入反射调用帧。
@@ -2416,7 +2466,7 @@ fn render_function(
     let entry = function_entry(function)?;
     let typed_adapter = typed_thunk::source(function).is_some();
     let mut params = Vec::new();
-    if matches!(entry, Entry::Instance | Entry::Event | Entry::Rpc) {
+    if entry.takes_self() {
         params.push("&self".to_string());
     }
     let mut used =
@@ -2439,11 +2489,8 @@ fn render_function(
     };
 
     let _ = writeln!(output, "    /// 调用 `{}::{}()`。", class.name, function.name);
-    if function.kind == FunctionKind::Cdo {
-        output.push_str("    /// 入口：类默认对象（CDO）。\n");
-    } else if matches!(entry, Entry::Rpc) {
-        output.push_str("    /// `Some(())` 仅表示宿主接受分派，不保证远端送达、执行或响应。\n");
-    } else if typed_adapter {
+    entry.render_dispatch_doc(output);
+    if typed_adapter {
         output.push_str(
             "    /// 具体类型适配器；只调用本库的静态原生入口，不解析通配节点的占位帧。\n",
         );
@@ -2459,16 +2506,16 @@ fn render_function(
         writeln!(output, "    pub {safety}fn {method}({}) -> {output_type} {{", params.join(", "));
 
     let _ = writeln!(output, "        let layout = &self::{layout_name}()?;");
-    if matches!(entry, Entry::Rpc) {
-        // A stale snapshot must not turn a live return slot into a synchronous RPC result.
-        output.push_str(
-            "        if layout.return_offset() != -1 {\n            return None;\n        }\n",
-        );
-    } else if typed_adapter {
-        output.push_str(
-            "        if layout.return_offset() < 0 {\n            return None;\n        }\n",
-        );
-    }
+    // 参数方向不含返回槽。快照与实时布局不符时，必须在分派产生副作用前失败。
+    let mismatch = if function.output.is_some() {
+        "< 0"
+    } else {
+        "!= -1"
+    };
+    let _ = writeln!(
+        output,
+        "        if layout.return_offset() {mismatch} {{\n            return None;\n        }}"
+    );
     let containers = function
         .params
         .iter()
@@ -2508,12 +2555,7 @@ fn render_function(
         let _ = writeln!(output, "        if !{write} {{\n            return None;\n        }}");
     }
 
-    let invoke = match entry {
-        Entry::Static => "call.invoke_static(layout)".to_string(),
-        Entry::Instance => "call.invoke_instance(self.raw(), layout)".to_string(),
-        Entry::Event => "call.invoke_event(self.raw(), layout)".to_string(),
-        Entry::Rpc => "call.invoke_rpc(self.raw(), layout)".to_string(),
-    };
+    let invoke = entry.invocation();
     let _ = writeln!(output, "        if !{invoke} {{\n            return None;\n        }}");
     // RPC has no output slots. invoke_rpc already checks frame liveness after dispatch.
     if !matches!(entry, Entry::Rpc) {
@@ -2523,14 +2565,21 @@ fn render_function(
         );
     }
 
-    // Each registered adapter has at most one writable argument. Decode its scalar result
-    // first so a mismatched result slot cannot publish a partial InOut/Out update.
-    let staged_result = if typed_adapter && let Some(ty) = &function.output {
-        let name = unique_ident("adapter_result", &mut used);
-        let _ = writeln!(output, "        let {name} = {}?;", read_expression(ty, ctx)?);
-        Some(name)
+    // 返回值解码失败时不能先发布 Out/InOut。
+    let result = if let Some(ty) = &function.output {
+        let read = read_expression(ty, ctx)?;
+        if matches!(ty, TypeRef::Struct(_)) {
+            output.push_str("        // SAFETY: The caller guarantees the return slot contains a copyable mirror.\n");
+        }
+        if typed_adapter || function.params.iter().any(|param| param.direction.reads_output()) {
+            let name = unique_ident("call_result", &mut used);
+            let _ = writeln!(output, "        let {name} = {read}?;");
+            format!("Some({name})")
+        } else {
+            read
+        }
     } else {
-        None
+        "Some(())".to_owned()
     };
 
     for (index, (param, name)) in function.params.iter().zip(&param_names).enumerate() {
@@ -2551,18 +2600,7 @@ fn render_function(
         let _ = writeln!(output, "        *{name} = {read}?;");
     }
 
-    match (&function.output, staged_result) {
-        (_, Some(name)) => {
-            let _ = writeln!(output, "        Some({name})");
-        }
-        (Some(ty), None) => {
-            if matches!(ty, TypeRef::Struct(_)) {
-                output.push_str("        // SAFETY: The caller guarantees the return slot contains a copyable mirror.\n");
-            }
-            let _ = writeln!(output, "        {}", read_expression(ty, ctx)?);
-        }
-        (None, None) => output.push_str("        Some(())\n"),
-    }
+    let _ = writeln!(output, "        {result}");
 
     output.push_str("    }\n\n");
 
@@ -2587,9 +2625,21 @@ fn render_default_wrapper(
         if param.direction.reads_output() {
             break;
         }
-        let Some(expression) =
-            param.default.as_ref().and_then(|value| default_expr(&param.ty, value, ctx))
-        else {
+        let Some(default) = param.default.as_ref() else {
+            break;
+        };
+        // UE 的元数据键不区分大小写；不能按 JSON 键的字典序任选一个默认值。
+        if let DefaultValue::Cpp(text) = default {
+            let key = format!("CPP_Default_{}", param.name);
+            if function
+                .metadata
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case(&key) && value != text)
+            {
+                break;
+            }
+        }
+        let Some(expression) = default_expr(&param.ty, default, ctx) else {
             break;
         };
         if param.direction == ParamDirection::ConstRef && !is_textual(&param.ty) {
@@ -2608,7 +2658,7 @@ fn render_default_wrapper(
     let wrapper = unique_ident(&format!("{stem}_with_defaults"), method_names);
 
     let mut params = Vec::new();
-    if matches!(entry, Entry::Instance | Entry::Event | Entry::Rpc) {
+    if entry.takes_self() {
         params.push("&self".to_string());
     }
     for (param, name) in function.params[..first].iter().zip(&param_names[..first]) {
@@ -2621,12 +2671,14 @@ fn render_default_wrapper(
     };
 
     let _ = writeln!(output, "    /// 使用 UHT 默认值调用 `{}()`。", function.name);
+    entry.render_dispatch_doc(output);
     let safety = render_struct_call_safety(output, function, ctx)?;
     let _ =
         writeln!(output, "    pub {safety}fn {wrapper}({}) -> {output_type} {{", params.join(", "));
-    let receiver = match entry {
-        Entry::Instance | Entry::Event | Entry::Rpc => format!("self.{method}"),
-        Entry::Static => format!("Self::{method}"),
+    let receiver = if entry.takes_self() {
+        format!("self.{method}")
+    } else {
+        format!("Self::{method}")
     };
     let mut arguments: Vec<_> = param_names[..first].to_vec();
     arguments.extend(defaults);
@@ -2653,6 +2705,24 @@ fn default_label(value: &DefaultValue) -> String {
         DefaultValue::String(value) => format!("{value:?}"),
         DefaultValue::Cpp(value) => format!("CPP_Default {value:?}"),
     }
+}
+
+/// 比较已解析的十进制字面量与其回写值，忽略补零和科学计数法的差异。
+fn decimal_key(text: &str) -> Option<(String, i64)> {
+    let magnitude = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (mantissa, exponent) = match magnitude.split_once(['e', 'E']) {
+        Some((digits, exp)) => (digits, exp.parse::<i32>().ok()?),
+        None => (magnitude, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some((String::new(), 0));
+    }
+    let point = i64::from(exponent) + i64::try_from(digits.len()).ok()?
+        - i64::try_from(fraction.len()).ok()?;
+    Some((digits.trim_end_matches('0').to_owned(), point))
 }
 
 fn default_expr(ty: &TypeRef, value: &DefaultValue, ctx: &TypeContext<'_>) -> Option<String> {
@@ -2688,7 +2758,14 @@ fn default_expr(ty: &TypeRef, value: &DefaultValue, ctx: &TypeContext<'_>) -> Op
                     DefaultValue::Unsigned(text.parse().ok()?)
                 }
             }
-            TypeRef::Float | TypeRef::Double => DefaultValue::Float(text.parse().ok()?),
+            TypeRef::Float | TypeRef::Double => {
+                let number = text.parse::<f64>().ok()?;
+                // 在丢弃原文前识别下溢及带小数点或指数的舍入，例如 9007199254740993.0。
+                if !number.is_finite() || decimal_key(text)? != decimal_key(&number.to_string())? {
+                    return None;
+                }
+                DefaultValue::Float(number)
+            }
             TypeRef::Int8
             | TypeRef::Int16
             | TypeRef::Int32
@@ -2745,6 +2822,13 @@ fn default_expr(ty: &TypeRef, value: &DefaultValue, ctx: &TypeContext<'_>) -> Op
                 _ => return None,
             };
             if !number.is_finite() || integer().is_some_and(|exact| number as i128 != exact) {
+                return None;
+            }
+            // 保留能精确窄化或按同一十进制默认值往返的数（例如 0.1）。
+            if let DefaultValue::Float(original) = value
+                && f64::from(number) != *original
+                && number.to_string() != original.to_string()
+            {
                 return None;
             }
             format!("{number:?}_f32")

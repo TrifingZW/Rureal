@@ -8,8 +8,12 @@
 #include "RsToolchain.h"
 #include "Types/RsClass.h"
 
+#include "BlueprintActionDatabase.h"
+#include "CoreGlobals.h"
 #include "Editor.h"
 #include "Engine/Blueprint.h"
+#include "IPlacementModeModule.h"
+#include "Modules/ModuleManager.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
@@ -438,6 +442,33 @@ void RurealRecompileBlueprints(bool bOnlyDirty)
 		Recompiled, bOnlyDirty ? TEXT(" (dirty only)") : TEXT(""));
 }
 
+void RurealRefreshPlacementMode()
+{
+	if (!IsInGameThread() || IsRunningCommandlet())
+	{
+		return;
+	}
+	// The editor can register script classes before the placement module finishes loading.
+	IPlacementModeModule* Placement =
+		FModuleManager::GetModulePtr<IPlacementModeModule>(TEXT("PlacementMode"));
+	if (Placement == nullptr)
+	{
+		return;
+	}
+	Placement->OnAllPlaceableAssetsChanged().Broadcast();
+	Placement->OnPlaceableItemFilteringChanged().Broadcast();
+}
+
+void RurealRefreshScriptTypeMenus()
+{
+	if (!IsInGameThread() || !GIsEditor || IsRunningCommandlet())
+	{
+		return;
+	}
+	FBlueprintActionDatabase::Get().RefreshAll();
+	RurealRefreshPlacementMode();
+}
+
 bool RurealRunHotReload()
 {
 	FRsSourceCodeNavigation::InvalidateCache();
@@ -475,6 +506,7 @@ bool RurealRunHotReload()
 			if (Host.Initialize())
 			{
 				RurealRecompileBlueprints(true);
+				RurealRefreshScriptTypeMenus();
 			}
 			else
 			{
@@ -510,6 +542,7 @@ bool RurealRunHotReload()
 			if (Host.Initialize())
 			{
 				RurealRecompileBlueprints(true);
+				RurealRefreshScriptTypeMenus();
 			}
 			else
 			{
@@ -521,7 +554,10 @@ bool RurealRunHotReload()
 		return false;
 	}
 
-	RurealRecompileBlueprints(true);
+	// A successful module rebuild replaces every script type. Recompile all subclasses, not only
+	// dirty ones, so structure, function and interface changes are picked up together.
+	RurealRecompileBlueprints(false);
+	RurealRefreshScriptTypeMenus();
 	Host.FinalizeHotReload();
 	return true;
 }

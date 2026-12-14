@@ -12,6 +12,12 @@ namespace RurealHotReloadFiles
 /** 重新编译脚本类的蓝图子类；可选地仅处理标记为脏的类。 */
 void RurealRecompileBlueprints(bool bOnlyDirty = false);
 
+/** 广播放置模式过滤变更，使新注册的脚本类立即出现在可放置项中。 */
+void RurealRefreshPlacementMode();
+
+/** 热重载后刷新蓝图动作库与放置模式；不重建类型，也不保存资产。 */
+void RurealRefreshScriptTypeMenus();
+
 /** 卸载、重新暂存并重载所有 Rust 模块，然后重新编译依赖者；存在存活的脚本实例时拒绝执行。 */
 bool RurealRunHotReload();
 

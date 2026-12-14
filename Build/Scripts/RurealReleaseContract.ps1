@@ -120,6 +120,28 @@ function Assert-ReleaseDocument([string] $File, [string] $Text, [Collections.IDi
     }
 }
 
+# The five canonical tables require every key exactly once. Any other tracked
+# Markdown may repeat a version-key row only as a one-row mirror of the same
+# declarations, so a new document cannot become a second permanent source.
+function Assert-ReleaseDocumentMirror([string] $File, [string] $Text, [Collections.IDictionary] $Versions) {
+    foreach ($Key in $Versions.Keys) {
+        $Rows = [regex]::Matches($Text, ('^[ \t]*\|[ \t]*`?' + $Key + '`?[ \t]*\|([^\r\n]*)\r?$'),
+            [Text.RegularExpressions.RegexOptions]::Multiline)
+        # A summary line may state a value inline instead of as a table row.
+        $Inline = [regex]::Matches($Text, ('^[^\r\n]*`' + [regex]::Escape($Key) + '`[ \t]*`?([1-9][0-9]*)`?(?![0-9])'),
+            [Text.RegularExpressions.RegexOptions]::Multiline)
+        if ($Rows.Count + $Inline.Count -gt 1) { throw "${File}: duplicate version declaration for $Key." }
+        if ($Rows.Count -eq 0 -and $Inline.Count -eq 0) { continue }
+        $Row = if ($Rows.Count) {
+            if ($Rows[0].Groups[1].Value -cnotmatch '^\s*`([1-9][0-9]*)`\s*\|') {
+                throw "${File}: malformed version cell for $Key."
+            }
+            $Matches[1]
+        } else { $Inline[0].Groups[1].Value }
+        Assert-ReleaseValue "${File}: $Key" $Versions[$Key] $Row
+    }
+}
+
 # Manual external-crate examples have no UBT metadata. Require the complete
 # target identity and compare option names without executing any documentation.
 function Assert-ReleaseStageExample([string] $File, [string] $Markdown, [string] $StageOptions) {
@@ -284,7 +306,7 @@ function Assert-ReleaseRegistrations([string] $File, [string] $Text) {
         # strings cannot supply a missing registration. Check even an empty file.
         $Code = $Code -creplace $Trivia, {
             if ($_.Value.StartsWith('/')) { ' ' }
-            elseif ($_.Value -cmatch '^"[A-Za-z0-9_./]+"$') { $_.Value }
+            elseif ($_.Value -cmatch '^"[A-Za-z0-9_./-]+"$') { $_.Value }
             else { '""' }
         }
         $Code = Get-CheckedActorRegistrationSource $File $Code
@@ -323,6 +345,12 @@ function Assert-ReleaseTrackedPath([string] $File) {
     # Do not blacklist all of Build/, tests/, src/bin/ or *.json. Handwritten
     # fixtures and automation sources belong in Git; reserved outputs do not.
     $Path = $File.Replace('\', '/')
+    # Release reports and review captures are evidence even when a fixture gives
+    # them a plain name. Keep them outside the plugin index.
+    if ($Path -match '(^|/)(release-pipeline-evidence|release-review|release-evidence|cook-package-evidence|startup-evidence)\.json$' -or
+        $Path -match '(^|/)(abi|behavior|versions|worktree|legacy|switches)\.(log|diff)$') {
+        throw "${File}: tracked release evidence or review output. Keep reports outside the plugin index."
+    }
     if ($Path -match '(^|/)(Binaries|Intermediate|Saved|DerivedDataCache|target)/' -or
         $Path -match '^(Build/Scripts|Source/RurealGlue)/(bin|obj)/' -or
         $Path -match '\.(rureal\.json|RurealLoad\.json|target|modules|generated\.(h|rs)|gen\.cpp)$' -or

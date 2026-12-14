@@ -280,6 +280,14 @@ public:
 	/** 对每个模块执行一次自检操作；返回非零结果的数量。 */
 	int32 RunSelfTestOnAllModules(uint32 Op, uint64 Arg);
 
+#if WITH_DEV_AUTOMATION_TESTS
+	/** 仅供隔离夹具在构造回调内模拟嵌套实例删除。 */
+	void NotifyScriptInstanceDeletedForTesting(uint64 ObjectId)
+	{
+		OnScriptInstanceDeleted(ObjectId);
+	}
+#endif
+
 private:
 	friend class FRsScriptInstanceTracker;
 	friend class URsFunction;

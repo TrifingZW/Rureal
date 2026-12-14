@@ -30,6 +30,7 @@
 #include "Interfaces/Interface_AssetUserData.h"
 #include "Kismet/KismetStringLibrary.h"
 #include "Misc/AutomationTest.h"
+#include "Types/RsDelegateTest.h"
 #include "Types/RsEnum.h"
 #include "UObject/StructOnScope.h"
 #endif
@@ -1069,9 +1070,10 @@ using namespace Rureal::Script;
 		}
 
 		UFunction* const TargetFunction = Target->FindFunction(FName(UTF8_TO_TCHAR(FunctionName)));
+		// 与发布键路径共用同一判定：返回、参数方向/顺序和实际偏移都必须一致。
 		return TargetFunction != nullptr
-			&& !TargetFunction->HasAnyFunctionFlags(FUNC_Static)
-			&& Signature->IsSignatureCompatibleWith(TargetFunction);
+			&& !TargetFunction->HasAnyFunctionFlags(FUNC_Static | FUNC_Delegate | FUNC_MulticastDelegate)
+			&& URsFunction::MatchesReflectedSignature(Signature, TargetFunction);
 	}
 
 	FScriptDelegate MakeScriptDelegate(uint64 TargetId, const ANSICHAR* FunctionName)
@@ -1134,6 +1136,11 @@ using namespace Rureal::Script;
 
 	bool RemoveDelegateFromMulticast(FMulticastDelegateProperty* Multicast, uint8* Data, const FScriptDelegate& Delegate)
 	{
+		// 未解析的对象/函数对不能与空绑定比较相等。
+		if (!Delegate.IsBound())
+		{
+			return false;
+		}
 		const FMulticastScriptDelegate* ConstValue = Multicast->GetMulticastDelegate(Data);
 		if (ConstValue == nullptr || !ConstValue->Contains(Delegate))
 		{
@@ -1147,7 +1154,7 @@ using namespace Rureal::Script;
 	bool RemoveDelegateFromSingle(FDelegateProperty* Single, uint8* Data, const FScriptDelegate& Delegate)
 	{
 		FScriptDelegate* Value = Single->GetPropertyValuePtr(Data);
-		if (Value == nullptr || !(*Value == Delegate))
+		if (!Delegate.IsBound() || Value == nullptr || !(*Value == Delegate))
 		{
 			return false;
 		}
@@ -1165,6 +1172,11 @@ using namespace Rureal::Script;
 		}
 
 		const FScriptDelegate Delegate = MakeScriptDelegate(TargetId, FunctionName);
+		// 目标或函数无法解析时 IsBound 为 false，不能作为移除请求。
+		if (!Delegate.IsBound())
+		{
+			return false;
+		}
 		uint8* Data = Property->ContainerPtrToValuePtr<uint8>(Object);
 		if (FMulticastSparseDelegateProperty* Sparse = CastField<FMulticastSparseDelegateProperty>(Property))
 		{
@@ -1197,6 +1209,10 @@ using namespace Rureal::Script;
 		}
 
 		const FScriptDelegate Delegate = MakeScriptDelegate(TargetId, FunctionName);
+		if (!Delegate.IsBound())
+		{
+			return false;
+		}
 		uint8* Data = Property->ContainerPtrToValuePtr<uint8>(Object);
 		if (FMulticastSparseDelegateProperty* Sparse = CastField<FMulticastSparseDelegateProperty>(Property))
 		{
@@ -1247,6 +1263,53 @@ using namespace Rureal::Script;
 			CanBindDelegateTarget(Signature.Get(), 0, "Concat_StrStr"));
 		TestFalse(TEXT("A non-delegate property has no bindable signature"),
 			CanBindDelegateTarget(nullptr, TargetId, "Concat_StrStr"));
+		TestFalse(TEXT("A null function name cannot bind"),
+			CanBindDelegateTarget(Signature.Get(), TargetId, nullptr));
+		TestFalse(TEXT("An empty function name cannot bind"),
+			CanBindDelegateTarget(Signature.Get(), TargetId, ""));
+
+		// 参数方向与类型以 UE 反射声明为准，不能只看目标函数是否存在。
+		const FDelegateProperty* const ReferenceProperty = FindFProperty<FDelegateProperty>(
+			URsReferenceDelegateTestOwner::StaticClass(), TEXT("ReferenceQuery"));
+		const FMulticastDelegateProperty* const ContainerProperty = FindFProperty<FMulticastDelegateProperty>(
+			URsDelegateTestListener::StaticClass(), TEXT("ContainerNotify"));
+		TStrongObjectPtr<URsDelegateTestListener> Listener(NewObject<URsDelegateTestListener>());
+		if (!TestNotNull(TEXT("Reference signature fixture"), ReferenceProperty)
+			|| !TestNotNull(TEXT("Reference signature function"), ReferenceProperty->SignatureFunction.Get())
+			|| !TestNotNull(TEXT("Container signature fixture"), ContainerProperty)
+			|| !TestNotNull(TEXT("Container signature function"), ContainerProperty->SignatureFunction.Get())
+			|| !TestNotNull(TEXT("Listener binding target"), Listener.Get()))
+		{
+			return false;
+		}
+		const uint64 ListenerId = Rureal::Interop::MakeObjectId(Listener.Get());
+		TestTrue(TEXT("An identical reference signature can bind"),
+			CanBindDelegateTarget(ReferenceProperty, ListenerId, "OnReferences"));
+		TestFalse(TEXT("A const-ref direction mismatch cannot bind"),
+			CanBindDelegateTarget(ReferenceProperty, ListenerId, "OnReferencesConstRef"));
+		TestFalse(TEXT("An inout direction mismatch cannot bind"),
+			CanBindDelegateTarget(ReferenceProperty, ListenerId, "OnReferencesInOut"));
+		TestTrue(TEXT("An identical container signature can bind"),
+			CanBindDelegateTarget(ContainerProperty, ListenerId, "OnLabels"));
+		TestFalse(TEXT("A different parameter type cannot bind"),
+			CanBindDelegateTarget(ContainerProperty, ListenerId, "OnTest"));
+
+		// 静态函数即使反射参数完全一致也不能作为实例目标。
+		UClass* const StringClass = UKismetStringLibrary::StaticClass();
+		UObject* const StringTarget = StringClass->GetDefaultObject();
+		UFunction* const Concat = StringClass->FindFunctionByName(
+			GET_FUNCTION_NAME_CHECKED(UKismetStringLibrary, Concat_StrStr));
+		if (!TestNotNull(TEXT("Static target fixture"), Concat)
+			|| !TestNotNull(TEXT("Static target object"), StringTarget))
+		{
+			return false;
+		}
+		TUniquePtr<FMulticastDelegateProperty> StaticSignature(
+			new FMulticastDelegateProperty(StringClass, TEXT("StaticSignatureFixture")));
+		StaticSignature->SignatureFunction = Concat;
+		TestFalse(TEXT("A static target function cannot bind"),
+			CanBindDelegateTarget(StaticSignature.Get(),
+				Rureal::Interop::MakeObjectId(StringTarget), "Concat_StrStr"));
 		return true;
 	}
 
@@ -1271,20 +1334,28 @@ using namespace Rureal::Script;
 		Bound.BindUFunction(Target, Concat->GetFName());
 		FScriptDelegate Other;
 		Other.BindUFunction(Target, Equal->GetFName());
+		// 未解析的对象/函数对不能与空单播槽比较相等。
+		FScriptDelegate Unresolved;
 
 		TUniquePtr<FDelegateProperty> Single(
 			new FDelegateProperty(UObject::StaticClass(), TEXT("SingleDelegateFixture")));
 		Single->SetPropertyFlags(CPF_ZeroConstructor | CPF_NoDestructor);
 		uint8* Data = static_cast<uint8*>(Single->AllocateAndInitializeValue());
 		FScriptDelegate* Value = Single->GetPropertyValuePtr(Data);
+		TestFalse(TEXT("An unresolved pair does not match the empty singlecast slot"),
+			RemoveDelegateFromSingle(Single.Get(), Data, Unresolved));
 		*Value = Bound;
 		TestFalse(TEXT("Removing another function does not clear a singlecast delegate"),
 			RemoveDelegateFromSingle(Single.Get(), Data, Other));
+		TestFalse(TEXT("An unresolved pair does not clear a bound singlecast delegate"),
+			RemoveDelegateFromSingle(Single.Get(), Data, Unresolved));
 		TestTrue(TEXT("The original singlecast binding remains"),
 			Value->IsBound() && Value->GetFunctionName() == Concat->GetFName());
 		TestTrue(TEXT("Removing the exact binding succeeds"),
 			RemoveDelegateFromSingle(Single.Get(), Data, Bound));
 		TestFalse(TEXT("The singlecast delegate is cleared"), Value->IsBound());
+		TestFalse(TEXT("An unresolved pair does not match the cleared singlecast slot"),
+			RemoveDelegateFromSingle(Single.Get(), Data, Unresolved));
 		Single->DestroyAndFreeValue(Data);
 
 		TUniquePtr<FMulticastInlineDelegateProperty> Multi(
@@ -1300,6 +1371,8 @@ using namespace Rureal::Script;
 		}
 		MulticastValue->AddUnique(Bound);
 		TestTrue(TEXT("The multicast binding exists"), MulticastValue->Contains(Bound));
+		TestFalse(TEXT("An unresolved pair is not a multicast member"),
+			RemoveDelegateFromMulticast(Multi.Get(), Data, Unresolved));
 		TestFalse(TEXT("Removing an absent binding reports failure"),
 			RemoveDelegateFromMulticast(Multi.Get(), Data, Other));
 		TestTrue(TEXT("The existing multicast binding survives"), MulticastValue->Contains(Bound));

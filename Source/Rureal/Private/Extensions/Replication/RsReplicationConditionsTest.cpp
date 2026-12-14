@@ -11,6 +11,7 @@
 #include "Runtime/RsRuntimeHost.h"
 #include "Rureal.h"
 #include "Types/RsClass.h"
+#include "UObject/Class.h"
 #include "UObject/UnrealType.h"
 
 namespace Rureal::ReplicationTest
@@ -58,6 +59,8 @@ bool FRsReplicationConditionsTest::RunTest(const FString& Parameters)
 	Descriptor.DestroyInstance = &Destroy;
 	Descriptor.Properties = Fields;
 	Descriptor.PropertyCount = UE_ARRAY_COUNT(Fields);
+	// 与 #[uclass] 生成的描述符一致：成对的实例回调随分层实例能力一起声明。
+	Descriptor.FeatureFlags = ScriptClassFeatures::DeclaredInstanceState;
 
 	FString Reason;
 	URsClass* Scratch = NewObject<URsClass>(GetTransientPackage());
@@ -73,6 +76,112 @@ bool FRsReplicationConditionsTest::RunTest(const FString& Parameters)
 	URsClass* WrongBase = NewObject<URsClass>(GetTransientPackage());
 	WrongBase->SetSuperStruct(AActor::StaticClass());
 	TestFalse(TEXT("Plain actor cannot supply the hook"), WrongBase->ConfigureCustomReplication(Descriptor, Reason));
+
+	// Only the direct native-adapter child may declare a mask. A deeper derived class
+	// must not allocate a second bit namespace.
+	URsClass* DirectBase = NewObject<URsClass>(GetTransientPackage());
+	DirectBase->SetSuperStruct(ARsReplicationActor::StaticClass());
+	TestTrue(TEXT("Direct adapter child configures"), DirectBase->ConfigureCustomReplication(Descriptor, Reason));
+	URsClass* Deeper = NewObject<URsClass>(GetTransientPackage());
+	Deeper->SetSuperStruct(DirectBase);
+	TestFalse(TEXT("Deeper derivation cannot declare another mask"), Deeper->ConfigureCustomReplication(Descriptor, Reason));
+
+	FRsScriptPropertyDescriptor PlainFields[1] = {};
+	PlainFields[0].Name = "Plain";
+	PlainFields[0].Kind = static_cast<uint32>(EScriptTypeKind::Int32);
+	PlainFields[0].Flags = static_cast<uint32>(EScriptPropertyFlags::Replicated);
+	FRsScriptClassDescriptor PlainDescriptor = Descriptor;
+	PlainDescriptor.Properties = PlainFields;
+	PlainDescriptor.PropertyCount = UE_ARRAY_COUNT(PlainFields);
+	URsClass* NoCustom = NewObject<URsClass>(GetTransientPackage());
+	NoCustom->SetSuperStruct(ARsReplicationActor::StaticClass());
+	TestFalse(TEXT("An explicit hook requires at least one Custom field"),
+		NoCustom->ConfigureCustomReplication(PlainDescriptor, Reason));
+
+	FRsScriptPropertyDescriptor DuplicateFields[2] = {};
+	for (auto& Field : DuplicateFields)
+	{
+		Field.Name = "Gate";
+		Field.Kind = static_cast<uint32>(EScriptTypeKind::Int32);
+		Field.Flags = static_cast<uint32>(EScriptPropertyFlags::Replicated);
+		Field.LifetimeCondition = "Custom";
+	}
+	FRsScriptClassDescriptor DuplicateDescriptor = Descriptor;
+	DuplicateDescriptor.Properties = DuplicateFields;
+	DuplicateDescriptor.PropertyCount = UE_ARRAY_COUNT(DuplicateFields);
+	URsClass* Duplicate = NewObject<URsClass>(GetTransientPackage());
+	Duplicate->SetSuperStruct(ARsReplicationActor::StaticClass());
+	TestFalse(TEXT("Duplicate Custom field names are rejected"),
+		Duplicate->ConfigureCustomReplication(DuplicateDescriptor, Reason));
+
+	static const ANSICHAR* const ManyNames[33] = {
+		"G00", "G01", "G02", "G03", "G04", "G05", "G06", "G07", "G08", "G09",
+		"G10", "G11", "G12", "G13", "G14", "G15", "G16", "G17", "G18", "G19",
+		"G20", "G21", "G22", "G23", "G24", "G25", "G26", "G27", "G28", "G29",
+		"G30", "G31", "G32",
+	};
+	FRsScriptPropertyDescriptor ManyFields[33] = {};
+	int32 FieldIndex = 0;
+	for (FRsScriptPropertyDescriptor& Field : ManyFields)
+	{
+		Field.Name = ManyNames[FieldIndex++];
+		Field.Kind = static_cast<uint32>(EScriptTypeKind::Int32);
+		Field.Flags = static_cast<uint32>(EScriptPropertyFlags::Replicated);
+		Field.LifetimeCondition = "Custom";
+	}
+	FRsScriptClassDescriptor ManyDescriptor = Descriptor;
+	ManyDescriptor.Properties = ManyFields;
+	ManyDescriptor.PropertyCount = 32;
+	URsClass* MaxFields = NewObject<URsClass>(GetTransientPackage());
+	MaxFields->SetSuperStruct(ARsReplicationActor::StaticClass());
+	TestTrue(TEXT("Exactly 32 Custom fields are accepted"),
+		MaxFields->ConfigureCustomReplication(ManyDescriptor, Reason));
+	MaxFields->UnbindCustomReplication();
+	ManyDescriptor.PropertyCount = 33;
+	URsClass* TooManyFields = NewObject<URsClass>(GetTransientPackage());
+	TooManyFields->SetSuperStruct(ARsReplicationActor::StaticClass());
+	TestFalse(TEXT("A 33rd Custom field is rejected"),
+		TooManyFields->ConfigureCustomReplication(ManyDescriptor, Reason));
+
+	FRsScriptClassDescriptor MissingCallbacks = Descriptor;
+	URsClass* NoCreate = NewObject<URsClass>(GetTransientPackage());
+	NoCreate->SetSuperStruct(ARsReplicationActor::StaticClass());
+	MissingCallbacks.CreateInstance = nullptr;
+	TestFalse(TEXT("Missing create callback is rejected"),
+		NoCreate->ConfigureCustomReplication(MissingCallbacks, Reason));
+	MissingCallbacks = Descriptor;
+	URsClass* NoDestroy = NewObject<URsClass>(GetTransientPackage());
+	NoDestroy->SetSuperStruct(ARsReplicationActor::StaticClass());
+	MissingCallbacks.DestroyInstance = nullptr;
+	TestFalse(TEXT("Missing destroy callback is rejected"),
+		NoDestroy->ConfigureCustomReplication(MissingCallbacks, Reason));
+
+	// 未声明实例钩子的类即使绕过描述符校验直接挂上 Custom 属性，Link 也必须在
+	// 建立复制布局前移除 CPF_Net/RepNotify，只保留普通网络属性。
+	URsClass* Unhooked = NewObject<URsClass>(GetTransientPackage());
+	Unhooked->SetSuperStruct(UObject::StaticClass());
+	Unhooked->ClassFlags = CLASS_Transient;
+	Unhooked->ClassWithin = UObject::StaticClass()->ClassWithin;
+	FIntProperty* Undeclared = new FIntProperty(Unhooked, FName(TEXT("UndeclaredCustom")));
+	Undeclared->SetPropertyFlags(CPF_Net | CPF_RepNotify);
+	Undeclared->SetBlueprintReplicationCondition(COND_Custom);
+	Undeclared->RepNotifyFunc = FName(TEXT("OnRep_UndeclaredCustom"));
+	Unhooked->AddCppProperty(Undeclared);
+	FIntProperty* PlainNet = new FIntProperty(Unhooked, FName(TEXT("PlainNet")));
+	PlainNet->SetPropertyFlags(CPF_Net);
+	Unhooked->AddCppProperty(PlainNet);
+	Unhooked->Bind();
+	AddExpectedMessagePlain(TEXT("custom replication disabled for 'UndeclaredCustom'"),
+		ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 1);
+	Unhooked->StaticLink(true);
+	Unhooked->SetUpRuntimeReplicationData();
+	TArray<FLifetimeProperty> UnhookedLifetime;
+	Unhooked->GetLifetimeBlueprintReplicationList(UnhookedLifetime);
+	TestTrue(TEXT("An undeclared Custom field leaves the layout and its notify"),
+		!Undeclared->HasAnyPropertyFlags(CPF_Net | CPF_RepNotify)
+		&& Undeclared->RepNotifyFunc.IsNone()
+		&& UnhookedLifetime.Num() == 1 && UnhookedLifetime[0].RepIndex == PlainNet->RepIndex
+		&& Unhooked->ClassReps.Num() == 1 && Unhooked->ClassReps[0].Property == PlainNet);
 
 	FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
 	const FName Name(TEXT("ARsNativeConditionProbe"));
@@ -139,7 +248,8 @@ bool FRsReplicationConditionsTest::RunTest(const FString& Parameters)
 	}
 	const uint64 IdA = MakeObjectId(A);
 	const uint64 IdB = MakeObjectId(B);
-	if (!TestTrue(TEXT("Two instance lifecycle keys"), IdA != IdB && Masks.Contains(IdA) && Masks.Contains(IdB)))
+	if (!TestTrue(TEXT("Two serialized instance lifecycle keys"),
+		IdA != IdB && (IdA >> 32) != 0 && (IdB >> 32) != 0 && Masks.Contains(IdA) && Masks.Contains(IdB)))
 	{
 		return false;
 	}
@@ -181,6 +291,30 @@ bool FRsReplicationConditionsTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Zero explicitly closes both bits on B only"),
 		!TrackerB->IsParentActive(First->RepIndex) && !TrackerB->IsParentActive(Last->RepIndex)
 		&& TrackerA->IsParentActive(Last->RepIndex) && TrackerB->IsParentActive(Control->RepIndex));
+
+	// PreReplication only refreshes an existing tracker; without one it must not create
+	// or query instance state.
+	ARsReplicationActor* C = World->SpawnActor<ARsReplicationActor>(Class, FTransform::Identity, Spawn);
+	const uint64 IdC = C != nullptr ? MakeObjectId(C) : 0;
+	if (!TestTrue(TEXT("Third instance"), IsValid(C) && IdC != 0 && Masks.Contains(IdC)))
+	{
+		return false;
+	}
+	LastQuery = 0;
+	URsClass::ApplyReplicationConditions(*C, nullptr);
+	TestEqual(TEXT("Missing tracker does not query Rust"), LastQuery, static_cast<uint64>(0));
+	Masks[IdC] = 1;
+	const auto TrackerC = Manager.FindOrCreatePropertyTracker(FObjectKey(C));
+	if (!TestTrue(TEXT("Third tracker"), TrackerC.IsValid()))
+	{
+		return false;
+	}
+	LastQuery = 0;
+	URsClass::ApplyReplicationConditions(*C, nullptr);
+	TestEqual(TEXT("PreReplication refreshes the existing tracker"), LastQuery, IdC);
+	TestTrue(TEXT("Third instance opens only its own bit"),
+		TrackerC->IsParentActive(First->RepIndex) && !TrackerC->IsParentActive(Last->RepIndex)
+		&& !TrackerA->IsParentActive(First->RepIndex) && TrackerA->IsParentActive(Last->RepIndex));
 	return true;
 }
 

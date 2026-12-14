@@ -1,5 +1,9 @@
 //! 显式 Actor 读取，不替换生成的方法。默认 [`Mode::Reflected`]；只有调用者选择
 //! [`Mode::PreferDirect`] 才尝试直绑并允许同语义回退。使用原 ID，不从裸指针重建身份。
+//!
+//! 基准必须分别比较未启用直绑的通用路径和 [`Route::Direct`] 命中；
+//! [`Route::is_fallback`] 为真的样本属于通用路径，不能算作快路收益。
+//! [`Stats::saturating_since`] 只用于计时区间外的观测，不改变调用语义。
 
 use crate::{FRotator, FVector};
 pub use rureal_core::fastpath::{

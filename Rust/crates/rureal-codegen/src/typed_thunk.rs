@@ -1,7 +1,8 @@
 //! 具体通配适配器的覆盖契约。这里不改写原函数，也不为任何 thunk 放宽普通帧准入。
 
 use crate::model::{
-    ClassDef, FUNC_NATIVE, FUNC_STATIC, FunctionDef, FunctionKind, ParamDirection, TypeRef,
+    CallSpace, ClassDef, FUNC_NATIVE, FUNC_STATIC, FunctionDef, FunctionKind, ParamDirection,
+    TypeRef,
 };
 
 const LIBRARY: &str = "/Script/Rureal.RsTypedThunkLibrary";
@@ -39,18 +40,27 @@ pub(crate) fn validate(class: &ClassDef, function: &FunctionDef) -> Result<(), S
     if is_original(class, function) {
         return Err("custom-thunk: known UE placeholder requires an explicit typed adapter".into());
     }
-    if !class.path.eq_ignore_ascii_case(LIBRARY) {
-        return if source(function).is_some() {
-            Err(format!("typed-thunk-adapter: only '{LIBRARY}' can declare an adapter"))
-        } else {
-            Ok(())
-        };
+    // 残缺快照可能只剩 Wildcard 元数据；JSON 也能同时保留 UE 视为同名的多个键。
+    for key in function.metadata.keys() {
+        if key.eq_ignore_ascii_case("Wildcard") {
+            return Err("wildcard-signature: requires an explicit typed adapter".into());
+        }
+        if key != MARKER && key.eq_ignore_ascii_case(MARKER) {
+            return Err(format!("typed-thunk-adapter: expected exact metadata key '{MARKER}'"));
+        }
     }
-    if class.is_interface
-        || function.kind != FunctionKind::Static
+    // 按 UE 名称语义保留整个库，准入则只认 UHT 导出的精确身份。
+    if !class.path.eq_ignore_ascii_case(LIBRARY) && source(function).is_none() {
+        return Ok(());
+    }
+    if class.path != LIBRARY || class.name != "URsTypedThunkLibrary" || class.is_interface {
+        return Err(format!("typed-thunk-adapter: only '{LIBRARY}' can declare an adapter"));
+    }
+    if function.kind != FunctionKind::Static
+        || function.callspace != CallSpace::Local
         || function.flags & (FUNC_NATIVE | FUNC_STATIC) != (FUNC_NATIVE | FUNC_STATIC)
     {
-        return Err("typed-thunk-adapter: expected a static native function".into());
+        return Err("typed-thunk-adapter: expected a local static native function".into());
     }
 
     // UE 5.8 UhtStrProperty consumes `const FString&` as an In slot with no reference flags.

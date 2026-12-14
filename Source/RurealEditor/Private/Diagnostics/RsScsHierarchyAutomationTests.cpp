@@ -90,6 +90,20 @@ bool FRsScsDefaultRootReplacementTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Structural edit replaced the original live actor"), IsValid(Live) && FObjectKey(Live) != OldActor);
 	Check(Live, TEXT("Reinstanced actor has no duplicate default and keeps the migrated attachment"));
 	Check(Fixture.Spawn(Class), TEXT("New actor has the same promoted root and one migrated attachment"));
+
+	// Recompile again after the promotion. The default scene root must stay retired and
+	// repeated validation must not recreate it or duplicate the migrated child.
+	Class = CompileChild(*this, *Child.Get(), RootName);
+	if (Class == nullptr)
+	{
+		return false;
+	}
+	TestTrue(TEXT("A second compile keeps one promoted root without recreating the placeholder"),
+		Script->GetRootNodes().Num() == 1 && Script->GetRootNodes()[0] == Pivot
+		&& Script->GetAllNodes().Num() == 2 && !Script->GetAllNodes().Contains(Fallback)
+		&& Fallback->GetChildNodes().IsEmpty() && Pivot->GetChildNodes().Num() == 1
+		&& Pivot->GetChildNodes()[0] == Arm);
+	Check(Fixture.Spawn(Class), TEXT("Fresh actor after the second compile keeps the promoted structure"));
 	AActor* Plain = Fixture.Spawn(Parent);
 	TestTrue(TEXT("The script parent remains rootless and keeps its CDO value"), IsValid(Plain)
 		&& HasParentDefault(Plain) && !Plain->GetRootComponent() && CountScs(*Plain) == 0);

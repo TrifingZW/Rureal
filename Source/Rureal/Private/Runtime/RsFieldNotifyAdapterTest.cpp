@@ -8,6 +8,7 @@
 #include "Interop/RsInterop.h"
 #include "Misc/Guid.h"
 #include "Runtime/RsFieldNotifyAdapter.h"
+#include "Runtime/RsFieldNotifyAdapterBinding.h"
 #include "Runtime/RsRuntimeHost.h"
 #include "Rureal.h"
 #include "Types/RsClass.h"
@@ -325,6 +326,47 @@ bool FRsFieldNotifyAdapterTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("An unbound adapter cannot write"), Adapter->SetInt32(45));
 	TestNull(TEXT("An unbound adapter has no target"), Adapter->GetTarget());
 	TestEqual(TEXT("An unbound adapter has no field name"), Adapter->GetFieldName(), FName(NAME_None));
+
+	// Replacing the class-local descriptor policy must invalidate an adapter that still points
+	// at the previous route, even when the target and reflected property remain unchanged.
+	if (!TestTrue(TEXT("Rebind before replacing the class policy"),
+		Adapter->BindToField(Target.Get(), FieldName)))
+	{
+		return false;
+	}
+	const UE::FieldNotification::FFieldId OldPolicyId = Adapter->GetFieldId();
+	int32 PolicyCalls = 0;
+	TestTrue(TEXT("Subscribe to the pre-replacement policy"),
+		Adapter->AddFieldValueChangedDelegate(Adapter->GetFieldId(),
+			URsFieldNotifyAdapter::FFieldValueChangedDelegate::CreateLambda(
+				[&PolicyCalls](UObject*, UE::FieldNotification::FFieldId) { ++PolicyCalls; })).IsValid());
+	int32 PolicyValue = 0;
+	TestTrue(TEXT("Read through the pre-replacement policy"), Adapter->GetInt32(PolicyValue));
+	TestTrue(TEXT("Write through the pre-replacement policy"), Adapter->SetInt32(PolicyValue + 1));
+	TestEqual(TEXT("The pre-replacement policy notified once"), PolicyCalls, 1);
+	FString PolicyError;
+	TestTrue(TEXT("Install a replacement class-local route policy"),
+		URsFieldNotifyAdapterBinding::Install(*FixtureClass, Fixture->Descriptor, PolicyError));
+	TestTrue(TEXT("Policy replacement reports no error"), PolicyError.IsEmpty());
+	TestFalse(TEXT("An adapter tied to the replaced descriptor fails closed"), Adapter->IsBound());
+	TestFalse(TEXT("The replaced descriptor advertises no field id"), Adapter->GetFieldId().IsValid());
+	TestFalse(TEXT("The replaced descriptor cannot read"), Adapter->GetInt32(PolicyValue));
+	TestFalse(TEXT("The replaced descriptor cannot write"), Adapter->SetInt32(PolicyValue + 2));
+	TestFalse(TEXT("The replaced descriptor no longer resolves through FieldNotify"), Adapter->GetFieldNotificationDescriptor()
+		.GetField(Adapter->GetClass(), FieldName).IsValid());
+	Adapter->BroadcastFieldValueChanged(OldPolicyId);
+	Adapter->NotifyFieldChanged();
+	TestEqual(TEXT("Stale-id and explicit notification after descriptor replacement are suppressed"), PolicyCalls, 1);
+	TestTrue(TEXT("A fresh adapter binds through the replacement policy"),
+		Adapter->BindToField(Target.Get(), FieldName));
+	TestTrue(TEXT("The fresh binding subscribes"),
+		Adapter->AddFieldValueChangedDelegate(Adapter->GetFieldId(),
+			URsFieldNotifyAdapter::FFieldValueChangedDelegate::CreateLambda(
+				[&PolicyCalls](UObject*, UE::FieldNotification::FFieldId) { ++PolicyCalls; })).IsValid());
+	TestTrue(TEXT("Read through the replacement policy"), Adapter->GetInt32(PolicyValue));
+	TestTrue(TEXT("Write through the replacement policy"), Adapter->SetInt32(PolicyValue + 1));
+	TestEqual(TEXT("The replacement policy notified once"), PolicyCalls, 2);
+	Adapter->Unbind();
 
 	return true;
 }

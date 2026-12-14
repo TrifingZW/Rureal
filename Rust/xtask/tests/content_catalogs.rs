@@ -244,6 +244,7 @@ fn collision_rejects_invalid_enum_slots_and_conflicts_without_overwriting() {
         generate_collision,
         &[
             ("channel\tA\t0\toverlap\t0\n", "invalid collision record"),
+            ("channel\t\t0\tobject\t0\n", "invalid collision record"),
             ("channel\tA\t64\tobject\t0\n", "invalid collision channel index"),
             ("channel\tA\t0\ttrace\t64\n", "invalid collision query index"),
             ("channel\tA\t-1\ttrace\t0\n", "invalid collision channel index"),
@@ -253,6 +254,7 @@ fn collision_rejects_invalid_enum_slots_and_conflicts_without_overwriting() {
             ("channel\tA-B\t0\tobject\t0\nchannel\tA_B\t1\tobject\t1\n", "conflicts"),
             ("profile\tOverlap\nprofile\toverlap\n", "conflicts"),
             ("profile\tNone\n", "invalid collision record"),
+            ("profile\t\n", "invalid collision record"),
             ("profile\tTruncated", "complete"),
         ],
     );

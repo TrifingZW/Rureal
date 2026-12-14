@@ -33,22 +33,58 @@ declaration and performs a non-building precheck. The current matrix is:
 | Win64 | x86_64 | Editor | Shipping | Unsupported | Unreal Engine does not support Editor Shipping |
 | Win64 | x86_64 | Game | Development | Passed | Win64 / UE 5.8 clean UBT, Cook/Package and cold-start evidence |
 | Win64 | x86_64 | Game | Shipping | Passed | Win64 / UE 5.8 clean UBT, Cook/Package and cold-start evidence |
-| Win64 | x86_64 | Client | Development/Shipping | NotRun | No reviewed Client evidence |
-| Win64 | x86_64 | Server | Development/Shipping | NotRun | No reviewed Server evidence |
+| Win64 | x86_64 | Client | Development/Shipping | NotRun | No reviewed Client UBT, Cook/Package or packaged cold-start evidence; the Game rows do not cover Client |
+| Win64 | x86_64 | Server | Development/Shipping | NotRun | No reviewed Server UBT, Cook/Package or dedicated-server launch evidence; the Game/client rows do not cover Server |
 | Win64 | arm64 | Editor/Game/Client/Server | Development/Shipping | NotRun (Editor Shipping: Unsupported) | Arm64 was not built or launched |
 | Mac | x86_64, arm64 | Editor/Game/Client/Server | Development/Shipping | NotRun (Editor Shipping: Unsupported) | No reviewed Mac evidence |
 | Linux | x86_64 | Editor/Game/Client/Server | Development/Shipping | NotRun (Editor Shipping: Unsupported) | No reviewed Linux evidence |
 | LinuxArm64 | arm64 | Editor/Game/Client/Server | Development/Shipping | NotRun (Editor Shipping: Unsupported) | No reviewed LinuxArm64 evidence |
+| Any declared pair | x86_64, arm64 | UncookedOnly (module kind) | Development/Shipping | NotRun | RurealAsyncBlueprint is UncookedOnly; no reviewed module-load evidence and no packaged artifact |
+
+`UncookedOnly` is a plugin module kind, not a UE `TargetType`. It is declared here so
+it cannot be mistaken for a tested packaged target.
+`Test-RurealTargetSupport.ps1 -TargetTypes UncookedOnly` checks that `Rureal.uplugin`
+declares it and always reports `Blocked`, never `Ready` or `Passed`.
+`Invoke-RurealReleaseTarget.ps1` rejects it rather than asking UBT for a nonexistent
+target.
+
+Each row also carries `cookPackage`, `coldStart`, `coldStartKind`
+(`PackagedClient`, `DedicatedServer` or `None`) and a per-step reason. A Server row
+is a dedicated-server launch, not a client cold start, so it is labelled
+`DedicatedServer` rather than being skipped or reusing client evidence. Editor is
+not a packaged target, so both packaged steps are `NotRun` with a step reason.
+Client and Server rows never reuse the certified Game evidence.
+
+## Engine version boundaries
+
+Only a version with reviewed evidence may be `Passed`. The current declaration is:
+
+| UE version | Status | Reason |
+| --- | --- | --- |
+| 5.6 | NotRun | No reviewed UE 5.6 evidence; regenerate the UHT corpus and reverify ABI, deployment identity and Cook. |
+| 5.7 | NotRun | No reviewed UE 5.7 evidence; regenerate the UHT corpus and reverify ABI, deployment identity and Cook. |
+| 5.8 | Passed | Win64/x86_64 Editor Development and Game Development/Shipping UBT, Cook/Package and cold start (`D:/Evidence/RurealM505Final3`). |
+
+`RurealReleaseTargetMatrix.ps1` also exports `Get-RurealReleaseModuleMatrix` and
+`Get-RurealReleaseEngineVersionMatrix`. Their assertion helpers reject a `Passed` row
+without the certified platform/architecture/version and evidence path, and reject a
+`Passed` target other than the certified Win64/x86_64 Editor/Game rows. The precheck
+writes both declarations into `target-support.json` as `moduleKinds` and
+`engineVersions`. The assertions validate the declaration only; they do not create
+evidence or promote a `NotRun` row.
 
 Descriptor eligibility, a target file and a successful precheck are not
 certification. Use `LinuxArm64` for UE's separate ARM64 Linux platform. Single
 slices only: `x86_64` passes `-Architecture=x64`, `arm64` passes
 `-Architecture=arm64`. Win64 and Mac place ARM64 scripts in
 `Binaries/Rust/<Platform>/arm64`; all other pairs use `Binaries/Rust/<Platform>`.
-Each module has a `<module>.<Configuration>.<TargetType>.RurealLoad.json` and
-a content-addressed `.dll`, `lib*.dylib` or `lib*.so`. UBT can keep other
-builds in that tree but this fixture's receipt must name only its exact pair
-of Rust NonUFS dependencies.
+`RurealReleaseTargetDeployment.ps1` re-derives each row's runtime directory,
+manifest name, content-addressed library stem, UBT receipt name and binary name
+from the platform/architecture/configuration before accepting a deployment, so a
+path rename cannot silently reuse another target's artifact. Each module has a
+`<module>.<Configuration>.<TargetType>.RurealLoad.json` and a content-addressed
+`.dll`, `lib*.dylib` or `lib*.so`. UBT can keep other builds in that tree but this
+fixture's receipt must name only its exact pair of Rust NonUFS dependencies.
 
 ## Precheck other targets without building
 
@@ -58,6 +94,15 @@ declared status, the host platform/architecture, the engine platform directory,
 and the project's `Source/*.Target.cs` definitions. The precheck status is
 `Ready`, `Blocked` or `Unsupported`; `NotRun` only appears in `declaredStatus`.
 The precheck never reports `Passed`:
+
+Before it inspects any project or engine, it validates the declaration and runs
+in-memory synthetic declarations: a positive copy of every declared
+Client/Server, Mac/Linux/LinuxArm64 and Editor Shipping row, plus negative
+mutants (a Server row claiming the Game certification, LinuxArm64 written as
+`Linux/arm64`, a missing Mac `arm64` runtime folder, a Linux library without
+`lib`, a mismatched UBT architecture, a Server archive without its role suffix, a
+Game row declared `Unsupported`, a dedicated server labelled as a client cold
+start, and a duplicate row). The fixtures never build or launch anything.
 
 ```powershell
 & '.\Plugins\Rureal\Build\Scripts\Test-RurealTargetSupport.ps1' `
@@ -70,7 +115,8 @@ The precheck never reports `Passed`:
 
 Add `-DeclarationOnly` to print or write the declared matrix without a project
 or engine. `target-support.json` records each row's `declaredStatus`,
-`precheckStatus`, `runnable` flag, individual checks and reason. `Blocked`
+`precheckStatus`, `runnable` flag, individual checks, per-step `cookPackage`,
+`coldStart`, `coldStartKind` and their reasons. `Blocked`
 means the local preconditions are absent (for example no Client target file, a
 cross-platform request on a Windows host, or a missing engine platform); it does
 not mean the target passed.

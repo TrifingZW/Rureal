@@ -520,6 +520,21 @@ namespace
 		return nullptr;
 	}
 
+	/** 分派可以沿已映射的 PIE 副本查找；登记新声明时，每层都必须是支持独立状态的原类。 */
+	bool CanExtendScriptChain(const UClass* BaseClass, const FRsCompiledScriptClass& Parent)
+	{
+		for (const FRsCompiledScriptClass* Layer = &Parent; Layer != nullptr; Layer = Layer->ParentDeclaration)
+		{
+			if (Layer->Class != BaseClass || (Layer->FeatureFlags & Rureal::Interop::ScriptClassFeatures::DeclaredInstanceState) == 0
+				|| Layer->CreateInstance == nullptr || Layer->DestroyInstance == nullptr)
+			{
+				return false;
+			}
+			BaseClass = BaseClass->GetSuperClass();
+		}
+		return true;
+	}
+
 	/** 脚本类名称遵循 UE 的对象家族前缀约定。 */
 	bool HasValidScriptClassPrefix(const FString& Name)
 	{
@@ -969,8 +984,10 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		return false;
 	}
 
+	constexpr TCHAR GeneratedPrefix[] = TEXT("/Script/RurealGenerated.");
+	const bool bGeneratedPath = BasePath.StartsWith(GeneratedPrefix, ESearchCase::IgnoreCase);
 	UClass* BaseClass = nullptr;
-	if (BasePath.StartsWith(TEXT("/Script/RurealGenerated."), ESearchCase::IgnoreCase))
+	if (bGeneratedPath)
 	{
 		// Published script classes are host-owned; their object path is the canonical
 		// identity even when the linker has not indexed the generated package yet.
@@ -982,20 +999,27 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 				break;
 			}
 		}
+	}
+	// 与待登记队列接受的短名一致，避免全局短名查找先命中同名副本。
+	const bool bShortName = !BasePath.Contains(TEXT("/")) && !BasePath.Contains(TEXT("."));
+	if (BaseClass == nullptr && (bGeneratedPath || bShortName))
+	{
+		const FString Name = bGeneratedPath ? BasePath.RightChop(UE_ARRAY_COUNT(GeneratedPrefix) - 1) : BasePath;
+		FString ScriptName = Name;
+		if (ScriptName.RemoveFromEnd(TEXT("_C")))
+		{
+			BaseClass = FindScriptClass(FName(*ScriptName));
+		}
 		if (BaseClass == nullptr)
 		{
-			FString ShortName = BasePath.RightChop(FCString::Strlen(TEXT("/Script/RurealGenerated.")));
-			ShortName.RemoveFromEnd(TEXT("_C"));
-			BaseClass = FindScriptClass(FName(*ShortName));
+			BaseClass = FindScriptClass(FName(*Name));
 		}
 	}
-	if (BaseClass == nullptr)
+	if (BaseClass == nullptr && !bGeneratedPath)
 	{
 		BaseClass = Rureal::Internal::ResolveClassPath(Descriptor->BaseClassPath);
 	}
-	if (BaseClass == nullptr || !IsValid(BaseClass)
-		|| BaseClass->HasAnyClassFlags(CLASS_NewerVersionExists | CLASS_Interface)
-		|| (BasePath.StartsWith(TEXT("/Script/RurealGenerated."), ESearchCase::IgnoreCase) && Cast<URsClass>(BaseClass) == nullptr))
+	if (!IsValid(BaseClass) || BaseClass->HasAnyClassFlags(CLASS_NewerVersionExists | CLASS_Interface))
 	{
 		UE_LOG(LogRureal, Error, TEXT("Script class '%s': base class not found: %s"), *ClassName, *BasePath);
 		return false;
@@ -1021,11 +1045,9 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 			|| BasePath.Equals(BaseClass->GetName(), ESearchCase::IgnoreCase)
 			|| (BasePath + TEXT("_C")).Equals(CanonicalPath, ESearchCase::IgnoreCase)
 			|| (BasePath + TEXT("_C")).Equals(BaseClass->GetName(), ESearchCase::IgnoreCase);
-		if (!bExactBase || ParentDeclaration == nullptr || ParentDeclaration->Class != BaseClass
+		if (!bExactBase || ParentDeclaration == nullptr || !CanExtendScriptChain(BaseClass, *ParentDeclaration)
 			|| ParentDeclaration->Class->GetScriptClassName() == FName(*ClassName)
-			|| ParentDeclaration->CreateInstance == nullptr || ParentDeclaration->DestroyInstance == nullptr
-			|| Descriptor->CreateInstance == nullptr
-			|| (ParentDeclaration->FeatureFlags & Descriptor->FeatureFlags & DeclaredState) == 0)
+			|| (Descriptor->FeatureFlags & DeclaredState) == 0)
 		{
 			UE_LOG(LogRureal, Error,
 				TEXT("Script class '%s': deriving from script class '%s' requires the canonical registered parent and declaring-class lifecycle callbacks on both classes; rebuild and restage both modules."),
@@ -1184,6 +1206,12 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 			}
 		}
 
+		// UE 分开查找属性和函数，跨种类同名也会遮蔽继承的反射成员。
+		if (ParentDeclaration != nullptr && FindFProperty<FProperty>(BaseClass, FunctionKey) != nullptr)
+		{
+			return Fail(*FString::Printf(TEXT("function '%s' shadows an inherited property."), *FunctionName));
+		}
+
 		URsFunction* NewFunction = NewObject<URsFunction>(NewClass, URsFunction::StaticClass(), FName(*FunctionName), RF_Public | RF_Transient);
 		ApplyScriptTypeMetadata(
 			NewFunction,
@@ -1205,9 +1233,11 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		// 不能让普通同名方法遮住父类事件，或把本地父函数重解释为 RPC。
 		UFunction* ParentFunction = (bIsEvent || ParentDeclaration != nullptr)
 			? BaseClass->FindFunctionByName(FunctionKey) : nullptr;
-		if (ParentDeclaration != nullptr && ParentFunction != nullptr
-			&& (!bIsEvent || ParentFunction->HasAnyFunctionFlags(FUNC_Net | FUNC_Private)
-				|| (FunctionDescriptor.Flags & (ServerFlag | ClientFlag | MulticastFlag | WithValidationFlag)) != 0))
+		constexpr EFunctionFlags NetworkFlags = FUNC_Net | FUNC_NetServer | FUNC_NetClient | FUNC_NetMulticast
+			| FUNC_NetReliable | FUNC_NetValidate | FUNC_NetRequest | FUNC_NetResponse;
+		if (ParentFunction != nullptr
+			&& (!bIsEvent || !IsValid(ParentFunction) || ParentFunction->HasAnyFunctionFlags(NetworkFlags)
+				|| (FunctionDescriptor.Flags & (ServerFlag | ClientFlag | MulticastFlag | ReliableFlag | WithValidationFlag)) != 0))
 		{
 			return Fail(*FString::Printf(TEXT("function '%s' cannot shadow an inherited function or override an RPC."), *FunctionName));
 		}
@@ -1222,11 +1252,24 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		};
 		if (ParentFunction != nullptr)
 		{
-			if (ParentFunction->HasAnyFunctionFlags(FUNC_Static | FUNC_Final)
+			// 同名接口消息不等于基类链上的声明，不能用它建立 Super 关系。
+			const UClass* Owner = ParentFunction->GetOwnerClass();
+			if (!IsValid(Owner) || !BaseClass->IsChildOf(Owner)
+				|| Owner->FindFunctionByName(FunctionKey, EIncludeSuperFlag::ExcludeSuper) != ParentFunction
+				|| ParentFunction->HasAnyFunctionFlags(FUNC_Static | FUNC_Final | FUNC_Private | FUNC_Delegate | FUNC_MulticastDelegate)
 				|| !ParentFunction->HasAnyFunctionFlags(FUNC_BlueprintEvent)
 				|| (FunctionDescriptor.Flags & StaticFlag) != 0)
 			{
 				return Fail(*FString::Printf(TEXT("function '%s' cannot override '%s'."), *FunctionName, *ParentFunction->GetPathName()));
+			}
+			// 父方法本身也可能是重写。重实例化后不能沿用跳过最近声明的旧 Super。
+			if (Cast<URsFunction>(ParentFunction) != nullptr)
+			{
+				const UClass* OwnerBase = Owner->GetSuperClass();
+				if (!IsValid(OwnerBase) || ParentFunction->GetSuperFunction() != OwnerBase->FindFunctionByName(FunctionKey))
+				{
+					return Fail(*FString::Printf(TEXT("override '%s' has an invalid parent Super link."), *FunctionName));
+				}
 			}
 			constexpr EFunctionFlags InheritFlags = FUNC_FuncInherit | FUNC_Public | FUNC_Protected | FUNC_Private | FUNC_BlueprintPure | FUNC_BlueprintEvent | FUNC_Event | FUNC_HasOutParms;
 			NewFunction->FunctionFlags = ParentFunction->FunctionFlags & InheritFlags;
@@ -1436,9 +1479,9 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		NewFunction->Next = NewClass->Children;
 		NewClass->Children = NewFunction;
 		NewFunction->StaticLink(true);
-		// 链接后的布局才是 ProcessEvent 真正使用的帧。脚本父子不能仅凭
-		// 描述符兼容就接受偏移、方向或 Super 身份已经改变的覆盖。
-		if (Cast<URsFunction>(ParentFunction) != nullptr
+		// 链接后的布局才是 ProcessEvent 真正使用的帧。穿过未重写事件的脚本层时，
+		// 实际声明也可能是原生 UFunction，仍须核对偏移、方向和 Super 身份。
+		if (ParentFunction != nullptr
 			&& (NewFunction->GetSuperFunction() != ParentFunction
 				|| !URsFunction::MatchesReflectedSignature(ParentFunction, NewFunction)))
 		{
@@ -1499,6 +1542,10 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		if (ParentDeclaration != nullptr && FindFProperty<FProperty>(BaseClass, PropertyKey) != nullptr)
 		{
 			return Fail(*FString::Printf(TEXT("property '%s' shadows an inherited property."), *PropertyName));
+		}
+		if (ParentDeclaration != nullptr && BaseClass->FindFunctionByName(PropertyKey) != nullptr)
+		{
+			return Fail(*FString::Printf(TEXT("property '%s' shadows an inherited function."), *PropertyName));
 		}
 		PropertyNames.Add(PropertyKey);
 
@@ -2106,7 +2153,7 @@ void FRurealRuntimeHost::BindDeclaredScriptDelegates(UObject* Object)
 void FRurealRuntimeHost::OnScriptInstanceCreated(UObject* Object)
 {
 	if (!IsInGameThread() || bRollingBackEntry || !IsValid(Object)
-		|| Object->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject | RF_BeginDestroyed | RF_FinishDestroyed))
+		|| Object->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject | RF_BeginDestroyed | RF_FinishDestroyed | RF_NewerVersionExists))
 	{
 		return;
 	}
@@ -2141,8 +2188,14 @@ void FRurealRuntimeHost::OnScriptInstanceCreated(UObject* Object)
 		Rureal::Internal::ClearPendingScriptException();
 		Current->CreateInstance(ObjectId);
 		FString Failure;
+		// 构造回调返回后必须重新核对对象标志和声明链：对象可能已进入销毁或垃圾
+		// 状态，同 ID 的嵌套删除会把 ChangingScriptInstances 翻成 false。任一失效
+		// 都从当前层开始逆序撤销，不发布半成品链，也不清除嵌套回调留下的失效标记。
+		const UObject* LiveObject = WeakObject.Get();
 		if (Rureal::Internal::ConsumePendingScriptException(Failure) || !ChangingScriptInstances.FindRef(ObjectId)
-			|| !WeakObject.IsValid() || ResolveScriptDeclarationChain(Object->GetClass()) != Leaf)
+			|| LiveObject == nullptr
+			|| LiveObject->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject | RF_BeginDestroyed | RF_FinishDestroyed | RF_NewerVersionExists)
+			|| ResolveScriptDeclarationChain(LiveObject->GetClass()) != Leaf)
 		{
 			// 包括可能已经部分安装状态的当前声明，不触碰尚未开始的派生声明。
 			DestroyScriptDeclarations(ObjectId, Current);
@@ -2151,11 +2204,22 @@ void FRurealRuntimeHost::OnScriptInstanceCreated(UObject* Object)
 			return;
 		}
 	}
+	// 全链就绪后才发布实例和对象映射。发布前再用弱引用核对一次，覆盖没有创建
+	// 回调的层以及最后一个回调之后才发生的失效。
+	UObject* PublishObject = WeakObject.Get();
+	if (PublishObject == nullptr
+		|| PublishObject->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject | RF_BeginDestroyed | RF_FinishDestroyed | RF_NewerVersionExists)
+		|| ResolveScriptDeclarationChain(PublishObject->GetClass()) != Leaf)
+	{
+		DestroyScriptDeclarations(ObjectId, Leaf);
+		UE_LOG(LogRureal, Warning, TEXT("Script instance creation aborted (%llu): receiver or declaration invalidated"), ObjectId);
+		return;
+	}
 	ChangingScriptInstances.Remove(ObjectId);
 	ScriptInstances.Add(ObjectId, Leaf);
 	ScriptObjects.Add(ObjectId, WeakObject);
-	BindDeclaredScriptDelegates(Object);
-	UE_LOG(LogRureal, Log, TEXT("Script instance created: %s (%llu)."), *Object->GetName(), ObjectId);
+	BindDeclaredScriptDelegates(PublishObject);
+	UE_LOG(LogRureal, Log, TEXT("Script instance created: %s (%llu)."), *PublishObject->GetName(), ObjectId);
 }
 
 void FRurealRuntimeHost::MapDuplicatedScriptClass(URsClass* DuplicateClass, URsClass* SourceClass)
@@ -2278,7 +2342,13 @@ void FRurealRuntimeHost::DumpScriptTypes() const
 
 void FRurealRuntimeHost::DestroyScriptDeclarations(uint64 ObjectId, FRsCompiledScriptClass* Leaf)
 {
+	if (Leaf == nullptr)
+	{
+		return;
+	}
 	// 不再遍历已销毁的 UObject 或其类。注册记录直到整条链退出才释放。
+	// 从 Leaf（失败层或已发布层的派生端）向基类逐层清理；Rust 回调对重复
+	// 销毁为空操作，因此重复进入不会二次释放同一层的值。
 	for (FRsCompiledScriptClass* It = Leaf; It != nullptr; It = It->ParentDeclaration)
 	{
 		if (It->DestroyInstance != nullptr)
@@ -2291,6 +2361,10 @@ void FRurealRuntimeHost::DestroyScriptDeclarations(uint64 ObjectId, FRsCompiledS
 
 void FRurealRuntimeHost::OnScriptInstanceDeleted(uint64 ObjectId)
 {
+	if (ObjectId == 0)
+	{
+		return;
+	}
 	UClass* Duplicate = nullptr;
 	if (DuplicatedScriptClasses.RemoveAndCopyValue(ObjectId, Duplicate))
 	{

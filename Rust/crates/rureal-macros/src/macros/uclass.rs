@@ -28,6 +28,8 @@ pub(crate) fn expand(attributes: TokenStream, item: TokenStream) -> TokenStream 
     emit_class(input, args).unwrap_or_else(|error| error.to_compile_error()).into()
 }
 
+/// 每层只构造自己的 Rust 值。`base` 记录共享的对象 ID，不存放或借用父类状态。
+/// 创建与销毁的声明作用域统一由 `script_class_shard!` 建立。
 fn emit_class(mut input: ItemStruct, args: UClassArgs) -> syn::Result<TokenStream2> {
     let (class_name, named_fields) = syntax::class_declaration(
         &input,
@@ -329,13 +331,6 @@ fn emit_class(mut input: ItemStruct, args: UClassArgs) -> syn::Result<TokenStrea
                 #(#component_entries),*
             ];
 
-            // script_class_shard! 为这对原始回调建立同一静态声明作用域。不能让仅按
-            // 对象 id 操作的旧 core 配合新 sys 发布分层能力，也不能在这里二次包装。
-            const _: () = assert!(
-                ::rureal::core::registry::DECLARED_INSTANCE_STATE
-                    == ::rureal::sys::SCRIPT_CLASS_FEATURE_DECLARED_INSTANCE_STATE
-            );
-
             unsafe extern "C" fn __rureal_create_instance(object_id: u64) {
                 let _ = ::rureal::core::guard_invoke(|| {
                     ::rureal::core::instance::insert::<#struct_name>(
@@ -363,8 +358,8 @@ fn emit_class(mut input: ItemStruct, args: UClassArgs) -> syn::Result<TokenStrea
                     property_count: #property_count as i32,
                     components: __RUREAL_COMPONENTS.as_ptr(),
                     component_count: #component_count as i32,
-                    create_instance: Some(__rureal_create_instance),
-                    destroy_instance: Some(__rureal_destroy_instance),
+                    create_instance: ::core::option::Option::Some(__rureal_create_instance),
+                    destroy_instance: ::core::option::Option::Some(__rureal_destroy_instance),
                     interfaces: ::core::ptr::null(),
                     interface_count: 0,
                     class_flags: #class_flags,
@@ -379,6 +374,16 @@ fn emit_class(mut input: ItemStruct, args: UClassArgs) -> syn::Result<TokenStrea
                     feature_flags: ::rureal::sys::SCRIPT_CLASS_FEATURE_MODULE_INFO
                         | ::rureal::sys::SCRIPT_CLASS_FEATURE_DECLARED_INSTANCE_STATE,
                 };
+
+            // 只约束新生成的描述符。旧 core 不能借新 sys 声明分层能力，缺回调也不能
+            // 静默退回按对象 ID 操作的独立分片路径。
+            const _: () = {
+                let state = ::rureal::core::registry::DECLARED_INSTANCE_STATE;
+                ::core::assert!(state == ::rureal::sys::SCRIPT_CLASS_FEATURE_DECLARED_INSTANCE_STATE);
+                ::core::assert!(__RUREAL_DESCRIPTOR.feature_flags & state != 0);
+                ::core::assert!(__RUREAL_DESCRIPTOR.create_instance.is_some());
+                ::core::assert!(__RUREAL_DESCRIPTOR.destroy_instance.is_some());
+            };
 
             impl ::rureal::core::script::ScriptClass for #struct_name {
                 const NAME: &'static str = #class_name_lit;

@@ -301,6 +301,58 @@ bool FRsScsNativeClassOverrideTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsScsNativeOverrideWithoutScsTest, "Rureal.Runtime.SCS.NativeOverrideWithoutScs",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FRsScsNativeOverrideWithoutScsTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	using namespace Rureal::ScsRuntimeFixture;
+	FRuntimeScsWorld Fixture(*this);
+	if (!Fixture.Create())
+	{
+		return false;
+	}
+	const auto* Original = GetDefault<AStaticMeshActor>()->GetStaticMeshComponent();
+	// No local component: the only declaration is a native default subobject override.
+	// This must not synthesize an SCS or a fallback root.
+	URsClass* Class = Fixture.Register(
+		{{"StaticMeshComponent", "/Script/Engine.InstancedStaticMeshComponent", EScriptComponentFlags::Override}},
+		NAME_None, TEXT("/Script/Engine.StaticMeshActor"));
+	if (!TestNotNull(TEXT("Native default is present"), Original) || Class == nullptr)
+	{
+		return false;
+	}
+	const UStaticMeshComponent* Default = Class->GetDefaultObject<AStaticMeshActor>()->GetStaticMeshComponent();
+	TestTrue(TEXT("An override-only class stores the class override and creates no SCS"),
+		Class->SimpleConstructionScript == nullptr && Class->ComponentClassOverrides.Num() == 1
+		&& Class->ComponentClassOverrides[0].ComponentName == Original->GetFName()
+		&& IsValid(Default) && Default != Original && Default->GetClass() == UInstancedStaticMeshComponent::StaticClass());
+	UStaticMeshComponent* Previous = nullptr;
+	for (int32 Index = 0; Index < 2; ++Index)
+	{
+		AActor* Actor = Fixture.Spawn(Class, 0);
+		if (Actor == nullptr)
+		{
+			return false;
+		}
+		auto* Mesh = Fixture.Read<UInstancedStaticMeshComponent>(*Actor, TEXT("StaticMeshComponent"),
+			EComponentCreationMethod::Native);
+		if (Mesh == nullptr)
+		{
+			return false;
+		}
+		TestTrue(TEXT("The native override remains the unattached actor root"),
+			Actor->GetRootComponent() == Mesh && !Mesh->GetAttachParent()
+			&& Mesh->GetFName() == Original->GetFName() && Mesh != Previous && Mesh != Default && Mesh != Original);
+		Previous = Mesh;
+	}
+	TestTrue(TEXT("Native parent defaults are untouched by the override-only class"),
+		Original == GetDefault<AStaticMeshActor>()->GetStaticMeshComponent()
+		&& Original->GetClass() == UStaticMeshComponent::StaticClass());
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsScsInheritedSocketTest, "Rureal.Runtime.SCS.InheritedSocket",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
 

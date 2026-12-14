@@ -205,12 +205,12 @@ function Invoke-ReviewScenario($Role, $Platform, $Arch, [switch] $WithProbe) {
     $Pipeline.provenance = @{ kind = 'releasePipeline'; sourceRevision = $Revision; build = $Pipeline.cleanBuild; contentProbe = $Request }
 
     $Round = @{ status = 'Reviewed'; exitCode = 0; target = $EditorTarget; configuration = 'Development'; editorManifestSha256 = $EditorManifest
-        sourceRevision = $Revision; engineBuild = $Engine; command = 'synthetic only' }
+        sourceRevision = $Revision; engineBuild = $Engine }
     $Behavior = New-Log $Inventory.requiredBehavior
     $Review = @{
-        trace = $Round + @{ reviewId = 'trace'; rows = @() }
-        behavior = $Round + @{ reviewId = 'behavior'; logSha256 = Write-Sample 'review/behavior.log' $Behavior }
-        delivery = $Round + @{ reviewId = 'delivery'; logSha256 = Write-Sample 'review/abi.log' (New-Log $Inventory.requiredAbi); checks = @() }
+        trace = $Round + @{ reviewId = 'trace'; command = 'synthetic trace'; rows = @() }
+        behavior = $Round + @{ reviewId = 'behavior'; command = 'synthetic behavior'; logSha256 = Write-Sample 'review/behavior.log' $Behavior }
+        delivery = $Round + @{ reviewId = 'delivery'; command = 'synthetic delivery'; logSha256 = Write-Sample 'review/abi.log' (New-Log $Inventory.requiredAbi); checks = @() }
     }
     $i = 0
     foreach ($Candidate in $Inventory.candidates.Keys) {
@@ -295,12 +295,22 @@ function Invoke-ReviewScenario($Role, $Platform, $Arch, [switch] $WithProbe) {
     Assert-Rejected 'executableSha256' { Invoke-Sample { $P.rows[1].provenance.executableSha256 = $P.rows[3].provenance.executableSha256 } }
     Assert-Rejected 'Unrequested' { Invoke-Sample { $P.rows[1].provenance.contentProbe.phase = 'rename' } }
     Assert-Rejected 'Repeated review' { Invoke-Sample { $R.trace.reviewId = $R.behavior.reviewId } }
+    Assert-Rejected 'Repeated review command' { Invoke-Sample { $R.delivery.command = $R.behavior.command } }
     Assert-Rejected 'trace .*status' { Invoke-Sample { $R.trace.rows[0].status = 'Skipped' } }
+    Assert-Rejected 'repeated trace member' { Invoke-Sample { $R.trace.rows[1].member = $R.trace.rows[0].member } }
     Assert-Rejected 'Duplicate candidate' { Invoke-Sample { $R.trace.rows[1] = $R.trace.rows[0] } }
     Assert-Rejected 'Repeated generated' { Invoke-Sample { $R.trace.rows[1].generated = $R.trace.rows[0].generated } }
+    Assert-Rejected 'Repeated declaration' { Invoke-Sample {
+        $R.trace.rows[1].origin = $R.trace.rows[0].origin
+        $R.trace.rows[1].declaration = $R.trace.rows[0].declaration
+    } }
+    Assert-Rejected 'Invalid review anchor' { Invoke-Sample { $R.trace.rows[0].origin = 'Macro' } }
     Assert-Rejected 'Invalid evidence path' { Invoke-Sample { $R.trace.rows[0].generated = '../other.rs#example' } }
     Assert-Rejected 'Missing anchor' { Invoke-Sample { $R.trace.rows[0].marshal = 'Source/Rureal/Private/Types/RsFunction.cpp#MissingSample' } }
     Assert-Rejected 'target' { Invoke-Sample { $R.behavior.target = 'RurealTemplate' } }
+    Assert-Rejected 'sourceRevision' { Invoke-Sample { $R.trace.sourceRevision = 'old' } }
+    Assert-Rejected 'engineBuild' { Invoke-Sample { $R.delivery.engineBuild = 'other' } }
+    Assert-Rejected 'editorManifestSha256' { Invoke-Sample { $R.behavior.editorManifestSha256 = '0' * 64 } }
     Assert-Rejected 'exitCode' { Invoke-Sample { $R.behavior.exitCode = 1 } }
     Assert-Rejected 'Separate UE' { Invoke-Sample { $R.delivery.logSha256 = $R.behavior.logSha256 } }
     Assert-Rejected 'verified' { Invoke-Sample { $P.cleanBuild.verified = 'true' } }
@@ -320,9 +330,35 @@ function Invoke-ReviewScenario($Role, $Platform, $Arch, [switch] $WithProbe) {
     Assert-Rejected 'worktree entry' { Invoke-Sample {
         ($R.delivery.checks | Where-Object { $_.kind -eq 'worktree' }).expectedPaths = @('Source/Other.cpp')
     } }
+    Assert-Rejected 'tracked build' { Invoke-Sample {
+        ($R.delivery.checks | Where-Object { $_.kind -eq 'worktree' }).expectedPaths = @('Intermediate/Rureal/Reflection/A.rureal.json')
+    } }
     Assert-Rejected 'switches.status' { Invoke-Sample {
         ($R.delivery.checks | Where-Object { $_.kind -eq 'switches' }).status = 'Retained'
     } }
+    $OriginalLegacy = [IO.File]::ReadAllText((Join-Path $Root 'review/legacy.diff'))
+    Assert-Rejected 'Missing deleted line' { Invoke-Sample {
+        $Check = $R.delivery.checks | Where-Object { $_.kind -eq 'legacy' }
+        $Wrong = [IO.File]::ReadAllText((Join-Path $Root 'review/legacy.diff')).Replace('-legacy', '+legacy')
+        $Check.evidence = 'legacy.diff#+legacy'; $Check.sha256 = Write-Sample 'review/legacy.diff' $Wrong
+    } }
+    $null = Write-Sample 'review/legacy.diff' $OriginalLegacy
+    $OriginalClean = [IO.File]::ReadAllText((Join-Path $Root 'review/clean.log'))
+    Assert-Rejected 'Missing or dirty input' { Invoke-Sample {
+        $Check = $R.delivery.checks | Where-Object { $_.kind -eq 'clean' }
+        $Wrong = $OriginalClean.Replace("Plugins/Rureal/Rust/target`t0", "Plugins/Rureal/Rust/target`t1")
+        $Check.evidence = "clean.log#Plugins/Rureal/Rust/target`t1"; $Check.sha256 = Write-Sample 'review/clean.log' $Wrong
+    } }
+    $null = Write-Sample 'review/clean.log' $OriginalClean
+    $OriginalWorktree = [IO.File]::ReadAllText((Join-Path $Root 'review/worktree.log'))
+    $CleanWorktree = Invoke-Sample {
+        $Check = $R.delivery.checks | Where-Object { $_.kind -eq 'worktree' }
+        $Check.expectedPaths = @()
+        $Check.evidence = 'worktree.log### fixture'
+        $Check.sha256 = Write-Sample 'review/worktree.log' '## fixture'
+    }
+    if ($CleanWorktree.result -cne 'EvidenceLinked') { throw 'Rejected the documented clean-worktree case' }
+    $null = Write-Sample 'review/worktree.log' $OriginalWorktree
     Assert-Rejected 'Non-success' { Invoke-Sample { $R.behavior.logSha256 = Write-Sample 'review/behavior.log' ($Behavior.Replace('{Success}', '{Skipped}')) } }
     Assert-Rejected 'Non-success' { Invoke-Sample { $R.behavior.logSha256 = Write-Sample 'review/behavior.log' (New-Log ($Inventory.requiredBehavior + $Inventory.requiredBehavior)) } }
     Assert-Rejected 'Missing automation' { Invoke-Sample { $R.behavior.logSha256 = Write-Sample 'review/behavior.log' (New-Log $Inventory.requiredBehavior[0..1]) } }
@@ -335,6 +371,12 @@ function Invoke-ReviewScenario($Role, $Platform, $Arch, [switch] $WithProbe) {
         $Check = $R.delivery.checks | Where-Object { $_.kind -eq 'versions' }
         $Wrong = $OriginalVersions.Split("`n")[0] -replace 'host-abi=\d+', 'host-abi=0'
         $Check.evidence = "versions.log#$Wrong"; $Check.sha256 = Write-Sample 'review/versions.log' $Wrong
+    } }
+    Assert-Rejected 'M6-05' { Invoke-Sample {
+        $Check = $R.delivery.checks | Where-Object { $_.kind -eq 'versions' }
+        $Wrong = $OriginalVersions + "`n" + $OriginalVersions
+        $Check.evidence = 'versions.log#' + $OriginalVersions.Split("`n")[0]
+        $Check.sha256 = Write-Sample 'review/versions.log' $Wrong
     } }
     $null = Write-Sample 'review/versions.log' $OriginalVersions
     $OriginalShard = [IO.File]::ReadAllText((Join-Path $Root 'review/Game-Shipping/Reflection/one.rureal.json'))

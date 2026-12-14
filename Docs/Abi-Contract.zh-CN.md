@@ -18,7 +18,7 @@
 动态库握手、类描述符、类型描述符都要求当前版本；类描述符还要求完整大小。
 旧 DLL 应用同版插件源码重新构建和投放。schema v1 或缺少当前 IR 标记的 v2
 快照必须由当前 UHT 导出器重新生成，不保留生产兼容入口，也不允许手改标记。
-完整清理顺序见[迁移说明](../README.zh-CN.md#abi-与反射快照升级)。
+完整清理顺序见[迁移说明](../README.zh-CN.md#abi-与反射快照升级)。本文、两份 README、[Baseline](Baseline.zh-CN.md) 和模板只镜像源码声明，不构成第二套版本事实来源。
 
 - `host-abi` 6 移除了必需绑定 `GetArrayRawData`，与 ABI 5 双向不兼容。宿主检查 DLL 导出的 `rureal_abi_version`，版本不匹配时不查找或调用 `rureal_entry`；Rust 模块入口先核对宿主表开头固定长度的 `AbiVersion` 与 `Size`，再读取函数指针。旧 DLL 必须重建并重新投放。
 - 共享绑定键只在握手成功后解析，不用于协商或回退 FText 载荷版本。必需查找缺失时入口失败，可选能力只关闭对应功能。
@@ -148,6 +148,7 @@
 
 - 脚本 Server、Client、NetMulticast 方法的发送端是生成的类型化包装器 `T::rpc_<方法名>(&target, ...) -> bool`，目标为 `&UObj<T>`。直接调用 Rust 方法体只执行本地代码。包装器按接收描述符的同一组输入核对布局和方向，使用受检帧进入 `InvokeRpc`，不跨分派持有实例借用。`true` 仅表示宿主分派，不保证远端收到或 `WithValidation` 通过。
 - 接收方法为同步、非泛型的安全实例方法。只接受可编码的值或只读输入，包括标量、字符串/名称、枚举、受检对象/类/接口和部分扁平 `RsArray`；不接收可变引用、出参或同步返回值。需要结果时另设响应 RPC。
+- 原生 `URurealReplicatedObject` 基类提供 `DestroyObject`、`DestroyOnRemotePeers` 和 `TearOffOnRemotePeers`。远端变体仅在服务器权威且对象已登记时接受；成功后移除本端登记，未登记或没有权威时明确失败，不伪装成本地销毁。
 - 仅直接继承原生适配器的 `#[uclass(base = "/Script/Rureal.RsReplicationActor", custom_replication)]` 可声明掩码。普通 `impl` 提供无副作用的 `fn custom_replication_state(&self) -> u32`，按声明顺序只计 1–32 个 `#[uproperty(replicated, lifetime = "Custom")]` 字段，首个占第 0 位。条件用于初始状态与 `PreReplication`，按实例而非连接查询。Rust 借用、同步或查询失败时掩码为零；更深的派生类不能另设掩码。见[复制夹具说明](../Build/Scripts/Win64ReplicationFixture.zh-CN.md)。
 
 ### 类型化适配器
@@ -224,9 +225,10 @@ pwsh -NoProfile -File Build/Scripts/Test-RurealReleaseContractFixtures.ps1
 pwsh -NoProfile -File Build/Scripts/Test-RurealReleaseContract.ps1
 ```
 
-- 预检读取工作树声明，**不**从文档、生成文件或脚本内的固定版本元组反推。宿主从 `rureal-sys/host_abi.inl` 取值，核对 `RsHostAbi.h` 宏投影、Rust 构建脚本、`OUT_DIR` 引入和入口宏。类/类型以 `RsInterop.h` 与 `rureal-sys/src/{script,descriptor}.rs` 互校，检查 C++ 描述符家族宏和 `rureal-macros` 的 `abi_version` 投影；类还核对 `keyed_binding_policy.inl` 中 `RegisterScriptClassV2` 的载荷版本。反射以 `ReflectionSpecs.cs`、`ReflectionExporter.cs` 和 `rureal-codegen/src/model.rs` 互校，检查生成和投放使用 `check_snapshot_version`。两个 README、本契约、Blank 和 RustOnly 模板的五行版本表各须唯一且相符。两个 README 和两个模板各保留一条单行的外部 crate 投放示例；预检对照 `xtask/src/options.rs` 中的选项名，要求显式传入目标身份，不执行示例或推断参数值是否可用。
+- 预检读取工作树声明，**不**从文档、生成文件或脚本内的固定版本元组反推。宿主从 `rureal-sys/host_abi.inl` 取值，核对 `RsHostAbi.h` 宏投影、Rust 构建脚本、`OUT_DIR` 引入和入口宏。类/类型以 `RsInterop.h` 与 `rureal-sys/src/{script,descriptor}.rs` 互校，检查 C++ 描述符家族宏和 `rureal-macros` 的 `abi_version` 投影；类还核对 `keyed_binding_policy.inl` 中 `RegisterScriptClassV2` 的载荷版本。反射以 `ReflectionSpecs.cs`、`ReflectionExporter.cs` 和 `rureal-codegen/src/model.rs` 互校，检查生成和投放使用 `check_snapshot_version`。两个 README、本契约、Blank 和 RustOnly 模板的五行版本表各须唯一且相符。其它已跟踪 Markdown（含 [Baseline](Baseline.zh-CN.md)）只能以五行表格行或行内 `` `键` 值 `` 摘要镜像同一值，且每个版本键至多一行；重复、超前或格式不符即失败。两个 README 和两个模板各保留一条单行的外部 crate 投放示例；预检对照 `xtask/src/options.rs` 中的选项名，要求显式传入目标身份，不执行示例或推断参数值是否可用。
 - 将 `rureal-core/build.rs` 引用的绑定清单与磁盘清单、原生 `Private/Binds` 引入点对照。按忽略大小写的 `binder.function` 及 wire key 跨清单判重；必需登记行、已发布键和前向帧也参加。已发布的 `_vN` 键不强加 `_c64`；新键须编码版本及签名。原生源码和模板不新增 `BIND_RUREAL_FUNCTION`、直接注册表调用或绕开共享行的新键。既有注册表声明/实现、宏展开和隔离反例只按具体形式放行。宿主单独登记的四个旧 Actor 键仍需与预检规则对齐，不能因此豁免整个文件或恢复裸名查找。
 - 预检可传 `-PluginRoot`。需要 Git 和插件自身的索引（子模块须已检出）；`git ls-files -z --cached` 检查已追踪路径，`git grep --cached` 查带生成器标头的 Rust 文件。不得追踪 `Intermediate/`、`Binaries/`、Cargo `target/`、C# 输出、反射与内容快照、生成绑定、部署库、清单及目标收据等。不要把整个 `Build/` 当成产物。小型夹具用手写源码、内联数据或非保留文件名，不把实际导出目录当夹具。发现误入库时人工复核归属及索引变更；工具不删除文件，也不改索引。
+- 预检同时拒绝发布报告、复核日志和评审差异进入索引，并拒绝任何文档成为第二套版本声明：约定文档的五行表每键恰好一行，其它已跟踪 Markdown 的表格行或行内摘要每键至多一行，且都必须等于源码声明。预检不把文档、报告或生成物当作回退输入，也不执行报告中的命令。
 - 这是**声明和常见调用形式的文本检查**，不是 C++ 预处理器或 Rust 编译器。改动声明语法需同步调整规则与正反例。仅覆盖插件，不覆盖父项目或其它子模块；发布时应使用与索引一致的干净工作树，单独审核父项目及示例。不能据此证明 ABI 布局、快照内容、动态注册、自然语言能力声明或目标产物可用。
 
 ### 迁移、回收与兼容期限
@@ -239,7 +241,7 @@ UE 5.8 构建后步骤向 `stage` 传入本轮 `--ubt-metadata`；手动调用�
 
 正常加载先按 `<module>.<Configuration>.<TargetType>.RurealLoad.json` 选择文件，再核对投放 schema 2 及 `identity` 的模块、目标名、目标类型、配置、平台、架构、目标三元组和 profile。缺失、无身份或跨目标的清单不能用改名补救；同后缀不同目标名须隔离投放。版本化库名须匹配 `libraryHash` 的 SHA-256 前 16 位十六进制数字；存在其它目标同包清单时，无版本库名有歧义。文件名检查不替代对库内容的独立哈希核验。逐目标重新投放全部模块和依赖后再生成该目标的加载顺序，不能用顺序文件覆盖身份检查。
 
-以下是**迁移约束和移除门槛**，不是已完成移除的声明。过渡项仅保留至下一次宿主 ABI 破坏性发布前；届时须给出以下退出证据再移除，缺证据则阻断该迁移验收，不静默延续或恢复回退。
+以下是**迁移约束和移除门槛**，不是已完成移除的声明。所有过渡项的期限统一为下一次宿主 ABI 破坏性发布前（不设日历日期；发布计划未定时不得以此延期），届时须给出下表退出证据再移除，缺证据则阻断该迁移验收，不静默延续或恢复回退。每行同时给出唯一替代入口和额外移除条件。
 
 | 过渡项 | 唯一迁移路径与移除条件 |
 |---|---|
@@ -247,8 +249,15 @@ UE 5.8 构建后步骤向 `stage` 传入本轮 `--ubt-metadata`；手动调用�
 | 旧 Actor 指针键 | 迁至 `fastpath::read_actor` 的带序列号 ID 路径。待存量 ABI 6 调用方及回滚集退出、缺键和虚派发行为取证后再移除原生兼容桥。 |
 | 旧裸名宏及未受检注册接口 | 迁入共享版本化行，由受检宏注册、生成的 Rust 绑定查找；不新增裸名调用。确认外部 binder 已迁移、歧义及错误签名仍有独立反例后再移除旧入口。已发布的版本化反射键不是裸名。 |
 | 旧整数探测键和扩展登记 v1 | 整数读取分别使用 `GetPathElementBitsChecked`、`GetStructFieldBitsChecked`，扩展使用 `RegisterScriptExtensionsV2`。待旧预检依赖和旧模块退出、缺能力及失败语义有证据后协调移除。不要把仍属无条件必需组的 `RegisterScriptClass` 当作可删回退。 |
+| 旧反射 schema/IR 分支与重复 codec | 生产生成只接受 `schemaVersion: 2` 加独立 `irVersion: 1`，由共享 `check_snapshot_version` 在消费分片前拒绝旧输入；旧的反射解析分支已删除。宽整数和枚举只走精确整数/`Bits` 通道，旧 `Number`/`f64` 中转、旧布尔探测和重复类型映射不得保留调用者。移除条件：所有发布模块及回滚集已用当前导出器重生成，缺/错 `irVersion`、同宽异型和精确整数通道均有独立负例，且 M6-06 `legacy` 差异显示旧分支确已删除。 |
+| 临时分支与兼容开关 | 不为旧 ABI/IR 增加按版本号分叉的临时路径。测试专用开关（例如 `-RurealMirrorReplacementFixture`、`-RurealRequiredTypedBindDll`、`RUREAL_CONTENT_PROBE_CAPTURE`）不得成为生产默认，也不得被当作能力协商。确需保留过渡入口时，写明期限、移除条件和唯一替代入口；移除证据由 M6-06 `switches` 差异逐行核对。 |
+| 过期 DLL、快照、收据与打包产物 | 旧 DLL 和旧快照必须重建或重导出，不能改名、复制或手改版本。仅在全部清单、`RurealLoadOrder.json`、`.target`、`TargetMetadata.json`、暂存包和回滚集解除引用后，按目标成组回收；跨目标或共享目录不得整目录清空。 |
 
 宿主 ABI、描述符版本或完整尺寸不匹配，以及旧反射 schema/IR，**不做兼容回退**。同版描述符缺少分层状态位是能力限制，不是版本不匹配。发生 `ABI mismatch`、`descriptor ABI/size mismatch` 或 `incompatible reflection snapshot` 时，保留原始诊断并按上面顺序重建；不修补 DLL、快照版本号或手工复制生成绑定。
+
+### 三轮复核入口（M6-06）
+
+[`Test-RurealReleaseReview.ps1`](../Build/Scripts/Test-RurealReleaseReview.ps1) 及其[合成正反例](../Build/Scripts/Test-RurealReleaseReviewFixtures.ps1)提供三轮只读复核：UHT/宏声明到生成代码及宿主编组、真实 UE 行为失败到诊断与回滚、全清理构建到目标快照与交付产物。读取器从冻结的 M5-05 流水线目录打开文件，不启动引擎、Cargo 或 Git 清理，也不执行报告中的命令。完整字段与 `release-review.json` 布局见[对齐快照](Interop-Alignment.zh-CN.md)。入口脚本和合成夹具存在不等于已完成真实复核；未运行、跳过或仅阅读文档时不得填 `Reviewed`，也不更新路线图复选框。
 
 ### 发布验收另行取证
 

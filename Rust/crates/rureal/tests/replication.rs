@@ -129,6 +129,27 @@ fn failed_sync_suppresses_the_query_and_never_writes_back() {
 }
 
 #[test]
+fn successful_query_reads_the_instance_without_writing_back() {
+    use core::cell::Cell;
+    #[derive(Default)]
+    struct ReadOnly {
+        written: Cell<bool>,
+    }
+    impl ScriptClass for ReadOnly {
+        const NAME: &'static str = "UReadOnlyQuery";
+        fn sync_to_host(&self, _: u64) {
+            self.written.set(true);
+        }
+    }
+    instance::insert(206, ReadOnly::default());
+    let mask = custom_replication_mask::<ReadOnly>(206, |_| 3);
+    let written = instance::with::<ReadOnly, _>(206, |probe| probe.written.get());
+    instance::remove(206);
+    assert_eq!(mask, 3);
+    assert_eq!(written, Some(false));
+}
+
+#[test]
 fn generated_server_validation_rejects_bad_values_without_entering_the_receiver() {
     use core::ptr;
     let validate = rureal::core::registry::functions_for(APlainProbe::NAME)
@@ -167,4 +188,166 @@ fn empty_and_mixed_input_wrappers_never_send_without_a_target() {
         &RsArray::from(vec![i64::MIN]),
         UObj::default(),
     ));
+}
+
+#[uclass]
+#[derive(Default)]
+struct ARpcProbe {
+    client_inputs: i32,
+    multicast_inputs: i32,
+    last_code: i32,
+    last_label: String,
+}
+
+#[ufunction]
+impl ARpcProbe {
+    fn send_client(target: UObj, code: i32, label: &str) -> bool {
+        Self::rpc_client_ping(&UObj::<Self>::from_id(target.id()), code, label)
+    }
+
+    fn send_multicast(target: UObj) -> bool {
+        Self::rpc_multicast_ping(&UObj::<Self>::from_id(target.id()))
+    }
+
+    #[ufunction(client, name = "ReceiveClient")]
+    fn client_ping(&mut self, code: i32, label: &str) {
+        self.client_inputs += 1;
+        self.last_code = code;
+        self.last_label = label.to_owned();
+    }
+
+    #[ufunction(multicast, name = "ReceiveAll")]
+    fn multicast_ping(&mut self) {
+        self.multicast_inputs += 1;
+    }
+}
+
+fn functions<T: ScriptClass>() -> Vec<&'static rureal::sys::RsScriptFunctionDescriptor> {
+    rureal::core::registry::functions_for(T::NAME)
+        .into_iter()
+        .map(|shard| shard.descriptor)
+        .collect()
+}
+
+#[test]
+fn client_and_multicast_wrappers_are_typed_and_fail_closed() {
+    let _: fn(&UObj<ARpcProbe>, i32, &str) -> bool = ARpcProbe::rpc_client_ping;
+    let _: fn(&UObj<ARpcProbe>) -> bool = ARpcProbe::rpc_multicast_ping;
+
+    let target = UObj::<ARpcProbe>::from_id(411);
+    assert_eq!(target.id(), 411);
+    instance::insert(target.id(), ARpcProbe::default());
+    assert!(!ARpcProbe::rpc_client_ping(&target, 7, "label"));
+    assert!(!ARpcProbe::rpc_multicast_ping(&target));
+    assert!(!ARpcProbe::rpc_client_ping(&UObj::default(), 7, "label"));
+    assert!(!ARpcProbe::rpc_multicast_ping(&UObj::default()));
+    let counts = instance::with::<ARpcProbe, _>(target.id(), |probe| {
+        (probe.client_inputs, probe.multicast_inputs, probe.last_code, probe.last_label.clone())
+    });
+    instance::remove(target.id());
+    // A rejected send never degrades into the local receiver body.
+    assert_eq!(counts, Some((0, 0, 0, String::new())));
+}
+
+#[test]
+fn rpc_descriptors_keep_their_direction_and_are_not_events() {
+    use rureal::sys::{
+        SCRIPT_FUNCTION_CALLABLE, SCRIPT_FUNCTION_CLIENT, SCRIPT_FUNCTION_EVENT,
+        SCRIPT_FUNCTION_NET_MULTICAST, SCRIPT_PARAM_CONST, SCRIPT_PARAM_OUT,
+        SCRIPT_PARAM_REFERENCE, SCRIPT_PARAM_RETURN,
+    };
+
+    let shards = functions::<ARpcProbe>();
+    assert_eq!(shards.len(), 4, "wrappers are not reflected as extra functions");
+    for (name, mode, count, const_label) in [
+        ("ReceiveClient", SCRIPT_FUNCTION_CLIENT, 2, true),
+        ("ReceiveAll", SCRIPT_FUNCTION_NET_MULTICAST, 0, false),
+    ] {
+        let descriptor = shards
+            .iter()
+            .copied()
+            .find(|descriptor| {
+                // SAFETY: The generated descriptor owns a static NUL-terminated name.
+                unsafe { CStr::from_ptr(descriptor.name) }.to_bytes() == name.as_bytes()
+            })
+            .unwrap();
+        assert_eq!(
+            descriptor.flags & (SCRIPT_FUNCTION_CLIENT | SCRIPT_FUNCTION_NET_MULTICAST),
+            mode
+        );
+        assert_ne!(descriptor.flags & SCRIPT_FUNCTION_CALLABLE, 0);
+        assert_eq!(descriptor.flags & SCRIPT_FUNCTION_EVENT, 0);
+        assert!(descriptor.invoke.is_some());
+        assert!(descriptor.validate.is_none());
+        assert_eq!(descriptor.param_count, count);
+        // SAFETY: The declared count covers the static parameter table.
+        let params = unsafe { core::slice::from_raw_parts(descriptor.params, count as usize) };
+        for param in params {
+            assert_eq!(
+                param.flags & (SCRIPT_PARAM_OUT | SCRIPT_PARAM_RETURN | SCRIPT_PARAM_REFERENCE),
+                0
+            );
+        }
+        if const_label {
+            assert_eq!(params[1].flags, SCRIPT_PARAM_CONST);
+        }
+    }
+    for shard in shards {
+        // SAFETY: The descriptor owns a static NUL-terminated name.
+        let name = unsafe { CStr::from_ptr(shard.name) }.to_bytes();
+        assert!(!name.starts_with(b"rpc_"));
+    }
+}
+
+#[test]
+fn declared_rpc_rejects_non_input_directions_before_lookup() {
+    use rureal::sys::{PARAM_DIRECTION_IN, PARAM_DIRECTION_INOUT, PARAM_DIRECTION_OUT};
+
+    let target = UObj::<ARpcProbe>::from_id(412);
+    let mut encoded = false;
+    for direction in [PARAM_DIRECTION_OUT, PARAM_DIRECTION_INOUT] {
+        let dispatched = rureal::core::script::invoke_declared_rpc::<ARpcProbe>(
+            &target,
+            "ReceiveClient",
+            &["Code"],
+            &[direction],
+            &[],
+            |_, _| {
+                encoded = true;
+                true
+            },
+        );
+        assert!(!dispatched);
+    }
+    assert!(!encoded, "a rejected direction must not reach the encoder");
+
+    // An input direction still needs a host; the missing host must fail closed.
+    let dispatched = rureal::core::script::invoke_declared_rpc::<ARpcProbe>(
+        &target,
+        "ReceiveClient",
+        &["Code"],
+        &[PARAM_DIRECTION_IN],
+        &[],
+        |_, _| {
+            encoded = true;
+            true
+        },
+    );
+    assert!(!dispatched);
+    assert!(!encoded);
+}
+
+/// The sender is generated beside the script type: an associated function that takes a
+/// typed target and returns the host dispatch result. The receiver stays a separate
+/// implementation, so calling it directly can never send.
+#[test]
+fn declared_rpc_senders_are_generated_typed_associated_functions() {
+    type RpcInputsSender = fn(&UObj<APlainProbe>, bool, &u64, FName, &RsArray<i64>, UObj) -> bool;
+    let _: fn(&UObj<APlainProbe>) -> bool = APlainProbe::rpc_ping;
+    let _: fn(&UObj<APlainProbe>, i32) -> bool = APlainProbe::rpc_validated;
+    let _: RpcInputsSender = APlainProbe::rpc_inputs;
+
+    let mut local = APlainProbe::default();
+    local.validated(4);
+    assert_eq!(local.implementations, 4, "direct calls must only run the Rust body");
 }

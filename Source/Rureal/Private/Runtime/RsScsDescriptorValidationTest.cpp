@@ -42,6 +42,10 @@ bool FRsScsDescriptorValidationTest::RunTest(const FString& Parameters)
 		Descriptor.Size = sizeof(Descriptor);
 		Descriptor.ClassName = Probe->Name.GetData();
 		Descriptor.BaseClassPath = BasePath;
+		// 脚本父类要求子描述符同样声明分层契约，否则会在继承预检处提前失败。
+		Descriptor.FeatureFlags = ScriptClassFeatures::DeclaredInstanceState;
+		Descriptor.CreateInstance = [](uint64) {};
+		Descriptor.DestroyInstance = [](uint64) {};
 		Descriptor.Components = Probe->Components.GetData();
 		Descriptor.ComponentCount = Probe->Components.Num();
 		Descriptor.Properties = Probe->Properties.GetData();
@@ -67,6 +71,46 @@ bool FRsScsDescriptorValidationTest::RunTest(const FString& Parameters)
 	SecondRoot.Name = "OtherPart";
 	FRsScriptPropertyDescriptor NonSceneRoot = Root;
 	NonSceneRoot.TypePath = NonSceneClass;
+
+	// A parent with a real generated SCS root, used to reject a child that tries to
+	// declare an explicit root in place of the inherited one.
+	auto RegisterInheritedRootParent = [&]() -> URsClass*
+	{
+		const FString Name = FString(TEXT("ARsScsRootParent")) + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+		const FTCHARToUTF8 Utf8Name(*Name);
+		FProbe* Probe = new FProbe();
+		Probe->Name.Append(Utf8Name.Get(), Utf8Name.Length() + 1);
+		Probe->Components.Add({"Anchor", SceneClass});
+		FRsScriptPropertyDescriptor Anchor = Root;
+		Anchor.Name = "Anchor";
+		Probe->Properties.Add(Anchor);
+		FRsScriptClassDescriptor& Descriptor = Probe->Descriptor;
+		Descriptor.AbiVersion = ScriptAbiVersion;
+		Descriptor.Size = sizeof(Descriptor);
+		Descriptor.ClassName = Probe->Name.GetData();
+		Descriptor.BaseClassPath = "/Script/Engine.Actor";
+		Descriptor.FeatureFlags = ScriptClassFeatures::DeclaredInstanceState;
+		Descriptor.CreateInstance = [](uint64) {};
+		Descriptor.DestroyInstance = [](uint64) {};
+		Descriptor.Components = Probe->Components.GetData();
+		Descriptor.ComponentCount = Probe->Components.Num();
+		Descriptor.Properties = Probe->Properties.GetData();
+		Descriptor.PropertyCount = Probe->Properties.Num();
+		if (!Host.RegisterScriptClassV2(&Descriptor, Probe, [](void* Owner) { delete static_cast<FProbe*>(Owner); }))
+		{
+			delete Probe;
+			return nullptr;
+		}
+		return Host.FindScriptClass(FName(*Name));
+	};
+	URsClass* const InheritedRootParent = RegisterInheritedRootParent();
+	if (!TestNotNull(TEXT("The inherited-root script parent is published"), InheritedRootParent))
+	{
+		return false;
+	}
+	const FTCHARToUTF8 InheritedRootPath(*InheritedRootParent->GetPathName());
+	Reject(TEXT("Explicit root replacing an inherited SCS root"), TEXT("cannot replace an inherited scene root"),
+		{{"RootPart", SceneClass}}, {Root}, InheritedRootPath.Get());
 
 	Reject(TEXT("Non-Actor component declaration"), TEXT("default components require an Actor base class"),
 		{{"Part", SceneClass}}, {}, "/Script/CoreUObject.Object");

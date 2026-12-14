@@ -1,4 +1,5 @@
-//! Generated-source assertions for the M3-05 delegate container and reference matrix.
+//! Generated-source assertions for the delegate container, reference, binding, and
+//! output-staging matrix.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -423,4 +424,126 @@ fn rejected_delegate_shapes_generate_no_invoke_wrappers() {
         );
     }
     compile_module(&source).expect("rejection fixture compiles");
+}
+
+#[test]
+fn delegate_binding_operations_follow_host_contract() {
+    let int32 = json!({"kind": "int32"});
+    let classes = json!([{
+        "name": "UBindingMatrixFixture",
+        "path": "/Script/RurealFixture.BindingMatrixFixture",
+        "interfaces": [], "functions": [],
+        "properties": [
+            delegate("OnSingle", "single", json!({"params": [param("Value", "in", &int32)]})),
+            delegate("OnMulti", "multicast", json!({"params": [param("Value", "in", &int32)]})),
+            delegate("OnSparse", "sparse", json!({"params": [param("Value", "in", &int32)]}))
+        ]
+    }]);
+    let source = generate_module(&classes);
+
+    for (property, base) in
+        [("OnSingle", "on_single"), ("OnMulti", "on_multi"), ("OnSparse", "on_sparse")]
+    {
+        let bind = generated_body(&source, &format!("pub fn bind_{base}("));
+        assert!(
+            bind.contains(&format!(
+                "delegate::add(self.raw().id(), \"{property}\", target.id(), function)"
+            )),
+            "{base}: bind must forward the exact pair"
+        );
+
+        let contains = generated_body(&source, &format!("pub fn is_{base}_bound("));
+        assert!(
+            contains.contains(&format!(
+                "delegate::contains(self.raw().id(), \"{property}\", target.id(), function)"
+            )),
+            "{base}: contains must forward the exact pair"
+        );
+    }
+
+    let single_unbind = generated_body(&source, "pub fn unbind_on_single(");
+    assert!(
+        single_unbind.starts_with("&self) -> bool"),
+        "singlecast unbind is the no-argument clear entry"
+    );
+    assert!(
+        single_unbind.contains("delegate::remove(self.raw().id(), \"OnSingle\", 0, \"\")"),
+        "singlecast unbind must use the clear sentinel"
+    );
+
+    for (property, base) in [("OnMulti", "on_multi"), ("OnSparse", "on_sparse")] {
+        let unbind = generated_body(&source, &format!("pub fn unbind_{base}("));
+        assert!(
+            unbind.contains("target: ObjectPtr, function: &str) -> bool"),
+            "{base}: multicast and sparse unbind take the exact pair"
+        );
+        assert!(
+            unbind.contains(&format!(
+                "delegate::remove(self.raw().id(), \"{property}\", target.id(), function)"
+            )),
+            "{base}: unbind must forward the exact pair"
+        );
+    }
+
+    let execute = generated_body(&source, "pub fn execute_on_single(");
+    assert!(execute.contains("delegate::execute_checked("), "singlecast uses checked dispatch");
+    assert!(execute.contains(".is_some()"), "singlecast reports dispatch failure");
+    for base in ["on_multi", "on_sparse"] {
+        let broadcast = generated_body(&source, &format!("pub fn broadcast_{base}("));
+        assert!(
+            broadcast.contains("delegate::execute_checked("),
+            "{base}: multicast and sparse use checked dispatch"
+        );
+        assert!(broadcast.contains(".is_some()"), "{base}: broadcast reports failure");
+    }
+
+    compile_module(&source).expect("delegate binding matrix compiles");
+}
+
+#[test]
+fn single_cast_outputs_stage_reads_before_publication() {
+    let int32 = json!({"kind": "int32"});
+    let classes = json!([{
+        "name": "UOutputStagingFixture",
+        "path": "/Script/RurealFixture.OutputStagingFixture",
+        "interfaces": [], "functions": [],
+        "properties": [delegate("OnStaged", "single", json!({
+            "params": [
+                param("Input", "in", &int32),
+                param("Updated", "inout", &int32),
+                param("Output", "out", &int32)
+            ],
+            "return": &int32
+        }))]
+    }]);
+    let source = generate_module(&classes);
+
+    let body = generated_body(&source, "pub fn execute_on_staged(");
+    for fragment in [
+        "input: i32",
+        "updated: &mut i32",
+        "output: &mut i32",
+        "-> Option<i32>",
+        "let frame = rureal_core::script::delegate::execute_checked(",
+        "let delegate_out = frame.out_i32(1 as i32)?;",
+        "let delegate_out_2 = frame.out_i32(2 as i32)?;",
+        "let delegate_result = frame.return_i32()?;",
+        "*updated = delegate_out;",
+        "*output = delegate_out_2;",
+        "Some(delegate_result)",
+    ] {
+        assert!(body.contains(fragment), "missing staging fragment {fragment}");
+    }
+
+    // Every output and the return decode into a staged local first. Publication
+    // happens only after all reads succeed, so a late failure keeps caller values.
+    let return_read = body.find("let delegate_result = frame.return_i32()?;").expect("return read");
+    for publish in ["*updated = delegate_out;", "*output = delegate_out_2;"] {
+        let position = body.find(publish).expect("output publish");
+        assert!(return_read < position, "{publish} must follow every staged read");
+    }
+    let result_publish = body.find("Some(delegate_result)").expect("result publish");
+    assert!(result_publish > body.find("*output = delegate_out_2;").expect("output publish"));
+
+    compile_module(&source).expect("single-cast output staging fixture compiles");
 }

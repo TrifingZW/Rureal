@@ -148,6 +148,16 @@ bool FRsScsGeneratedInstanceAutomationTest::RunTest(const FString& Parameters)
 		}
 	};
 
+	// SCS instances live on the actor, not on the class default object. Both the parent and
+	// the Blueprint child (generated or skeleton class) must keep a null reflected slot.
+	auto CheckCdoSlots = [this](const UClass* Class, const TCHAR* Phase)
+	{
+		const FObjectProperty* Slot = IsValid(Class) ? FindFProperty<FObjectProperty>(Class, MeshName) : nullptr;
+		const UObject* Cdo = IsValid(Class) ? Class->GetDefaultObject() : nullptr;
+		TestTrue(FString(Phase) + TEXT(": mesh slot exists and the CDO holds no SCS instance"),
+			Slot != nullptr && Cdo != nullptr && Slot->GetObjectPropertyValue_InContainer(Cdo) == nullptr);
+	};
+
 	auto CheckChild = [this, &CheckMesh, &CheckShadowDefault, bParentCastsShadow](
 		const AActor& Actor, const FString& Phase, bool bEdited, bool bFreshSpawn)
 	{
@@ -187,6 +197,9 @@ bool FRsScsGeneratedInstanceAutomationTest::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
+	CheckCdoSlots(ParentClass, TEXT("Script parent before edit"));
+	CheckCdoSlots(GeneratedClass, TEXT("Blueprint child generated class before edit"));
+	CheckCdoSlots(Blueprint->SkeletonGeneratedClass, TEXT("Blueprint child skeleton class before edit"));
 	AActor* ParentActor = SpawnScsActor(*World, ParentClass);
 	AActor* LiveChild = SpawnScsActor(*World, GeneratedClass);
 	if (!TestNotNull(TEXT("Rust actor fixture spawns"), ParentActor)
@@ -227,6 +240,9 @@ bool FRsScsGeneratedInstanceAutomationTest::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
+	CheckCdoSlots(GeneratedClass, TEXT("Blueprint child generated class after edit"));
+	CheckCdoSlots(Blueprint->SkeletonGeneratedClass, TEXT("Blueprint child skeleton class after edit"));
+	CheckCdoSlots(ParentClass, TEXT("Script parent after child edit"));
 	// Resolve the record again after compile. A stale pointer to the pre-compile override
 	// is not evidence that the generated class selected it, or that it has a cookable delta.
 	UInheritableComponentHandler* CurrentHandler = GeneratedClass->GetInheritableComponentHandler(false);

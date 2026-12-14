@@ -58,6 +58,9 @@ Plugins/**/Binaries/*
 # Builds
 Build/*
 
+# Network fixture runner entry (source only)
+!Build/Run-RurealNetworkFixture.ps1
+
 # Whitelist PakBlacklist-<BuildConfiguration>.txt files
 !Build/*/
 Build/*/**

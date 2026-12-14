@@ -22,6 +22,10 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsScriptClassDerivationRejectionTest,
 	"Rureal.Runtime.ScriptClassDerivationRejections",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsScriptEventOverrideAdmissionTest,
+	"Rureal.Runtime.ScriptEventOverrideAdmission",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsScriptClassParentDispatchTest,
 	"Rureal.Runtime.ScriptClassParentDispatch",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -200,38 +204,66 @@ namespace
 
 bool FRsScriptClassDerivationRejectionTest::RunTest(const FString& Parameters)
 {
+	using namespace Rureal::Interop;
 	FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
 	FRsDerivationClassFixture Base(UObject::StaticClass(), true);
+	constexpr uint32 Event = static_cast<uint32>(EScriptFunctionFlags::Event);
+	constexpr uint32 Server = static_cast<uint32>(EScriptFunctionFlags::Server);
+	FRsScriptFunctionDescriptor Methods[] = {Base.Function, Base.Function, Base.Function};
+	Methods[1].Name = "LocalMethod";
+	Methods[1].Flags = static_cast<uint32>(EScriptFunctionFlags::Callable);
+	Methods[2].Name = "ServerProbe";
+	Methods[2].Flags = Server;
+	Base.Descriptor.Functions = Methods;
+	Base.Descriptor.FunctionCount = UE_ARRAY_COUNT(Methods);
 	Rureal::Interop::FRsScriptPropertyDescriptor Field{};
 	Field.Name = "ParentValue";
 	Field.Kind = static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Int32);
 	Base.Descriptor.Properties = &Field;
 	Base.Descriptor.PropertyCount = 1;
+	// 不带 _C 的生成包路径在父类登记前不可用；失败不能占用子类名称。
+	FRsDerivationClassFixture Child(UObject::StaticClass());
+	FTCHARToUTF8 ParentPath(*(Rureal::Internal::GetScriptPackage()->GetName() + TEXT(".") + Base.Name.ToString()));
+	Child.Descriptor.BaseClassPath = ParentPath.Get();
+	AddExpectedError(TEXT("base class not found:"), EAutomationExpectedErrorFlags::Contains, 1);
+	TestFalse(TEXT("The parent must register first"), Host.RegisterScriptClass(&Child.Descriptor));
+	TestNull(TEXT("An unresolved base does not publish a child"), Host.FindScriptClass(Child.Name));
 	URsClass* Parent = Base.Register(Host);
 	if (!TestNotNull(TEXT("Publish a capable parent"), Parent))
 	{
 		return false;
 	}
 
-	FRsDerivationClassFixture Child(Parent);
-	AddExpectedError(TEXT("canonical registered parent"), EAutomationExpectedErrorFlags::Contains, 2);
+	AddExpectedError(TEXT("canonical registered parent"), EAutomationExpectedErrorFlags::Contains, 5);
 	AddExpectedError(TEXT("callbacks must be provided together"), EAutomationExpectedErrorFlags::Contains, 1);
 	AddExpectedError(TEXT("declaring-class state requires instance callbacks"), EAutomationExpectedErrorFlags::Contains, 1);
 	AddExpectedError(TEXT("found through base"), EAutomationExpectedErrorFlags::Contains, 1);
-	AddExpectedError(TEXT("cannot shadow an inherited function"), EAutomationExpectedErrorFlags::Contains, 1);
+	AddExpectedError(TEXT("cannot shadow an inherited function"), EAutomationExpectedErrorFlags::Contains, 6);
+	AddExpectedError(TEXT("cannot override '"), EAutomationExpectedErrorFlags::Contains, 1);
 	AddExpectedError(TEXT("declares more parameters than its parent"), EAutomationExpectedErrorFlags::Contains, 1);
-	AddExpectedError(TEXT("shadows an inherited property"), EAutomationExpectedErrorFlags::Contains, 1);
+	AddExpectedError(TEXT("shadows an inherited property"), EAutomationExpectedErrorFlags::Contains, 2);
+	AddExpectedError(TEXT("shadows an inherited function"), EAutomationExpectedErrorFlags::Contains, 1);
 	const auto RejectBeforeConstruction = [&](const TCHAR* Reason)
 	{
-		(void)Reason;
-		TestFalse(TEXT("The incomplete chain is rejected"), Host.RegisterScriptClass(&Child.Descriptor));
+		TestFalse(Reason, Host.RegisterScriptClass(&Child.Descriptor));
 		TestNull(TEXT("No child registration leaked"), Host.FindScriptClass(Child.Name));
 		TestNull(TEXT("No child UClass leaked"), FindObject<URsClass>(Rureal::Internal::GetScriptPackage(),
 			*(Child.Name.ToString() + TEXT("_C"))));
 	};
 	{
-		TGuardValue<uint64> Legacy(Child.Descriptor.FeatureFlags, 0);
-		RejectBeforeConstruction(TEXT("deriving from script class"));
+		// 有同名脚本标识和可解析的 UObject 路径，不代表宿主已登记这个类。
+		TStrongObjectPtr<URsClass> Unregistered(NewObject<URsClass>(GetTransientPackage(), NAME_None, RF_Transient));
+		Unregistered->SetScriptClassName(Base.Name);
+		Unregistered->SetSuperStruct(UObject::StaticClass());
+		FTCHARToUTF8 Path(*Unregistered->GetPathName());
+		TGuardValue<const ANSICHAR*> Override(Child.Descriptor.BaseClassPath, Path.Get());
+		RejectBeforeConstruction(TEXT("A lookalike is not the registered parent"));
+	}
+	// 旧分片即使带有模块信息和成对回调，也没有按声明分层的状态。
+	for (const uint64 Features : {uint64{0}, ScriptClassFeatures::ModuleInfo})
+	{
+		TGuardValue<uint64> Legacy(Child.Descriptor.FeatureFlags, Features);
+		RejectBeforeConstruction(TEXT("A legacy child cannot join a script chain"));
 	}
 	{
 		TGuardValue<Rureal::Interop::FScriptInstanceFn> Missing(Child.Descriptor.DestroyInstance, nullptr);
@@ -239,9 +271,10 @@ bool FRsScriptClassDerivationRejectionTest::RunTest(const FString& Parameters)
 		TGuardValue<Rureal::Interop::FScriptInstanceFn> MissingCreate(Child.Descriptor.CreateInstance, nullptr);
 		RejectBeforeConstruction(TEXT("declaring-class state requires instance callbacks"));
 	}
+	for (const uint64 Features : {uint64{0}, ScriptClassFeatures::ModuleInfo})
 	{
 		FRsDerivationClassFixture Legacy(UObject::StaticClass(), true);
-		Legacy.Descriptor.FeatureFlags = 0;
+		Legacy.Descriptor.FeatureFlags = Features;
 		URsClass* LegacyBase = Legacy.Register(Host);
 		if (!TestNotNull(TEXT("Standalone legacy classes remain supported"), LegacyBase))
 		{
@@ -259,11 +292,34 @@ bool FRsScriptClassDerivationRejectionTest::RunTest(const FString& Parameters)
 		TGuardValue<const ANSICHAR*> Override(Child.Descriptor.BaseClassPath, Path.Get());
 		RejectBeforeConstruction(TEXT("found through base"));
 	}
-	TestNotNull(TEXT("The rejected name can be reused with a complete chain"), Child.Register(Host));
-	FRsDerivationClassFixture Shadow(Parent);
-	Shadow.Function.Name = "pRoBeStAtE";
-	Shadow.Function.Flags = 0;
-	TestNull(TEXT("A non-event cannot hide the parent by case"), Shadow.Register(Host));
+	URsClass* RegisteredChild = Child.Register(Host);
+	if (!TestTrue(TEXT("The rejected name can be reused with the exact registered parent"),
+		RegisteredChild != nullptr && RegisteredChild->GetSuperClass() == Parent))
+	{
+		return false;
+	}
+	const UFunction* Rpc = Parent->FindFunctionByName(TEXT("ServerProbe"), EIncludeSuperFlag::ExcludeSuper);
+	TestTrue(TEXT("An inherited RPC keeps its original network declaration"),
+		Rpc != nullptr && Rpc->HasAllFunctionFlags(FUNC_Net | FUNC_NetServer)
+		&& RegisteredChild->FindFunctionByName(TEXT("ServerProbe")) == Rpc);
+
+	const auto RejectFunction = [&](const TCHAR* Reason, const ANSICHAR* Name, uint32 Flags)
+	{
+		FRsDerivationClassFixture Shadow(RegisteredChild);
+		Shadow.Function.Name = Name;
+		Shadow.Function.Flags = Flags;
+		TestFalse(Reason, Host.RegisterScriptClass(&Shadow.Descriptor));
+		TestNull(TEXT("A rejected method is never published"), Host.FindScriptClass(Shadow.Name));
+	};
+	RejectFunction(TEXT("A non-event cannot hide the parent by case"), "pRoBeStAtE", 0);
+	RejectFunction(TEXT("An ordinary function cannot hide an ancestor"), "lOcAlMeThOd", 0);
+	RejectFunction(TEXT("An event cannot promote an ordinary function"), "LocalMethod", Event);
+	RejectFunction(TEXT("A method cannot hide a field"), "pArEnTvAlUe", Event);
+	RejectFunction(TEXT("An RPC cannot become a local event"), "sErVeRpRoBe", Event);
+	RejectFunction(TEXT("Repeating the RPC mode does not permit an override"), "ServerProbe", Server);
+	RejectFunction(TEXT("A local event cannot become an RPC"), "ProbeState", Event | Server);
+	RejectFunction(TEXT("An override cannot introduce reliability alone"), "ProbeState",
+		Event | static_cast<uint32>(EScriptFunctionFlags::Reliable));
 	FRsDerivationClassFixture WrongSignature(Parent);
 	Rureal::Interop::FRsScriptParamDescriptor Param{};
 	Param.Name = "Extra";
@@ -276,7 +332,119 @@ bool FRsScriptClassDerivationRejectionTest::RunTest(const FString& Parameters)
 	HiddenField.Descriptor.Properties = &Field;
 	HiddenField.Descriptor.PropertyCount = 1;
 	TestNull(TEXT("An inherited field cannot be hidden from its declaring thunk"), HiddenField.Register(Host));
+	FRsDerivationClassFixture HiddenMethod(RegisteredChild);
+	Field.Name = "lOcAlMeThOd";
+	HiddenMethod.Descriptor.Properties = &Field;
+	HiddenMethod.Descriptor.PropertyCount = 1;
+	TestNull(TEXT("A field cannot hide an inherited method"), HiddenMethod.Register(Host));
 	TestTrue(TEXT("The parent registration is unchanged"), Host.FindScriptClass(Base.Name) == Parent);
+	return true;
+}
+
+bool FRsScriptEventOverrideAdmissionTest::RunTest(const FString& Parameters)
+{
+	using namespace Rureal::Interop;
+	FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
+	constexpr uint32 Out = static_cast<uint32>(EScriptParamFlags::Out);
+	FRsScriptParamDescriptor Slots[2]{};
+	Slots[0].Name = "Delta";
+	Slots[0].Kind = static_cast<uint32>(EScriptTypeKind::Int32);
+	Slots[0].Flags = Out | static_cast<uint32>(EScriptParamFlags::Reference);
+	Slots[1].Name = "ReturnValue";
+	Slots[1].Kind = Slots[0].Kind;
+	Slots[1].Flags = static_cast<uint32>(EScriptParamFlags::Return);
+	FRsDerivationClassFixture Base(UObject::StaticClass(), true);
+	Base.Function.Name = "ComputeState";
+	Base.Function.Params = Slots;
+	Base.Function.ParamCount = UE_ARRAY_COUNT(Slots);
+	Base.Function.Invoke = &QueryRsParent;
+	URsClass* Parent = Base.Register(Host);
+	UFunction* Original = Parent != nullptr ? Parent->FindFunctionByName(TEXT("ComputeState")) : nullptr;
+	if (!TestNotNull(TEXT("An event with an inout and a return slot registers"), Original))
+	{
+		return false;
+	}
+
+	// Rust 参数名可以不同；传给 ProcessEvent 的帧仍由父声明的槽位决定。
+	FRsScriptParamDescriptor OverrideSlots[] = {Slots[0], Slots[1]};
+	OverrideSlots[0].Name = "RustDelta";
+	OverrideSlots[1].Name = "RustResult";
+	const auto RegisterOverride = [&](URsClass* SuperClass, uint32 ExtraFlags = 0)
+	{
+		FRsDerivationClassFixture Derived(SuperClass);
+		Derived.Function.Name = Base.Function.Name;
+		Derived.Function.Params = OverrideSlots;
+		Derived.Function.ParamCount = UE_ARRAY_COUNT(OverrideSlots);
+		Derived.Function.Flags |= ExtraFlags;
+		return Derived.Register(Host);
+	};
+	AddExpectedError(TEXT("does not match parent slot"), EAutomationExpectedErrorFlags::Contains, 3);
+	AddExpectedError(TEXT("cannot override '"), EAutomationExpectedErrorFlags::Contains, 4);
+	{
+		TGuardValue<uint32> WrongType(OverrideSlots[0].Kind, static_cast<uint32>(EScriptTypeKind::Float));
+		TestNull(TEXT("Equal width does not imply equal type"), RegisterOverride(Parent));
+	}
+	{
+		TGuardValue<uint32> WrongDirection(OverrideSlots[0].Flags, Out);
+		TestNull(TEXT("An output cannot replace an inout"), RegisterOverride(Parent));
+	}
+	{
+		TGuardValue<uint32> WrongReturn(OverrideSlots[1].Flags, 0);
+		TestNull(TEXT("An input cannot replace the return slot"), RegisterOverride(Parent));
+	}
+	TestNull(TEXT("A static function cannot override an instance event"),
+		RegisterOverride(Parent, static_cast<uint32>(EScriptFunctionFlags::Static)));
+	{
+		TGuardValue<EFunctionFlags> Final(Original->FunctionFlags, Original->FunctionFlags | FUNC_Final);
+		TestNull(TEXT("A final event cannot be overridden"), RegisterOverride(Parent));
+	}
+
+	{
+		TGuardValue<EFunctionFlags> Private(Original->FunctionFlags, (Original->FunctionFlags & ~FUNC_Public) | FUNC_Private);
+		TestNull(TEXT("A private event cannot be overridden"), RegisterOverride(Parent));
+	}
+	{
+		TGuardValue<EFunctionFlags> Delegate(Original->FunctionFlags, Original->FunctionFlags | FUNC_Delegate);
+		TestNull(TEXT("A delegate signature is not an overridable event"), RegisterOverride(Parent));
+	}
+
+	// 类必须直接继承已登记的原类；事件的 Super 则应跳过没有声明该方法的层。
+	FRsDerivationClassFixture Intermediate(Parent);
+	Intermediate.Descriptor.BaseClassPath = Base.ClassName.Get();
+	Intermediate.Descriptor.Functions = nullptr;
+	Intermediate.Descriptor.FunctionCount = 0;
+	URsClass* Middle = Intermediate.Register(Host);
+	if (!TestTrue(TEXT("A registered short name resolves to the original class"),
+		Middle != nullptr && Middle->GetSuperClass() == Parent))
+	{
+		return false;
+	}
+	URsClass* Child = RegisterOverride(Middle);
+	UFunction* Override = Child != nullptr
+		? Child->FindFunctionByName(Original->GetFName(), EIncludeSuperFlag::ExcludeSuper) : nullptr;
+	if (!TestTrue(TEXT("Renamed slots preserve the reflected frame and exact Super"),
+		Override != nullptr && Override->GetOwnerClass() == Child && Override->GetSuperFunction() == Original
+		&& URsFunction::MatchesReflectedSignature(Original, Override)))
+	{
+		return false;
+	}
+	const FIntProperty* Delta = FindFProperty<FIntProperty>(Override, TEXT("Delta"));
+	TestTrue(TEXT("The override owns the cloned inout and return slots"),
+		Delta != nullptr && Delta->GetOwnerStruct() == Override && Delta->HasAllPropertyFlags(CPF_OutParm | CPF_ReferenceParm)
+		&& Override->GetReturnProperty() != nullptr && Override->GetReturnProperty()->GetFName() == TEXT("ReturnValue"));
+	URsClass* Leaf = RegisterOverride(Child);
+	UFunction* LeafMethod = Leaf != nullptr
+		? Leaf->FindFunctionByName(Original->GetFName(), EIncludeSuperFlag::ExcludeSuper) : nullptr;
+	if (!TestTrue(TEXT("An identical grandparent signature cannot bypass the nearest override"),
+		LeafMethod != nullptr && LeafMethod->GetSuperFunction() == Override))
+	{
+		return false;
+	}
+	// 模拟重实例化后仍指向祖父声明的旧链接。签名相同，不能据此放行。
+	AddExpectedError(TEXT("invalid parent Super link"), EAutomationExpectedErrorFlags::Contains, 1);
+	LeafMethod->SetSuperStruct(Original);
+	TestNull(TEXT("A stale Super cannot anchor another override"), RegisterOverride(Leaf));
+	LeafMethod->SetSuperStruct(Override);
 	return true;
 }
 
@@ -358,6 +526,40 @@ bool FRsScriptClassParentDispatchTest::RunTest(const FString& Parameters)
 	if (!TestNotNull(TEXT("Concrete grandchild registered"), Leaf))
 	{
 		return false;
+	}
+	FRsCompiledScriptClass* LeafDeclaration = Host.ResolveScriptDeclarationChain(Leaf);
+	FRsCompiledScriptClass* RootDeclaration = Host.ResolveScriptDeclarationChain(Parent);
+	if (!TestNotNull(TEXT("Registered leaf declaration"), LeafDeclaration)
+		|| !TestNotNull(TEXT("Registered root declaration"), RootDeclaration))
+	{
+		return false;
+	}
+	AddExpectedError(TEXT("canonical registered parent"), EAutomationExpectedErrorFlags::Contains, 2);
+	{
+		TStrongObjectPtr<UBlueprintGeneratedClass> BlueprintLeaf(NewObject<UBlueprintGeneratedClass>(
+			GetTransientPackage(), NAME_None, RF_Transient));
+		BlueprintLeaf->SetSuperStruct(Leaf);
+		TestTrue(TEXT("A Blueprint descendant adds no Rust state"),
+			Host.ResolveScriptDeclarationChain(BlueprintLeaf.Get()) == LeafDeclaration);
+	}
+	{
+		// 第三层没有本地方法，可直接按 PIE 路径映射，而不伪造 Rust 函数绑定。
+		TStrongObjectPtr<URsClass> Copy(NewObject<URsClass>(GetTransientPackage(), NAME_None, RF_Transient));
+		Copy->SetScriptClassName(Third.Name);
+		Copy->SetSuperStruct(Child);
+		Host.MapDuplicatedScriptClass(Copy.Get(), Leaf);
+		TestTrue(TEXT("A mapped copy resolves for dispatch"), Host.ResolveScriptDeclarationChain(Copy.Get()) == LeafDeclaration);
+		FRsDerivationClassFixture FromCopy(Copy.Get());
+		TestFalse(TEXT("A mapped copy cannot declare a new script base"), Host.RegisterScriptClass(&FromCopy.Descriptor));
+		TestNull(TEXT("No declaration was published against the copy"), Host.FindScriptClass(FromCopy.Name));
+		Host.OnScriptInstanceDeleted(Rureal::Interop::MakeObjectId(Copy.Get()));
+	}
+	{
+		// 即使直接父类支持独立状态，失去该能力的祖先也不能被跳过。
+		TGuardValue<uint64> LegacyRoot(RootDeclaration->FeatureFlags, Rureal::Interop::ScriptClassFeatures::ModuleInfo);
+		FRsDerivationClassFixture FromLeaf(Leaf);
+		TestFalse(TEXT("Every declaring layer needs its own state bit"), Host.RegisterScriptClass(&FromLeaf.Descriptor));
+		TestNull(TEXT("The incomplete chain was not extended"), Host.FindScriptClass(FromLeaf.Name));
 	}
 	Probe.ParentMethod = Cast<URsFunction>(Parent->FindFunctionByName(TEXT("ProbeState")));
 	Probe.ChildMethod = Cast<URsFunction>(Leaf->FindFunctionByName(TEXT("ProbeState")));

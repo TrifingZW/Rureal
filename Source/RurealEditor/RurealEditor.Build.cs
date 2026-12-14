@@ -26,6 +26,7 @@ public class RurealEditor : ModuleRules
 				"Kismet",
 				"KismetCompiler",
 				"LevelEditor",
+				"PlacementMode",
 				"PluginBrowser",
 				"Projects",
 				"Settings",

@@ -44,6 +44,9 @@ SUITE2_WORKLOADS = SMALL | {
 SUITE2_IMPLEMENTATIONS = {"Native", "Rust", "Blueprint", "UnrealSharp", "RustFastPath"}
 P95 = "p95_ns"
 ALLOC = "allocs_per_call"
+ALLOCATION_UNAVAILABLE = (
+    "per-call allocation/copy counters unavailable: no whole-call ProcessEvent probe can be attributed under the current ABI"
+)
 MIN_BASELINES, MIN_CANDIDATES, MAX_RUNS = 5, 3, 32
 MAX_TSV = 256 * 1024
 MAX_BUDGET = 64 * 1024 * 1024
@@ -53,6 +56,46 @@ CONTEXT_ONLY = ["cold timings", "hot p50_ns", "cold allocations", "other-frame a
 MAX_RELATIVE_RANGE = Decimal("0.05")
 RECOLLECT = "M6-01: fix the capture or instrumentation and collect a complete independent series."
 REVIEW = "M6-02: review the original plan, target and pinned pre-optimization evidence; do not edit limits."
+
+# A budget exceedance is not a pass until the bottleneck is located. These are
+# evidence requests, not claims that the cited trace has been captured.
+REQUIRED_EVIDENCE = {
+    P95: [
+        "matched hot dispatch trace for the same workload and implementation",
+        "layout/cache hit-miss counters from both ends",
+        "marshaling and allocation stacks inside the timed loop",
+    ],
+    ALLOC: [
+        "post-warmup allocation stacks covering every timed call",
+        "frame reuse snapshot for the same function and generation",
+        "marshaling sites that allocate or copy per call",
+    ],
+    "bytes_copied_per_call": [
+        "cross-boundary copy trace for the same workload and implementation",
+        "source/destination spans and owning storage for every copy",
+    ],
+    "package_bytes": [
+        "sorted staged file inventory diff",
+        "symbol/debug file diff for the same target",
+        "list of emitted direct or batched bindings",
+    ],
+    "generate_full_ms": [
+        "UHT/generator command, cache state and log diff",
+        "rewritten output hashes and invalidation reason",
+    ],
+    "generate_incremental_ms": [
+        "prescribed edit, prior state and rewritten output hashes",
+        "UHT/generator cache and log diff for the same edit",
+    ],
+    "compile_full_ms": [
+        "recompiled unit list and command line",
+        "separation of build-script generation from compilation",
+    ],
+    "compile_incremental_ms": [
+        "recompiled unit list after the prescribed edit",
+        "build-script and Cargo invalidation reason",
+    ],
+}
 
 Case = tuple[str, str]  # workload, implementation
 Metric = tuple[str, str, str]  # empty workload and implementation denote a build cost
@@ -88,7 +131,9 @@ def require(condition: bool, reason: str) -> None:
 
 
 def issue(reason: str, action: str = RECOLLECT, **context) -> dict:
-    return {**context, "reason": reason, "nextAction": action}
+    metric = context.get("metric")
+    evidence = REQUIRED_EVIDENCE.get(metric, []) if isinstance(metric, str) else []
+    return {**context, "reason": reason, "nextAction": action, "requiredEvidence": list(evidence)}
 
 
 def digest(data: bytes) -> str:
@@ -219,7 +264,13 @@ def measured(row: dict[str, str]) -> None:
     if row["status"] == "NotRun":
         raise ValueError("NotRun: " + label(row["reason"], "NotRun reason"))
     require(row["status"] == "Measured", "expected Measured or NotRun")
-    require(not row["reason"], "Measured record has an unreviewed reason: " + row["reason"])
+    reason = row["reason"]
+    if ALLOC in row:
+        counters_blank = not row[ALLOC] and not row["bytes_copied_per_call"]
+        require(not reason or (counters_blank and reason == ALLOCATION_UNAVAILABLE),
+                "Measured record has an unreviewed reason: " + reason)
+    else:
+        require(not reason, "Measured record has an unreviewed reason: " + reason)
 
 
 def parse_costs(text: str, benchmark: str, plan: Plan) -> tuple[dict, dict[Metric, Decimal]]:

@@ -45,7 +45,7 @@ function Get-ReviewAnchor([string] $Base, $Reference, [string] $Extension) {
     Assert-ReviewText $Literal 'anchor'
     $Name = $Name.Replace('\', '/')
     if ($Name -cnotmatch $Extension -or $Literal -match '[\r\n]') {
-        throw "Invalid review anchor: $Reference"
+        throw "Invalid review anchor: $Reference (file '$Name', extension '$Extension')"
     }
     $File = Get-ReviewFile $Base $Name
     if (![IO.File]::ReadAllText($File).Contains($Literal, [StringComparison]::Ordinal)) {
@@ -87,10 +87,14 @@ function Get-SourceTraces($Round, $Candidates) {
         $null = $Origins.Add($Row.origin)
         $Suffix = if ($Row.origin -ceq 'Macro') { '\.rs$' } else { '\.h$' }
         $Output = Get-ReviewAnchor (Join-Path $Root 'review/generated') $Row.generated '\.rs$'
-        if (!$Seen.Add($Output.file.ToUpperInvariant() + '#' + $Output.anchor)) { throw "Repeated generated anchor: $Name" }
+        if (!$Seen.Add('generated|' + $Output.file.ToUpperInvariant() + '#' + $Output.anchor)) { throw "Repeated generated anchor: $Name" }
+        $Declaration = Get-ReviewAnchor (Join-Path $Root 'review/declarations') $Row.declaration $Suffix
+        if (!$Seen.Add('declaration|' + $Declaration.file.ToUpperInvariant() + '#' + $Declaration.anchor)) {
+            throw "Repeated declaration anchor: $Name"
+        }
         [ordered] @{
             id = $Candidates[$Name]; candidate = $Name; origin = $Row.origin; member = $Row.member
-            declaration = Get-ReviewAnchor (Join-Path $Root 'review/declarations') $Row.declaration $Suffix
+            declaration = $Declaration
             generated = $Output
             marshal = Get-ReviewAnchor $Plugin $Row.marshal '^Source/.+\.(cpp|h)$'
         }
@@ -111,7 +115,7 @@ function Get-AutomationLinks($Round, [string] $Log, $Cases, $Editor) {
     $Completed = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
     $Closed = $false; $Loaded = $false
     $LineNumber = 0
-    foreach ($Line in [IO.File]::ReadLines($File)) {
+    foreach ($Line in [IO.File]::ReadAllLines($File)) {
         $LineNumber++
         if ($Line -cmatch $Load) {
             $LoadedPath = $Matches[1].Replace('\', '/')
@@ -189,11 +193,14 @@ $Selection = Get-RurealReleaseTarget $ProjectName $Platform $Architecture $Targe
 $Root = [IO.Path]::TrimEndingDirectorySeparator((Get-Item -LiteralPath $EvidenceDirectory -Force).FullName)
 $Review = Read-ReviewJson (Get-ReviewFile $Root 'release-review.json')
 $Reviews = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$Commands = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 foreach ($Name in 'trace', 'behavior', 'delivery') {
     $Round = $Review[$Name]
     Assert-ReviewFields $Round @{ status = 'Reviewed'; exitCode = 0L; sourceRevision = $SourceRevision; engineBuild = $EngineBuild } $Name
     foreach ($Key in 'reviewId', 'command') { Assert-ReviewText $Round[$Key] "$Name.$Key" }
     if (!$Reviews.Add($Round.reviewId)) { throw "Repeated review ID: $($Round.reviewId)" }
+    # Three independent rounds must not share one recorded command.
+    if (!$Commands.Add($Round.command)) { throw "Repeated review command: $Name" }
 }
 if ($Review.behavior.logSha256 -ceq $Review.delivery.logSha256) { throw 'Separate UE behavior and ABI runs required.' }
 $Index.sourceRevision = $SourceRevision

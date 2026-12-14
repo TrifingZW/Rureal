@@ -19,6 +19,16 @@ struct Host {
     wrong_leaf: bool,
     resizes: usize,
     writes: Vec<String>,
+    numbers: Vec<(i32, u32, f64)>,
+    bits: Vec<(i32, u32, u64)>,
+    objects: Vec<(i32, u64)>,
+    number_reads: Option<Vec<f64>>,
+    bits_reads: Option<Vec<u64>>,
+    object_reads: Option<Vec<u64>>,
+    fail_number_entry: Option<i32>,
+    fail_bits_entry: Option<i32>,
+    fail_object_entry: Option<i32>,
+    expected_kind: Option<u32>,
     retire_on_write: bool,
 }
 
@@ -133,12 +143,14 @@ unsafe extern "C" fn container_match(
 ) -> i32 {
     // SAFETY: The mock compares identity only.
     let current = unsafe { live(id, params, signature()) } == 1;
+    let expected = HOST.with_borrow(|h| h.expected_kind);
     i32::from(
         current
             && index == 0
             && !HOST.with_borrow(|h| h.wrong_leaf)
-            && (kind as u32, first as u32, second)
-                == (sys::SCRIPT_TYPE_ARRAY, sys::SCRIPT_TYPE_STRING, 0),
+            && kind as u32 == sys::SCRIPT_TYPE_ARRAY
+            && expected.is_none_or(|kind| first as u32 == kind)
+            && second == 0,
     )
 }
 
@@ -174,6 +186,89 @@ unsafe extern "C" fn set_string(
     })
 }
 
+unsafe extern "C" fn set_number(
+    _: *mut u8,
+    _: *mut c_void,
+    _: i32,
+    entry: i32,
+    kind: u32,
+    value: f64,
+) -> bool {
+    HOST.with_borrow_mut(|h| {
+        if h.fail_number_entry == Some(entry) || h.storage.is_none() {
+            return false;
+        }
+        h.numbers.push((entry, kind, value));
+        true
+    })
+}
+
+unsafe extern "C" fn get_number(_: *mut u8, _: *mut c_void, _: i32, entry: i32, _: u32) -> f64 {
+    HOST.with_borrow(|h| {
+        h.number_reads
+            .as_ref()
+            .and_then(|values| values.get(entry as usize))
+            .copied()
+            .unwrap_or(0.0)
+    })
+}
+
+unsafe extern "C" fn set_bits(
+    _: *mut u8,
+    _: *mut c_void,
+    _: i32,
+    entry: i32,
+    kind: u32,
+    value: u64,
+) -> bool {
+    HOST.with_borrow_mut(|h| {
+        if h.fail_bits_entry == Some(entry) || h.storage.is_none() {
+            return false;
+        }
+        h.bits.push((entry, kind, value));
+        true
+    })
+}
+
+unsafe extern "C" fn get_bits(_: *mut u8, _: *mut c_void, _: i32, entry: i32, _: u32) -> u64 {
+    HOST.with_borrow(|h| {
+        h.bits_reads.as_ref().and_then(|values| values.get(entry as usize)).copied().unwrap_or(0)
+    })
+}
+
+unsafe extern "C" fn set_object(
+    _: *mut u8,
+    _: *mut c_void,
+    _: i32,
+    entry: i32,
+    value: u64,
+) -> bool {
+    HOST.with_borrow_mut(|h| {
+        if h.fail_object_entry == Some(entry) || h.storage.is_none() {
+            return false;
+        }
+        h.objects.push((entry, value));
+        true
+    })
+}
+
+unsafe extern "C" fn get_object(_: *mut u8, _: *mut c_void, _: i32, entry: i32) -> u64 {
+    HOST.with_borrow(|h| {
+        h.object_reads.as_ref().and_then(|values| values.get(entry as usize)).copied().unwrap_or(0)
+    })
+}
+
+unsafe extern "C" fn array_length(_: *mut u8, _: *mut c_void, _: i32) -> i32 {
+    HOST.with_borrow(|h| {
+        h.number_reads
+            .as_ref()
+            .map(|values| values.len() as i32)
+            .or_else(|| h.bits_reads.as_ref().map(|values| values.len() as i32))
+            .or_else(|| h.object_reads.as_ref().map(|values| values.len() as i32))
+            .unwrap_or(0)
+    })
+}
+
 static BINDS: LazyLock<DelegateTestBinds> = LazyLock::new(|| {
     let mut reflection = ReflectionBinds::unused_for_test();
     reflection.is_game_thread = game_thread;
@@ -183,6 +278,13 @@ static BINDS: LazyLock<DelegateTestBinds> = LazyLock::new(|| {
     reflection.get_param_flags = Some(flags);
     reflection.resize_param_array = resize;
     reflection.set_param_array_string = set_string;
+    reflection.get_param_array_length = array_length;
+    reflection.set_param_array_number = set_number;
+    reflection.get_param_array_number = get_number;
+    reflection.set_param_array_bits = set_bits;
+    reflection.get_param_array_bits = get_bits;
+    reflection.set_param_array_object = set_object;
+    reflection.get_param_array_object = get_object;
     DelegateTestBinds {
         reflection,
         describe,
@@ -203,6 +305,7 @@ fn checked_forward_cache_and_string_batches_preserve_host_guards() {
             reuse::with_mode(enabled, || {
                 HOST.set(Host {
                     generation: 701,
+                    expected_kind: Some(sys::SCRIPT_TYPE_STRING),
                     ..Host::default()
                 });
                 let resolve = |names: &[&str], directions: &[u8]| {
@@ -250,6 +353,8 @@ fn checked_forward_cache_and_string_batches_preserve_host_guards() {
                     assert!(frame.set_param_string_array(0, &[]));
                     let values = ["测".repeat(512), "短".into(), "".into(), "β".repeat(200)];
                     assert!(frame.set_param_string_array(0, &values));
+                    // 空批次与有值批次各只调整一次长度，而不是逐项调整。
+                    assert_eq!(HOST.with_borrow(|h| h.resizes), 2);
                     HOST.with_borrow(|h| assert_eq!(h.writes.as_slice(), &values));
                     HOST.with_borrow_mut(|h| h.retire_on_write = true);
                     assert!(!frame.set_param_string_array(0, &values));
@@ -267,4 +372,97 @@ fn checked_forward_cache_and_string_batches_preserve_host_guards() {
             });
         }
     });
+}
+
+#[test]
+fn bulk_array_access_resizes_once_and_stops_at_the_first_rejection() {
+    with_bindings(&BINDS, || {
+        for enabled in [false, true] {
+            reuse::with_mode(enabled, || {
+                HOST.set(Host {
+                    generation: 901,
+                    expected_kind: Some(sys::SCRIPT_TYPE_INT32),
+                    ..Host::default()
+                });
+                let layout = FunctionLayout::resolve_with_directions(
+                    "BulkFixture",
+                    "Array",
+                    &["AB", "C"],
+                    &[0, 0],
+                )
+                .unwrap();
+                let mut frame = CallBuffer::new(&layout).unwrap();
+                assert!(frame.set_param_array_numbers(0, sys::SCRIPT_TYPE_INT32, &[1.5, 2.5]));
+                assert_eq!(HOST.with_borrow(|h| h.resizes), 1);
+                assert_eq!(
+                    HOST.with_borrow(|h| h.numbers.clone()),
+                    vec![(0, sys::SCRIPT_TYPE_INT32, 1.5), (1, sys::SCRIPT_TYPE_INT32, 2.5)]
+                );
+                at_expect_none(&frame, sys::SCRIPT_TYPE_STRING);
+
+                HOST.with_borrow_mut(|h| h.fail_number_entry = Some(1));
+                assert!(!frame.set_param_array_numbers(0, sys::SCRIPT_TYPE_INT32, &[3.0, 4.0]));
+                assert_eq!(
+                    HOST.with_borrow(|h| h.numbers.clone()),
+                    vec![
+                        (0, sys::SCRIPT_TYPE_INT32, 1.5),
+                        (1, sys::SCRIPT_TYPE_INT32, 2.5),
+                        (0, sys::SCRIPT_TYPE_INT32, 3.0),
+                    ]
+                );
+
+                HOST.with_borrow_mut(|h| {
+                    h.fail_number_entry = None;
+                    h.number_reads = Some(vec![7.0, 8.0]);
+                });
+                let mut numbers = [0.0; 4];
+                assert_eq!(
+                    frame.param_array_numbers_into(0, sys::SCRIPT_TYPE_INT32, &mut numbers),
+                    Some(2)
+                );
+                assert_eq!(numbers, [7.0, 8.0, 0.0, 0.0]);
+                let mut too_small = [0.0; 1];
+                assert_eq!(
+                    frame.param_array_numbers_into(0, sys::SCRIPT_TYPE_INT32, &mut too_small),
+                    None
+                );
+
+                HOST.with_borrow_mut(|h| {
+                    h.expected_kind = Some(sys::SCRIPT_TYPE_OBJECT);
+                    h.number_reads = None;
+                    h.object_reads = Some(vec![11, 12]);
+                });
+                assert!(frame.set_param_array_objects(0, sys::SCRIPT_TYPE_OBJECT, &[9, 10]));
+                assert_eq!(HOST.with_borrow(|h| h.objects.clone()), vec![(0, 9), (1, 10)]);
+                let mut objects = [0; 3];
+                assert_eq!(
+                    frame.param_array_objects_into(0, sys::SCRIPT_TYPE_OBJECT, &mut objects),
+                    Some(2)
+                );
+                assert_eq!(objects, [11, 12, 0]);
+
+                HOST.with_borrow_mut(|h| {
+                    h.expected_kind = Some(sys::SCRIPT_TYPE_INT64);
+                    h.object_reads = None;
+                    h.bits_reads = Some(vec![15, 16]);
+                });
+                assert!(frame.set_param_array_bits_bulk(0, sys::SCRIPT_TYPE_INT64, &[13, 14]));
+                assert_eq!(
+                    HOST.with_borrow(|h| h.bits.clone()),
+                    vec![(0, sys::SCRIPT_TYPE_INT64, 13), (1, sys::SCRIPT_TYPE_INT64, 14)]
+                );
+                let mut bits = [0; 3];
+                assert_eq!(
+                    frame.param_array_bits_into(0, sys::SCRIPT_TYPE_INT64, &mut bits),
+                    Some(2)
+                );
+                assert_eq!(bits, [15, 16, 0]);
+            });
+        }
+    });
+}
+
+fn at_expect_none(frame: &CallBuffer, kind: u32) {
+    let mut values = [0.0; 1];
+    assert_eq!(frame.param_array_numbers_into(0, kind, &mut values), None);
 }

@@ -193,6 +193,7 @@ fn invalid_gameplay_tags_never_replace_the_previous_output() {
     for (rows, diagnostic) in [
         ("tag\tQuest", "complete"),
         ("type\tQuest\n", "line 2: invalid"),
+        ("tag\t\n", "line 2: invalid"),
         ("tag\tQuest\textra\n", "line 2: invalid"),
         ("tag\tQuest\u{7f}\n", "line 2: invalid"),
         ("tag\tQuest..First\n", "line 2: invalid"),

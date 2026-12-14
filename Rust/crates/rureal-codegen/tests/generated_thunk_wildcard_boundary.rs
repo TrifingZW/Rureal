@@ -196,6 +196,20 @@ fn concrete_thunk_and_wildcard_signatures_stay_out_of_generated_frames() {
                     "metadata": {"ArrayParm": "Values"}
                 },
                 {
+                    "name": "EchoWildcardMetadata",
+                    "flags": FUNC_NATIVE,
+                    "params": [{"name": "Value", "type": {"kind": "int32"}}],
+                    "metadata": {"WiLdCaRd": "", "CPP_Default_Value": "7"}
+                },
+                // A noncanonical marker on a foreign class must not fall through
+                // as an unmarked static function.
+                {
+                    "name": "EchoForgedAdapter",
+                    "flags": FUNC_NATIVE | FUNC_STATIC,
+                    "params": [{"name": "Value", "type": {"kind": "int32"}}],
+                    "metadata": {"rurealTypedThunk": "/Script/Engine.KismetArrayLibrary::Array_Add"}
+                },
+                {
                     "name": "EchoWildcardNoParams",
                     "kind": "wildcard",
                     "flags": FUNC_NATIVE,
@@ -249,6 +263,8 @@ fn concrete_thunk_and_wildcard_signatures_stay_out_of_generated_frames() {
         ("EchoWildcardFlag", "echo_wildcard_flag"),
         ("EchoWildcardStruct", "echo_wildcard_struct"),
         ("EchoWildcardArray", "echo_wildcard_array"),
+        ("EchoWildcardMetadata", "echo_wildcard_metadata"),
+        ("EchoForgedAdapter", "echo_forged_adapter"),
         ("EchoWildcardNoParams", "echo_wildcard_no_params"),
     ];
     for (reflected, method) in REJECTED {
@@ -266,4 +282,5 @@ fn concrete_thunk_and_wildcard_signatures_stay_out_of_generated_frames() {
     assert_eq!(report.structs, 1);
     assert_eq!(report.enums, 0);
     assert_eq!(report.functions, ordinary.len());
+    assert!(report.typed_thunk_adapters.is_empty());
 }

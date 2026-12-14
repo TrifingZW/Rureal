@@ -49,6 +49,14 @@ def save_json(path: Path, data: dict) -> str:
     return sha(path)
 
 
+def engine_bindings(root: Path) -> list[Path]:
+    """Locate Cargo build-script output for build/<pkg>-<hash>/out or build/<pkg>/<hash>/out."""
+    return sorted(path for path in (root / "compile").rglob("generated.rs")
+                  if path.parent.name == "out"
+                  and any(part == "rureal-engine" or part.startswith("rureal-engine-")
+                          for part in path.relative_to(root).parts))
+
+
 def read_identity(benchmark: Path, project: Path) -> tuple[str, dict[str, str]]:
     """Check the wire format without turning the budget's coverage gate into a capture prerequisite."""
     rows = budget.rows(budget.read(benchmark).decode("utf-8"), HEADER, "benchmark")
@@ -185,6 +193,8 @@ def collect(args: argparse.Namespace) -> int:
     out = args.output.resolve()
     require(not out.is_relative_to(project.parent) and not out.is_relative_to(WORKSPACE.parent),
             "Use a new evidence directory outside the project and plugin")
+    require(bool(args.incremental_edit) == bool(args.incremental_append),
+            "Provide both --incremental-edit and --incremental-append, or neither")
     if args.cook_report:
         require(not out.is_relative_to(args.cook_report.resolve().parent), "Do not modify Cook evidence")
     out.mkdir(parents=True, exist_ok=False)
@@ -224,6 +234,8 @@ def collect(args: argparse.Namespace) -> int:
         messages = [json.loads(line) for line in text.splitlines()]
         artifacts = [message for message in messages if message["reason"] == "compiler-artifact"
                      and message["target"]["name"] == package.replace("-", "_")]
+        # A crate that exposes both lib and bin targets reports two artifacts; time the executable.
+        artifacts = [artifact for artifact in artifacts if "bin" in artifact["target"]["kind"]] or artifacts
         require(len(artifacts) == 1 and messages[-1].get("success") is True, f"Missing {package} build evidence")
         return artifacts[0], elapsed
 
@@ -266,15 +278,54 @@ def collect(args: argparse.Namespace) -> int:
             products = [Path(path).resolve(strict=True) for path in artifact["filenames"] if path.endswith(".rlib")]
             require(len(products) == 1 and products[0].is_relative_to(out / "compile")
                     and products[0].stat().st_size > 0, "Expected an isolated rureal-engine rlib")
-            bindings = list((out / "compile").glob("**/build/rureal-engine-*/out/generated.rs"))
+            bindings = engine_bindings(out)
             require(len(bindings) == 1 and sha(bindings[0]) == evidence["generated"]["sha256"],
                     "Cargo's actual generated bindings differ from the timed xtask output")
             product_hash = sha(products[0])
             require(evidence.setdefault("rlib_sha256", product_hash) == product_hash, "Unchanged artifact changed")
+
+        if args.incremental_edit:
+            edit = args.incremental_edit.resolve(strict=True)
+            require(edit.is_relative_to(corpus.resolve()) and edit.is_file() and not edit.is_symlink(),
+                    "Incremental edit must be a regular UHT shard inside the isolated reflection corpus")
+            appended = args.incremental_append.encode("utf-8")
+            require(bool(appended) and b"\0" not in appended, "Incremental append must be nonempty UTF-8 without NUL")
+            original = edit.read_bytes()
+            original_generated = evidence["generated"]["sha256"]
+            try:
+                edit.write_bytes(original + appended)
+                text, elapsed = invoke("generate_incremental", str(executable), "generate", "--project", str(out / "snapshot"))
+                require(text.splitlines()[-1:] == ["content changed"] and sha(generated) != original_generated,
+                        "The prescribed edit did not invalidate generated output; do not record a no-op as incremental")
+                receipt["generate_incremental_ms"] = elapsed
+                incremental_generated = sha(generated)
+                artifact, elapsed = build("compile_incremental", "rureal-engine", "--target", editor["targetTriple"])
+                require(artifact["fresh"] is False, "Incremental build did not recompile; inspect Cargo reuse")
+                bindings = engine_bindings(out)
+                require(len(bindings) == 1 and sha(bindings[0]) == incremental_generated,
+                        "Incremental Cargo bindings differ from the edited xtask output")
+                receipt["compile_incremental_ms"] = elapsed
+            finally:
+                edit.write_bytes(original)
+            text, _ = invoke("generate_restore", str(executable), "generate", "--project", str(out / "snapshot"))
+            require(text.splitlines()[-1:] == ["content changed"] and sha(generated) == original_generated,
+                    "Snapshot did not return to the original generated bindings after the incremental edit")
+            target["incremental"] = {
+                "edit": edit.relative_to(out).as_posix(),
+                "append_sha256": hashlib.sha256(appended).hexdigest(),
+                "restored": True,
+            }
         require(args.cook_report is not None, "No companion Game Cook report supplied")
         receipt["package_bytes"] = archive_bytes(args.cook_report.resolve(strict=True), project, fields, evidence)
         require(sha(benchmark) == sha(copy) == receipt["benchmark_sha256"], "Benchmark was replaced during capture")
-        receipt["reason"] = "No prescribed incremental edit; Cargo full build includes binding generation"
+        if args.incremental_edit:
+            receipt["reason"] = ("Incremental edit measured; UHT was not run. compile_full_ms is intentionally left "
+                                "unmeasured because Cargo's full build reruns build.rs generation; do not substitute "
+                                "total build time.")
+        else:
+            receipt["reason"] = ("No prescribed incremental edit; compile_full_ms is intentionally left unmeasured "
+                                "because Cargo's full build includes build.rs generation; do not substitute total "
+                                "build time.")
     except (OSError, ValueError, IndexError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as error:
         receipt["reason"] = f"{type(error).__name__}: {ascii(str(error))[1:-1]}"[:1024].strip()
     receipt["target_sha256"] = save_json(out / "Target.json", target)
@@ -296,6 +347,10 @@ def main() -> int:
     parser.add_argument("--reflection", required=True, type=Path, help="Exact Editor UHT shard directory")
     parser.add_argument("--source-revision", required=True, help="Caller-recorded source commit, not inferred from HEAD")
     parser.add_argument("--cook-report", type=Path, help="Companion cook-package-evidence.json; absent means NotRun")
+    parser.add_argument("--incremental-edit", type=Path,
+                        help="Reviewed UHT shard inside the isolated reflection corpus; both edit options are required together")
+    parser.add_argument("--incremental-append",
+                        help="Reviewed UTF-8 text appended to --incremental-edit for the incremental capture")
     parser.add_argument("--output", required=True, type=Path, help="New directory outside project and Cook evidence")
     try:
         return collect(parser.parse_args())

@@ -37,6 +37,21 @@ namespace Rureal::ContentCatalogProbe
 			&& Id.Equals(Run.ToString(EGuidFormats::Digits).ToLower(), ESearchCase::CaseSensitive);
 	}
 
+	/** 读取完整计划；命令行给计划加引号时容忍一层引号。 */
+	static bool ReadPlan(FString& Plan)
+	{
+		if (!FParse::Value(FCommandLine::Get(), TEXT("RurealCatalogPlan="), Plan, /*bShouldStopOnSeparator=*/false))
+		{
+			return false;
+		}
+		Plan.TrimStartAndEndInline();
+		if (Plan.Len() >= 2 && Plan[0] == TEXT('"') && Plan[Plan.Len() - 1] == TEXT('"'))
+		{
+			Plan = Plan.Mid(1, Plan.Len() - 2);
+		}
+		return !Plan.IsEmpty();
+	}
+
 	/** Accept only the canonical decimal indices emitted by the Rust consumer. */
 	static bool ReadIndex(const FString& Text, int32& Out)
 	{
@@ -90,21 +105,18 @@ namespace Rureal::ContentCatalogProbe
 	}
 
 	/**
-	 * The names and indices used for lookup are the consumer's values. The independent
-	 * fixture contract prevents an empty plan, a missing retirement or a substituted name.
+	 * 计划中的名称和索引直接用于查询运行时注册表。完整计划是否属于固定夹具，由
+	 * 脚本从真实行独立构造并逐项比对；这里把替换后的名称当作未注册处理，分别
+	 * 返回 Tag、通道或 Profile 失败码，而不是计划格式错误。
 	 */
-	static EResult CheckRow(const UCollisionProfile& Settings, const FString& Row, const TCHAR* Key, bool bLive)
+	static EResult CheckRow(const UCollisionProfile& Settings, const FString& Row, bool bLive)
 	{
 		TArray<FString> Fields;
 		Row.ParseIntoArray(Fields, TEXT(":"), false);
-		const FString Prefix = FString(TEXT("RurealCatalog")) + Key;
 		int32 ObjectSlot = INDEX_NONE, ObjectQuery = INDEX_NONE;
 		int32 TraceSlot = INDEX_NONE, TraceQuery = INDEX_NONE;
 		if (Fields.Num() != 9 || !Fields[0].Equals(bLive ? TEXT("live") : TEXT("retired"), ESearchCase::CaseSensitive)
-			|| !Fields[1].Equals(FString(TEXT("Rureal.Catalog.")) + Key, ESearchCase::CaseSensitive)
-			|| !Fields[2].Equals(Prefix + TEXT("Object"), ESearchCase::CaseSensitive)
-			|| !Fields[5].Equals(Prefix + TEXT("Trace"), ESearchCase::CaseSensitive)
-			|| !Fields[8].Equals(Prefix + TEXT("Profile"), ESearchCase::CaseSensitive)
+			|| Fields[1].IsEmpty() || Fields[2].IsEmpty() || Fields[5].IsEmpty() || Fields[8].IsEmpty()
 			|| !ReadIndex(Fields[3], ObjectSlot) || !ReadIndex(Fields[4], ObjectQuery)
 			|| !ReadIndex(Fields[6], TraceSlot) || !ReadIndex(Fields[7], TraceQuery)
 			|| ObjectSlot >= ECC_MAX || TraceSlot >= ECC_MAX || ObjectSlot == TraceSlot)
@@ -171,14 +183,14 @@ namespace Rureal::ContentCatalogProbe
 		{
 			return EResult::Channel;
 		}
-		// Fixed plan order: Keep, Old, Added (from add), New (from rename).
-		const TCHAR* Keys[] = { TEXT("Keep"), TEXT("Old"), TEXT("Added"), TEXT("New") };
+		// 固定行序：Keep、Old、Added（add 阶段才有）、New（rename/delete 阶段才有）。
+		// 名称由计划提供，退役判断只依赖行位置与状态。
 		for (RowIndex = 1; RowIndex < Rows.Num(); ++RowIndex)
 		{
 			const bool bRetiredOld = RowIndex == 2 && (bRename || bDelete);
 			const bool bRetiredNew = RowIndex == 4 && bDelete;
 			const bool bLive = !bRetiredOld && !bRetiredNew;
-			const EResult Result = CheckRow(*Settings, Rows[RowIndex], Keys[RowIndex - 1], bLive);
+			const EResult Result = CheckRow(*Settings, Rows[RowIndex], bLive);
 			if (Result != EResult::Passed)
 			{
 				return Result;
@@ -225,10 +237,14 @@ void URsContentCatalogProbe::Initialize(FSubsystemCollectionBase& Collection)
 	{
 		return;
 	}
-	FParse::Value(FCommandLine::Get(), TEXT("RurealCatalogPlan="), Plan, /*bShouldStopOnSeparator=*/false);
+	// 缺少或无法解析计划时保留空串，由 CheckPlan 统一返回 InvalidPlan（40）。
+	if (!ReadPlan(Plan))
+	{
+		Plan.Reset();
+	}
 	int32 RowIndex = 0;
-	const EResult Result = CheckPlan(Plan, RowIndex);
-	const FString Receipt = Result == EResult::Passed
+	const ::Rureal::ContentCatalogProbe::EResult Result = CheckPlan(Plan, RowIndex);
+	const FString Receipt = Result == ::Rureal::ContentCatalogProbe::EResult::Passed
 		? FString::Printf(TEXT("PASS: catalog-v1 %s %s %s\n"), *RunId, *RsPaths::GetRuntimeConfigurationName(), *Plan)
 		: FString::Printf(TEXT("FAIL: catalog-v1 %s %d row=%d\n"), *RunId, static_cast<int32>(Result), RowIndex);
 	if (!WriteReceipt(RunId, Receipt))

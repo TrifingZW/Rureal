@@ -11,7 +11,12 @@ use serde_json::{Value, json};
 
 const NATIVE_STATIC: u32 = 0x0000_0400 | 0x0000_2000;
 const LIBRARY: &str = "/Script/Rureal.RsTypedThunkLibrary";
+const ADD: &str = "/Script/Engine.KismetArrayLibrary::Array_Add";
 const UNIQUE: &str = "/Script/Engine.KismetArrayLibrary::Array_AddUnique";
+const FIND: &str = "/Script/Engine.KismetArrayLibrary::Array_Find";
+const REMOVE: &str = "/Script/Engine.KismetArrayLibrary::Array_RemoveItem";
+const MAP_FIND: &str = "/Script/Engine.BlueprintMapLibrary::Map_Find";
+const CONTAINS: &str = "/Script/Engine.BlueprintSetLibrary::Set_Contains";
 
 struct Scratch(PathBuf);
 
@@ -63,20 +68,19 @@ fn adapters() -> Value {
     json!({
         "name": "URsTypedThunkLibrary", "path": LIBRARY, "interfaces": [], "properties": [],
         "functions": [
-            adapter("ArrayAddInt", "/Script/Engine.KismetArrayLibrary::Array_Add", add("int32"), "int32"),
+            adapter("ArrayAddInt", ADD, add("int32"), "int32"),
             adapter("ArrayAddUniqueInt", UNIQUE, add("int32"), "int32"),
             adapter("ArrayAddUniqueString", UNIQUE, add("string"), "int32"),
-            adapter("ArrayFindInt", "/Script/Engine.KismetArrayLibrary::Array_Find",
-                json!([array("int32", true), find]), "int32"),
-            adapter("ArrayRemoveItemInt", "/Script/Engine.KismetArrayLibrary::Array_RemoveItem",
+            adapter("ArrayFindInt", FIND, json!([array("int32", true), find]), "int32"),
+            adapter("ArrayRemoveItemInt", REMOVE,
                 json!([array("int32", false), {"name": "Item", "type": {"kind": "int32"}}]), "bool"),
-            adapter("MapFindIntString", "/Script/Engine.BlueprintMapLibrary::Map_Find", json!([
+            adapter("MapFindIntString", MAP_FIND, json!([
                 {"name": "TargetMap", "out": true, "ref": true, "const": true,
                  "type": {"kind": "map", "key": {"kind": "int32"}, "value": {"kind": "string"}}},
                 {"name": "Key", "type": {"kind": "int32"}},
                 {"name": "Value", "out": true, "type": {"kind": "string"}}
             ]), "bool"),
-            adapter("SetContainsInt", "/Script/Engine.BlueprintSetLibrary::Set_Contains", json!([
+            adapter("SetContainsInt", CONTAINS, json!([
                 {"name": "TargetSet", "out": true, "ref": true, "const": true,
                  "type": {"kind": "set", "inner": {"kind": "int32"}}}, find
             ]), "bool")
@@ -85,12 +89,25 @@ fn adapters() -> Value {
 }
 
 fn assert_coverage(report: &GenerateReport) {
+    let expected = [
+        ("ArrayAddInt", "array_add_int", ADD),
+        ("ArrayAddUniqueInt", "array_add_unique_int", UNIQUE),
+        ("ArrayAddUniqueString", "array_add_unique_string", UNIQUE),
+        ("ArrayFindInt", "array_find_int", FIND),
+        ("ArrayRemoveItemInt", "array_remove_item_int", REMOVE),
+        ("MapFindIntString", "map_find_int_string", MAP_FIND),
+        ("SetContainsInt", "set_contains_int", CONTAINS),
+    ];
     let entries = &report.typed_thunk_adapters;
-    assert_eq!(entries.len(), 7);
-    assert_eq!(entries.iter().filter(|entry| entry.source == UNIQUE).count(), 2);
-    for entry in entries {
-        assert!(entry.adapter.starts_with(&format!("{LIBRARY}::")));
-        assert!(entry.rust_method.starts_with("URsTypedThunkLibrary::"));
+    assert_eq!(entries.len(), expected.len());
+    for (name, method, target) in expected {
+        let adapter = format!("{LIBRARY}::{name}");
+        let entry = entries
+            .iter()
+            .find(|entry| entry.adapter == adapter)
+            .unwrap_or_else(|| panic!("missing coverage for {adapter}"));
+        assert_eq!(entry.source, target, "wrong target for {adapter}");
+        assert_eq!(entry.rust_method, format!("URsTypedThunkLibrary::{method}"));
     }
 }
 
@@ -173,6 +190,92 @@ fn neither_metadata_nor_a_known_name_authorizes_a_different_frame() {
     assert!(source.contains("pub fn ordinary()"));
     assert!(!source.contains("Array_AddUnique"));
     assert!(!source.contains("ArrayAddUniqueInt"));
+}
+
+fn assert_no_frames(library: Value) {
+    let (report, source) = Scratch::new().render(json!([library]));
+    assert_eq!(report.functions, 0, "unexpected adapters: {:?}", report.typed_thunk_adapters);
+    assert!(report.typed_thunk_adapters.is_empty());
+    assert!(!source.contains("FunctionLayout::resolve_with_directions("));
+    assert!(!source.contains("call.invoke_"));
+}
+
+#[test]
+fn only_the_exact_uht_library_can_declare_adapters() {
+    for (name, path) in [
+        ("URsTypedThunkLibrary", "/Script/rureal.RsTypedThunkLibrary"),
+        ("ARsTypedThunkLibrary", LIBRARY),
+        ("RsTypedThunkLibrary", LIBRARY),
+    ] {
+        let mut library = adapters();
+        library["name"] = json!(name);
+        library["path"] = json!(path);
+        assert_no_frames(library);
+    }
+    let mut interface = adapters();
+    interface["isInterface"] = json!(true);
+    assert_no_frames(interface);
+}
+
+#[test]
+fn the_marker_must_be_unique_and_exact_even_on_the_real_library() {
+    let mut library = adapters();
+    let functions = &mut library["functions"];
+    functions[0]["metadata"] = json!({});
+    functions[1]["metadata"]["rurealtypedthunk"] = json!(ADD);
+    functions[2]["metadata"] = json!({"RurealTypedTHUNK": UNIQUE});
+    functions[3]["metadata"]["RurealTypedThunk"] = json!(FIND.to_ascii_lowercase());
+    functions[4]["name"] = json!("arrayRemoveItemInt");
+    functions[5]["wildcard"] = json!(true);
+    functions[6]["metadata"]["WiLdCaRd"] = json!("");
+    assert_no_frames(library);
+}
+
+#[test]
+fn every_adapter_requires_its_declared_slots_in_order() {
+    let mut library = adapters();
+    let functions = &mut library["functions"];
+    functions[0]["params"][1]["name"] = json!("newItem");
+    functions[1]["params"].as_array_mut().unwrap().swap(0, 1);
+    functions[2]["params"][1]["direction"] = json!("const_ref");
+    functions[3]["params"][0]["const"] = json!(false);
+    functions[4].as_object_mut().unwrap().remove("return");
+    functions[5]["params"][0]["type"]["value"]["kind"] = json!("int32");
+    functions[6]["params"].as_array_mut().unwrap().pop();
+    assert_no_frames(library);
+}
+
+#[test]
+fn bare_ue_placeholders_are_isolated_by_owner_and_name_even_with_concrete_slots() {
+    let library = adapters();
+    let original = |index: usize, name: &str| {
+        let mut function = library["functions"][index].clone();
+        function["name"] = json!(name);
+        function["metadata"] = json!({});
+        function
+    };
+    let (report, source) = Scratch::new().render(json!([{
+        "name": "UKismetArrayLibrary", "path": "/Script/Engine.KismetArrayLibrary",
+        "properties": [], "interfaces": [], "functions": [
+            original(0, "Array_Add"), original(1, "Array_AddUnique"),
+            original(3, "array_find"), original(4, "Array_RemoveItem")
+        ]
+    }, {
+        "name": "UBlueprintMapLibrary", "path": "/Script/Engine.BlueprintMapLibrary",
+        "properties": [], "interfaces": [], "functions": [original(5, "Map_Find")]
+    }, {
+        "name": "UBlueprintSetLibrary", "path": "/Script/Engine.BlueprintSetLibrary",
+        "properties": [], "interfaces": [], "functions": [original(6, "Set_Contains")]
+    }, {
+        "name": "UOtherLibrary", "path": "/Script/Fixture.OtherLibrary",
+        "properties": [], "interfaces": [], "functions": [original(0, "Array_Add")]
+    }]));
+    assert_eq!(report.functions, 1);
+    assert!(report.typed_thunk_adapters.is_empty());
+    let mut layouts = source.split("FunctionLayout::resolve_with_directions(").skip(1);
+    let lookup = layouts.next().expect("ordinary same-name function");
+    assert!(lookup.trim_start().starts_with("\"/Script/Fixture.OtherLibrary\""));
+    assert!(layouts.next().is_none(), "raw UE placeholder acquired a layout");
 }
 
 /// Run on a fresh UE target's real UHT shards, without writing into the reflection directory.

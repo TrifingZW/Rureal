@@ -52,13 +52,45 @@ bool FRsTypedThunkArrayFrameTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Original array pin"), Original->GetMetaData(TEXT("ArrayParm")), FString(TEXT("TargetArray")));
 	TestEqual(TEXT("Original dependent pin"), Original->GetMetaData(TEXT("ArrayTypeDependentParams")), FString(TEXT("NewItem")));
 	const FString Source = Original->GetOuterUClass()->GetPathName() + TEXT("::") + Original->GetName();
-	for (const UFunction* Function : {Adapter, Other})
+	// 具体的真实 UE 节点是原节点路径的唯一来源，不能只靠本库声明自证。
+	TestEqual(TEXT("Integer adapter names the reflected original"),
+		Adapter->GetMetaData(TEXT("RurealTypedThunk")), Source);
+	TestEqual(TEXT("String adapter names the reflected original"),
+		Other->GetMetaData(TEXT("RurealTypedThunk")), Source);
+
+	// 七个公开适配入口均须是普通静态原生函数，且不得携带通配/自定义 thunk 元数据。
+	struct FAdapterContract
 	{
-		TestEqual(TEXT("Specializations name the same source"), Function->GetMetaData(TEXT("RurealTypedThunk")), Source);
-		if (!TestTrue(TEXT("Only a concrete static native function is callable"),
+		const TCHAR* Name;
+		const TCHAR* Source;
+	};
+	const FAdapterContract Contracts[] = {
+		{TEXT("ArrayAddInt"), TEXT("/Script/Engine.KismetArrayLibrary::Array_Add")},
+		{TEXT("ArrayAddUniqueInt"), TEXT("/Script/Engine.KismetArrayLibrary::Array_AddUnique")},
+		{TEXT("ArrayAddUniqueString"), TEXT("/Script/Engine.KismetArrayLibrary::Array_AddUnique")},
+		{TEXT("ArrayFindInt"), TEXT("/Script/Engine.KismetArrayLibrary::Array_Find")},
+		{TEXT("ArrayRemoveItemInt"), TEXT("/Script/Engine.KismetArrayLibrary::Array_RemoveItem")},
+		{TEXT("MapFindIntString"), TEXT("/Script/Engine.BlueprintMapLibrary::Map_Find")},
+		{TEXT("SetContainsInt"), TEXT("/Script/Engine.BlueprintSetLibrary::Set_Contains")},
+	};
+	TestEqual(TEXT("Every declared adapter is covered"), static_cast<int32>(UE_ARRAY_COUNT(Contracts)), 7);
+	for (const FAdapterContract& Contract : Contracts)
+	{
+		const UFunction* const Function = Library->FindFunctionByName(FName(Contract.Name));
+		if (!TestNotNull(Contract.Name, Function))
+		{
+			return false;
+		}
+		TestEqual(*FString::Printf(TEXT("%s marker"), Contract.Name),
+			Function->GetMetaData(TEXT("RurealTypedThunk")), FString(Contract.Source));
+		if (!TestTrue(*FString::Printf(TEXT("%s is a plain static native function"), Contract.Name),
 			Function->HasAllFunctionFlags(FUNC_Static | FUNC_Native)
-			&& !Function->HasAnyFunctionFlags(FUNC_Net | FUNC_Event | FUNC_Delegate)
-			&& !Function->HasMetaData(TEXT("ArrayParm")) && !Function->HasMetaData(TEXT("ArrayTypeDependentParams"))))
+			&& !Function->HasAnyFunctionFlags(FUNC_Net | FUNC_Event | FUNC_BlueprintEvent | FUNC_Delegate | FUNC_MulticastDelegate)
+			&& !Function->HasMetaData(TEXT("CustomThunk"))
+			&& !Function->HasMetaData(TEXT("ArrayParm")) && !Function->HasMetaData(TEXT("ArrayTypeDependentParams"))
+			&& !Function->HasMetaData(TEXT("MapParam")) && !Function->HasMetaData(TEXT("MapKeyParam"))
+			&& !Function->HasMetaData(TEXT("MapValueParam")) && !Function->HasMetaData(TEXT("SetParam"))
+			&& !Function->HasMetaData(TEXT("CustomStructureParam")) && !Function->HasMetaData(TEXT("Wildcard"))))
 		{
 			return false;
 		}
@@ -140,13 +172,24 @@ bool FRsTypedThunkContainersTest::RunTest(const FString& Parameters)
 		return false;
 	}
 
+	TArray<int32> EdgeValues;
+	TestEqual(TEXT("Find in an empty array"), URsTypedThunkLibrary::ArrayFindInt(EdgeValues, 0), INDEX_NONE);
+	TestFalse(TEXT("Remove from an empty array"), URsTypedThunkLibrary::ArrayRemoveItemInt(EdgeValues, 0));
+	TestEqual(TEXT("First add stores zero at index zero"), URsTypedThunkLibrary::ArrayAddInt(EdgeValues, 0), 0);
+	TestEqual(TEXT("INDEX_NONE is a valid item"), URsTypedThunkLibrary::ArrayAddUniqueInt(EdgeValues, INDEX_NONE), 1);
+	TestEqual(TEXT("Find returns the index, not the item"), URsTypedThunkLibrary::ArrayFindInt(EdgeValues, INDEX_NONE), 1);
+	TestEqual(TEXT("Reject duplicate zero"), URsTypedThunkLibrary::ArrayAddUniqueInt(EdgeValues, 0), INDEX_NONE);
+	TestTrue(TEXT("Duplicate preserves contents and order"), EdgeValues == TArray<int32>{0, INDEX_NONE});
+
 	TArray<int32> Numbers = {7, -3};
 	TestEqual(TEXT("Add permits duplicates"), URsTypedThunkLibrary::ArrayAddInt(Numbers, 7), 2);
+	TestTrue(TEXT("Add appends the duplicate"), Numbers == TArray<int32>{7, -3, 7});
 	TestEqual(TEXT("Find returns the first index"), URsTypedThunkLibrary::ArrayFindInt(Numbers, 7), 0);
 	TestTrue(TEXT("Remove all matching entries"), URsTypedThunkLibrary::ArrayRemoveItemInt(Numbers, 7));
 	TestTrue(TEXT("Keep non-matching entries"), Numbers == TArray<int32>{-3});
 	TestEqual(TEXT("Find miss"), URsTypedThunkLibrary::ArrayFindInt(Numbers, 7), INDEX_NONE);
 	TestFalse(TEXT("Remove miss"), URsTypedThunkLibrary::ArrayRemoveItemInt(Numbers, 7));
+	TestTrue(TEXT("Repeated removal leaves the array unchanged"), Numbers == TArray<int32>{-3});
 
 	TArray<FString> Labels;
 	FString Label = FString::ChrN(120, TEXT('x')) + TEXT("中文");
@@ -156,17 +199,25 @@ bool FRsTypedThunkContainersTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Array owns its string"), Labels.Num() == 1 && Labels[0] == Expected);
 	TestEqual(TEXT("Reject duplicate string"), URsTypedThunkLibrary::ArrayAddUniqueString(Labels, Expected), INDEX_NONE);
 	TestEqual(TEXT("No duplicate string"), Labels.Num(), 1);
+	TestEqual(TEXT("Append an empty string"), URsTypedThunkLibrary::ArrayAddUniqueString(Labels, FString()), 1);
+	TestEqual(TEXT("Reject duplicate empty string"), URsTypedThunkLibrary::ArrayAddUniqueString(Labels, FString()), INDEX_NONE);
+	TestTrue(TEXT("Keep exactly one empty string"), Labels == TArray<FString>{Expected, FString()});
 
 	const TMap<int32, FString> Values = {{-2, Expected}, {0, FString()}};
 	FString Value = TEXT("sentinel");
+	TestFalse(TEXT("Find in an empty map"), URsTypedThunkLibrary::MapFindIntString({}, 0, Value));
+	TestTrue(TEXT("Empty map clears previous output"), Value.IsEmpty());
 	TestTrue(TEXT("Find string by integer key"), URsTypedThunkLibrary::MapFindIntString(Values, -2, Value));
 	TestEqual(TEXT("Copy the hit"), Value, Expected);
 	TestFalse(TEXT("Missing key"), URsTypedThunkLibrary::MapFindIntString(Values, 9, Value));
 	TestTrue(TEXT("Miss resets pure Out"), Value.IsEmpty());
+	Value = TEXT("sentinel");
 	TestTrue(TEXT("Present but empty is a hit"), URsTypedThunkLibrary::MapFindIntString(Values, 0, Value));
-	TestTrue(TEXT("Empty hit stays empty"), Value.IsEmpty());
+	TestTrue(TEXT("Empty hit overwrites previous output"), Value.IsEmpty());
 
 	const TSet<int32> Items = {0, -3};
+	TestFalse(TEXT("Empty set does not contain zero"), URsTypedThunkLibrary::SetContainsInt({}, 0));
+	TestTrue(TEXT("Set contains stored zero"), URsTypedThunkLibrary::SetContainsInt(Items, 0));
 	TestTrue(TEXT("Set hit"), URsTypedThunkLibrary::SetContainsInt(Items, -3));
 	TestFalse(TEXT("Set miss"), URsTypedThunkLibrary::SetContainsInt(Items, 3));
 	return true;

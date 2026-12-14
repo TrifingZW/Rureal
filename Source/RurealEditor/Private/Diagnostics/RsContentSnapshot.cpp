@@ -1,6 +1,7 @@
 #include "RsContentSnapshot.h"
 
 #include "Containers/Map.h"
+#include "Containers/Set.h"
 #include "Containers/StringConv.h"
 #include "HAL/FileManager.h"
 #include "Misc/Char.h"
@@ -24,6 +25,104 @@ namespace RurealContentSnapshot
 			return std::filesystem::path(TCHAR_TO_UTF8(*Path));
 #endif
 		}
+
+		// A catalog publication is a commit point. Reject malformed rows here as well as in
+		// the collectors so a synthetic or stale input cannot replace the last good snapshot.
+		bool IsCatalogTagName(const FString& Name)
+		{
+			if (Name.IsEmpty() || Name.StartsWith(TEXT(" ")) || Name.EndsWith(TEXT(" "))
+				|| Name.StartsWith(TEXT(".")) || Name.EndsWith(TEXT(".")) || Name.Contains(TEXT(".."))
+				|| Name.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+			{
+				return false;
+			}
+			for (TCHAR Character : Name)
+			{
+				if (Character < 0x20 || (Character >= 0x7f && Character <= 0x9f))
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+
+		bool IsCatalogCollisionName(const FString& Name)
+		{
+			if (Name.IsEmpty() || Name.TrimStartAndEnd() != Name
+				|| Name.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+			{
+				return false;
+			}
+			for (TCHAR Character : Name)
+			{
+				if (Character < 0x20 || (Character >= 0x7f && Character <= 0x9f))
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+
+		/** Accept only the canonical decimal slots emitted by the Rust generator. */
+		bool IsCatalogIndex(const FString& Text, int32& Out)
+		{
+			if (Text.IsEmpty() || Text.Len() > 2 || (Text.Len() == 2 && Text[0] == TEXT('0')))
+			{
+				return false;
+			}
+			Out = 0;
+			for (TCHAR Digit : Text)
+			{
+				if (Digit < TEXT('0') || Digit > TEXT('9'))
+				{
+					return false;
+				}
+				Out = Out * 10 + (Digit - TEXT('0'));
+			}
+			return Out < 64;
+		}
+
+		bool ValidateCatalogRow(const FString& Row, FString& Kind, FString& Name,
+			TSet<int32>& ChannelSlots, TSet<uint64>& QuerySlots)
+		{
+			TArray<FString> Fields;
+			Row.ParseIntoArray(Fields, TEXT("\t"), false);
+			if (Fields.Num() < 2)
+			{
+				return false;
+			}
+			Kind = Fields[0];
+			Name = Fields[1];
+			if (Kind == TEXT("tag"))
+			{
+				return Fields.Num() == 2 && IsCatalogTagName(Name);
+			}
+			if (Kind == TEXT("profile"))
+			{
+				return Fields.Num() == 2 && IsCatalogCollisionName(Name);
+			}
+			if (Kind != TEXT("channel") || Fields.Num() != 5 || !IsCatalogCollisionName(Name))
+			{
+				return false;
+			}
+			int32 Channel = 0;
+			int32 Query = 0;
+			const bool bObject = Fields[3] == TEXT("object");
+			const bool bTrace = Fields[3] == TEXT("trace");
+			if (!IsCatalogIndex(Fields[2], Channel) || !IsCatalogIndex(Fields[4], Query)
+				|| bObject == bTrace)
+			{
+				return false;
+			}
+			const uint64 QueryKey = (static_cast<uint64>(bTrace ? 1 : 0) << 32) | static_cast<uint64>(Query);
+			if (ChannelSlots.Contains(Channel) || QuerySlots.Contains(QueryKey))
+			{
+				return false;
+			}
+			ChannelSlots.Add(Channel);
+			QuerySlots.Add(QueryKey);
+			return true;
+		}
 	}
 
 	FString GetSnapshotPath(const TCHAR* FileName)
@@ -36,19 +135,15 @@ namespace RurealContentSnapshot
 	{
 		TMap<FString, FString> Symbols;
 		Symbols.Reserve(Rows.Num());
+		TSet<int32> ChannelSlots;
+		TSet<uint64> QuerySlots;
 		for (const FString& Row : Rows)
 		{
 			FString Kind, Name;
-			if (!Row.Split(TEXT("\t"), &Kind, &Name)
-				|| (Kind != TEXT("tag") && Kind != TEXT("channel") && Kind != TEXT("profile")))
+			if (!ValidateCatalogRow(Row, Kind, Name, ChannelSlots, QuerySlots))
 			{
 				UE_LOG(LogRurealContentSnapshot, Error, TEXT("Invalid catalog row: %s"), *Row);
 				return false;
-			}
-			int32 End = INDEX_NONE;
-			if (Name.FindChar(TEXT('\t'), End))
-			{
-				Name.LeftInline(End);
 			}
 
 			// Match xtask::content::symbol: one underscore per Unicode scalar, not UTF-16 unit.

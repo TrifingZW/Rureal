@@ -23,6 +23,14 @@ cold start only. Client, Server, Mac, Linux, LinuxArm64 and Win64 arm64 remain
 `NotRun` except for the unsupported Editor Shipping combination. The full
 historical declaration is `targetMatrix`, separate from this run's results.
 
+`UncookedOnly` is a plugin module kind (`RurealAsyncBlueprint`), not a UE
+`TargetType`; this pipeline never builds, cooks, packages or launches it. The
+precheck [`Test-RurealTargetSupport.ps1`](Test-RurealTargetSupport.ps1) records
+`moduleKinds` and `engineVersions` separately. UE 5.6 and 5.7 remain `NotRun`;
+only the reviewed UE 5.8 Win64/x86_64 rows are `Passed`. A precheck, a module
+declaration or a target descriptor does not add evidence to this pipeline or
+change `targetMatrix`.
+
 ## Reproducible clean inputs
 
 The pipeline never deletes project, plugin, engine or evidence files. Before
@@ -100,7 +108,9 @@ $run = './Plugins/Rureal/Build/Scripts/Invoke-RurealReleaseTarget.ps1'
 `-CookPackageOnly` needs an existing matching deployment and a usable host
 Editor. `-PackageReport` starts the corresponding archive on the native host;
 provide the actual project name and keep the package report and adjacent archive
-at their original paths. The full pipeline requests Editor on the same target
+at their original paths. A Server row is a dedicated-server launch, not a client
+cold start; the declared matrix labels it `DedicatedServer`, and Game/client
+startup does not cover it. The full pipeline requests Editor on the same target
 pair, so a cross toolchain without that Editor cannot complete it. Non-native
 cold start is `Blocked`, not a success inferred from archive contents. Use one
 clean checkout per full pipeline, and never run two jobs on the same checkout.

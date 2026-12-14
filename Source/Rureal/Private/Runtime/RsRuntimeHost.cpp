@@ -1,5 +1,7 @@
 #include "Runtime/RsRuntimeHost.h"
 
+#include "CoreGlobals.h"
+
 #include "Binds/RsScriptAccess.h"
 #include "Extensions/DeveloperSettings/RsSettingsLifecycle.h"
 #include "Internal/RsRuntimeAccess.h"
@@ -197,6 +199,9 @@ bool FRurealRuntimeHost::Shutdown(bool bForHotReload)
 
 	// 关闭已提交，旧 CDO 仍可用。只注销正式注册的类，不为 PIE 副本重复广播。
 	// 注销可能重入宿主，不能跨回调持有注册表的迭代器。
+	// Editor-only settings/cheat-manager extensions unregister through engine modules
+	// that are already closed during final process exit; hot reload still runs this.
+	if (!GIsRequestingExit)
 	{
 		const auto PublishedClasses = ScriptClasses;
 		for (const auto& Pair : PublishedClasses)
@@ -205,24 +210,27 @@ bool FRurealRuntimeHost::Shutdown(bool bForHotReload)
 		}
 	}
 
-	for (const auto& Pair : CompiledClasses)
+	if (!GIsRequestingExit)
 	{
-		if (Pair.Key == nullptr)
+		for (const auto& Pair : CompiledClasses)
 		{
-			continue;
-		}
-		if (bForHotReload)
-		{
-			PreviousScriptClasses.AddUnique(Pair.Key);
-		}
-		if (URsClass* Script = Cast<URsClass>(Pair.Key))
-		{
-			Script->UnbindCustomReplication();
-		}
+			if (Pair.Key == nullptr)
+			{
+				continue;
+			}
+			if (bForHotReload)
+			{
+				PreviousScriptClasses.AddUnique(Pair.Key);
+			}
+			if (URsClass* Script = Cast<URsClass>(Pair.Key))
+			{
+				Script->UnbindCustomReplication();
+			}
 
-		for (TFieldIterator<URsFunction> It(Pair.Key, EFieldIteratorFlags::ExcludeSuper); It; ++It)
-		{
-			It->RustBinding = nullptr;
+			for (TFieldIterator<URsFunction> It(Pair.Key, EFieldIteratorFlags::ExcludeSuper); It; ++It)
+			{
+				It->RustBinding = nullptr;
+			}
 		}
 	}
 
@@ -1426,11 +1434,17 @@ void FRsScriptInstanceTracker::NotifyUObjectDeleted(const UObjectBase* Object, i
 {
 	// 在构造/副本登记时已固定序列号。删除时不得为未跟踪对象新建弱引用身份。
 	const FUObjectItem* Item = Index > 0 ? GUObjectArray.IndexToObject(Index) : nullptr;
-	if (Item == nullptr || Item->GetSerialNumber() == 0)
+	const int32 Serial = Item != nullptr ? Item->GetSerialNumber() : 0;
+	if (Serial == 0)
 	{
 		return;
 	}
-	const uint64 ObjectId = Rureal::Interop::MakeObjectIdFromIndex(Index);
+	// 清扫可能已清空对象指针；若槽位已有其它对象，旧通知不得摘掉新实例。
+	if (const UObjectBase* Occupant = Item->GetObject(); Occupant != nullptr && Occupant != Object)
+	{
+		return;
+	}
+	const uint64 ObjectId = (static_cast<uint64>(static_cast<uint32>(Serial)) << 32) | static_cast<uint32>(Index);
 	if (!IsInGameThread())
 	{
 		PendingDeletions.Enqueue(ObjectId);

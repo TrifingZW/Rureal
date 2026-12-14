@@ -44,7 +44,7 @@ fn metadata_defaults_generate_only_faithful_convenience_entries() {
                         {"name": "Scale", "type": {"kind": "float"}}
                     ],
                     "metadata": {
-                        "CPP_Default_Opaque": "TEXT(\"opaque\")",
+                        "CPP_Default_Opaque": "opaque",
                         "CPP_Default_Kind": "Second",
                         "CPP_Default_Scale": "1.5"
                     }
@@ -64,7 +64,7 @@ fn metadata_defaults_generate_only_faithful_convenience_entries() {
                         {"name": "Count", "type": {"kind": "int32"}},
                         {"name": "Opaque", "type": {"kind": "string"}}
                     ],
-                    "metadata": {"CPP_Default_Opaque": "TEXT(\"opaque\")"}
+                    "metadata": {"CPP_Default_Opaque": "opaque"}
                 },
                 {
                     "name": "UnknownKind",
@@ -81,6 +81,19 @@ fn metadata_defaults_generate_only_faithful_convenience_entries() {
                         {"name": "Count", "type": {"kind": "int32"}}
                     ],
                     "metadata": {"CPP_Default_Count": "010"}
+                },
+                // UHT 布尔默认值可保真解释；数字拼写无法分辨，仍保持显式。
+                {
+                    "name": "Toggle",
+                    "kind": "normal",
+                    "params": [
+                        {"name": "bUnparsed", "type": {"kind": "bool"}},
+                        {"name": "bEnabled", "type": {"kind": "bool"}}
+                    ],
+                    "metadata": {
+                        "CPP_Default_bUnparsed": "1",
+                        "CPP_Default_bEnabled": "True"
+                    }
                 }
             ]
         }],
@@ -138,8 +151,15 @@ fn metadata_defaults_generate_only_faithful_convenience_entries() {
     assert!(source.contains("pub fn ambiguous_leading_zero(&self, count: i32) -> Option<()>"));
     assert!(!source.contains("ambiguous_leading_zero_with_defaults"));
 
+    // 布尔默认值只有显式的 true/false 拼写可解释；数字 1 仍保持为显式参数。
+    assert!(
+        source.contains("pub fn toggle(&self, b_unparsed: bool, b_enabled: bool) -> Option<()>")
+    );
+    assert!(source.contains("pub fn toggle_with_defaults(&self, b_unparsed: bool) -> Option<()>"));
+    assert!(source.contains("self.toggle(b_unparsed, true)"));
+
     // The raw metadata stays visible even when it is not interpreted.
-    assert!(source.contains("/// UHT default for \"Opaque\": CPP_Default \"TEXT"));
+    assert!(source.contains("/// UHT default for \"Opaque\": CPP_Default \"opaque\"."));
     assert!(source.contains("/// UHT default for \"Kind\": CPP_Default \"Second\"."));
-    assert_eq!(report.functions, 5);
+    assert_eq!(report.functions, 6);
 }

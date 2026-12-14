@@ -20,9 +20,51 @@ function Get-RurealReleaseDigest {
     return (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
 }
 
+function Assert-RurealReleaseTargetPaths {
+    <# Independently re-derive the deployment names so a matrix or resolver edit cannot silently
+       move a Mac/Linux/Arm64 artifact into another target's runtime directory. #>
+    param($Row)
+    foreach ($Field in 'target', 'projectName', 'module', 'manifestName', 'libraryStem',
+        'receiptName', 'binaryName', 'runtimeRelative', 'libraryExtension') {
+        if ([string]::IsNullOrWhiteSpace([string] $Row[$Field])) {
+            throw "Incomplete release target path field '$Field' for $($Row.key)"
+        }
+    }
+    $ExpectedPrefix = if ($Row.platform -eq 'Win64') { '' } else { 'lib' }
+    $ExpectedExtension = switch ($Row.platform) { 'Win64' { 'dll' } 'Mac' { 'dylib' } default { 'so' } }
+    if ($Row.libraryPrefix -cne $ExpectedPrefix -or $Row.libraryExtension -cne $ExpectedExtension) {
+        throw "Unexpected library identity for $($Row.key)"
+    }
+    $ExpectedRuntime = "Binaries/Rust/$($Row.platform)"
+    if ($Row.architecture -eq 'arm64' -and $Row.platform -in @('Win64', 'Mac')) {
+        $ExpectedRuntime += '/arm64'
+    }
+    if ($Row.runtimeRelative -cne $ExpectedRuntime) {
+        throw "Unexpected runtime directory for $($Row.key): $($Row.runtimeRelative)"
+    }
+    $ExpectedManifest = "$($Row.module).$($Row.configuration).$($Row.targetType).RurealLoad.json"
+    $ExpectedStem = $Row.libraryPrefix + $Row.module.Replace('-', '_')
+    $ArchSuffix = if ($Row.platform -eq 'Win64' -and $Row.ueArchitecture -ne 'x64') { $Row.ueArchitecture } else { '' }
+    $Decorated = "$($Row.target)-$($Row.platform)-$($Row.configuration)"
+    $ReceiptBase = if ($Row.configuration -eq 'Development' -and -not $ArchSuffix) { $Row.target } else { $Decorated }
+    $ExpectedReceipt = "$ReceiptBase$ArchSuffix.target"
+    $BinaryBase = if ($Row.configuration -eq 'Development') { $Row.target } else { $Decorated }
+    $ExpectedBinary = "$BinaryBase$ArchSuffix"
+    if ($Row.platform -eq 'Win64') { $ExpectedBinary += '.exe' }
+    if ($Row.target -cne "$($Row.projectName)$($Row.targetSuffix)" -or
+        $Row.manifestName -cne $ExpectedManifest -or
+        $Row.libraryStem -cne $ExpectedStem -or
+        $Row.receiptName -cne $ExpectedReceipt -or
+        $Row.binaryName -cne $ExpectedBinary) {
+        throw "Release target path identity drifted for $($Row.key)"
+    }
+    return $true
+}
+
 function Get-RurealReleaseDeployment {
     <# The build tree can contain other targets. A single-module archive must contain only this pair. #>
     param([string] $ProjectDirectory, $Row, [switch] $Archive)
+    $null = Assert-RurealReleaseTargetPaths $Row
     $Runtime = Join-Path $ProjectDirectory $Row.runtimeRelative
     $Manifest = Get-RurealReleaseFile (Join-Path $Runtime $Row.manifestName)
     $Data = [IO.File]::ReadAllText($Manifest.FullName) | ConvertFrom-Json -AsHashtable
@@ -161,6 +203,7 @@ function Save-RurealReleaseTargetCapture {
 function Get-RurealReleaseArchiveLayout {
     <# Resolve only the selected inner binary, never a bootstrapper or arbitrary executable from JSON. #>
     param([string] $Archive, $Row)
+    $null = Assert-RurealReleaseTargetPaths $Row
     $Root = Join-Path $Archive $Row.projectName
     $Binary = Join-Path $Root "Binaries/$($Row.platform)/$($Row.binaryName)"
     if ($Row.platform -eq 'Mac') {

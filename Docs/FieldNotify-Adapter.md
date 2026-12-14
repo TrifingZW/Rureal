@@ -37,6 +37,9 @@ the class policy, the additional types, accessor dispatch, reentry or packaged u
   an explicit native `INotifyFieldValueChanged` entry (including a derived interface),
   **not** a real native implementation inherited from an engine base. The adapter
   refuses a missing policy; omitting this call does not silently enable raw access.
+  The current host source already performs this call in `RsScriptClasses.cpp` after
+  the interface loop and before `ClassConstructor`; that is source state, not a new
+  run result.
 - `Source/Rureal/Private/Runtime/RsFieldNotifyAdapterBinding.{h,cpp}` stores copied
   `FName` routes on the declaring class via `DynamicBindingObjects`. No delegate is
   installed by that object. Rebuilding replaces only this policy; there is no global
@@ -123,9 +126,13 @@ cross-thread use. Explicit teardown and a fresh subscription are required on reb
 `Source/Rureal/Private/Runtime/RsFieldNotifyAdapterTest.cpp` builds unique V2
 registrations with owned tables. They use C++ ABI callbacks instead of a staged Rust
 library and persist until host teardown; no saved asset or Template project is needed.
+These are source anchors for an M6-06 trace: the `Install` call in
+`RsScriptClasses.cpp`, the adapter methods in `RsFieldNotifyAdapter.cpp`, and this
+fixture file. They are not review results, and no `Reviewed` round is claimed here.
 
 - `Rureal.Runtime.FieldNotifyAdapter`: previous behavior plus native-interface separation,
-  wrong-index rejection, duplicate handles and repeat removal.
+  wrong-index rejection, duplicate handles, repeat removal and class-policy replacement
+  invalidation.
 - `Rureal.Runtime.FieldNotifyAdapterSafety`: real registered getter and setter, clamping,
   transformed storage, a second receiver, pre-read and post-setter invalidation, typed round trips,
   mismatches, failed rebind, deferred unbind and expired target/descriptor. The getter

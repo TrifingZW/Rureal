@@ -149,9 +149,31 @@ namespace
 			}
 			BeginBaseline = Host.GetFunctionInvokeCount(TEXT("ATestRustActor"), TEXT("ReceiveBeginPlay"));
 			TickBaseline = Host.GetFunctionInvokeCount(TEXT("ATestRustActor"), TEXT("ReceiveTick"));
+			// PIE lifecycle probes are created before the test actor; count only the
+			// script instance this spawn adds, which is what the smoke contract checks.
+			InstancesBaseline = Host.GetNumScriptInstances();
+			// Enable the tick function on the class default object before spawning:
+			// RegisterActorTickFunctions reads these flags during spawn/finish-spawning.
+			if (AActor* Defaults = Cast<AActor>(Class->GetDefaultObject()))
+			{
+				Defaults->PrimaryActorTick.bCanEverTick = true;
+				Defaults->PrimaryActorTick.bStartWithTickEnabled = true;
+			}
 			FActorSpawnParameters Params;
 			Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-			Actor = World->SpawnActor<AActor>(Class, FTransform::Identity, Params);
+			AActor* Spawned = World->SpawnActor<AActor>(Class, FTransform::Identity, Params);
+			if (Spawned != nullptr)
+			{
+				// The smoke asserts ReceiveTick dispatch; a plain Actor does not tick by default.
+				Spawned->PrimaryActorTick.bCanEverTick = true;
+				Spawned->PrimaryActorTick.bStartWithTickEnabled = true;
+				Spawned->SetActorTickEnabled(true);
+				// Spawn records bTickFunctionsRegistered even when the CDO had tick disabled;
+				// toggle it so the primary tick function is actually registered now.
+				Spawned->RegisterAllActorTickFunctions(false, false);
+				Spawned->RegisterAllActorTickFunctions(true, false);
+			}
+			Actor = Spawned;
 			return Actor.IsValid();
 		}
 
@@ -160,8 +182,10 @@ namespace
 			const auto& Host = FRurealModule::Get().GetRuntimeHost();
 			const int32 BeginPlay = Host.GetFunctionInvokeCount(TEXT("ATestRustActor"), TEXT("ReceiveBeginPlay")) - BeginBaseline;
 			const int32 TickCount = Host.GetFunctionInvokeCount(TEXT("ATestRustActor"), TEXT("ReceiveTick")) - TickBaseline;
-			UE_LOG(LogRurealEditor, Log, TEXT("PIE smoke: instances=%d beginPlay=%d tick=%d."), Host.GetNumScriptInstances(), BeginPlay, TickCount);
-			return Host.FindScriptObject(Rureal::Interop::MakeObjectId(Actor.Get())) == Actor.Get() && BeginPlay > 0 && TickCount > 0;
+			const int32 Instances = Host.GetNumScriptInstances() - InstancesBaseline;
+			UE_LOG(LogRurealEditor, Log, TEXT("PIE smoke: instances=%d beginPlay=%d tick=%d."), Instances, BeginPlay, TickCount);
+			return Host.FindScriptObject(Rureal::Interop::MakeObjectId(Actor.Get())) == Actor.Get() && Instances == 1
+				&& BeginPlay > 0 && TickCount > 0;
 		}
 
 		void RequestEnd(bool bSuccess)
@@ -198,6 +222,7 @@ namespace
 		double DispatchStart = 0.0;
 		int32 BeginBaseline = 0;
 		int32 TickBaseline = 0;
+		int32 InstancesBaseline = 0;
 		bool bReleased = false;
 		bool bStarted = false;
 		bool bRequestedEnd = false;

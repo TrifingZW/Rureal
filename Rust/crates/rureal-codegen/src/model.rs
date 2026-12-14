@@ -372,8 +372,15 @@ pub(crate) const FUNC_NET_SERVER: u32 = 0x0020_0000;
 pub(crate) const FUNC_HAS_OUT_PARMS: u32 = 0x0040_0000;
 pub(crate) const FUNC_NET_CLIENT: u32 = 0x0100_0000;
 pub(crate) const FUNC_NET_TARGETS: u32 = FUNC_NET_MULTICAST | FUNC_NET_SERVER | FUNC_NET_CLIENT;
-pub(crate) const FUNC_NETWORK: u32 =
-    0x8000_0080 | FUNC_NET | FUNC_NET_REQUEST | FUNC_NET_RESPONSE | FUNC_NET_TARGETS;
+/// `WithValidation` 标志。UE 5.8 UHT 把它设在 RPC 发送函数上；配套的 `_Validate`
+/// 实现是普通 C++ 虚函数，通常不单独反射。
+pub(crate) const FUNC_NET_VALIDATE: u32 = 0x8000_0000;
+pub(crate) const FUNC_NETWORK: u32 = FUNC_NET_VALIDATE
+    | 0x0000_0080
+    | FUNC_NET
+    | FUNC_NET_REQUEST
+    | FUNC_NET_RESPONSE
+    | FUNC_NET_TARGETS;
 
 pub(crate) struct FunctionDef {
     pub(crate) name: String,
@@ -404,6 +411,12 @@ impl Clone for FunctionDef {
 impl FunctionDef {
     pub(crate) fn is_static(&self) -> bool {
         self.kind.is_static_entry()
+    }
+
+    /// 单独反射的 `_Validate` 回调不是可发送入口；发送函数自身携带
+    /// `FUNC_NetValidate` 只表示它要求网络层验证。
+    pub(crate) fn is_net_validate_callback(&self) -> bool {
+        self.flags & FUNC_NET_VALIDATE != 0 && self.name.to_ascii_lowercase().ends_with("_validate")
     }
 
     pub(crate) fn metadata_name(&self) -> Option<&str> {

@@ -38,7 +38,7 @@ public:
 	/** 供 Bind_RsScript::InvokeParent 的现有 u64/utf8 绑定转发；拒绝旧式或错代对象 id。 */
 	static bool InvokeParentById(uint64 ObjectId, const ANSICHAR* FunctionName);
 
-	/** 除 UE 的类型兼容性外，还要求实际参数方向、返回槽和布局一致。 */
+	/** 除 UE 的类型兼容性外，还要求实际参数方向、返回槽和布局一致，并排除无函数体的委托签名目标。 */
 	static bool MatchesReflectedSignature(const UFunction* Signature, const UFunction* Target);
 
 	/** 由运行时宿主的已编译类注册表持有。 */

@@ -24,7 +24,7 @@ param(
     [Parameter(Mandatory)] [string] $OutputDirectory,
     [Parameter(Mandatory)] [ValidateSet('Win64', 'Mac', 'Linux', 'LinuxArm64')] [string] $Platform,
     [Parameter(Mandatory)] [ValidateSet('x86_64', 'arm64')] [string] $Architecture,
-    [Parameter(Mandatory)] [ValidateSet('Editor', 'Game', 'Client', 'Server')] [string] $TargetType,
+    [Parameter(Mandatory)] [ValidateSet('Editor', 'Game', 'Client', 'Server', 'UncookedOnly')] [string] $TargetType,
     [Parameter(Mandatory, ParameterSetName = 'Cook')]
     [Parameter(Mandatory, ParameterSetName = 'Startup')] [ValidateSet('Development', 'Shipping')] [string] $Configuration,
     [Parameter(ParameterSetName = 'Pipeline')]
@@ -37,7 +37,11 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'RurealReleaseTargetMatrix.ps1')
+$null = Assert-RurealReleaseTargetMatrix
 $Mode = $PSCmdlet.ParameterSetName
+if ($TargetType -eq 'UncookedOnly') {
+    throw 'UncookedOnly is a plugin module kind, not a UE target. Use Test-RurealTargetSupport.ps1 -TargetTypes UncookedOnly.'
+}
 if ($TargetType -eq 'Editor' -and $Mode -ne 'Build') { throw 'Use -BuildOnly for Editor; Editor is not a packaged target.' }
 if ($Mode -ne 'Startup') { $ProjectName = [IO.Path]::GetFileNameWithoutExtension($Project) }
 $Config = if ($Configuration) { $Configuration } else { 'Development' }

@@ -6,6 +6,7 @@
 
 /**
  * 游戏线程上的具体容器适配器。只有这些普通原生 UFUNCTION 有可供绑定使用的参数帧。
+ * 非游戏线程、GC 期间或容器属性不匹配时不访问容器，返回 INDEX_NONE 或 false。
  * RurealTypedThunk 标记原节点身份，仅用于覆盖追踪，不改变分派或推断通配引脚类型。
  */
 UCLASS()
@@ -22,7 +23,7 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Rureal|Array", meta = (RurealTypedThunk = "/Script/Engine.KismetArrayLibrary::Array_AddUnique"))
 	static int32 ArrayAddUniqueInt(UPARAM(ref) TArray<int32>& TargetArray, int32 NewItem);
 
-	/** 按 FString 的反射相等语义去重；未新增时返回 INDEX_NONE。 */
+	/** 按 FString 的反射相等语义去重，空串也是有效值；返回新增下标，未新增时返回 INDEX_NONE。 */
 	UFUNCTION(BlueprintCallable, Category = "Rureal|Array", meta = (RurealTypedThunk = "/Script/Engine.KismetArrayLibrary::Array_AddUnique"))
 	static int32 ArrayAddUniqueString(UPARAM(ref) TArray<FString>& TargetArray, const FString& NewItem);
 
@@ -34,7 +35,7 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Rureal|Array", meta = (RurealTypedThunk = "/Script/Engine.KismetArrayLibrary::Array_RemoveItem"))
 	static bool ArrayRemoveItemInt(UPARAM(ref) TArray<int32>& TargetArray, int32 Item);
 
-	/** 查找整数键并复制字符串值；未命中时返回 false 且清空 Value。 */
+	/** 命中时将字符串副本写入 Value，空串也返回 true；返回 false 时清空 Value。 */
 	UFUNCTION(BlueprintPure, Category = "Rureal|Map", meta = (RurealTypedThunk = "/Script/Engine.BlueprintMapLibrary::Map_Find"))
 	static bool MapFindIntString(const TMap<int32, FString>& TargetMap, int32 Key, FString& Value);
 

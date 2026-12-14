@@ -2449,9 +2449,14 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 			return Param->HasAnyPropertyFlags(CPF_OutParm | CPF_ReturnParm)
 				|| (Param->HasAnyPropertyFlags(CPF_ReferenceParm) && !Param->HasAnyPropertyFlags(CPF_ConstParm));
 		});
+		// WithValidation sets FUNC_NetValidate on the sender; only a separately reflected
+		// `_Validate` callback is not a callable RPC entry.
+		const bool bValidateCallback = Function->HasAnyFunctionFlags(FUNC_NetValidate)
+			&& Function->GetName().EndsWith(TEXT("_Validate"), ESearchCase::IgnoreCase);
 		if (Plan.Return != nullptr || ReturnAddress != nullptr || bHasOutput
 			|| !Function->HasAllFunctionFlags(FUNC_Net | FUNC_Native)
 			|| (Target != FUNC_NetServer && Target != FUNC_NetClient && Target != FUNC_NetMulticast)
+			|| bValidateCallback
 			|| Function->HasAnyFunctionFlags(FUNC_Static | FUNC_Delegate | FUNC_MulticastDelegate
 				| FUNC_NetRequest | FUNC_NetResponse | FUNC_HasOutParms))
 		{

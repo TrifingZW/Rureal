@@ -145,6 +145,9 @@ class BudgetTest(unittest.TestCase):
         for entry in issues.values():
             self.assertEqual(entry["run_id"], f"{12:032x}")
             self.assertTrue(entry["reason"] and entry["nextAction"])
+        self.assertTrue(issues["p95_ns"]["requiredEvidence"])
+        self.assertTrue(any("allocation" in item for item in issues["allocs_per_call"]["requiredEvidence"]))
+        self.assertTrue(any("inventory" in item for item in issues["package_bytes"]["requiredEvidence"]))
 
     def test_small_frame_baseline_debt_does_not_buy_any_allowance(self):
         inputs = [pair(n, benchmark(n, allocs_per_call="2")) for n in range(1, 6)]
@@ -159,6 +162,38 @@ class BudgetTest(unittest.TestCase):
         self.cli("freeze", inputs)
         report = self.cli("check", [pair(11), pair(12), pair(13)], 1)
         self.assertEqual([x["limit"] for x in report["issues"]], ["100"] * 3)
+
+    def test_noise_band_boundary_rejects_beyond_five_percent(self):
+        def spread(last):
+            return [pair(n, benchmark(n, p95_ns=str(last) if n == 5 else "100"))
+                    for n in range(1, 6)]
+
+        # 6% 全距直接阻断，且不落盘一个看似可用的预算。
+        report = self.cli("freeze", spread(106), 2)
+        self.assertIn("unstable baseline", report["issues"][0]["reason"])
+        self.assertFalse(self.path.exists())
+        # 恰好 5% 是拒收门槛而不是放宽容差：允许冻结，但不把上限抬到 105。
+        frozen = self.cli("freeze", spread(105))
+        self.assertEqual(frozen["result"], "Frozen")
+        p95 = next(x for x in frozen["metrics"] if x["metric"] == "p95_ns"
+                   and x["workload"] == "noop" and x["implementation"] == "Rust")
+        self.assertEqual(p95["limit"], "100")
+
+    def test_unmeasured_small_frame_allocations_never_freeze_as_zero(self):
+        inputs = [pair(n, benchmark(n, allocs_per_call="")) for n in range(1, 6)]
+        report = self.cli("freeze", inputs, 2)
+        self.assertIn("allocs_per_call", report["issues"][0]["reason"])
+        self.assertFalse(self.path.exists())
+
+    def test_candidate_exceedance_is_never_saved_as_debt(self):
+        self.cli("freeze", baseline())
+        slow = pair(11, benchmark(11, p95_ns="101.5"))
+        report = self.cli("check", [slow, pair(12), pair(13)], 1)
+        self.assertEqual(report["result"], "Regressed")
+        self.assertNotEqual(report["result"], "FrozenWithDebt")
+        issue = next(x for x in report["issues"] if x["metric"] == "p95_ns")
+        self.assertEqual((issue["workload"], issue["implementation"]), ("noop", "Rust"))
+        self.assertTrue(issue["reason"] and issue["nextAction"] and issue["requiredEvidence"])
 
     def test_short_noisy_or_mixed_series_never_publish(self):
         for inputs in [baseline()[:4], baseline()[:4] + [pair(1)],
@@ -276,6 +311,23 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual(len(report["issues"]), 1)
         self.assertEqual(report["issues"][0]["implementation"], "UnrealSharp")
         self.assertEqual(report["issues"][0]["workload"], "string_array_ref")
+
+    def test_allocation_unavailable_reason_is_narrowly_scoped(self):
+        row = {
+            "status": "Measured",
+            "allocs_per_call": "",
+            "bytes_copied_per_call": "",
+            "reason": gate.ALLOCATION_UNAVAILABLE,
+        }
+        gate.measured(row)
+        row["reason"] = "some other reason"
+        with self.assertRaises(ValueError):
+            gate.measured(row)
+        row["reason"] = gate.ALLOCATION_UNAVAILABLE
+        row["allocs_per_call"] = "0"
+        row["bytes_copied_per_call"] = "0"
+        with self.assertRaises(ValueError):
+            gate.measured(row)
 
     def test_reviewed_plan_and_current_suite_cannot_be_silently_reduced(self):
         identity = ("machine=lab;ue=test;platform=Win64;arch=x86_64;configuration=Development;"
