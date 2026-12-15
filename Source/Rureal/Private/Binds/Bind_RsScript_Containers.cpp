@@ -7,6 +7,7 @@
 #include "Runtime/RsRuntimeHost.h"
 
 #include "UObject/Class.h"
+#include "UObject/GarbageCollection.h"
 #include "UObject/Object.h"
 #include "UObject/ObjectMacros.h"
 #include "UObject/UnrealType.h"
@@ -15,8 +16,17 @@ DECLARE_RUREAL_BINDER_CONTINUATION(Bind_RsScript)
 {
 using namespace Rureal::Script;
 
+	static bool CanAccessContainerStorage()
+	{
+		return IsInGameThread() && !IsGarbageCollecting() && !IsIncrementalReachabilityAnalysisPending();
+	}
+
 	FArrayProperty* FindArrayProperty(UObject* Object, const ANSICHAR* PropertyName, bool bForWrite = false)
 	{
+		if (!CanAccessContainerStorage())
+		{
+			return nullptr;
+		}
 		FProperty* Property = FindScriptProperty(Object, PropertyName);
 		return CanAccessPropertyStorage(Property, bForWrite) ? CastField<FArrayProperty>(Property) : nullptr;
 	}
@@ -25,7 +35,7 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FArrayProperty* Array = FindArrayProperty(Object, PropertyName);
-		if (Object == nullptr || Array == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Array == nullptr)
 		{
 			return -1;
 		}
@@ -38,7 +48,7 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FArrayProperty* Array = FindArrayProperty(Object, PropertyName, true);
-		if (Object == nullptr || Array == nullptr || Length < 0)
+		if (!CanAccessContainerStorage() || Object == nullptr || Array == nullptr || Length < 0)
 		{
 			return false;
 		}
@@ -52,7 +62,7 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FArrayProperty* Array = FindArrayProperty(Object, PropertyName);
-		if (Object == nullptr || Array == nullptr || Array->Inner == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Array == nullptr || Array->Inner == nullptr)
 		{
 			return GetValueNumber(nullptr, nullptr, Kind);
 		}
@@ -65,7 +75,7 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FArrayProperty* Array = FindArrayProperty(Object, PropertyName, true);
-		if (Object == nullptr || Array == nullptr || Array->Inner == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Array == nullptr || Array->Inner == nullptr)
 		{
 			return false;
 		}
@@ -83,7 +93,7 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FArrayProperty* Array = FindArrayProperty(Object, PropertyName);
-		if (Object == nullptr || Array == nullptr || Array->Inner == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Array == nullptr || Array->Inner == nullptr)
 		{
 			return -1;
 		}
@@ -101,7 +111,7 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FArrayProperty* Array = FindArrayProperty(Object, PropertyName, true);
-		if (Object == nullptr || Array == nullptr || Array->Inner == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Array == nullptr || Array->Inner == nullptr)
 		{
 			return false;
 		}
@@ -120,7 +130,7 @@ using namespace Rureal::Script;
 		UObject* Object = ResolveObject(ObjectId);
 		FArrayProperty* Array = FindArrayProperty(Object, PropertyName);
 		FObjectPropertyBase* Inner = Array != nullptr ? CastField<FObjectPropertyBase>(Array->Inner) : nullptr;
-		if (Object == nullptr || Array == nullptr || Inner == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Array == nullptr || Inner == nullptr)
 		{
 			return 0;
 		}
@@ -140,7 +150,7 @@ using namespace Rureal::Script;
 		UObject* Object = ResolveObject(ObjectId);
 		FArrayProperty* Array = FindArrayProperty(Object, PropertyName, true);
 		FObjectPropertyBase* Inner = Array != nullptr ? CastField<FObjectPropertyBase>(Array->Inner) : nullptr;
-		if (Object == nullptr || Array == nullptr || Inner == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Array == nullptr || Inner == nullptr)
 		{
 			return false;
 		}
@@ -156,12 +166,20 @@ using namespace Rureal::Script;
 
 	FMapProperty* FindMapProperty(UObject* Object, const ANSICHAR* PropertyName, bool bForWrite = false)
 	{
+		if (!CanAccessContainerStorage())
+		{
+			return nullptr;
+		}
 		FProperty* Property = FindScriptProperty(Object, PropertyName);
 		return CanAccessPropertyStorage(Property, bForWrite) ? CastField<FMapProperty>(Property) : nullptr;
 	}
 
 	FSetProperty* FindSetProperty(UObject* Object, const ANSICHAR* PropertyName, bool bForWrite = false)
 	{
+		if (!CanAccessContainerStorage())
+		{
+			return nullptr;
+		}
 		FProperty* Property = FindScriptProperty(Object, PropertyName);
 		return CanAccessPropertyStorage(Property, bForWrite) ? CastField<FSetProperty>(Property) : nullptr;
 	}
@@ -170,7 +188,7 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FMapProperty* Map = FindMapProperty(Object, PropertyName);
-		if (Object == nullptr || Map == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Map == nullptr)
 		{
 			return -1;
 		}
@@ -183,7 +201,7 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FMapProperty* Map = FindMapProperty(Object, PropertyName);
-		if (Object == nullptr || Map == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Map == nullptr)
 		{
 			return GetValueNumber(nullptr, nullptr, Kind);
 		}
@@ -210,7 +228,7 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FMapProperty* Map = FindMapProperty(Object, PropertyName);
-		if (Object == nullptr || Map == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Map == nullptr)
 		{
 			return -1;
 		}
@@ -246,7 +264,7 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FMapProperty* Map = FindMapProperty(Object, PropertyName);
-		if (Object == nullptr || Map == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Map == nullptr)
 		{
 			return 0;
 		}
@@ -283,7 +301,7 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FSetProperty* Set = FindSetProperty(Object, PropertyName);
-		if (Object == nullptr || Set == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Set == nullptr)
 		{
 			return -1;
 		}
@@ -296,7 +314,7 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FSetProperty* Set = FindSetProperty(Object, PropertyName);
-		if (Object == nullptr || Set == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Set == nullptr)
 		{
 			return GetValueNumber(nullptr, nullptr, Kind);
 		}
@@ -310,7 +328,7 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FSetProperty* Set = FindSetProperty(Object, PropertyName);
-		if (Object == nullptr || Set == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Set == nullptr)
 		{
 			return -1;
 		}
@@ -336,7 +354,7 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FSetProperty* Set = FindSetProperty(Object, PropertyName);
-		if (Object == nullptr || Set == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Set == nullptr)
 		{
 			return 0;
 		}
@@ -363,7 +381,7 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FMapProperty* Map = FindMapProperty(Object, PropertyName, true);
-		if (Object == nullptr || Map == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Map == nullptr)
 		{
 			return false;
 		}
@@ -377,7 +395,7 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FSetProperty* Set = FindSetProperty(Object, PropertyName, true);
-		if (Object == nullptr || Set == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Set == nullptr)
 		{
 			return false;
 		}
@@ -391,7 +409,8 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FMapProperty* Map = FindMapProperty(Object, PropertyName, true);
-		if (Object == nullptr || Map == nullptr || KeyValue == nullptr || ValueValue == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Map == nullptr
+			|| KeyValue == nullptr || ValueValue == nullptr)
 		{
 			return false;
 		}
@@ -425,7 +444,7 @@ using namespace Rureal::Script;
 	{
 		UObject* Object = ResolveObject(ObjectId);
 		FSetProperty* Set = FindSetProperty(Object, PropertyName, true);
-		if (Object == nullptr || Set == nullptr || Value == nullptr)
+		if (!CanAccessContainerStorage() || Object == nullptr || Set == nullptr || Value == nullptr)
 		{
 			return false;
 		}

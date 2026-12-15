@@ -4,7 +4,7 @@
 //! 与原始字节表达该值，并通过宿主绑定读写。宿主的字节绑定仅接受标记为
 //! `STRUCT_IsPlainOldData` 的结构体；该标记不能验证任意字节的有效性。
 
-use core::ffi::c_char;
+use core::ffi::{CStr, c_char};
 
 use rureal_sys as sys;
 
@@ -118,6 +118,31 @@ impl FInstancedStruct {
             )
         }
     }
+
+    /// The keyed instanced-struct binding carries a UTF-8 property path. Include the
+    /// dotted struct-field suffix so nested fields resolve to the same leaf the path
+    /// describes. Container segments are not representable by that binding yet, so a
+    /// segmented path fails closed instead of resolving a different root/field.
+    fn host_path(path: &Path) -> Option<String> {
+        let raw = path.as_raw();
+        if raw.segment_count != 0 {
+            return None;
+        }
+
+        let mut full = String::from(path.name());
+        if !raw.field.is_null() {
+            let field = unsafe { CStr::from_ptr(raw.field) }.to_str().ok()?;
+            if field.is_empty() {
+                return None;
+            }
+            if !full.is_empty() {
+                full.push('.');
+            }
+            full.push_str(field);
+        }
+
+        (!full.is_empty()).then_some(full)
+    }
 }
 
 impl core::fmt::Debug for FInstancedStruct {
@@ -132,7 +157,17 @@ impl core::fmt::Debug for FInstancedStruct {
 
 impl StructSync for FInstancedStruct {
     fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
-        *self = extensions::read_instanced_struct(object_id, property_name).unwrap_or_default();
+        let _ = self.try_sync_from_host(object_id, property_name);
+    }
+
+    fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+        match extensions::read_instanced_struct(object_id, property_name) {
+            Some(value) => {
+                *self = value;
+                true
+            }
+            None => false,
+        }
     }
 
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
@@ -148,7 +183,12 @@ impl RurealValue for FInstancedStruct {
     const KIND: u32 = sys::SCRIPT_TYPE_STRUCT;
 
     fn read_property(object_id: u64, path: &Path) -> Self {
-        extensions::read_instanced_struct(object_id, path.name()).unwrap_or_default()
+        Self::try_read_property(object_id, path).unwrap_or_default()
+    }
+
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        let full_path = Self::host_path(path)?;
+        extensions::read_instanced_struct(object_id, &full_path)
     }
 
     fn write_property(&self, object_id: u64, path: &Path) {
@@ -156,7 +196,10 @@ impl RurealValue for FInstancedStruct {
     }
 
     fn try_write_property(&self, object_id: u64, path: &Path) -> bool {
-        self.try_write_to_host(object_id, path.name())
+        match Self::host_path(path) {
+            Some(full_path) => self.try_write_to_host(object_id, &full_path),
+            None => false,
+        }
     }
 }
 
@@ -236,5 +279,48 @@ mod tests {
         instanced.reset();
         assert!(!instanced.is_valid());
         assert!(instanced.bytes().is_empty());
+    }
+
+    #[test]
+    fn host_path_includes_dotted_struct_fields() {
+        assert_eq!(
+            FInstancedStruct::host_path(&Path::new("Root").with_field("Inner")).as_deref(),
+            Some("Root.Inner"),
+        );
+        assert_eq!(
+            FInstancedStruct::host_path(
+                &Path::new("Root").with_field("Outer").with_field("Inner"),
+            )
+            .as_deref(),
+            Some("Root.Outer.Inner"),
+        );
+        assert_eq!(
+            FInstancedStruct::host_path(&Path::new("Root.Inner")).as_deref(),
+            Some("Root.Inner"),
+        );
+    }
+
+    #[test]
+    fn container_segments_fail_closed_instead_of_dropping_the_path() {
+        let path = Path::new("Root")
+            .with_segment(sys::SCRIPT_TYPE_ARRAY, 0, sys::SCRIPT_SIDE_VALUE)
+            .with_field("Inner");
+        assert_eq!(FInstancedStruct::host_path(&path), None);
+        assert!(
+            !FInstancedStruct::from_value(&crate::script::int_vector::FIntPoint::new(1, 2))
+                .try_write_property(0, &path)
+        );
+        assert!(FInstancedStruct::try_read_property(0, &path).is_none());
+    }
+
+    #[test]
+    fn failed_host_read_is_distinct_from_a_default_value() {
+        use crate::script::int_vector::FIntPoint;
+
+        let value = FIntPoint::new(3, 4);
+        let mut instanced = FInstancedStruct::from_value(&value);
+        assert!(!instanced.try_sync_from_host(0, "Missing"));
+        assert_eq!(instanced.get::<FIntPoint>(), Some(value));
+        assert!(FInstancedStruct::try_read_property(0, &Path::new("Missing")).is_none());
     }
 }

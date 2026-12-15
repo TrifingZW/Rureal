@@ -55,6 +55,44 @@ using namespace Rureal::Script;
 			uint8* Data;
 		};
 
+		/**
+		 * Stages a complete Optional payload and copies it back only after the mutation
+		 * succeeds, so resolution and failed conversions never publish Some.
+		 */
+		template <typename FMutation>
+		bool MutatePathValue(FProperty* Property, uint8* Data, FMutation Mutation)
+		{
+			if (Property == nullptr || Data == nullptr)
+			{
+				return false;
+			}
+
+			FOptionalProperty* Optional = CastField<FOptionalProperty>(Property);
+			if (Optional == nullptr)
+			{
+				return Mutation(Property, Data);
+			}
+
+			FProperty* Inner = Optional->GetValueProperty();
+			if (Inner == nullptr)
+			{
+				return false;
+			}
+			void* Pending = Optional->AllocateAndInitializeValue();
+			if (Optional->IsSet(Data))
+			{
+				Optional->CopyCompleteValue(Pending, Data);
+			}
+			uint8* PendingValue = static_cast<uint8*>(Optional->MarkSetAndGetInitializedValuePointerToReplace(Pending));
+			const bool bApplied = Mutation(Inner, PendingValue);
+			if (bApplied)
+			{
+				Optional->CopyCompleteValue(Data, Pending);
+			}
+			Optional->DestroyAndFreeValue(Pending);
+			return bApplied;
+		}
+
 		EScriptTypeKind ClassifyReplacementProperty(const FProperty* Property)
 		{
 			if (Property == nullptr || Property->ArrayDim != 1 || Property->GetSize() <= 0)
@@ -512,19 +550,22 @@ using namespace Rureal::Script;
 		UObject* Object = ResolveObject(ObjectId);
 		FProperty* Property = nullptr;
 		uint8* Data = nullptr;
-		if (Length < 0 || !ResolveAccessPath(Object, Path, Property, Data, true))
+		if (Length < 0 || !ResolveAccessPath(Object, Path, Property, Data, true, /*bResolveOptional=*/false))
 		{
 			return false;
 		}
 
-		FArrayProperty* Array = CastField<FArrayProperty>(Property);
-		if (Array == nullptr)
+		return MutatePathValue(Property, Data, [Length](FProperty* Leaf, uint8* LeafData)
 		{
-			return false;
-		}
+			FArrayProperty* Array = CastField<FArrayProperty>(Leaf);
+			if (Array == nullptr)
+			{
+				return false;
+			}
 
-		FScriptArrayHelper(Array, Data).Resize(Length);
-		return true;
+			FScriptArrayHelper(Array, LeafData).Resize(Length);
+			return true;
+		});
 	}
 
 	bool ClearPathContainer(uint64 ObjectId, const Rureal::Interop::FRsScriptAccessPath* Path)
@@ -532,28 +573,31 @@ using namespace Rureal::Script;
 		UObject* Object = ResolveObject(ObjectId);
 		FProperty* Property = nullptr;
 		uint8* Data = nullptr;
-		if (!ResolveAccessPath(Object, Path, Property, Data, true))
+		if (!ResolveAccessPath(Object, Path, Property, Data, true, /*bResolveOptional=*/false))
 		{
 			return false;
 		}
 
-		if (FArrayProperty* Array = CastField<FArrayProperty>(Property))
+		return MutatePathValue(Property, Data, [](FProperty* Leaf, uint8* LeafData)
 		{
-			FScriptArrayHelper(Array, Data).EmptyValues();
-			return true;
-		}
-		if (FSetProperty* Set = CastField<FSetProperty>(Property))
-		{
-			FScriptSetHelper(Set, Data).EmptyElements();
-			return true;
-		}
-		if (FMapProperty* Map = CastField<FMapProperty>(Property))
-		{
-			FScriptMapHelper(Map, Data).EmptyValues();
-			return true;
-		}
+			if (FArrayProperty* Array = CastField<FArrayProperty>(Leaf))
+			{
+				FScriptArrayHelper(Array, LeafData).EmptyValues();
+				return true;
+			}
+			if (FSetProperty* Set = CastField<FSetProperty>(Leaf))
+			{
+				FScriptSetHelper(Set, LeafData).EmptyElements();
+				return true;
+			}
+			if (FMapProperty* Map = CastField<FMapProperty>(Leaf))
+			{
+				FScriptMapHelper(Map, LeafData).EmptyValues();
+				return true;
+			}
 
-		return false;
+			return false;
+		});
 	}
 
 	bool SelectPathElement(
@@ -617,7 +661,7 @@ using namespace Rureal::Script;
 		FProperty*& Property, uint8*& Data, const uint32* NumberKind = nullptr)
 	{
 		using namespace Rureal::Interop;
-		if (Index < 0 || (Side != PathSide::Key && Side != PathSide::Value)
+		if (!IsInGameThread() || Index < 0 || (Side != PathSide::Key && Side != PathSide::Value)
 			|| !ValidateScriptAccessPath(Path))
 		{
 			return false;
@@ -912,7 +956,8 @@ using namespace Rureal::Script;
 		Rureal::Interop::FRsScriptValue* OutResult)
 	{
 		UObject* Object = ResolveObject(ObjectId);
-		if (Object == nullptr || FunctionName == nullptr || ArgCount < 0 || (ArgCount > 0 && Args == nullptr))
+		if (!IsInGameThread() || Object == nullptr || FunctionName == nullptr || ArgCount < 0
+			|| (ArgCount > 0 && Args == nullptr))
 		{
 			return false;
 		}
@@ -1007,29 +1052,33 @@ using namespace Rureal::Script;
 		UObject* Object = ResolveObject(ObjectId);
 		FProperty* Property = nullptr;
 		uint8* Data = nullptr;
-		if (Key == nullptr || Value == nullptr || !ResolveAccessPath(Object, Path, Property, Data, true))
+		if (Key == nullptr || Value == nullptr
+			|| !ResolveAccessPath(Object, Path, Property, Data, true, /*bResolveOptional=*/false))
 		{
 			return false;
 		}
 
-		FMapProperty* Map = CastField<FMapProperty>(Property);
-		if (Map == nullptr || Map->KeyProp == nullptr || Map->ValueProp == nullptr)
+		return MutatePathValue(Property, Data, [Key, Value](FProperty* Leaf, uint8* LeafData)
 		{
-			return false;
-		}
+			FMapProperty* Map = CastField<FMapProperty>(Leaf);
+			if (Map == nullptr || Map->KeyProp == nullptr || Map->ValueProp == nullptr)
+			{
+				return false;
+			}
 
-		void* KeyData = Map->KeyProp->AllocateAndInitializeValue();
-		void* ValueData = Map->ValueProp->AllocateAndInitializeValue();
-		const bool bApplied = ApplyScriptValue(Map->KeyProp, static_cast<uint8*>(KeyData), Key)
-			&& ApplyScriptValue(Map->ValueProp, static_cast<uint8*>(ValueData), Value);
-		if (bApplied)
-		{
-			FScriptMapHelper(Map, Data).AddPair(KeyData, ValueData);
-		}
+			void* KeyData = Map->KeyProp->AllocateAndInitializeValue();
+			void* ValueData = Map->ValueProp->AllocateAndInitializeValue();
+			const bool bApplied = ApplyScriptValue(Map->KeyProp, static_cast<uint8*>(KeyData), Key)
+				&& ApplyScriptValue(Map->ValueProp, static_cast<uint8*>(ValueData), Value);
+			if (bApplied)
+			{
+				FScriptMapHelper(Map, LeafData).AddPair(KeyData, ValueData);
+			}
 
-		Map->KeyProp->DestroyAndFreeValue(KeyData);
-		Map->ValueProp->DestroyAndFreeValue(ValueData);
-		return bApplied;
+			Map->KeyProp->DestroyAndFreeValue(KeyData);
+			Map->ValueProp->DestroyAndFreeValue(ValueData);
+			return bApplied;
+		});
 	}
 
 	bool AddPathMapContainer(
@@ -1041,41 +1090,45 @@ using namespace Rureal::Script;
 		UObject* Object = ResolveObject(ObjectId);
 		FProperty* Property = nullptr;
 		uint8* Data = nullptr;
-		if (Key == nullptr || !ResolveAccessPath(Object, Path, Property, Data, true))
+		if (Key == nullptr
+			|| !ResolveAccessPath(Object, Path, Property, Data, true, /*bResolveOptional=*/false))
 		{
 			return false;
 		}
 
-		FMapProperty* Map = CastField<FMapProperty>(Property);
-		if (Map == nullptr || Map->KeyProp == nullptr || Map->ValueProp == nullptr)
+		return MutatePathValue(Property, Data, [Key, ValueKind](FProperty* Leaf, uint8* LeafData)
 		{
-			return false;
-		}
+			FMapProperty* Map = CastField<FMapProperty>(Leaf);
+			if (Map == nullptr || Map->KeyProp == nullptr || Map->ValueProp == nullptr)
+			{
+				return false;
+			}
 
-		const bool bExpectedKind = (ValueKind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Array)
-				&& CastField<FArrayProperty>(Map->ValueProp) != nullptr)
-			|| (ValueKind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Set)
-				&& CastField<FSetProperty>(Map->ValueProp) != nullptr)
-			|| (ValueKind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Map)
-				&& CastField<FMapProperty>(Map->ValueProp) != nullptr)
-			|| (ValueKind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Struct)
-				&& CastField<FStructProperty>(Map->ValueProp) != nullptr);
-		if (!bExpectedKind)
-		{
-			return false;
-		}
+			const bool bExpectedKind = (ValueKind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Array)
+					&& CastField<FArrayProperty>(Map->ValueProp) != nullptr)
+				|| (ValueKind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Set)
+					&& CastField<FSetProperty>(Map->ValueProp) != nullptr)
+				|| (ValueKind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Map)
+					&& CastField<FMapProperty>(Map->ValueProp) != nullptr)
+				|| (ValueKind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Struct)
+					&& CastField<FStructProperty>(Map->ValueProp) != nullptr);
+			if (!bExpectedKind)
+			{
+				return false;
+			}
 
-		void* KeyData = Map->KeyProp->AllocateAndInitializeValue();
-		void* ValueData = Map->ValueProp->AllocateAndInitializeValue();
-		const bool bApplied = ApplyScriptValue(Map->KeyProp, static_cast<uint8*>(KeyData), Key);
-		if (bApplied)
-		{
-			FScriptMapHelper(Map, Data).AddPair(KeyData, ValueData);
-		}
+			void* KeyData = Map->KeyProp->AllocateAndInitializeValue();
+			void* ValueData = Map->ValueProp->AllocateAndInitializeValue();
+			const bool bApplied = ApplyScriptValue(Map->KeyProp, static_cast<uint8*>(KeyData), Key);
+			if (bApplied)
+			{
+				FScriptMapHelper(Map, LeafData).AddPair(KeyData, ValueData);
+			}
 
-		Map->KeyProp->DestroyAndFreeValue(KeyData);
-		Map->ValueProp->DestroyAndFreeValue(ValueData);
-		return bApplied;
+			Map->KeyProp->DestroyAndFreeValue(KeyData);
+			Map->ValueProp->DestroyAndFreeValue(ValueData);
+			return bApplied;
+		});
 	}
 
 	bool AddPathSetValue(
@@ -1086,26 +1139,30 @@ using namespace Rureal::Script;
 		UObject* Object = ResolveObject(ObjectId);
 		FProperty* Property = nullptr;
 		uint8* Data = nullptr;
-		if (Value == nullptr || !ResolveAccessPath(Object, Path, Property, Data, true))
+		if (Value == nullptr
+			|| !ResolveAccessPath(Object, Path, Property, Data, true, /*bResolveOptional=*/false))
 		{
 			return false;
 		}
 
-		FSetProperty* Set = CastField<FSetProperty>(Property);
-		if (Set == nullptr || Set->ElementProp == nullptr)
+		return MutatePathValue(Property, Data, [Value](FProperty* Leaf, uint8* LeafData)
 		{
-			return false;
-		}
+			FSetProperty* Set = CastField<FSetProperty>(Leaf);
+			if (Set == nullptr || Set->ElementProp == nullptr)
+			{
+				return false;
+			}
 
-		void* ElementData = Set->ElementProp->AllocateAndInitializeValue();
-		const bool bApplied = ApplyScriptValue(Set->ElementProp, static_cast<uint8*>(ElementData), Value);
-		if (bApplied)
-		{
-			FScriptSetHelper(Set, Data).AddElement(ElementData);
-		}
+			void* ElementData = Set->ElementProp->AllocateAndInitializeValue();
+			const bool bApplied = ApplyScriptValue(Set->ElementProp, static_cast<uint8*>(ElementData), Value);
+			if (bApplied)
+			{
+				FScriptSetHelper(Set, LeafData).AddElement(ElementData);
+			}
 
-		Set->ElementProp->DestroyAndFreeValue(ElementData);
-		return bApplied;
+			Set->ElementProp->DestroyAndFreeValue(ElementData);
+			return bApplied;
+		});
 	}
 #if WITH_DEV_AUTOMATION_TESTS
 	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsReplacePathValueTest, "Rureal.Interop.ReplacePathValue",
@@ -1260,6 +1317,50 @@ using namespace Rureal::Script;
 		OptionalColorNodes[0] = Node(EScriptTypeKind::Optional);
 		TestTrue(TEXT("Commit None after preserving a sparse Struct"), ReplacePropertyValue(OptionalColor, OptionalColorStorage.Get(), OptionalColorNodes, 1));
 		TestFalse(TEXT("None discards the old Struct"), OptionalColor->IsSet(OptionalColorStorage.Get()));
+		return true;
+	}
+
+	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsPathOptionalMutationTest, "Rureal.Interop.PathOptionalMutation",
+		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+	bool FRsPathOptionalMutationTest::RunTest(const FString& Parameters)
+	{
+		UFunction* Fixture = NewObject<UFunction>(GetTransientPackage());
+		auto* Optional = new FOptionalProperty(Fixture, TEXT("Optional"));
+		auto* Array = new FArrayProperty(Optional, NAME_None);
+		Array->AddCppProperty(new FIntProperty(Array, NAME_None));
+		Optional->SetValueProperty(Array);
+		Fixture->AddCppProperty(Optional);
+		Fixture->StaticLink(true);
+
+		uint8* Data = static_cast<uint8*>(Optional->AllocateAndInitializeValue());
+		TestFalse(TEXT("Optional starts unset"), Optional->IsSet(Data));
+
+		TestFalse(TEXT("Rejected mutation leaves unset storage unset"),
+			MutatePathValue(Optional, Data, [](FProperty*, uint8*) { return false; }));
+		TestFalse(TEXT("Rejected mutation did not publish Some"), Optional->IsSet(Data));
+
+		TestTrue(TEXT("Commit a container mutation"), MutatePathValue(Optional, Data,
+			[](FProperty* Leaf, uint8* LeafData)
+			{
+				FScriptArrayHelper(CastFieldChecked<FArrayProperty>(Leaf), LeafData).AddValue();
+				return true;
+			}));
+		TestTrue(TEXT("Committed mutation is set"), Optional->IsSet(Data));
+		TestEqual(TEXT("Committed container payload"),
+			FScriptArrayHelper(Array, Optional->GetValuePointerForRead(Data)).Num(), 1);
+
+		TestFalse(TEXT("Rejected replacement is not committed"), MutatePathValue(Optional, Data,
+			[](FProperty* Leaf, uint8* LeafData)
+			{
+				FScriptArrayHelper(CastFieldChecked<FArrayProperty>(Leaf), LeafData).AddValue();
+				return false;
+			}));
+		TestTrue(TEXT("Rejected replacement keeps Some"), Optional->IsSet(Data));
+		TestEqual(TEXT("Rejected replacement preserves the old payload"),
+			FScriptArrayHelper(Array, Optional->GetValuePointerForRead(Data)).Num(), 1);
+
+		Optional->DestroyAndFreeValue(Data);
 		return true;
 	}
 #endif

@@ -9,6 +9,7 @@
 #include "Types/RsEnum.h"
 
 #include "UObject/Class.h"
+#include "UObject/GarbageCollection.h"
 #include "UObject/Object.h"
 #include "UObject/ObjectMacros.h"
 #include "UObject/FieldPathProperty.h"
@@ -436,7 +437,8 @@ namespace Rureal::Script
 		bool bForWrite,
 		bool bResolveOptional)
 	{
-		if (Object == nullptr || !ValidateScriptAccessPath(Path))
+		if (!IsInGameThread() || IsGarbageCollecting() || IsIncrementalReachabilityAnalysisPending()
+			|| Object == nullptr || !ValidateScriptAccessPath(Path))
 		{
 			return false;
 		}
@@ -573,11 +575,21 @@ namespace Rureal::Script
 
 				if (bForWrite)
 				{
-					Data = static_cast<uint8*>(Optional->MarkSetAndGetInitializedValuePointerToReplace(Data));
+					// Resolution must not create Some: callers stage the Optional and commit
+					// only after the leaf write succeeds. Only an existing payload is addressable.
+					Data = static_cast<uint8*>(Optional->GetValuePointerForReplaceIfSet(Data));
+					if (Data == nullptr)
+					{
+						return false;
+					}
 				}
-				else if (!Optional->IsSet(Data))
+				else
 				{
-					return false;
+					if (!Optional->IsSet(Data))
+					{
+						return false;
+					}
+					Data = const_cast<uint8*>(static_cast<const uint8*>(Optional->GetValuePointerForRead(Data)));
 				}
 
 				OutProperty = Property;
@@ -597,21 +609,43 @@ namespace Rureal::Script
 		bool WriteOptionalValue(FOptionalProperty* Optional, uint8* Data, FWriteValue WriteValue)
 		{
 			FProperty* Inner = Optional->GetValueProperty();
-			if (void* Existing = Optional->GetValuePointerForReplaceIfSet(Data))
+			if (Data == nullptr || Inner == nullptr)
 			{
-				return WriteValue(Inner, static_cast<uint8*>(Existing));
+				return false;
 			}
 
-			// Initializing the live payload would set the Optional before the leaf writer can reject it.
+			// Stage the complete Optional so a rejected leaf write cannot publish Some or
+			// partially replace an existing payload.
 			void* Pending = Optional->AllocateAndInitializeValue();
+			if (Optional->IsSet(Data))
+			{
+				Optional->CopyCompleteValue(Pending, Data);
+			}
 			void* PendingValue = Optional->MarkSetAndGetInitializedValuePointerToReplace(Pending);
 			const bool bApplied = WriteValue(Inner, static_cast<uint8*>(PendingValue));
 			if (bApplied)
 			{
-				Optional->CopySingleValue(Data, Pending);
+				Optional->CopyCompleteValue(Data, Pending);
 			}
 			Optional->DestroyAndFreeValue(Pending);
 			return bApplied;
+		}
+
+		static bool SetDecodedTextValue(FProperty* Property, uint8* Data, const FText& Text)
+		{
+			if (FOptionalProperty* Optional = CastField<FOptionalProperty>(Property))
+			{
+				return WriteOptionalValue(Optional, Data, [&Text](FProperty* Inner, uint8* InnerData)
+				{
+					return SetDecodedTextValue(Inner, InnerData, Text);
+				});
+			}
+			if (FTextProperty* TextProperty = CastField<FTextProperty>(Property))
+			{
+				TextProperty->SetPropertyValue(Data, Text);
+				return true;
+			}
+			return false;
 		}
 
 		const FProperty* GetNumericLeaf(const FProperty* Property)
@@ -706,11 +740,14 @@ namespace Rureal::Script
 				}
 			}
 
-			while (FOptionalProperty* Optional = CastField<FOptionalProperty>(Property))
+			if (FOptionalProperty* Optional = CastField<FOptionalProperty>(Property))
 			{
-				Data = static_cast<uint8*>(Optional->MarkSetAndGetInitializedValuePointerToReplace(Data));
-				Property = Optional->GetValueProperty();
+				return WriteOptionalValue(Optional, Data, [Kind, Bits](FProperty* Inner, uint8* InnerData)
+				{
+					return WriteEnumBits(Inner, InnerData, Kind, Bits);
+				});
 			}
+
 			if (bUnsigned)
 			{
 				Storage->SetIntPropertyValue(Data, Bits);
@@ -1422,20 +1459,14 @@ namespace Rureal::Script
 			return false;
 		}
 
-		if (FTextProperty* TextProperty = FindTextValueProperty(Property))
+		if (FindTextValueProperty(Property) != nullptr)
 		{
 			FText Text;
 			if (!TryDecodeTextWire(Value, Text))
 			{
 				return false;
 			}
-			while (FOptionalProperty* Optional = CastField<FOptionalProperty>(Property))
-			{
-				Data = static_cast<uint8*>(Optional->MarkSetAndGetInitializedValuePointerToReplace(Data));
-				Property = Optional->GetValueProperty();
-			}
-			TextProperty->SetPropertyValue(Data, Text);
-			return true;
+			return SetDecodedTextValue(Property, Data, Text);
 		}
 
 		if (FOptionalProperty* Optional = CastField<FOptionalProperty>(Property))
@@ -1937,4 +1968,52 @@ namespace Rureal::Script
 		*Out = Result;
 		return true;
 	}
+
+#if WITH_DEV_AUTOMATION_TESTS
+	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsOptionalWriteTransactionTest, "Rureal.Interop.OptionalWriteTransaction",
+		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+	bool FRsOptionalWriteTransactionTest::RunTest(const FString& Parameters)
+	{
+		UFunction* Fixture = NewObject<UFunction>(GetTransientPackage());
+		auto* Optional = new FOptionalProperty(Fixture, TEXT("Optional"));
+		auto* Inner = new FIntProperty(Optional, NAME_None);
+		Optional->SetValueProperty(Inner);
+		Fixture->AddCppProperty(Optional);
+		Fixture->StaticLink(true);
+
+		uint8* Data = static_cast<uint8*>(Optional->AllocateAndInitializeValue());
+		TestFalse(TEXT("Optional starts unset"), Optional->IsSet(Data));
+
+		TestFalse(TEXT("Rejected leaf write leaves unset storage unset"),
+			WriteOptionalValue(Optional, Data, [](FProperty*, uint8*) { return false; }));
+		TestFalse(TEXT("Rejected write did not publish Some"), Optional->IsSet(Data));
+
+		TestTrue(TEXT("Commit an initial value"),
+			WriteOptionalValue(Optional, Data, [](FProperty* Property, uint8* PropertyData)
+			{
+				static_cast<FIntProperty*>(Property)->SetPropertyValue(PropertyData, 7);
+				return true;
+			}));
+		TestTrue(TEXT("Committed Optional is set"), Optional->IsSet(Data));
+		TestEqual(TEXT("Committed payload"), Inner->GetPropertyValue(Optional->GetValuePointerForRead(Data)), 7);
+
+		TestFalse(TEXT("Rejected replacement is not committed"),
+			WriteOptionalValue(Optional, Data, [](FProperty* Property, uint8* PropertyData)
+			{
+				static_cast<FIntProperty*>(Property)->SetPropertyValue(PropertyData, 9);
+				return false;
+			}));
+		TestTrue(TEXT("Rejected replacement keeps Some"), Optional->IsSet(Data));
+		TestEqual(TEXT("Rejected replacement preserves the old payload"),
+			Inner->GetPropertyValue(Optional->GetValuePointerForRead(Data)), 7);
+
+		Optional->MarkUnset(Data);
+		TestFalse(TEXT("Wrong leaf kind leaves unset storage unset"),
+			SetValueBits(Optional, Data, static_cast<uint32>(Rureal::Interop::EScriptTypeKind::String), 1));
+		TestFalse(TEXT("Wrong leaf kind did not publish Some"), Optional->IsSet(Data));
+		Optional->DestroyAndFreeValue(Data);
+		return true;
+	}
+#endif
 }

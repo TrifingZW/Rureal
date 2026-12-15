@@ -1,5 +1,6 @@
 #include "RsKeyedBinding.h"
 
+#include "Binds/RsScriptAccess.h"
 #include "Internal/RsRuntimeInternal.h"
 #include "Internal/RsRuntimeAccess.h"
 #include "Runtime/RsObjectId.h"
@@ -26,6 +27,11 @@
 #include "UObject/Class.h"
 #include "UObject/UnrealType.h"
 #include "UObject/UObjectGlobals.h"
+
+#if WITH_DEV_AUTOMATION_TESTS
+#include "GameFramework/Actor.h"
+#include "Misc/AutomationTest.h"
+#endif
 
 namespace RurealExtensions
 {
@@ -65,15 +71,29 @@ namespace RurealExtensions
 
 DECLARE_RUREAL_BINDER(Bind_URurealInstancedStruct)
 {
-	FInstancedStruct* GetValue(uint64 ObjectId, const ANSICHAR* PropertyName)
+	FInstancedStruct* GetValue(uint64 ObjectId, const ANSICHAR* PropertyName, bool bForWrite = false)
 	{
 		UObject* Object = RurealExtensions::ResolveObject(ObjectId);
-		if (Object == nullptr || PropertyName == nullptr)
+		if (!IsInGameThread() || Object == nullptr || PropertyName == nullptr || PropertyName[0] == '\0')
 		{
 			return nullptr;
 		}
 
-		FProperty* Property = FindFProperty<FProperty>(Object->GetClass(), RurealExtensions::ToName(PropertyName));
+		// The keyed ABI carries a UTF-8 property path. Resolve the complete dotted
+		// struct field path instead of only a root FProperty name.
+		Rureal::Interop::FRsScriptAccessPath Path;
+		Path.Property = PropertyName;
+		Path.Segments = nullptr;
+		Path.SegmentCount = 0;
+		Path.Field = nullptr;
+
+		FProperty* Property = nullptr;
+		uint8* Data = nullptr;
+		if (!Rureal::Script::ResolveAccessPath(Object, &Path, Property, Data, bForWrite, /*bResolveOptional=*/false))
+		{
+			return nullptr;
+		}
+
 		FStructProperty* StructProperty = CastField<FStructProperty>(Property);
 		if (StructProperty == nullptr || StructProperty->Struct == nullptr
 			|| StructProperty->Struct->GetFName() != FName(TEXT("InstancedStruct")))
@@ -81,7 +101,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealInstancedStruct)
 			return nullptr;
 		}
 
-		return StructProperty->ContainerPtrToValuePtr<FInstancedStruct>(Object);
+		return reinterpret_cast<FInstancedStruct*>(Data);
 	}
 
 	int32 GetSize(uint64 ObjectId, const ANSICHAR* PropertyName)
@@ -117,7 +137,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealInstancedStruct)
 
 	bool WriteBytes(uint64 ObjectId, const ANSICHAR* PropertyName, const ANSICHAR* StructPath, const uint8* Data, int32 Length)
 	{
-		FInstancedStruct* Value = GetValue(ObjectId, PropertyName);
+		FInstancedStruct* Value = GetValue(ObjectId, PropertyName, /*bForWrite=*/true);
 		if (Value == nullptr || StructPath == nullptr || Length < 0 || (Length > 0 && Data == nullptr))
 		{
 			return false;
@@ -136,7 +156,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealInstancedStruct)
 
 	bool Reset(uint64 ObjectId, const ANSICHAR* PropertyName)
 	{
-		FInstancedStruct* Value = GetValue(ObjectId, PropertyName);
+		FInstancedStruct* Value = GetValue(ObjectId, PropertyName, /*bForWrite=*/true);
 		if (Value == nullptr)
 		{
 			return false;
@@ -314,18 +334,65 @@ DECLARE_RUREAL_BINDER(Bind_URurealSubsystem)
 
 DECLARE_RUREAL_BINDER(Bind_URurealInput)
 {
+	/** FInputActionHandlerSignature is void(); FInputAxisHandlerSignature is void(float). */
+	static bool MatchesInputDelegateSignature(const UFunction* Function, bool bAxis)
+	{
+		if (!IsValid(Function) || Function->HasAnyFunctionFlags(FUNC_Static | FUNC_Delegate | FUNC_MulticastDelegate)
+			|| Function->GetReturnProperty() != nullptr)
+		{
+			return false;
+		}
+
+		TFieldIterator<FProperty> It(Function, EFieldIteratorFlags::ExcludeSuper);
+		if (!bAxis)
+		{
+			return Function->NumParms == 0 && Function->ParmsSize == 0 && !It;
+		}
+
+		if (Function->NumParms != 1 || !It)
+		{
+			return false;
+		}
+		FProperty* Param = *It;
+		if (Param == nullptr || !Param->HasAnyPropertyFlags(CPF_Parm)
+			|| Param->HasAnyPropertyFlags(CPF_ReturnParm | CPF_OutParm | CPF_ReferenceParm | CPF_ConstParm)
+			|| Param->ArrayDim != 1 || Param->GetOffset_ForInternal() != 0)
+		{
+			return false;
+		}
+		const FFloatProperty* FloatProperty = CastField<FFloatProperty>(Param);
+		if (FloatProperty == nullptr || FloatProperty->GetSize() != static_cast<int32>(sizeof(float)))
+		{
+			return false;
+		}
+		++It;
+		return !It;
+	}
+
+	static bool CanBindInputFunction(UObject* Target, const ANSICHAR* FunctionName, bool bAxis, FName& OutFunctionName)
+	{
+		if (!IsValid(Target) || FunctionName == nullptr || FunctionName[0] == '\0')
+		{
+			return false;
+		}
+		OutFunctionName = RurealExtensions::ToName(FunctionName);
+		return MatchesInputDelegateSignature(Target->FindFunction(OutFunctionName), bAxis);
+	}
+
 	bool BindAction(uint64 ComponentId, const ANSICHAR* ActionName, int32 InputEvent, uint64 TargetId,
 		const ANSICHAR* FunctionName, bool ConsumeInput, bool ExecuteWhenPaused)
 	{
 		UInputComponent* Component = Cast<UInputComponent>(RurealExtensions::ResolveObject(ComponentId));
 		UObject* Target = RurealExtensions::ResolveObject(TargetId);
-		if (Component == nullptr || Target == nullptr || ActionName == nullptr || FunctionName == nullptr)
+		FName ResolvedFunction;
+		if (!IsInGameThread() || !IsValid(Component) || ActionName == nullptr
+			|| !CanBindInputFunction(Target, FunctionName, /*bAxis=*/false, ResolvedFunction))
 		{
 			return false;
 		}
 
 		FInputActionHandlerSignature Handler;
-		Handler.BindUFunction(Target, RurealExtensions::ToName(FunctionName));
+		Handler.BindUFunction(Target, ResolvedFunction);
 
 		FInputActionBinding Binding(RurealExtensions::ToName(ActionName), static_cast<EInputEvent>(InputEvent));
 		Binding.ActionDelegate = Handler;
@@ -340,7 +407,9 @@ DECLARE_RUREAL_BINDER(Bind_URurealInput)
 	{
 		UInputComponent* Component = Cast<UInputComponent>(RurealExtensions::ResolveObject(ComponentId));
 		UObject* Target = RurealExtensions::ResolveObject(TargetId);
-		if (Component == nullptr || Target == nullptr || AxisName == nullptr || FunctionName == nullptr)
+		FName ResolvedFunction;
+		if (!IsInGameThread() || !IsValid(Component) || AxisName == nullptr
+			|| !CanBindInputFunction(Target, FunctionName, /*bAxis=*/true, ResolvedFunction))
 		{
 			return false;
 		}
@@ -348,7 +417,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealInput)
 		FInputAxisBinding Binding(RurealExtensions::ToName(AxisName));
 		Binding.bConsumeInput = ConsumeInput;
 		Binding.bExecuteWhenPaused = ExecuteWhenPaused;
-		Binding.AxisDelegate.BindDelegate(Target, RurealExtensions::ToName(FunctionName));
+		Binding.AxisDelegate.BindDelegate(Target, ResolvedFunction);
 		Component->AxisBindings.Add(Binding);
 		return true;
 	}
@@ -378,8 +447,44 @@ DECLARE_RUREAL_BINDER(Bind_URurealInput)
 	bool RemoveEnhancedBinding(uint64 ComponentId, uint32 Handle)
 	{
 		UEnhancedInputComponent* Component = Cast<UEnhancedInputComponent>(RurealExtensions::ResolveObject(ComponentId));
-		return Component != nullptr && Component->RemoveBindingByHandle(Handle);
+		return IsInGameThread() && Component != nullptr && Component->RemoveBindingByHandle(Handle);
 	}
+
+#if WITH_DEV_AUTOMATION_TESTS
+	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsInputBindingSignatureTest, "Rureal.Interop.InputBindingSignature",
+		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+	bool FRsInputBindingSignatureTest::RunTest(const FString& Parameters)
+	{
+		UObject* Target = AActor::StaticClass()->GetDefaultObject();
+		if (!TestNotNull(TEXT("Actor target fixture"), Target))
+		{
+			return false;
+		}
+
+		FName ActionName;
+		FName AxisName;
+		TestTrue(TEXT("Zero-parameter function matches the action delegate"),
+			CanBindInputFunction(Target, "K2_DestroyActor", /*bAxis=*/false, ActionName));
+		TestFalse(TEXT("Float function does not match the action delegate"),
+			CanBindInputFunction(Target, "SetLifeSpan", /*bAxis=*/false, ActionName));
+		TestTrue(TEXT("Float-parameter function matches the axis delegate"),
+			CanBindInputFunction(Target, "SetLifeSpan", /*bAxis=*/true, AxisName));
+		TestFalse(TEXT("Zero-parameter function does not match the axis delegate"),
+			CanBindInputFunction(Target, "K2_DestroyActor", /*bAxis=*/true, AxisName));
+		TestFalse(TEXT("Bool-parameter function does not match the axis delegate"),
+			CanBindInputFunction(Target, "SetActorTickEnabled", /*bAxis=*/true, AxisName));
+		TestFalse(TEXT("Missing function does not match"),
+			CanBindInputFunction(Target, "RurealMissingFixture", /*bAxis=*/false, ActionName));
+		TestFalse(TEXT("Missing function does not match axis"),
+			CanBindInputFunction(Target, "RurealMissingFixture", /*bAxis=*/true, AxisName));
+		TestFalse(TEXT("Empty function name does not match"),
+			CanBindInputFunction(Target, "", /*bAxis=*/false, ActionName));
+		TestFalse(TEXT("Null function name does not match"),
+			CanBindInputFunction(Target, nullptr, /*bAxis=*/false, ActionName));
+		return true;
+	}
+#endif
 
 #include "../../../../Rust/crates/rureal-core/keyed_bindings_ururealinput.inl"
 }

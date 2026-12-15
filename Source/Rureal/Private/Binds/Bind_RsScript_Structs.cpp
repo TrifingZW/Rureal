@@ -25,7 +25,7 @@ using namespace Rureal::Script;
 		bool bKeepOptionalWrapper = false,
 		bool bDeferOptionalTextWrite = false)
 	{
-		if (Object == nullptr || PropertyPath == nullptr || FieldName == nullptr)
+		if (!IsInGameThread() || Object == nullptr || PropertyPath == nullptr || FieldName == nullptr)
 		{
 			return nullptr;
 		}
@@ -71,17 +71,22 @@ using namespace Rureal::Script;
 		{
 			if (bForWrite)
 			{
-				Data = static_cast<uint8*>(Optional->MarkSetAndGetInitializedValuePointerToReplace(Data));
+				// Keep the wrapper: the leaf writer stages the payload and publishes Some
+				// only after validation and conversion succeed.
 			}
-			else if (!Optional->IsSet(Data))
+			else
 			{
-				return nullptr;
-			}
+				if (!Optional->IsSet(Data))
+				{
+					return nullptr;
+				}
 
-			Field = Optional->GetValueProperty();
-			if (Field == nullptr)
-			{
-				return nullptr;
+				Data = const_cast<uint8*>(static_cast<const uint8*>(Optional->GetValuePointerForRead(Data)));
+				Field = Optional->GetValueProperty();
+				if (Field == nullptr)
+				{
+					return nullptr;
+				}
 			}
 		}
 
@@ -163,9 +168,15 @@ using namespace Rureal::Script;
 
 	bool SetStructFieldString(uint64 ObjectId, const ANSICHAR* PropertyName, const ANSICHAR* FieldName, const ANSICHAR* Value)
 	{
+		if (Value == nullptr)
+		{
+			return false;
+		}
+
 		uint8* Data = nullptr;
-		FProperty* Property = FindStructField(ResolveObject(ObjectId), PropertyName, FieldName, &Data, true, /*bKeepOptionalWrapper=*/false, /*bDeferOptionalTextWrite=*/true);
-		if (Property == nullptr || Data == nullptr || Value == nullptr)
+		FProperty* Property = FindStructField(
+			ResolveObject(ObjectId), PropertyName, FieldName, &Data, true, /*bKeepOptionalWrapper=*/true);
+		if (Property == nullptr || Data == nullptr)
 		{
 			return false;
 		}
