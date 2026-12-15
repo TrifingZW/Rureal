@@ -68,7 +68,31 @@ namespace
 			return TEXT("rureal_template");
 		}
 
-		return Contents.Mid(QuoteStart + 1, QuoteEnd - QuoteStart - 1);
+		FString Member = Contents.Mid(QuoteStart + 1, QuoteEnd - QuoteStart - 1);
+		int32 Slash = INDEX_NONE;
+		if (Member.FindLastChar(TEXT('/'), Slash) || Member.FindLastChar(TEXT('\\'), Slash))
+		{
+			Member = Member.Mid(Slash + 1);
+		}
+		return Member.IsEmpty() ? FString(TEXT("rureal_template")) : Member;
+	}
+
+	bool IsValidIdentifier(const FString& Value)
+	{
+		if (Value.IsEmpty())
+		{
+			return false;
+		}
+		for (int32 Index = 0; Index < Value.Len(); ++Index)
+		{
+			const TCHAR Character = Value[Index];
+			if (!(FChar::IsAlpha(Character) || FChar::IsDigit(Character) || Character == TEXT('_'))
+				|| (Index == 0 && FChar::IsDigit(Character)))
+			{
+				return false;
+			}
+		}
+		return true;
 	}
 
 	FString ToPascal(const FString& Value)
@@ -187,16 +211,20 @@ void FRsTypeWizard::Open(const TFunction<void(const FString&)>& OnCreated)
 							const FString Module = ModuleBox->GetText().ToString().TrimStartAndEnd();
 							const FString Name = NameBox->GetText().ToString().TrimStartAndEnd();
 							const FString Kind = *SelectedKind;
-							if (Module.IsEmpty() || Name.IsEmpty())
+							if (!IsValidIdentifier(Module) || !IsValidIdentifier(Name))
 							{
-								UE_LOG(LogRurealEditor, Error, TEXT("Rust type wizard: module and type name are required."));
+								UE_LOG(LogRurealEditor, Error,
+									TEXT("Rust type wizard: module and type name must be ASCII identifiers."));
 								return FReply::Handled();
 							}
 
+							const FString CratesModuleDir = FPaths::Combine(
+								FPaths::ProjectDir(), TEXT("Rust"), TEXT("crates"), Module);
+							const FString ModuleDir = FPaths::DirectoryExists(CratesModuleDir)
+								? CratesModuleDir
+								: FPaths::Combine(FPaths::ProjectDir(), TEXT("Rust"), Module);
 							const FString SourcePath = FPaths::Combine(
-								FPaths::ProjectDir(),
-								TEXT("Rust"),
-								Module,
+								ModuleDir,
 								TEXT("src"),
 								FString::Printf(TEXT("%s.rs"), *ToSnake(ToPascal(Name))));
 							if (FPaths::FileExists(SourcePath))

@@ -26,6 +26,12 @@ void FRsAssetTypeActions_Blueprint::OpenAssetEditor(
 {
 	(void)EditWithinLevelEditor;
 
+	const URsRurealEditorSettings* Settings = GetDefault<URsRurealEditorSettings>();
+	if (Settings != nullptr && !Settings->bEnableSourceNavigation)
+	{
+		return;
+	}
+
 	for (UObject* Object : InObjects)
 	{
 		if (const UBlueprint* Blueprint = Cast<UBlueprint>(Object))

@@ -46,6 +46,12 @@ namespace
 
 		const FString ProjectDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
 		const FString WorkingDir = RsPaths::GetPluginRustDir();
+		if (ProjectDir.Contains(TEXT("\"")) || ProjectDir.Contains(TEXT("\n")) || ProjectDir.Contains(TEXT("\r"))
+			|| XTaskArguments.Contains(TEXT("\n")) || XTaskArguments.Contains(TEXT("\r")))
+		{
+			OutMessage = TEXT("invalid project path or cargo arguments");
+			return false;
+		}
 		int32 ReturnCode = 0;
 
 #if PLATFORM_WINDOWS
@@ -112,7 +118,10 @@ namespace
 
 	bool RunCargoStage(FString& OutMessage)
 	{
-		return RunCargoCommand(TEXT("stage --versioned --editor"), OutMessage);
+		const FString Arguments = FString::Printf(
+			TEXT("stage --versioned --editor --configuration \"%s\""),
+			*RsPaths::GetRuntimeConfigurationName());
+		return RunCargoCommand(Arguments, OutMessage);
 	}
 
 	FString ResolveDiagnosticPath(const FString& Path, const FString& WorkingDirectory)
@@ -154,11 +163,14 @@ namespace
 	/** 将 cargo 诊断行映射为对应的消息严重度。 */
 	EMessageSeverity::Type SeverityFromLine(const FString& Line)
 	{
-		if (Line.Contains(TEXT("error"), ESearchCase::IgnoreCase))
+		const FString Trimmed = Line.TrimStart();
+		if (Trimmed.StartsWith(TEXT("error"), ESearchCase::IgnoreCase)
+			&& (Trimmed.Len() == 5 || !FChar::IsAlnum(Trimmed[5])))
 		{
 			return EMessageSeverity::Error;
 		}
-		if (Line.Contains(TEXT("warning"), ESearchCase::IgnoreCase))
+		if (Trimmed.StartsWith(TEXT("warning"), ESearchCase::IgnoreCase)
+			&& (Trimmed.Len() == 7 || !FChar::IsAlnum(Trimmed[7])))
 		{
 			return EMessageSeverity::Warning;
 		}
@@ -269,10 +281,9 @@ namespace
 				continue;
 			}
 
-			if (Line.Contains(TEXT("error"), ESearchCase::IgnoreCase)
-				|| Line.Contains(TEXT("warning"), ESearchCase::IgnoreCase))
+			const EMessageSeverity::Type Severity = SeverityFromLine(Line);
+			if (Severity != EMessageSeverity::Info)
 			{
-				const EMessageSeverity::Type Severity = SeverityFromLine(Line);
 				if (Severity == EMessageSeverity::Error)
 				{
 					++ErrorCount;
@@ -482,7 +493,6 @@ bool RurealRunHotReload()
 	FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
 	const FString RuntimeDir = RsPaths::GetRuntimeRootDir();
 	const FString BackupDir = GetRuntimeBackupDir();
-	const int32 PreviousModuleCount = Host.GetNumLoadedModules();
 	if (!RurealHotReloadFiles::BackupRuntime(RuntimeDir, BackupDir))
 	{
 		return false;
@@ -524,11 +534,11 @@ bool RurealRunHotReload()
 	}
 
 	const bool bAllLoaded = Host.Initialize();
-	if (!bAllLoaded || Host.GetNumLoadedModules() < PreviousModuleCount)
+	if (!bAllLoaded)
 	{
 		UE_LOG(LogRurealHotReload, Error,
-			TEXT("Hot reload rollback: new staging set did not load completely (%d loaded, %d previously loaded)."),
-			Host.GetNumLoadedModules(), PreviousModuleCount);
+			TEXT("Hot reload rollback: new staging set did not load completely (%d loaded)."),
+			Host.GetNumLoadedModules());
 
 		if (!Host.Shutdown(/*bForHotReload=*/true))
 		{

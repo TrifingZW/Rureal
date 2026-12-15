@@ -1,6 +1,7 @@
 #include "RsPaths.h"
 
 #include "HAL/PlatformProcess.h"
+#include "Interfaces/IPluginManager.h"
 #include "Misc/App.h"
 #include "Misc/Paths.h"
 
@@ -88,6 +89,10 @@ FString RsPaths::GetProjectRustDir()
 
 FString RsPaths::GetPluginRustDir()
 {
+	if (const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("Rureal")))
+	{
+		return FPaths::ConvertRelativePathToFull(FPaths::Combine(Plugin->GetBaseDir(), TEXT("Rust")));
+	}
 	return FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectPluginsDir(), TEXT("Rureal"), TEXT("Rust")));
 }
 

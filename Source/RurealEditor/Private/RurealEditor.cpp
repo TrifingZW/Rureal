@@ -18,6 +18,7 @@
 #include "Navigation/RsSourceCodeNavigation.h"
 #include "RsPaths.h"
 #include "Runtime/RsRuntimeHost.h"
+#include "Settings/RsRurealEditorSettings.h"
 #include "Types/RsBlueprint.h"
 #include "Types/RsEnum.h"
 #include "Types/RsScriptStruct.h"
@@ -72,7 +73,10 @@ namespace
 	{
 		if (ISettingsModule* Settings = FModuleManager::GetModulePtr<ISettingsModule>(TEXT("Settings")))
 		{
-			Settings->ShowViewer(TEXT("Editor"), TEXT("Plugins"), TEXT("Rureal"));
+			if (const URsRurealEditorSettings* Defaults = GetDefault<URsRurealEditorSettings>())
+			{
+				Settings->ShowViewer(Defaults->GetContainerName(), Defaults->GetCategoryName(), Defaults->GetSectionName());
+			}
 		}
 	}
 
@@ -310,9 +314,8 @@ void FRurealEditorModule::StartupModule()
 			FSlateIcon(),
 			FUIAction(FExecuteAction::CreateLambda([]()
 			{
-				FRsTypeWizard::Open([](const FString& Path)
+				FRsTypeWizard::Open([](const FString&)
 				{
-					FRsSourceCodeNavigation::OpenFile(Path, 1);
 					RurealRequestHotReload();
 				});
 			})));
@@ -554,9 +557,8 @@ void FRurealEditorModule::OnCreateRustProject()
 
 void FRurealEditorModule::OnCreateRustType()
 {
-	FRsTypeWizard::Open([](const FString& Path)
+	FRsTypeWizard::Open([](const FString&)
 	{
-		FRsSourceCodeNavigation::OpenFile(Path, 1);
 		RurealRequestHotReload();
 	});
 }

@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Threading;
 using EpicGames.Core;
 using EpicGames.UHT.Types;
 using EpicGames.UHT.Utils;
@@ -90,11 +91,16 @@ internal static class ReflectionExporter
     private const string MirrorReadOnlyFixturePath = "/Script/RurealTemplate.RurealMirrorReadOnlyFixture";
     private const string MirrorReplacementUnsupportedFixturePath = "/Script/RurealTemplate.RurealMirrorReplacementUnsupportedFixture";
 
+    private const string ExportLockFileName = ".rureal-export.lock";
+    private const int ExportLockRetryMilliseconds = 100;
+
+    private static readonly TimeSpan ExportLockTimeout = TimeSpan.FromMinutes(5);
     private static readonly object ExportLock = new();
 
     public static void Export(IUhtExportFactory Factory)
     {
-        // UBT 可能在同一进程中并发运行多个 UHT 会话；序列化对共享输出的写入。
+        // 第一层：同一进程内的多个 UHT 会话。FileShare.None 对同进程的第二次打开同样失败，
+        // 因此必须先在此串行化，避免同进程会话互相等待跨进程锁直到超时。
         lock (ExportLock)
         {
             RunExport(Factory);
@@ -111,6 +117,9 @@ internal static class ReflectionExporter
             "Rureal",
             "Reflection");
         Directory.CreateDirectory(OutputDirectory);
+
+        // 第二层：不同 UHT 进程可能写入同一输出目录；文件锁覆盖本轮导出与陈旧清理的全过程。
+        using FileStream CrossProcessLock = AcquireCrossProcessLock(OutputDirectory);
         HashSet<string> WrittenModules = new(StringComparer.Ordinal);
 
         foreach (IGrouping<string, UhtPackage> Module in Corpus.Packages
@@ -147,6 +156,35 @@ internal static class ReflectionExporter
             if (!WrittenModules.Contains(ModuleName))
             {
                 File.Delete(Existing);
+            }
+        }
+    }
+
+    private static FileStream AcquireCrossProcessLock(string OutputDirectory)
+    {
+        string LockPath = Path.Combine(OutputDirectory, ExportLockFileName);
+        DateTime Deadline = DateTime.UtcNow + ExportLockTimeout;
+        while (true)
+        {
+            try
+            {
+                return new FileStream(
+                    LockPath,
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None);
+            }
+            catch (IOException Exception)
+            {
+                if (DateTime.UtcNow >= Deadline)
+                {
+                    throw new IOException(
+                        $"Timed out after {ExportLockTimeout.TotalSeconds:F0} seconds acquiring '{LockPath}'. " +
+                        $"Output directory: '{OutputDirectory}'. Last error: {Exception.Message}",
+                        Exception);
+                }
+
+                Thread.Sleep(ExportLockRetryMilliseconds);
             }
         }
     }
@@ -744,11 +782,9 @@ internal static class ReflectionExporter
             UhtEnumValue Value = Enum.EnumValues[Index];
             // 未解析的自动最大项没有可验证数值；无符号枚举不能记录 -1 占位。
             if (string.IsNullOrEmpty(Value.Name)
-                || (Value.Name == Enum.GeneratedMaxName && Enum.GeneratedMaxValue == null))
-            {
-                continue;
-            }
-            if (Value.Value < 0 && IsUnsigned)
+                || (Value.Name == Enum.GeneratedMaxName && Enum.GeneratedMaxValue == null)
+                || (Value.Value < 0 && IsUnsigned)
+                || (Value.Value == -1 && !TryHasParsedEnumValues(Enum)))
             {
                 continue;
             }
@@ -764,6 +800,10 @@ internal static class ReflectionExporter
         WriteMetadata(Writer, Enum.MetaData);
         Writer.WriteEndObject();
     }
+
+    private static bool TryHasParsedEnumValues(UhtEnum Enum)
+        => Enum.GeneratedMaxValue != null && Enum.EnumValues.Any(Value =>
+            !string.IsNullOrEmpty(Value.Name) && (Value.Value != -1 || Value.Name == Enum.GeneratedMaxName));
 
     private static void WriteType(
         Utf8JsonWriter Writer, UhtProperty Property, bool ForCallFrame = false, bool IsContainerElement = false)
@@ -929,7 +969,9 @@ internal static class ReflectionExporter
         string DirectoryPath = Path.GetDirectoryName(FilePath)!;
         Directory.CreateDirectory(DirectoryPath);
         // Publish atomically so a crash or full disk cannot leave a truncated snapshot.
-        string TempPath = Path.Combine(DirectoryPath, $".{Path.GetFileName(FilePath)}.{Environment.ProcessId}.tmp");
+        string TempPath = Path.Combine(
+            DirectoryPath,
+            $".{Path.GetFileName(FilePath)}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
         try
         {
             File.WriteAllBytes(TempPath, Content);

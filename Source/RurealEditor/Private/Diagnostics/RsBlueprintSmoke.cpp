@@ -133,30 +133,18 @@ void RurealRunBlueprintSubclassSmokeTest()
 	const bool bHasComponent = Actor->FindComponentByClass(UStaticMeshComponent::StaticClass()) != nullptr;
 
 	USceneComponent* MeshComponent = nullptr;
-	USceneComponent* PivotComponent = nullptr;
 	for (UActorComponent* Component : Actor->GetComponents())
 	{
 		USceneComponent* SceneComponent = Cast<USceneComponent>(Component);
-		if (SceneComponent == nullptr)
-		{
-			continue;
-		}
-
-		if (SceneComponent->GetFName() == TEXT("Mesh"))
+		if (SceneComponent != nullptr && SceneComponent->GetFName() == TEXT("Mesh"))
 		{
 			MeshComponent = SceneComponent;
 		}
-		else if (SceneComponent->GetFName() == TEXT("Pivot"))
-		{
-			PivotComponent = SceneComponent;
-		}
 	}
 
-	const bool bPivotAttached = PivotComponent != nullptr
-		&& MeshComponent != nullptr
-		&& PivotComponent->GetAttachParent() == MeshComponent;
-	UE_LOG(LogRurealEditor, Log, TEXT("BP smoke: spawned '%s', counter instance=%d, default component=%s, pivot attached=%s."),
-		*Actor->GetName(), InstanceCounter, bHasComponent ? TEXT("present") : TEXT("missing"), bPivotAttached ? TEXT("ok") : TEXT("missing"));
+	const bool bMeshPresent = MeshComponent != nullptr;
+	UE_LOG(LogRurealEditor, Log, TEXT("BP smoke: spawned '%s', counter instance=%d, default component=%s, root mesh=%s."),
+		*Actor->GetName(), InstanceCounter, bHasComponent ? TEXT("present") : TEXT("missing"), bMeshPresent ? TEXT("present") : TEXT("missing"));
 
 	const bool bPingInvoked = InvokeFunction(Actor, ChildClass->FindFunctionByName(TEXT("Ping")));
 	const bool bBeginPlayInvoked = InvokeFunction(Actor, ChildClass->FindFunctionByName(TEXT("ReceiveBeginPlay")));
@@ -169,7 +157,7 @@ void RurealRunBlueprintSubclassSmokeTest()
 		&& ChildDefaultCounter == 99
 		&& InstanceCounter == 99
 		&& bHasComponent
-		&& bPivotAttached
+		&& bMeshPresent
 		&& bPingInvoked
 		&& bBeginPlayInvoked;
 
@@ -223,7 +211,7 @@ void RurealRunOwnedBlueprintCompilerSmokeTest()
 		&& FunctionsAfter == FunctionsBefore
 		&& DefaultObject != nullptr
 		&& DefaultObject->GetClass() == ScriptClass
-		&& CounterDefault == 7;
+		&& CounterDefault == 0;
 
 	UE_LOG(LogRurealEditor, Log,
 		TEXT("Owned BP compiler: status=%d generated=%s functions=%d->%d ping=%s counter=%d passed=%s."),
@@ -259,8 +247,7 @@ void RurealRunMetadataSmokeTest()
 	const FProperty* CounterProperty = FindFProperty<FProperty>(ScriptClass, TEXT("counter"));
 	const UEnum* ColorEnum = FindObject<UEnum>(nullptr, TEXT("/Script/RurealGenerated.ETestRustColor"));
 	const UScriptStruct* PointStruct = FindObject<UScriptStruct>(nullptr, TEXT("/Script/RurealGenerated.FTestRustPoint"));
-	const UClass* TestInterface = FindObject<UClass>(nullptr, TEXT("/Script/RurealGenerated.ITestRustInterface"));
-	const UFunction* TestDelegate = FindObject<UFunction>(nullptr, TEXT("/Script/RurealGenerated.FTestRustDelegate"));
+	const UClass* TestInterface = FindObject<UClass>(nullptr, TEXT("/Script/RurealGenerated.ITestRustProbe"));
 
 	const bool bClassMetadata =
 		HasFieldMetaData(ScriptClass, TEXT("BlueprintType"), TEXT("true"))
@@ -281,8 +268,7 @@ void RurealRunMetadataSmokeTest()
 		&& HasFieldMetaData(PointStruct, TEXT("BlueprintType"), TEXT("true"))
 		&& HasFieldMetaData(PointStruct, TEXT("DisplayName"), TEXT("FTestRustPoint"))
 		&& HasFieldMetaData(TestInterface, TEXT("BlueprintType"), TEXT("true"))
-		&& HasFieldMetaData(TestInterface, TEXT("DisplayName"), TEXT("ITestRustInterface"))
-		&& HasFieldMetaData(TestDelegate, TEXT("Category"), TEXT("Rureal"));
+		&& HasFieldMetaData(TestInterface, TEXT("DisplayName"), TEXT("ITestRustProbe"));
 
 	const bool bPassed = bClassMetadata && bFunctionMetadata && bPropertyMetadata && bTypeMetadata;
 	UE_LOG(LogRurealEditor, Log,

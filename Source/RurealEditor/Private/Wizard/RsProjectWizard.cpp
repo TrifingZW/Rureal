@@ -14,6 +14,55 @@
 
 #define LOCTEXT_NAMESPACE "RsProjectWizard"
 
+namespace
+{
+	FString ProjectNameToPascal(const FString& Value)
+	{
+		FString Result;
+		bool bUppercase = true;
+		for (const TCHAR Character : Value)
+		{
+			if (Character == TEXT('_'))
+			{
+				bUppercase = true;
+				continue;
+			}
+			Result.AppendChar(bUppercase ? FChar::ToUpper(Character) : Character);
+			bUppercase = false;
+		}
+		return Result;
+	}
+
+	bool IsSafeProjectName(const FString& Name)
+	{
+		if (Name.IsEmpty() || !FChar::IsAlpha(Name[0]))
+		{
+			return false;
+		}
+		for (const TCHAR Character : Name)
+		{
+			if (!(FChar::IsAlpha(Character) || FChar::IsDigit(Character) || Character == TEXT('_')))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	bool HasUnsafeShellCharacter(const FString& Value)
+	{
+		for (const TCHAR Character : Value)
+		{
+			if (Character == TEXT('"') || Character == TEXT('%') || Character == TEXT('\r')
+				|| Character == TEXT('\n') || Character == TEXT('\0'))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+}
+
 void FRsProjectWizard::Open()
 {
 	TSharedPtr<SEditableTextBox> NameBox;
@@ -61,20 +110,27 @@ void FRsProjectWizard::Open()
 						.OnClicked_Lambda([NameBox, DestinationBox, WindowRef]()
 						{
 							const FString Name = NameBox->GetText().ToString().TrimStartAndEnd();
-							const FString Destination = DestinationBox->GetText().ToString().TrimStartAndEnd();
-							if (Name.IsEmpty() || Destination.IsEmpty())
+							const FString DestinationInput = DestinationBox->GetText().ToString().TrimStartAndEnd();
+							if (Name.IsEmpty() || DestinationInput.IsEmpty())
 							{
 								UE_LOG(LogRurealEditor, Error, TEXT("Rust project wizard: name and destination are required."));
 								return FReply::Handled();
 							}
 
-							if (Name.Len() > 64 || !FChar::IsAlpha(Name[0]))
+							if (Name.Len() > 64 || !IsSafeProjectName(Name))
 							{
-								UE_LOG(LogRurealEditor, Error, TEXT("Rust project wizard: name must start with a letter and be at most 64 characters."));
+								UE_LOG(LogRurealEditor, Error, TEXT("Rust project wizard: name must be ASCII letters, digits or underscores and start with a letter."));
 								return FReply::Handled();
 							}
 
-							const FString ProjectRoot = FPaths::Combine(Destination, Name);
+							const FString Destination = FPaths::ConvertRelativePathToFull(DestinationInput);
+							if (HasUnsafeShellCharacter(Destination))
+							{
+								UE_LOG(LogRurealEditor, Error, TEXT("Rust project wizard: destination contains unsupported characters."));
+								return FReply::Handled();
+							}
+
+							const FString ProjectRoot = FPaths::Combine(Destination, ProjectNameToPascal(Name));
 							if (!FPaths::DirectoryExists(Destination))
 							{
 								UE_LOG(LogRurealEditor, Error, TEXT("Rust project wizard: destination directory does not exist: %s"), *Destination);

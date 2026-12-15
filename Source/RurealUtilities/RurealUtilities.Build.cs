@@ -9,7 +9,8 @@ public class RurealUtilities : ModuleRules
 
 		PrivateDependencyModuleNames.AddRange(
 			[
-				"Core"
+				"Core",
+				"Projects"
 			]
 		);
 	}
