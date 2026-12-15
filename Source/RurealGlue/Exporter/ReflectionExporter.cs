@@ -55,8 +55,9 @@ internal static class ReflectionExporter
     /// <summary>
     /// 可按字节镜像的结构体白名单。
     ///
-    /// UHT 属性表不包含隐藏字段、编辑器字段与位域，因此任意数值结构体都无法
-    /// 保证内存布局一致；仅镜像经过验证的定长数学与值类型。
+    /// UHT 属性无法自证隐藏字段、编辑器字段与位域的真实布局，因此任意数值结构体
+    /// 都无法保证内存布局一致；仅镜像经过验证的定长数学与值类型。嵌套的按值
+    /// 结构体字段同样必须落在白名单内（递归验证），否则整个结构体不参与镜像。
     /// </summary>
     private static readonly HashSet<string> MirroredStructNames = new(StringComparer.Ordinal)
     {
@@ -87,9 +88,12 @@ internal static class ReflectionExporter
         "FTimespan",
     };
 
-    private const string MirrorFixtureClassPath = "/Script/RurealTemplate.RurealMirrorReplacementFixture";
-    private const string MirrorReadOnlyFixturePath = "/Script/RurealTemplate.RurealMirrorReadOnlyFixture";
-    private const string MirrorReplacementUnsupportedFixturePath = "/Script/RurealTemplate.RurealMirrorReplacementUnsupportedFixture";
+    /// <summary>
+    /// 显式声明的镜像夹具标记：非白名单结构体仅在声明了该 USTRUCT 元数据、且自身
+    /// 布局可验证（无基类，恰好两个 int32 字段）时才参与镜像。夹具识别不再依赖
+    /// 项目名、构建目标名或固定脚本路径。
+    /// </summary>
+    private const string MirrorFixtureMetadataKey = "RurealMirrorFixture";
 
     private const string ExportLockFileName = ".rureal-export.lock";
     private const int ExportLockRetryMilliseconds = 100;
@@ -221,6 +225,27 @@ internal static class ReflectionExporter
             }
         }
 
+        // 镜像结构体的按值字段必须各自拥有布局定义；补齐被引用但未进入遍历的结构体，
+        // 使导出的递归布局闭合，而不是留下无法解析的类型路径。
+        HashSet<UhtScriptStruct> CollectedStructs = new(Structs, ReferenceEqualityComparer.Instance);
+        HashSet<UhtPackage> CollectedPackages = new(Packages, ReferenceEqualityComparer.Instance);
+        for (int Index = 0; Index < Structs.Count; ++Index)
+        {
+            foreach (UhtScriptStruct Nested in EnumerateMirrorStructFields(Structs[Index]))
+            {
+                if (!IsMirrorableStruct(Nested) || !CollectedStructs.Add(Nested))
+                {
+                    continue;
+                }
+
+                Structs.Add(Nested);
+                if (CollectedPackages.Add(Nested.Package))
+                {
+                    Packages.Add(Nested.Package);
+                }
+            }
+        }
+
         return new ExportCorpus
         {
             Packages = Packages,
@@ -228,6 +253,24 @@ internal static class ReflectionExporter
             Structs = Structs,
             Enums = Enums,
         };
+    }
+
+    /// <summary>镜像结构体按值字段的目标类型；基类字段先行，与布局顺序一致。</summary>
+    private static IEnumerable<UhtScriptStruct> EnumerateMirrorStructFields(UhtScriptStruct Struct)
+    {
+        UhtScriptStruct? Current = Struct;
+        while (Current != null)
+        {
+            foreach (UhtProperty Property in Current.Properties)
+            {
+                if (Property is UhtStructProperty { ScriptStruct: { } Nested })
+                {
+                    yield return Nested;
+                }
+            }
+
+            Current = Current.Super as UhtScriptStruct;
+        }
     }
 
     private static void Walk(
@@ -247,8 +290,7 @@ internal static class ReflectionExporter
             // `NativeInterface` 是 UINTERFACE 的 I 前缀影子类，不是运行时 UClass；
             // 导出它会与 `U` 类产生同一反射路径。
             case UhtClass Class when Class.ClassType is UhtClassType.Class or UhtClassType.Interface
-                && !string.IsNullOrEmpty(Class.EngineName)
-                && (GetPath(Class) != MirrorFixtureClassPath || IsMirrorFixtureEditorTarget(Class)):
+                && !string.IsNullOrEmpty(Class.EngineName):
                 Classes.Add(Class);
                 break;
             case UhtScriptStruct Struct when !string.IsNullOrEmpty(Struct.EngineName)
@@ -279,40 +321,63 @@ internal static class ReflectionExporter
         return Separator >= 0 ? SourceName[(Separator + 1)..] : SourceName;
     }
 
-    private static bool IsMirrorFixtureEditorTarget(UhtType Type)
-        => string.Equals(Type.Session.Manifest?.TargetName, "RurealTemplateEditor", StringComparison.Ordinal);
-
-    // The fixture exception is limited to known two-int layouts in the project's Editor export.
-    private static bool IsEditorMirrorFixture(UhtScriptStruct Struct)
-        => IsMirrorFixtureEditorTarget(Struct)
-            && (GetPath(Struct) is MirrorReadOnlyFixturePath or MirrorReplacementUnsupportedFixturePath)
-            && Struct.Super == null
+    /// <summary>
+    /// 显式标记的镜像夹具：布局本身可验证，因此不再依赖项目名、目标名或固定脚本路径。
+    /// </summary>
+    private static bool IsMirrorFixtureStruct(UhtScriptStruct Struct)
+        => Struct.Super == null
+            && Struct.MetaData.ContainsKey(MirrorFixtureMetadataKey)
             && Struct.Properties.Count() == 2
             && Struct.Properties.All(Property => Property is UhtIntProperty);
 
-    /// <summary>仅镜像字段全为定长数值的结构体；位域布尔与引用字段会破坏布局。</summary>
+    /// <summary>
+    /// 仅镜像字段全为定长数值或已验证嵌套数值结构体的结构体；位域布尔、引用字段、
+    /// 匿名字段与容器会破坏布局。
+    /// </summary>
     private static bool IsMirrorableStruct(UhtScriptStruct Struct)
+        => IsMirrorableStruct(Struct, new HashSet<UhtScriptStruct>(ReferenceEqualityComparer.Instance));
+
+    private static bool IsMirrorableStruct(UhtScriptStruct Struct, HashSet<UhtScriptStruct> Active)
     {
-        if ((!MirroredStructNames.Contains(Struct.SourceName) && !IsEditorMirrorFixture(Struct)) || !Struct.Properties.Any())
+        // 值类型不能真正自引用；遇到环（损坏的头文件缓存）时按不可镜像处理。
+        if (!Active.Add(Struct))
         {
             return false;
         }
 
-        if (Struct.Super is UhtScriptStruct BaseStruct && !IsMirrorableStruct(BaseStruct))
+        try
         {
-            return false;
-        }
-
-        foreach (UhtProperty Property in Struct.Properties)
-        {
-            if (!string.IsNullOrEmpty(Property.ArrayDimensions)
-                || !TypeMapping.IsMirrorField(Property))
+            if ((!MirroredStructNames.Contains(Struct.SourceName) && !IsMirrorFixtureStruct(Struct))
+                || !Struct.Properties.Any())
             {
                 return false;
             }
-        }
 
-        return true;
+            if (Struct.Super != null
+                && (Struct.Super is not UhtScriptStruct BaseStruct || !IsMirrorableStruct(BaseStruct, Active)))
+            {
+                return false;
+            }
+
+            bool NestedStructIsMirrorable(UhtScriptStruct Nested) => IsMirrorableStruct(Nested, Active);
+
+            foreach (UhtProperty Property in Struct.Properties)
+            {
+                // 匿名字段会从 JSON 布局中消失，后续字段偏移随之错误。
+                if (string.IsNullOrEmpty(Property.SourceName)
+                    || !string.IsNullOrEmpty(Property.ArrayDimensions)
+                    || !TypeMapping.IsMirrorField(Property, NestedStructIsMirrorable))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        finally
+        {
+            Active.Remove(Struct);
+        }
     }
 
     private static byte[] BuildModuleJson(
@@ -777,6 +842,8 @@ internal static class ReflectionExporter
         Writer.WriteBoolean("flags", Enum.EnumFlags.HasAnyFlags(EEnumFlags.Flags));
 
         Writer.WriteStartArray("values");
+        // 解析状态对整枚举一致，逐项重复计算只会让 O(n) 变成 O(n²)。
+        bool HasParsedValues = TryHasParsedEnumValues(Enum);
         for (int Index = 0; Index < Enum.EnumValues.Count; ++Index)
         {
             UhtEnumValue Value = Enum.EnumValues[Index];
@@ -784,7 +851,7 @@ internal static class ReflectionExporter
             if (string.IsNullOrEmpty(Value.Name)
                 || (Value.Name == Enum.GeneratedMaxName && Enum.GeneratedMaxValue == null)
                 || (Value.Value < 0 && IsUnsigned)
-                || (Value.Value == -1 && !TryHasParsedEnumValues(Enum)))
+                || (Value.Value == -1 && !HasParsedValues))
             {
                 continue;
             }

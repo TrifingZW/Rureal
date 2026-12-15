@@ -362,7 +362,7 @@ fn nested_container_replacement_depth_includes_the_struct_fields() {
 }
 
 #[test]
-fn by_value_struct_fields_stay_outside_the_mirror_layout_whitelist() {
+fn by_value_struct_fields_require_recursive_mirror_layouts() {
     let leaf = structure("FLeaf", "/Script/Test.Leaf", vec![("Value", TypeRef::Int32)]);
     let nested = structure(
         "FNested",
@@ -375,10 +375,28 @@ fn by_value_struct_fields_stay_outside_the_mirror_layout_whitelist() {
         vec![("Child", TypeRef::Struct(TypeName::from_path("/Script/Test.Leaf")))],
     );
     read_only_nested.fields[0].read_only = true;
-    let generated = render(&[], &[leaf, nested, read_only_nested], &[]).unwrap();
+    let generated = render(&[], &[leaf.clone(), nested, read_only_nested], &[]).unwrap();
     assert!(generated.contains("pub struct FLeaf"));
-    assert!(!generated.contains("pub struct FNested"));
-    assert!(!generated.contains("pub struct FReadOnlyNested"));
+    assert!(generated.contains("pub struct FNested"));
+    assert!(generated.contains("pub struct FReadOnlyNested"));
+    assert!(generated.contains("pub child: FLeaf"));
+}
+
+#[test]
+fn recursive_struct_layout_cycles_are_rejected() {
+    let first = structure(
+        "FCycleA",
+        "/Script/Test.CycleA",
+        vec![("Child", TypeRef::Struct(TypeName::from_path("/Script/Test.CycleB")))],
+    );
+    let second = structure(
+        "FCycleB",
+        "/Script/Test.CycleB",
+        vec![("Child", TypeRef::Struct(TypeName::from_path("/Script/Test.CycleA")))],
+    );
+    let generated = render(&[], &[first, second], &[]).unwrap();
+    assert!(!generated.contains("pub struct FCycleA"));
+    assert!(!generated.contains("pub struct FCycleB"));
 }
 
 #[test]

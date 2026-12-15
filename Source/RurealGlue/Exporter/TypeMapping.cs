@@ -47,11 +47,42 @@ internal static class TypeMapping
 
     internal static string ReflectionName(string TypeClass) => Rules[TypeClass].ReflectionName;
 
-    internal static bool IsMirrorField(UhtProperty Property)
+    /// <summary>
+    /// Whether a struct field has a fixed, byte-mirrorable layout.
+    ///
+    /// The shared rules only mark flat scalar leaves, because UHT cannot describe
+    /// hidden fields, bitfields or editor-only members. A by-value struct field is
+    /// therefore admitted only when <paramref name="NestedStructIsMirrorable"/>
+    /// proves the referenced struct's complete recursive layout (the exporter's
+    /// whitelist).
+    /// </summary>
+    internal static bool IsMirrorField(
+        UhtProperty Property, Func<UhtScriptStruct, bool>? NestedStructIsMirrorable = null)
     {
+        // Bitfields share storage with neighbouring flags; a scalar mirror would
+        // read and write the wrong bytes even when the storage kind matches.
+        if (Property.IsBitfield)
+        {
+            return false;
+        }
+
         // The UHT mirror filter treats byte-backed enums as byte storage.
         string? TypeClass = Property is UhtByteProperty ? "UInt8" : Classify(Property).TypeClass;
-        return TypeClass != null && (Rules[TypeClass].Traits & UhtMirrorField) != 0;
+        if (TypeClass == null)
+        {
+            return false;
+        }
+
+        if ((Rules[TypeClass].Traits & UhtMirrorField) != 0)
+        {
+            return true;
+        }
+
+        // `Struct` deliberately carries no flat mirror bit: a struct-typed field
+        // needs the nested layout proof as well as the shared kind rule.
+        return TypeClass == "Struct"
+            && Property is UhtStructProperty { ScriptStruct: { } Nested }
+            && NestedStructIsMirrorable?.Invoke(Nested) == true;
     }
 
     internal static bool TryGetKind(

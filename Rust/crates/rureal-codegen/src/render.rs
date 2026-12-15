@@ -83,10 +83,13 @@ pub(crate) fn render_with_stats(
     enums: &[EnumDef],
 ) -> Result<(String, RenderStats), String> {
     let enum_index = EnumIndex::new(enums);
+    let all_structs = StructIndex::new(structs);
 
     let mut supported_structs = Vec::new();
     for structure in structs {
-        match validate_struct_def(structure, &enum_index) {
+        let mut visiting = BTreeSet::new();
+        visiting.insert(structure.path.to_ascii_lowercase());
+        match validate_struct_def(structure, &all_structs, &enum_index, &mut visiting) {
             Ok(()) => supported_structs.push(structure.clone()),
             Err(error) => log_unsupported(&format!(
                 "{}: struct '{}': {error}",
@@ -197,7 +200,12 @@ pub(crate) fn render_with_stats(
     ))
 }
 
-fn validate_struct_def(def: &StructDef, enums: &EnumIndex<'_>) -> Result<(), String> {
+fn validate_struct_def(
+    def: &StructDef,
+    all_structs: &StructIndex<'_>,
+    enums: &EnumIndex<'_>,
+    visiting: &mut BTreeSet<String>,
+) -> Result<(), String> {
     for field in &def.fields {
         match &field.ty {
             TypeRef::Double
@@ -217,6 +225,25 @@ fn validate_struct_def(def: &StructDef, enums: &EnumIndex<'_>) -> Result<(), Str
                     "{R_MISSING_ENUM}: '{}' is referenced but not exported",
                     name.name
                 ));
+            }
+            TypeRef::Struct(name) => {
+                let structure = all_structs.get(name).ok_or_else(|| {
+                    format!("{R_MISSING_STRUCT}: '{}' is referenced but not exported", name.name)
+                })?;
+                let key = structure.path.to_ascii_lowercase();
+                if !visiting.insert(key.clone()) {
+                    return Err(format!(
+                        "{R_STRUCT_LAYOUT}: field '{}' creates a recursive struct cycle through '{}'",
+                        field.name, name.name
+                    ));
+                }
+                validate_struct_def(structure, all_structs, enums, visiting).map_err(|error| {
+                    format!(
+                        "{R_STRUCT_LAYOUT}: field '{}' references unsupported struct '{}': {error}",
+                        field.name, name.name
+                    )
+                })?;
+                visiting.remove(&key);
             }
             other => {
                 return Err(format!(
@@ -1263,6 +1290,7 @@ fn struct_field_type(ty: &TypeRef, ctx: &TypeContext<'_>) -> Result<String, Stri
         TypeRef::Int8 => "i8".to_string(),
         TypeRef::Uint32 => "u32".to_string(),
         TypeRef::Enum(name) => ctx.enum_rust(name)?.to_string(),
+        TypeRef::Struct(name) => ctx.struct_rust(name)?.to_string(),
         other => {
             return Err(format!(
                 "{R_STRUCT_LAYOUT}: field type {} is not blittable",
