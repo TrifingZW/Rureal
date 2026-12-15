@@ -4,9 +4,12 @@
 
 #include "Containers/StringConv.h"
 #include "Engine/BlueprintGeneratedClass.h"
+#include "Engine/World.h"
+#include "GameFramework/Actor.h"
 #include "Internal/RsRuntimeInternal.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/Guid.h"
+#include "Misc/ScopeExit.h"
 #include "Rureal.h"
 #include "Runtime/RsObjectId.h"
 #include "Types/RsClass.h"
@@ -34,9 +37,17 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsScriptInheritanceLifecycleTest,
 	"Rureal.Runtime.ScriptInheritanceLifecycle",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsScriptClassAbstractFlagsTest,
+	"Rureal.Runtime.ScriptClassAbstractFlags",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
 namespace
 {
 	using namespace Rureal::Interop;
+
+	// 抽象层与具体层的实例回调用空实现：本用例只核对类 flags、真实派生与生成路径。
+	void CreateAbstractChain(uint64) {}
+	void DestroyAbstractChain(uint64) {}
 
 	/** 用两种不兼容的存储模拟两个 DLL 持有的声明，不把派生指针当作父类型。 */
 	struct FRsInheritanceProbe
@@ -715,6 +726,59 @@ bool FRsScriptInheritanceLifecycleTest::RunTest(const FString& Parameters)
 	CheckUnwound(StagedId);
 	TestTrue(TEXT("Rollback kept the earlier parent registration"), Host.FindScriptClass(Base.Name) == Parent);
 	TestNull(TEXT("Rollback removed the staged child"), Host.FindScriptClass(Staged.Name));
+	return true;
+}
+
+bool FRsScriptClassAbstractFlagsTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	using namespace Rureal::Interop;
+	FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
+
+	// 同一脚本声明链只改类 flags：父层 Abstract，子层保持具体。
+	FRsDerivationClassFixture Abstract(AActor::StaticClass(), true);
+	Abstract.Descriptor.ClassFlags = static_cast<uint32>(EScriptClassFlags::Abstract);
+	Abstract.Descriptor.CreateInstance = &CreateAbstractChain;
+	Abstract.Descriptor.DestroyInstance = &DestroyAbstractChain;
+	URsClass* const AbstractClass = Abstract.Register(Host);
+	if (!TestNotNull(TEXT("The abstract script class is published"), AbstractClass)
+		|| !TestTrue(TEXT("ClassFlags.Abstract is reflected as CLASS_Abstract"),
+			AbstractClass->HasAnyClassFlags(CLASS_Abstract))
+		|| !TestTrue(TEXT("The abstract script class still derives from its native base"),
+			AbstractClass->IsChildOf(AActor::StaticClass())))
+	{
+		return false;
+	}
+
+	FRsDerivationClassFixture Derived(AbstractClass);
+	Derived.Descriptor.CreateInstance = &CreateAbstractChain;
+	Derived.Descriptor.DestroyInstance = &DestroyAbstractChain;
+	URsClass* const DerivedClass = Derived.Register(Host);
+	if (!TestNotNull(TEXT("A concrete script class derives from the abstract script class"), DerivedClass)
+		|| !TestFalse(TEXT("The derived script class is concrete"),
+			DerivedClass->HasAnyClassFlags(CLASS_Abstract))
+		|| !TestTrue(TEXT("The derived script class keeps the abstract script parent"),
+			DerivedClass->GetSuperClass() == AbstractClass))
+	{
+		return false;
+	}
+
+	// 真实生成路径：抽象类走世界生成必须被引擎拒绝，具体派生仍应生成成功。
+	UWorld* const World = UWorld::CreateWorld(EWorldType::Game, false);
+	if (!TestNotNull(TEXT("Isolated spawn world is created"), World))
+	{
+		return false;
+	}
+	ON_SCOPE_EXIT { World->DestroyWorld(false); };
+
+	FActorSpawnParameters Spawn;
+	Spawn.ObjectFlags |= RF_Transient;
+	Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	TestNull(TEXT("An abstract script class cannot be spawned directly"),
+		World->SpawnActor<AActor>(AbstractClass, FTransform::Identity, Spawn));
+	AActor* const Instance = World->SpawnActor<AActor>(DerivedClass, FTransform::Identity, Spawn);
+	TestTrue(TEXT("The concrete script subclass spawns as itself"),
+		IsValid(Instance) && Instance->GetClass() == DerivedClass);
 	return true;
 }
 

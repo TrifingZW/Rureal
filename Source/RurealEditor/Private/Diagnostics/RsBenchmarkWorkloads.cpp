@@ -336,6 +336,31 @@ namespace Rureal::Benchmark
 		}
 	}
 
+	const TCHAR* BlueprintUnavailableReason(EWorkload Workload)
+	{
+		switch (Workload)
+		{
+		case EWorkload::Noop:
+		case EWorkload::Int32Identity:
+		case EWorkload::Int32Out:
+		case EWorkload::StringIdentity:
+		case EWorkload::StringOut:
+			return nullptr;
+		case EWorkload::Int32Ref:
+			return TEXT("K2 ref pins are pure inputs; no equivalent Blueprint write-back");
+		case EWorkload::Mixed:
+			return TEXT("K2 cannot express the combined ref+out+return write-back semantics equivalently");
+		case EWorkload::Matrix:
+			return TEXT("FMatrix is not a BlueprintType; K2 cannot pass or return the matrix by value");
+		case EWorkload::Strings:
+			return TEXT("no provably equivalent K2 array-mutation fixture exists for in-place FString array reversal");
+		case EWorkload::Batch:
+			return TEXT("no provably equivalent K2 batch array-mutation fixture exists for a 64-element int32 increment");
+		}
+		checkNoEntry();
+		return nullptr;
+	}
+
 	FResult Measure(AActor* Actor, EImplementation Implementation, EWorkload Workload, FName FunctionName)
 	{
 		if (!IsValid(Actor) || Actor->IsActorBeingDestroyed())

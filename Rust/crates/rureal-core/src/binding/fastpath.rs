@@ -115,7 +115,7 @@ pub struct Stats {
 }
 
 impl Stats {
-    /// 同一模块内两个快照的差。计数器只在成功后累加，不回绕也不清零；
+    /// 同一模块内两个快照的差。计数器不回绕也不清零；`misses` 在直绑未提交时也累加。
     /// 基准必须在计时区间外取快照，不能把命中数换算成耗时。
     #[must_use]
     pub const fn saturating_since(self, earlier: Self) -> Self {
@@ -350,17 +350,38 @@ mod tests {
         1
     }
 
+    unsafe extern "C" fn write_then_fail(
+        _: u64,
+        _: u64,
+        x: *mut f64,
+        y: *mut f64,
+        z: *mut f64,
+    ) -> i32 {
+        // SAFETY: read_with passes three live, distinct local outputs.
+        unsafe { (*x, *y, *z) = VALUE };
+        -1
+    }
+
     #[test]
     fn route_and_stats_helpers_keep_fast_path_and_reflection_separate() {
         assert_eq!(Mode::default(), Mode::Reflected);
-        assert!(Route::Direct.is_direct());
-        assert!(!Route::Reflected.is_direct());
-        assert!(!Route::FallbackMissing.is_direct());
-        assert!(!Route::FallbackInapplicable.is_direct());
-        assert!(Route::Reflected.is_reflected());
-        assert!(Route::FallbackMissing.is_fallback());
-        assert!(Route::FallbackInapplicable.is_fallback());
-        assert!(!Route::Direct.is_reflected());
+        let routes: [(Route, bool, bool, bool); 4] = [
+            (Route::Direct, true, false, false),
+            (Route::Reflected, false, true, false),
+            (Route::FallbackMissing, false, true, true),
+            (Route::FallbackInapplicable, false, true, true),
+        ];
+        for (route, direct, reflected, fallback) in routes {
+            assert_eq!(route.is_direct(), direct, "{route:?}");
+            assert_eq!(route.is_reflected(), reflected, "{route:?}");
+            assert_eq!(route.is_fallback(), fallback, "{route:?}");
+            // 四个变体恰好分成直绑与通用反射两类，回退只属于后者。
+            assert!(route.is_direct() != route.is_reflected(), "{route:?}");
+            assert!(
+                !route.is_fallback() || (route.is_reflected() && !route.is_direct()),
+                "{route:?}"
+            );
+        }
 
         let earlier = Stats {
             hits: 5,
@@ -383,7 +404,8 @@ mod tests {
                 fallbacks: 1,
             }
         );
-        assert_eq!(earlier.saturating_since(later).hits, 0);
+        // 反向取差不得回转，任何字段都不能进入 u64 回绕。
+        assert_eq!(earlier.saturating_since(later), Stats::default());
     }
 
     #[test]
@@ -418,9 +440,10 @@ mod tests {
     fn one_fixture_distinguishes_disabled_hit_and_both_pre_dispatch_misses() {
         with_reflection(&HOST, || {
             STAMP_NOW.set(STAMP);
-            let cases: [(Mode, Option<Reader>, Route, &[bool]); 4] = [
+            let cases: [(Mode, Option<Reader>, Route, &[bool]); 5] = [
                 (Mode::default(), Some(success), Route::Reflected, &[false]),
                 (Mode::PreferDirect, Some(success), Route::Direct, &[true]),
+                (Mode::DirectOnly, Some(success), Route::Direct, &[true]),
                 (Mode::PreferDirect, None, Route::FallbackMissing, &[true, false]),
                 (
                     Mode::PreferDirect,
@@ -546,14 +569,57 @@ mod tests {
                 Err(ReadError::MissingBinding(Route::FallbackMissing))
             );
             assert_eq!(
+                read_with(ID, STAMP, Mode::Reflected, |_| None),
+                Err(ReadError::MissingBinding(Route::Reflected))
+            );
+            assert_eq!(
                 read_with(ID, STAMP, Mode::Reflected, |_| Some(status::<0>)),
                 Err(ReadError::Rejected(Route::Reflected))
             );
-            for invalid in [0, 7, 1 << 32, u64::MAX] {
+            // 宿主写入过输出也不构成提交；DirectOnly 同样不接受 -1。
+            let mut resolutions = 0;
+            assert_eq!(
+                read_with(ID, STAMP, Mode::PreferDirect, |fast| {
+                    resolutions += 1;
+                    assert!(fast, "a terminal direct failure must not use a second route");
+                    Some(write_then_fail)
+                }),
+                Err(ReadError::Rejected(Route::Direct))
+            );
+            assert_eq!(resolutions, 1);
+            assert_eq!(
+                read_with(ID, STAMP, Mode::DirectOnly, |fast| {
+                    assert!(fast);
+                    Some(status::<-1>)
+                }),
+                Err(ReadError::Rejected(Route::Direct))
+            );
+            let fallbacks: [(Reader, ReadError); 2] = [
+                (status::<-1>, ReadError::Rejected(Route::FallbackMissing)),
+                (status::<0>, ReadError::Rejected(Route::FallbackMissing)),
+            ];
+            for (fallback, error) in fallbacks {
+                let mut resolutions = 0;
                 assert_eq!(
-                    read_with(invalid, STAMP, Mode::PreferDirect, |_| panic!("invalid ID")),
-                    Err(ReadError::InvalidId)
+                    read_with(ID, STAMP, Mode::PreferDirect, |fast| {
+                        resolutions += 1;
+                        if fast {
+                            None
+                        } else {
+                            Some(fallback)
+                        }
+                    }),
+                    Err(error)
                 );
+                assert_eq!(resolutions, 2, "fallback failure must not retry");
+            }
+            for mode in [Mode::Reflected, Mode::PreferDirect, Mode::DirectOnly] {
+                for invalid in [0, 7, 1 << 32, u64::MAX] {
+                    assert_eq!(
+                        read_with(invalid, STAMP, mode, |_| panic!("invalid ID")),
+                        Err(ReadError::InvalidId)
+                    );
+                }
             }
         });
     }

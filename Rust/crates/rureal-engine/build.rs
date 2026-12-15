@@ -5,10 +5,12 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::time::Instant;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=RUREAL_REFLECTION_DIR");
     println!("cargo:rerun-if-env-changed=RUREAL_PROJECT_ROOT");
+    println!("cargo:rerun-if-env-changed=RUREAL_BUILD_GENERATION_TIMING_FILE");
 
     let reflection_dir = reflection_directory().unwrap_or_else(|| {
         panic!(
@@ -52,6 +54,7 @@ fn main() {
     let output_dir =
         PathBuf::from(env::var_os("OUT_DIR").expect("Cargo must provide OUT_DIR to build scripts"));
     let output = output_dir.join("generated.rs");
+    let generation_started = Instant::now();
     let report = rureal_codegen::generate(&reflection_dir, &output).unwrap_or_else(|error| {
         panic!(
             "Rureal binding generation failed ({} -> {}): {error}",
@@ -59,6 +62,12 @@ fn main() {
             output.display()
         )
     });
+    if let Some(path) = env::var_os("RUREAL_BUILD_GENERATION_TIMING_FILE") {
+        let path = PathBuf::from(path);
+        fs::write(&path, format!("{}\n", generation_started.elapsed().as_nanos())).unwrap_or_else(
+            |error| panic!("cannot write build generation timing {}: {error}", path.display()),
+        );
+    }
 
     if report.changed {
         println!(

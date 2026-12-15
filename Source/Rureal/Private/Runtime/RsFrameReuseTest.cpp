@@ -447,4 +447,113 @@ bool FRsFrameReuseBoundsTest::RunTest(const FString& Parameters)
 		&& Api.Live(Fresh.Id, Fresh.Data, Mutable.Get()) == 1);
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsFrameReusePlanLimitsTest, "Rureal.Interop.FrameReuse.PlanLimits",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRsFrameReusePlanLimitsTest::RunTest(const FString& Parameters)
+{
+	using namespace RsFrameReuseTest;
+	(void)Parameters;
+	if (!TestTrue(TEXT("Game thread"), IsInGameThread()))
+	{
+		return false;
+	}
+	const FBindings Api;
+	const bool bInitial = Snapshot().bEnabled;
+	if (!TestTrue(TEXT("V1 bindings and idle host"), Api.Ready() && SetModeForTest(true)))
+	{
+		return false;
+	}
+	ON_SCOPE_EXIT { TestTrue(TEXT("Restore initial frame policy"), SetModeForTest(bInitial)); };
+
+	// Flush plans inherited from earlier fixtures so both limits are isolated.
+	Rureal::Script::BumpReflectionGeneration();
+	if (!TestEqual(TEXT("No plans before the limit checks"), Snapshot().Plans, 0))
+	{
+		return false;
+	}
+
+	// More slots than the cache admits: describe and run, but never park or cache.
+	{
+		TStrongObjectPtr<UFunction> Wide(NewObject<UFunction>(GetTransientPackage()));
+		for (int32 Index = 0; Index <= MaxSlots; ++Index)
+		{
+			auto* Property = new FInt64Property(Wide.Get(), FName(*FString::Printf(TEXT("Arg%d"), Index)));
+			Property->SetPropertyFlags(CPF_Parm);
+			Wide->AddCppProperty(Property);
+		}
+		Wide->StaticLink(true);
+		int32 Shape[3] = {};
+		if (!TestEqual(TEXT("Wide signature still describes"), Api.Describe(Wide.Get(), nullptr, -1, Shape), 0))
+		{
+			return false;
+		}
+		const FSnapshot Before = Snapshot();
+		for (int32 Pass = 0; Pass < 2; ++Pass)
+		{
+			FLease Frame(Api, Wide.Get(), Shape);
+			if (!TestNotNull(TEXT("Wide frame storage"), Frame.Data))
+			{
+				return false;
+			}
+		}
+		TestTrue(TEXT("Slot limit falls back without a plan or spare"),
+			Snapshot().Plans == Before.Plans && Snapshot().Parked == Before.Parked
+			&& Snapshot().NewFrames == Before.NewFrames + 2
+			&& Snapshot().ReusedFrames == Before.ReusedFrames);
+	}
+
+	// Fill the plan cache with exact, parkable signatures.
+	TArray<TStrongObjectPtr<UFunction>> Pinned;
+	for (int32 Index = 0; Index < MaxPlans; ++Index)
+	{
+		TStrongObjectPtr<UFunction> Function(NewObject<UFunction>(GetTransientPackage()));
+		auto* Property = new FIntProperty(Function.Get(), TEXT("Value"));
+		Property->SetPropertyFlags(CPF_Parm);
+		Function->AddCppProperty(Property);
+		Function->StaticLink(true);
+		int32 Shape[3] = {};
+		if (!TestEqual(TEXT("Fill signature describes"), Api.Describe(Function.Get(), nullptr, -1, Shape), 0))
+		{
+			return false;
+		}
+		Pinned.Add(MoveTemp(Function));
+	}
+	if (!TestEqual(TEXT("Plan cache is full, not over capacity"), Snapshot().Plans, MaxPlans))
+	{
+		return false;
+	}
+
+	// One more distinct signature must keep working through the generic path.
+	TStrongObjectPtr<UFunction> Overflow(NewObject<UFunction>(GetTransientPackage()));
+	auto* OverflowValue = new FIntProperty(Overflow.Get(), TEXT("Value"));
+	OverflowValue->SetPropertyFlags(CPF_Parm);
+	Overflow->AddCppProperty(OverflowValue);
+	Overflow->StaticLink(true);
+	int32 Shape[3] = {};
+	if (!TestEqual(TEXT("Overflow signature describes"), Api.Describe(Overflow.Get(), nullptr, -1, Shape), 0))
+	{
+		return false;
+	}
+	const FSnapshot Full = Snapshot();
+	for (int32 Pass = 0; Pass < 2; ++Pass)
+	{
+		FLease Frame(Api, Overflow.Get(), Shape);
+		if (!TestNotNull(TEXT("Overflow frame storage"), Frame.Data))
+		{
+			return false;
+		}
+	}
+	TestTrue(TEXT("Overflow uses generic frames without evicting a plan"),
+		Snapshot().Plans == MaxPlans && Snapshot().Parked == Full.Parked
+		&& Snapshot().NewFrames == Full.NewFrames + 2
+		&& Snapshot().ReusedFrames == Full.ReusedFrames);
+
+	// Leave no global plan behind for later fixtures.
+	Pinned.Reset();
+	Rureal::Script::BumpReflectionGeneration();
+	return TestTrue(TEXT("Plan cache flushes after the limit checks"),
+		Snapshot().Plans == 0 && Snapshot().Parked == 0);
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR

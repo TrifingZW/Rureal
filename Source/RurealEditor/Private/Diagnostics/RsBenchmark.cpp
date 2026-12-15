@@ -31,7 +31,7 @@ namespace Rureal::Benchmark
 	{
 		constexpr const TCHAR* Header = TEXT("identity\tworkload\timplementation\tphase\tsamples\titerations\tp50_ns\tp95_ns\tallocs_per_call\tbytes_copied_per_call\tstatus\treason");
 		constexpr const TCHAR* SharpUnavailable = TEXT("no equivalent UnrealSharp benchmark fixture supplied");
-		constexpr const TCHAR* BlueprintUnavailable = TEXT("no equivalent Blueprint benchmark fixture supplied");
+		constexpr const TCHAR* BlueprintUnclassified = TEXT("Blueprint comparability is not classified for this workload");
 		constexpr const TCHAR* FastPathUnavailable = TEXT("RustFastPath has no UE or UnrealSharp peer; fastpath::read_actor is covered by Rust route tests, not a ProcessEvent workload");
 		constexpr const TCHAR* AllocationUnavailable = TEXT("per-call allocation/copy counters unavailable: no whole-call ProcessEvent probe can be attributed under the current ABI");
 
@@ -70,6 +70,13 @@ namespace Rureal::Benchmark
 				{EWorkload::Batch, GET_FUNCTION_NAME_CHECKED(ARsBenchmarkNativeActor, BenchmarkBatch),
 					TEXT("batch_i32_ref_64"), TEXT("int32 batch x64"), false, false},
 			};
+			// 新增场景必须显式归入“有 K2 图”或“有不可比较原因”，不能静默落到统一文案。
+			for (const FScenario& Case : Cases)
+			{
+				const TCHAR* Reason = BlueprintUnavailableReason(Case.Workload);
+				checkf(Case.bBlueprint ? Reason == nullptr : (Reason != nullptr && *Reason),
+					TEXT("Scenario %s must either expose a K2 graph or carry a non-empty Blueprint reason."), Case.Key);
+			}
 			return MakeArrayView(Cases);
 		}
 
@@ -210,6 +217,15 @@ namespace Rureal::Benchmark
 				Markdown += TEXT("- Allocation and copy counters are not written into the TSV (blank cells with a per-row unavailable reason, not zero). UE/Core has no safe per-call allocator hook for one `ProcessEvent`; replacing `GMalloc`, reading process-level memory deltas, or reusing `MarshalStats` would be unattributable or would omit host `URsFunction::InvokeRust_Params`, UE and CLR allocations.\n");
 				Markdown += TEXT("- Build/package cost and matching toolchain optimization profiles require separate evidence. N/A is not a pass.\n");
 				Markdown += TEXT("- `RustFastPath` rows stay N/A: there is no equivalent UnrealSharp/Blueprint/UE peer, and `fastpath::read_actor` is exercised by Rust route tests (default `Reflected`; `PreferDirect`/`DirectOnly` are explicit; fallbacks are accounted as reflected, not direct hits).\n\n");
+				Markdown += TEXT("## Non-comparable Blueprint workloads\n\n| Workload | Implementation | Reason |\n|---|---|---|\n");
+				for (const FScenario& Case : Scenarios())
+				{
+					if (const TCHAR* Reason = Case.bBlueprint ? nullptr : BlueprintUnavailableReason(Case.Workload))
+					{
+						Markdown += FString::Printf(TEXT("| %s | Blueprint | %s |\n"), Case.Key, Reason);
+					}
+				}
+				Markdown += TEXT("\nThese Blueprint rows have no equivalent K2 expression. Their `N/A`/`NotRun` entries are not coverage and cannot satisfy a comparison or budget gate. UnrealSharp and RustFastPath rows remain N/A for the separate reasons above.\n\n");
 				Markdown += TEXT("## Hot dispatch\n\n| Scenario | P50 ns/op | P95 ns/op | Allocs/call | Bytes/call | Note |\n|---|---:|---:|---:|---:|---|\n");
 				Cold = TEXT("\n## Cold layout resolution\n\n| Scenario | P50 ns/op | P95 ns/op | Allocs/call | Bytes/call | Note |\n|---|---:|---:|---:|---:|---|\n");
 			}
@@ -282,7 +298,8 @@ namespace Rureal::Benchmark
 			}
 			if (Fixture.Kind == EImplementation::Blueprint && !Scenario.bBlueprint)
 			{
-				return FResult::NotRun(BlueprintUnavailable);
+				const TCHAR* Reason = BlueprintUnavailableReason(Scenario.Workload);
+				return FResult::NotRun(Reason ? Reason : BlueprintUnclassified);
 			}
 			if (Scenario.Workload == EWorkload::Noop && !Fixture.bIdentityObserved)
 			{

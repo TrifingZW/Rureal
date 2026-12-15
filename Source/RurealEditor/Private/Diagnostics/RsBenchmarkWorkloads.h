@@ -56,6 +56,9 @@ namespace Rureal::Benchmark
 
 	FResult Measure(AActor* Actor, EImplementation Implementation, EWorkload Workload, FName FunctionName);
 
+	/** 只有 K2 无法等价表达的负载返回具体原因；bBlueprint=true 的负载返回 nullptr。 */
+	const TCHAR* BlueprintUnavailableReason(EWorkload Workload);
+
 	/** 只生成瞬态 K2 图；声明类/字节码和槽位仍须经过 Measure 的统一核验。 */
 	UBlueprint* CreateBlueprintFixture();
 }

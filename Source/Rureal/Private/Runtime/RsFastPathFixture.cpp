@@ -173,7 +173,7 @@ namespace Rureal::FastPathFixture
 			return false;
 		}
 
-		// 同样的否定用例必须在两个入口都被拒绝，且不触碰输出。
+		// 同样的否定用例必须在两个入口都被拒绝，且不触碰输出；零代际与陈旧代际同属失败。
 		const uint64 BeforeHits = Interop::GetFastPathHits();
 		const uint64 BeforeAttempts = Interop::GetFastPathAttempts();
 		for (FReader Reader : {Api.ReflectActorLocation, Api.GetActorLocation})
@@ -183,14 +183,14 @@ namespace Rureal::FastPathFixture
 			if (!Check(Reader, 0, Generation, -1) || !Check(Reader, Other, Generation, -1)
 				|| !Check(Reader, Id & MAX_uint32, Generation, -1)
 				|| !Check(Reader, Id ^ (uint64(1) << 32), Generation, -1)
-				|| !Check(Reader, Id, Stale, -1)
+				|| !Check(Reader, Id, Stale, -1) || !Check(Reader, Id, 0, -1)
 				|| Reader(Id, Generation, &X, &Y, nullptr) != -1 || Reader(Id, Generation, &X, &Y, &X) != -1
 				|| X != 11.25 || Y != -14.75)
 			{
 				return false;
 			}
 		}
-		if (Interop::GetFastPathHits() != BeforeHits || Interop::GetFastPathAttempts() - BeforeAttempts != 7)
+		if (Interop::GetFastPathHits() != BeforeHits || Interop::GetFastPathAttempts() - BeforeAttempts != 8)
 		{
 			return false;
 		}
@@ -222,11 +222,15 @@ namespace Rureal::FastPathFixture
 		const FVector PawnVelocity(13.5, -24.75, 35.125);
 		Movement->Velocity = PawnVelocity;
 		const uint64 PawnId = Interop::MakeObjectId(Pawn);
+		const uint64 BeforePawnHits = Interop::GetFastPathHits();
+		const uint64 BeforePawnAttempts = Interop::GetFastPathAttempts();
 		return Pawn->GetVelocity() == PawnVelocity && Pawn->GetRootComponent()->GetComponentVelocity() != PawnVelocity
 			&& Check(Api.GetVelocity, PawnId, Generation, 0)
 			&& Check(Api.ReflectVelocity, PawnId, Generation, 1, PawnVelocity)
 			&& CheckAbi6(Api.V1Velocity, Pawn, &PawnVelocity)
-			&& Interop::GetFastPathHits() == BeforeHits
+			// 两次直绑尝试都在派发前被拒且不计命中；v1 兼容桥仍按既有契约回退一次反射。
+			&& Interop::GetFastPathHits() == BeforePawnHits
+			&& Interop::GetFastPathAttempts() - BeforePawnAttempts == 2
 			&& Actor->Destroy() && CheckAbi6(Api.V1Location, Actor)
 			&& Check(Api.GetActorLocation, Id, Generation, -1)
 			&& Check(Api.ReflectActorLocation, Id, Generation, -1);

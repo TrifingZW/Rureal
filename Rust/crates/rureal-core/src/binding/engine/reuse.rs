@@ -66,7 +66,7 @@ pub fn frame_reuse_stats() -> Option<FrameReuseStats> {
     Some(CACHE.lock().ok()?.stats)
 }
 
-const MAX_LAYOUTS: usize = 64;
+pub(super) const MAX_LAYOUTS: usize = 64;
 pub(super) const MAX_NAME_BYTES: usize = 512;
 
 /// No heap owners or TLS destructors left behind when unloading the DLL. Each

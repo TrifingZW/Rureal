@@ -466,3 +466,237 @@ fn at_expect_none(frame: &CallBuffer, kind: u32) {
     let mut values = [0.0; 1];
     assert_eq!(frame.param_array_numbers_into(0, kind, &mut values), None);
 }
+
+#[test]
+fn bulk_array_empty_kind_and_first_rejection_boundaries_hold() {
+    with_bindings(&BINDS, || {
+        for enabled in [false, true] {
+            reuse::with_mode(enabled, || {
+                HOST.set(Host {
+                    generation: 1101,
+                    expected_kind: Some(sys::SCRIPT_TYPE_INT32),
+                    ..Host::default()
+                });
+                let layout = FunctionLayout::resolve_with_directions(
+                    "BulkEdgeFixture",
+                    "Array",
+                    &["AB", "C"],
+                    &[0, 0],
+                )
+                .unwrap();
+                let mut frame = CallBuffer::new(&layout).unwrap();
+
+                // 空批次仍核对槽位并只调整一次长度。
+                let resizes = HOST.with_borrow(|h| h.resizes);
+                assert!(frame.set_param_array_numbers(0, sys::SCRIPT_TYPE_INT32, &[]));
+                assert_eq!(HOST.with_borrow(|h| h.resizes), resizes + 1);
+                assert!(HOST.with_borrow(|h| h.numbers.is_empty()));
+
+                // 元素种类不符必须在调整长度前拒绝。
+                assert!(!frame.set_param_array_numbers(0, sys::SCRIPT_TYPE_FLOAT, &[1.0]));
+                assert_eq!(HOST.with_borrow(|h| h.resizes), resizes + 1);
+
+                // 空数组读取不访问元素，输出缓冲原样保留；错误 kind 同样不写入。
+                HOST.with_borrow_mut(|h| h.number_reads = Some(Vec::new()));
+                let mut untouched_numbers = [7.0; 2];
+                assert_eq!(
+                    frame.param_array_numbers_into(
+                        0,
+                        sys::SCRIPT_TYPE_INT32,
+                        &mut untouched_numbers,
+                    ),
+                    Some(0)
+                );
+                assert_eq!(untouched_numbers, [7.0; 2]);
+                assert_eq!(
+                    frame.param_array_numbers_into(
+                        0,
+                        sys::SCRIPT_TYPE_FLOAT,
+                        &mut untouched_numbers,
+                    ),
+                    None
+                );
+                assert_eq!(untouched_numbers, [7.0; 2]);
+
+                // 整数位载荷：首个拒绝后停止，空输入同样只调整一次长度。
+                HOST.with_borrow_mut(|h| {
+                    h.expected_kind = Some(sys::SCRIPT_TYPE_INT64);
+                    h.number_reads = None;
+                });
+                let resizes = HOST.with_borrow(|h| h.resizes);
+                assert!(frame.set_param_array_bits_bulk(0, sys::SCRIPT_TYPE_INT64, &[]));
+                assert_eq!(HOST.with_borrow(|h| h.resizes), resizes + 1);
+                assert!(HOST.with_borrow(|h| h.bits.is_empty()));
+                assert!(frame.set_param_array_bits_bulk(0, sys::SCRIPT_TYPE_INT64, &[1, 2]));
+                HOST.with_borrow_mut(|h| h.fail_bits_entry = Some(1));
+                assert!(!frame.set_param_array_bits_bulk(0, sys::SCRIPT_TYPE_INT64, &[3, 4]));
+                assert_eq!(
+                    HOST.with_borrow(|h| h.bits.clone()),
+                    vec![
+                        (0, sys::SCRIPT_TYPE_INT64, 1),
+                        (1, sys::SCRIPT_TYPE_INT64, 2),
+                        (0, sys::SCRIPT_TYPE_INT64, 3),
+                    ]
+                );
+                HOST.with_borrow_mut(|h| {
+                    h.fail_bits_entry = None;
+                    h.bits_reads = Some(Vec::new());
+                });
+                let mut untouched_bits = [9u64; 2];
+                assert_eq!(
+                    frame.param_array_bits_into(0, sys::SCRIPT_TYPE_INT64, &mut untouched_bits),
+                    Some(0)
+                );
+                assert_eq!(untouched_bits, [9; 2]);
+                assert_eq!(
+                    frame.param_array_bits_into(0, sys::SCRIPT_TYPE_FLOAT, &mut untouched_bits),
+                    None
+                );
+                assert_eq!(untouched_bits, [9; 2]);
+                HOST.with_borrow_mut(|h| h.bits_reads = Some(vec![5, 6]));
+                let mut too_small_bits = [0u64; 1];
+                assert_eq!(
+                    frame.param_array_bits_into(0, sys::SCRIPT_TYPE_INT64, &mut too_small_bits),
+                    None
+                );
+                assert_eq!(too_small_bits, [0]);
+
+                // 对象 ID 走同一批量边界：空输入、首个拒绝、错误 kind 与过小输出。
+                HOST.with_borrow_mut(|h| {
+                    h.expected_kind = Some(sys::SCRIPT_TYPE_OBJECT);
+                    h.bits_reads = None;
+                });
+                let resizes = HOST.with_borrow(|h| h.resizes);
+                assert!(frame.set_param_array_objects(0, sys::SCRIPT_TYPE_OBJECT, &[]));
+                assert_eq!(HOST.with_borrow(|h| h.resizes), resizes + 1);
+                assert!(HOST.with_borrow(|h| h.objects.is_empty()));
+                assert!(frame.set_param_array_objects(0, sys::SCRIPT_TYPE_OBJECT, &[5, 6]));
+                HOST.with_borrow_mut(|h| h.fail_object_entry = Some(1));
+                assert!(!frame.set_param_array_objects(0, sys::SCRIPT_TYPE_OBJECT, &[7, 8]));
+                assert_eq!(HOST.with_borrow(|h| h.objects.clone()), vec![(0, 5), (1, 6), (0, 7)]);
+                HOST.with_borrow_mut(|h| {
+                    h.fail_object_entry = None;
+                    h.object_reads = Some(Vec::new());
+                });
+                let mut untouched_objects = [9u64; 2];
+                assert_eq!(
+                    frame.param_array_objects_into(
+                        0,
+                        sys::SCRIPT_TYPE_OBJECT,
+                        &mut untouched_objects,
+                    ),
+                    Some(0)
+                );
+                assert_eq!(untouched_objects, [9; 2]);
+                assert_eq!(
+                    frame.param_array_objects_into(
+                        0,
+                        sys::SCRIPT_TYPE_INT32,
+                        &mut untouched_objects,
+                    ),
+                    None
+                );
+                assert_eq!(untouched_objects, [9; 2]);
+                HOST.with_borrow_mut(|h| h.object_reads = Some(vec![11, 12]));
+                let mut too_small_objects = [0u64; 1];
+                assert_eq!(
+                    frame.param_array_objects_into(
+                        0,
+                        sys::SCRIPT_TYPE_OBJECT,
+                        &mut too_small_objects,
+                    ),
+                    None
+                );
+                assert_eq!(too_small_objects, [0]);
+
+                // 帧失效后所有批量入口都必须拒绝，且不再触碰宿主元素。
+                let written =
+                    HOST.with_borrow(|h| (h.numbers.len(), h.bits.len(), h.objects.len()));
+                HOST.with_borrow_mut(|h| h.storage = None);
+                assert!(!frame.set_param_array_numbers(0, sys::SCRIPT_TYPE_INT32, &[1.0]));
+                assert!(!frame.set_param_array_bits_bulk(0, sys::SCRIPT_TYPE_INT64, &[]));
+                assert!(!frame.set_param_array_objects(0, sys::SCRIPT_TYPE_OBJECT, &[]));
+                assert_eq!(
+                    frame.param_array_numbers_into(0, sys::SCRIPT_TYPE_INT32, &mut []),
+                    None
+                );
+                assert_eq!(frame.param_array_bits_into(0, sys::SCRIPT_TYPE_INT64, &mut []), None);
+                assert_eq!(
+                    frame.param_array_objects_into(0, sys::SCRIPT_TYPE_OBJECT, &mut []),
+                    None
+                );
+                assert_eq!(
+                    HOST.with_borrow(|h| (h.numbers.len(), h.bits.len(), h.objects.len())),
+                    written
+                );
+            });
+        }
+    });
+}
+
+fn cache_layout(
+    generation: u64,
+    class_name: &'static str,
+    function_name: &'static str,
+) -> FunctionLayout {
+    FunctionLayout {
+        class: ptr::dangling_mut::<c_void>(),
+        function: ptr::dangling_mut::<c_void>(),
+        generation,
+        shape: FrameShape {
+            size: 8,
+            alignment: 8,
+            return_offset: -1,
+        },
+        offsets: [-1; MAX_PARAMS],
+        class_name,
+        function_name,
+    }
+}
+
+#[test]
+fn layout_cache_indices_stay_inside_the_fixed_slots() {
+    static BINDING: LazyLock<ReflectionBinds> = LazyLock::new(ReflectionBinds::unused_for_test);
+    let reflection: &'static ReflectionBinds = &BINDING;
+    // 容量固定为数组长度；任意哈希结果都必须落在一个现有槽位上。
+    for index in 0..reuse::MAX_LAYOUTS * 4 {
+        let name = format!("N{index}");
+        let names = [name.as_str()];
+        let directions = [0u8];
+        let query =
+            reuse::Query::new(reflection, 55_001, ("SlotBound", "Array"), &names, &directions);
+        assert!(query.slot() < reuse::MAX_LAYOUTS);
+    }
+}
+
+#[test]
+fn rejected_layout_inserts_keep_the_previous_entry_and_no_partial_state() {
+    static BINDING: LazyLock<ReflectionBinds> = LazyLock::new(ReflectionBinds::unused_for_test);
+    const GENERATION: u64 = 54_001;
+    const CLASS: &str = "RejectedInsert";
+    const FUNCTION: &str = "Array";
+    let reflection: &'static ReflectionBinds = &BINDING;
+    let names = ["AB", "C"];
+    let directions = [0u8, 0];
+    let query = reuse::Query::new(reflection, GENERATION, (CLASS, FUNCTION), &names, &directions);
+    query.insert(cache_layout(GENERATION, CLASS, FUNCTION));
+    assert!(query.lookup().is_some());
+
+    // 同槽位的错误目标或世代只能被拒绝，不能覆盖仍有效的完整同源条目。
+    for layout in [
+        cache_layout(GENERATION, "Other", FUNCTION),
+        cache_layout(GENERATION, CLASS, "Other"),
+        cache_layout(GENERATION + 1, CLASS, FUNCTION),
+    ] {
+        query.insert(layout);
+        assert_eq!(query.lookup().map(|layout| layout.generation), Some(GENERATION));
+    }
+
+    // 第二个名称超出剩余字节上限：已复制的第一个名称不得留下半条目。
+    let oversized = "x".repeat(reuse::MAX_NAME_BYTES);
+    let split = ["AB", oversized.as_str()];
+    let failed = reuse::Query::new(reflection, GENERATION, (CLASS, FUNCTION), &split, &[]);
+    failed.insert(cache_layout(GENERATION, CLASS, FUNCTION));
+    assert!(failed.lookup().is_none());
+    assert!(query.lookup().is_some());
+}
