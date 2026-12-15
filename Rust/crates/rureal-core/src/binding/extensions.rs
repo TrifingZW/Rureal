@@ -20,7 +20,7 @@ macro_rules! lazy_bind {
     ($name:ident, $binding:ident, $function:ident => $ty:ident) => {
         fn $name() -> Option<binds::keyed::$binding::$ty> {
             static BIND: OnceLock<Option<binds::keyed::$binding::$ty>> = OnceLock::new();
-            *BIND.get_or_init(|| binds::keyed::$binding::$function.resolve_optional())
+            binds::cached_optional(&BIND, || binds::keyed::$binding::$function.resolve_optional())
         }
     };
 }
@@ -145,7 +145,7 @@ impl AssetManager {
     /// 初始化完成的资产管理器。
     pub fn get() -> Option<ObjectPtr> {
         let raw = unsafe { (asset_manager_get()?)() };
-        (!raw.is_null()).then(|| ObjectPtr::from_raw(raw))
+        (!raw.is_null()).then(|| unsafe { ObjectPtr::from_raw(raw) })
     }
 
     /// 某个主资产类型下的全部主资产标识。
@@ -330,7 +330,7 @@ fn subsystem_object(read: impl FnOnce() -> *mut c_void) -> Option<UObj<()>> {
         return None;
     }
 
-    let id = ObjectPtr::from_raw(raw).id();
+    let id = unsafe { ObjectPtr::from_raw(raw) }.id();
     (id != 0).then(|| UObj::from_id(id))
 }
 
@@ -345,7 +345,7 @@ pub fn engine_subsystem<T: ?Sized>(class_path: &str) -> Option<UObj<T>> {
         return None;
     }
 
-    let id = ObjectPtr::from_raw(raw).id();
+    let id = unsafe { ObjectPtr::from_raw(raw) }.id();
     (id != 0).then(|| UObj::from_id(id))
 }
 

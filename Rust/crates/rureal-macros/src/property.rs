@@ -326,8 +326,8 @@ pub(crate) fn sync_from_host(property: &PropertySpec) -> TokenStream2 {
         }
         ValueKind::Text => {
             quote! {
-                self.#ident = ::rureal::FText::new(
-                    ::rureal::core::script::property::get_text(object_id, #name),
+                self.#ident = ::rureal::FText::from_wire(
+                    &::rureal::core::script::property::get_text(object_id, #name),
                 );
             }
         }
@@ -474,11 +474,13 @@ pub(crate) fn sync_to_host(property: &PropertySpec) -> TokenStream2 {
             );
         },
         ValueKind::Text => quote! {
-            let _ = ::rureal::core::script::property::set_text(
-                object_id,
-                #name,
-                self.#ident.as_str(),
-            );
+            if let ::core::option::Option::Some(wire) = self.#ident.try_to_wire() {
+                let _ = ::rureal::core::script::property::set_text(
+                    object_id,
+                    #name,
+                    &wire,
+                );
+            }
         },
         ValueKind::Utf8String => quote! {
             let _ = ::rureal::core::script::property::set_string(
@@ -598,6 +600,10 @@ pub(crate) fn checked_sync_to_host(
                 )
             }
         }
+        ValueKind::Text => quote! {
+            let ::core::option::Option::Some(wire) = self.#ident.try_to_wire() else { return false; };
+            let _ = ::rureal::core::script::property::set_text(object_id, #name, &wire);
+        },
         _ => return None,
     };
     Some(quote! {
@@ -728,6 +734,21 @@ mod tests {
         let property = parse_property(&field, &attr).unwrap();
         assert!(checked_sync_to_host(&property, quote! { "Value" }).is_none());
         assert!(sync_to_host(&property).to_string().contains("set_i32"));
+    }
+
+    #[test]
+    fn text_properties_use_the_wire_codec() {
+        let (field, attr) = parse_field(quote! {
+            struct Dummy { #[uproperty(name = "Title")] title: FText }
+        });
+        let property = parse_property(&field, &attr).expect("property");
+        assert_eq!(property.kind, ValueKind::Text);
+        let read = sync_from_host(&property).to_string();
+        assert!(read.contains("FText :: from_wire"), "{read}");
+        let write = sync_to_host(&property).to_string();
+        assert!(write.contains("try_to_wire"), "{write}");
+        let checked = checked_sync_to_host(&property, quote! { "Title" }).unwrap().to_string();
+        assert!(checked.contains("try_to_wire") && checked.contains("return false"), "{checked}");
     }
 
     #[test]

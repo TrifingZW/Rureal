@@ -28,7 +28,7 @@ impl<T: ?Sized> UClass<T> {
 
         // SAFETY: 路径以 NUL 结尾，且在调用期间保持有效。
         let class = unsafe { (reflection.find_class)(path.as_ptr()) };
-        (!class.is_null()).then(|| Self::from_object(ObjectPtr::from_raw(class)))
+        (!class.is_null()).then(|| Self::from_object(unsafe { ObjectPtr::from_raw(class) }))
     }
 
     /// 包装一个类对象指针。
@@ -93,7 +93,7 @@ impl<T: ?Sized> UClass<T> {
 
         // SAFETY: 类有效；宿主返回其 CDO。
         let default_object = unsafe { (reflection.get_class_default_object)(self.object.raw()) };
-        UObj::from_id(ObjectPtr::from_raw(default_object).id())
+        UObj::from_id(unsafe { ObjectPtr::from_raw(default_object) }.id())
     }
 
     /// 创建该类的实例；仅在成功取得强引用时返回句柄。
@@ -132,7 +132,7 @@ impl<T: ?Sized> UClass<T> {
                 instigator.map_or(core::ptr::null_mut(), |value| value.raw()),
             )
         };
-        (!actor.is_null()).then(|| UObj::from_id(ObjectPtr::from_raw(actor).id()))
+        (!actor.is_null()).then(|| UObj::from_id(unsafe { ObjectPtr::from_raw(actor) }.id()))
     }
 
     /// 以 `owner` 为上下文创建该类的控件。
@@ -144,7 +144,7 @@ impl<T: ?Sized> UClass<T> {
 
         // SAFETY: 类与所有者均为调用方提供的引擎对象。
         let widget = unsafe { (reflection.create_widget)(self.object.raw(), owner.raw()) };
-        (!widget.is_null()).then(|| UObj::from_id(ObjectPtr::from_raw(widget).id()))
+        (!widget.is_null()).then(|| UObj::from_id(unsafe { ObjectPtr::from_raw(widget) }.id()))
     }
 }
 
@@ -183,7 +183,7 @@ impl UFunction {
         // SAFETY: 类由调用方提供，名称以 NUL 结尾。
         let function = unsafe { (reflection.find_function)(class.object.raw(), name.as_ptr()) };
         (!function.is_null()).then(|| Self {
-            object: ObjectPtr::from_raw(function),
+            object: unsafe { ObjectPtr::from_raw(function) },
         })
     }
 
@@ -266,6 +266,10 @@ pub fn load_object<T: ?Sized>(path: &str) -> Option<UObj<T>> {
 }
 
 /// 将任意对象指针转换为函数视图。
-pub fn function_from_raw(raw: *mut c_void) -> UFunction {
-    UFunction::from_object(ObjectPtr::from_raw(raw))
+///
+/// # Safety
+/// `raw` must be null or a live engine `UFunction` pointer.
+pub unsafe fn function_from_raw(raw: *mut c_void) -> UFunction {
+    // SAFETY: the caller guarantees `raw` is a live UFunction pointer.
+    UFunction::from_object(unsafe { ObjectPtr::from_raw(raw) })
 }

@@ -65,7 +65,7 @@ macro_rules! lazy_reflection_bind {
         fn $name() -> Option<binds::keyed::$binding::$ty> {
             static BIND: std::sync::OnceLock<Option<binds::keyed::$binding::$ty>> =
                 std::sync::OnceLock::new();
-            *BIND.get_or_init(|| binds::keyed::$binding::$function.resolve_optional())
+            binds::cached_optional(&BIND, || binds::keyed::$binding::$function.resolve_optional())
         }
     };
 }
@@ -2885,8 +2885,29 @@ macro_rules! return_element_string {
 
 return_element_string!(String, sys::SCRIPT_TYPE_STRING);
 return_element_string!(FName, sys::SCRIPT_TYPE_NAME);
-return_element_string!(FText, sys::SCRIPT_TYPE_TEXT);
 return_element_string!(crate::FUtf8String, sys::SCRIPT_TYPE_UTF8_STRING);
+
+impl ReturnArrayElement for FText {
+    const KIND: u32 = sys::SCRIPT_TYPE_TEXT;
+
+    unsafe fn write_return_element(
+        address: *mut u8,
+        function: *mut c_void,
+        entry: i32,
+        value: &Self,
+    ) -> bool {
+        let Some(reflection) = binds::reflection() else {
+            return false;
+        };
+        let Some(wire) = value.try_to_wire() else {
+            return false;
+        };
+        let Ok(text) = CString::new(wire) else {
+            return false;
+        };
+        unsafe { (reflection.set_return_array_string)(address, function, entry, text.as_ptr()) }
+    }
+}
 
 macro_rules! return_element_object {
     ($type:ty, $kind:expr) => {

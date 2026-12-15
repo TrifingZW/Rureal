@@ -21,9 +21,6 @@ impl<T: RurealValue> RurealValue for Option<T> {
     }
 
     fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
-        if !Self::CONTAINS_SCRIPT_ENUM {
-            return Some(Self::read_property(object_id, path));
-        }
         match access::checked_container_state::<Self>(object_id, path)? {
             0 => Some(None),
             1 => T::try_read_property(object_id, path).map(Some),

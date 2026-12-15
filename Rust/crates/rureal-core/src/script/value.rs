@@ -1062,6 +1062,13 @@ mod tests {
             unsafe {
                 let schema = &*schema;
                 let inner = &*schema.inner;
+                if schema.kind == sys::SCRIPT_TYPE_OPTIONAL && inner.kind != sys::SCRIPT_TYPE_ENUM {
+                    return match id {
+                        MISSING_CONTAINER | WRONG_UNSET_SCHEMA => -1,
+                        UNSET => 0,
+                        _ => 1,
+                    };
+                }
                 if schema.kind == sys::SCRIPT_TYPE_MAP {
                     assert_eq!((*schema.key).kind, sys::SCRIPT_TYPE_ENUM);
                     assert_eq!(CStr::from_ptr((*schema.key).type_path), c"ETestEnum");
@@ -1130,7 +1137,7 @@ mod tests {
             for id in [UNKNOWN, MISSING_CONTAINER, WRONG_UNSET_SCHEMA] {
                 assert_eq!(Optional::try_read_property(id, &path), None);
             }
-            assert_eq!(Option::<i32>::try_read_property(MISSING_CONTAINER, &path), Some(None));
+            assert_eq!(Option::<i32>::try_read_property(MISSING_CONTAINER, &path), None);
             assert!(
                 RsArray::<i32>::try_read_property(WRONG_EMPTY_SCHEMA, &path)
                     .is_some_and(|array| array.is_empty())

@@ -65,7 +65,9 @@ impl LoadState {
 
 fn current_world() -> ObjectPtr {
     static BIND: OnceLock<Option<Bind_URurealWorldLifecycle::GetCurrentWorldFn>> = OnceLock::new();
-    let get = *BIND.get_or_init(|| Bind_URurealWorldLifecycle::GetCurrentWorld.resolve_optional());
+    let get = binds::cached_optional(&BIND, || {
+        Bind_URurealWorldLifecycle::GetCurrentWorld.resolve_optional()
+    });
 
     let Some(get) = get else {
         return ObjectPtr::null();
@@ -76,7 +78,7 @@ fn current_world() -> ObjectPtr {
     if raw.is_null() {
         ObjectPtr::null()
     } else {
-        ObjectPtr::from_raw(raw)
+        unsafe { ObjectPtr::from_raw(raw) }
     }
 }
 
@@ -464,10 +466,9 @@ mod tests {
     #[test]
     fn rejected_request_completes_with_none_and_consumes_the_payload() {
         ACCEPT_LOADS.with(|accept| accept.set(false));
-        let mut loader = Loader::new(
-            Request::Object("/Game/Test.Test".to_string()),
-            ObjectPtr::from_raw(std::ptr::dangling_mut::<c_void>()),
-        );
+        let mut loader = Loader::new(Request::Object("/Game/Test.Test".to_string()), unsafe {
+            ObjectPtr::from_raw(std::ptr::dangling_mut::<c_void>())
+        });
         let result = binds::delegate_test_support::with_reflection(reflection(), || {
             poll_loader(&mut loader)
         });
@@ -482,10 +483,9 @@ mod tests {
 
     #[test]
     fn dropping_a_pending_loader_cancels_the_started_request() {
-        let mut loader = Loader::new(
-            Request::Object("/Game/Test.Test".to_string()),
-            ObjectPtr::from_raw(std::ptr::dangling_mut::<c_void>()),
-        );
+        let mut loader = Loader::new(Request::Object("/Game/Test.Test".to_string()), unsafe {
+            ObjectPtr::from_raw(std::ptr::dangling_mut::<c_void>())
+        });
         let first = binds::delegate_test_support::with_reflection(reflection(), || {
             poll_loader(&mut loader)
         });

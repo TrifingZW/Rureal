@@ -78,7 +78,11 @@ impl GameplayTag {
             return true;
         }
 
-        other.as_str().strip_prefix(self.as_str()).is_some_and(|suffix| suffix.starts_with('.'))
+        let prefix = self.as_str().as_bytes();
+        let value = other.as_str().as_bytes();
+        value.len() > prefix.len()
+            && value[..prefix.len()].eq_ignore_ascii_case(prefix)
+            && value[prefix.len()] == b'.'
     }
 
     /// 直接父标签；根标签或空标签返回空值。
@@ -179,6 +183,14 @@ mod tests {
         assert!(!parent.matches_tag(&GameplayTag::new("A")));
         assert!(!parent.matches_tag(&GameplayTag::new("A.BC")));
         assert!(!GameplayTag::default().matches_tag(&GameplayTag::new("A")));
+    }
+
+    #[test]
+    fn matches_tag_uses_engine_case_insensitive_names() {
+        let parent = GameplayTag::new("Ab.Cd");
+        assert!(parent.matches_tag(&GameplayTag::new("ab.cd")));
+        assert!(parent.matches_tag(&GameplayTag::new("ab.cd.ef")));
+        assert!(!parent.matches_tag(&GameplayTag::new("ab.cdef")));
     }
 
     #[test]

@@ -16,7 +16,7 @@ macro_rules! lazy_bind {
     ($name:ident, $binding:ident, $function:ident => $ty:ident) => {
         fn $name() -> Option<binds::keyed::$binding::$ty> {
             static BIND: OnceLock<Option<binds::keyed::$binding::$ty>> = OnceLock::new();
-            *BIND.get_or_init(|| binds::keyed::$binding::$function.resolve_optional())
+            binds::cached_optional(&BIND, || binds::keyed::$binding::$function.resolve_optional())
         }
     };
 }
@@ -46,12 +46,10 @@ pub(crate) fn install_world_cleanup() {
 ///
 /// 必须在动态库卸载前调用；否则宿主持有的回调会指向已释放代码。
 pub(crate) fn uninstall_world_cleanup() {
-    let Some(unregister) = unregister_world_cleanup() else {
-        return;
-    };
-
-    // SAFETY: 注册时传入的是本模块的同一函数指针。
-    unsafe { unregister(on_world_cleanup) };
+    if let Some(unregister) = unregister_world_cleanup() {
+        // SAFETY: 注册时传入的是本模块的同一函数指针。
+        unsafe { unregister(on_world_cleanup) };
+    }
     clear_all();
 }
 

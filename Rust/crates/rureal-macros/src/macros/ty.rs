@@ -480,8 +480,8 @@ fn emit_ustruct(mut input: ItemStruct, args: TypeArgs) -> syn::Result<TokenStrea
             }
             ValueKind::Text => {
                 sync_from.push(quote! {
-                    self.#ident = ::rureal::FText::new(
-                        ::rureal::core::script::structure::get_text(
+                    self.#ident = ::rureal::FText::from_wire(
+                        &::rureal::core::script::structure::get_text(
                             object_id, property_name, #field_name,
                         ),
                     );
@@ -885,6 +885,25 @@ mod tests {
             assert!(!write.contains("structure :: set_"));
             assert!(!write.contains("StructSync > ::"));
         }
+    }
+
+    #[test]
+    fn struct_text_fields_use_the_wire_codec() {
+        let tokens = emit_ustruct(
+            syn::parse_quote! {
+                struct FFixture {
+                    #[uproperty]
+                    title: FText,
+                }
+            },
+            syn::parse_quote!(path = "/Script/RurealGenerated.FFixture"),
+        )
+        .unwrap()
+        .to_string();
+        assert!(tokens.contains("FText :: from_wire"));
+        assert!(tokens.contains("structure :: get_text"));
+        assert!(tokens.contains("encoder . value (& self . title)"));
+        assert!(!tokens.contains("FText :: new"));
     }
 
     #[test]

@@ -46,11 +46,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn schedule(queue: &Arc<Queue>, task: Arc<QueuedTask>) {
-    if task.queued.swap(true, Ordering::AcqRel) {
-        return;
+    if !task.queued.swap(true, Ordering::AcqRel) {
+        lock(&queue.tasks).push_back(task);
     }
-
-    lock(&queue.tasks).push_back(task);
     if queue.draining.swap(true, Ordering::AcqRel) {
         return;
     }

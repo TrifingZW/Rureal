@@ -295,14 +295,12 @@ pub fn verify_corpus_identity(
 
     if let Some(identity) = value.get("identity") {
         verify_field(identity, "platform", Some(&requested.platform))?;
-        if let Some(arch) = identity.get("arch") {
-            let arch = arch.as_str().ok_or("schema identity arch must be a string")?;
-            if normalize_arch(arch)? != requested.arch {
-                return Err(format!(
-                    "schema identity mismatch for arch: {arch} vs {}",
-                    requested.arch
-                ));
-            }
+        let arch = identity
+            .get("arch")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{}: schema identity is missing 'arch'", path.display()))?;
+        if normalize_arch(arch)? != requested.arch {
+            return Err(format!("schema identity mismatch for arch: {arch} vs {}", requested.arch));
         }
         verify_field(identity, "configuration", Some(&requested.configuration))?;
         verify_field(identity, "targetName", requested.target_name.as_deref())?;
@@ -469,9 +467,11 @@ pub fn normalize_features(features: Option<&str>) -> Vec<String> {
 }
 
 fn verify_field(identity: &Value, key: &str, requested: Option<&str>) -> Result<(), String> {
-    let (Some(expected), Some(actual)) = (requested, identity.get(key).and_then(Value::as_str))
-    else {
+    let Some(expected) = requested else {
         return Ok(());
+    };
+    let Some(actual) = identity.get(key).and_then(Value::as_str) else {
+        return Err(format!("schema identity is missing '{key}' (build requested '{expected}')"));
     };
     if expected != actual {
         return Err(format!(

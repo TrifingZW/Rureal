@@ -418,6 +418,22 @@ fn corpus_identity_mismatch_is_rejected() {
 }
 
 #[test]
+fn corpus_identity_missing_field_is_rejected() {
+    let dir = TempDir::new("corpus-identity-missing");
+    write_shard(dir.path(), "A.rureal.json", 1);
+    let schema = identity::collect_schema(dir.path()).expect("schema");
+    fs::write(
+        dir.path().join(identity::SCHEMA_IDENTITY_FILE),
+        json!({ "identity": { "platform": "Win64" } }).to_string(),
+    )
+    .expect("identity file");
+
+    let error = identity::verify_corpus_identity(dir.path(), &sample_identity(), &schema)
+        .expect_err("missing arch");
+    assert!(error.contains("missing 'arch'"), "{error}");
+}
+
+#[test]
 fn corpus_shard_missing_from_identity_is_rejected() {
     let dir = TempDir::new("corpus-shards");
     write_shard(dir.path(), "A.rureal.json", 1);
@@ -431,7 +447,11 @@ fn corpus_shard_missing_from_identity_is_rejected() {
             "identity": {
                 "platform": "Win64",
                 "arch": "x86_64",
-                "configuration": "Development"
+                "configuration": "Development",
+                "targetName": "RurealTemplateEditor",
+                "targetType": "Editor",
+                "targetTriple": "x86_64-pc-windows-msvc",
+                "ueBuildId": "build-42"
             },
             "shards": [ { "name": a.name, "hash": a.hash } ]
         })

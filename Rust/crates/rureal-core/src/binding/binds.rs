@@ -206,6 +206,20 @@ pub(crate) mod delegate_test_support {
     unused_callback!(A, B, C, D, E, F, G, H, I, J);
 }
 
+pub(crate) fn cached_optional<T: Copy>(
+    slot: &OnceLock<Option<T>>,
+    resolve: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if let Some(value) = slot.get() {
+        return *value;
+    }
+    let value = resolve();
+    if value.is_some() {
+        let _ = slot.set(value);
+    }
+    value
+}
+
 pub(crate) fn owned_call_frames() -> Option<OwnedCallFrameBinds> {
     #[cfg(test)]
     if let Some(mock) = delegate_test_support::bindings() {

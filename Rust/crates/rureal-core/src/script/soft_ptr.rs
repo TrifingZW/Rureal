@@ -161,8 +161,9 @@ impl<T: ?Sized> SoftObjectPtr<T> {
 
         // SAFETY: 路径以 NUL 结尾，且在加载期间保持有效。
         let object = unsafe { (reflection.resolve_soft_object)(path.as_ptr()) };
-        (!object.is_null())
-            .then(|| crate::object::UObj::from_id(crate::ObjectPtr::from_raw(object).id()))
+        (!object.is_null()).then(|| {
+            crate::object::UObj::from_id(unsafe { crate::ObjectPtr::from_raw(object) }.id())
+        })
     }
 
     /// 异步加载软对象；首次轮询时把加载请求排到游戏线程。
@@ -180,7 +181,9 @@ impl<T: ?Sized> SoftClassPtr<T> {
         // SAFETY: 与 `SoftObjectPtr::load` 相同。
         let class = unsafe { (reflection.resolve_soft_class)(path.as_ptr()) };
         (!class.is_null()).then(|| {
-            crate::script::reflection::UClass::from_object(crate::ObjectPtr::from_raw(class))
+            crate::script::reflection::UClass::from_object(unsafe {
+                crate::ObjectPtr::from_raw(class)
+            })
         })
     }
 

@@ -665,8 +665,9 @@ pub(crate) fn report_error_structured(code: i32, category: i32, message: &str, c
 
     static REPORT: OnceLock<Option<binds::keyed::Bind_RurealHost::ReportErrorV2Fn>> =
         OnceLock::new();
-    let report =
-        *REPORT.get_or_init(|| binds::keyed::Bind_RurealHost::ReportErrorV2.resolve_optional());
+    let report = binds::cached_optional(&REPORT, || {
+        binds::keyed::Bind_RurealHost::ReportErrorV2.resolve_optional()
+    });
 
     if let Some(report) = report {
         let crate_name = to_c_string(current_crate_name());

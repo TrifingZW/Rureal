@@ -299,7 +299,7 @@ mod tests {
     }
 
     fn world() -> ObjectPtr {
-        ObjectPtr::from_raw(std::ptr::dangling_mut::<c_void>())
+        unsafe { ObjectPtr::from_raw(std::ptr::dangling_mut::<c_void>()) }
     }
 
     fn fire_stored() {

@@ -53,7 +53,9 @@ impl ObjectPtr {
     }
 
     /// 从原始指针构造，不取得所有权。
-    pub fn from_raw(raw: *mut c_void) -> Self {
+    /// # Safety
+    /// `raw` must be null or a live engine object pointer whose ownership remains with the engine.
+    pub unsafe fn from_raw(raw: *mut c_void) -> Self {
         Self {
             raw,
         }
@@ -66,7 +68,7 @@ impl ObjectPtr {
         };
 
         // SAFETY: 宿主会把该 id 解析为存活的对象指针。
-        Self::from_raw(unsafe { (reflection.get_object_pointer)(id) })
+        unsafe { Self::from_raw((reflection.get_object_pointer)(id)) }
     }
 
     /// 返回底层的原始指针。
@@ -100,7 +102,7 @@ impl ObjectPtr {
 
         // SAFETY: 该类由宿主解析，且该绑定返回 CDO。
         let default_object = unsafe { (reflection.get_class_default_object)(class) };
-        (!default_object.is_null()).then_some(Self::from_raw(default_object))
+        (!default_object.is_null()).then_some(unsafe { Self::from_raw(default_object) })
     }
 
     /// 根据宿主判断对象是否仍然存活。
@@ -117,7 +119,7 @@ impl ObjectPtr {
         let reflection = binds::reflection()?;
         // SAFETY: `self` 是调用方持有的对象引用。
         let class = unsafe { (reflection.get_object_class)(self.raw) };
-        (!class.is_null()).then_some(Self::from_raw(class))
+        (!class.is_null()).then_some(unsafe { Self::from_raw(class) })
     }
 
     /// 所在的外部对象。
@@ -125,7 +127,7 @@ impl ObjectPtr {
         let reflection = binds::reflection()?;
         // SAFETY: 与 `class` 相同。
         let outer = unsafe { (reflection.get_object_outer)(self.raw) };
-        (!outer.is_null()).then_some(Self::from_raw(outer))
+        (!outer.is_null()).then_some(unsafe { Self::from_raw(outer) })
     }
 
     /// 对象所属的世界；非世界对象返回空。
@@ -133,7 +135,7 @@ impl ObjectPtr {
         let reflection = binds::reflection()?;
         // SAFETY: 与 `class` 相同。
         let world = unsafe { (reflection.get_object_world)(self.raw) };
-        (!world.is_null()).then_some(Self::from_raw(world))
+        (!world.is_null()).then_some(unsafe { Self::from_raw(world) })
     }
 
     /// 短名称。
@@ -190,7 +192,7 @@ impl ObjectPtr {
                 name.as_ref().map_or(ptr::null(), |value| value.as_ptr()),
             )
         };
-        (!object.is_null()).then_some(Self::from_raw(object))
+        (!object.is_null()).then_some(unsafe { Self::from_raw(object) })
     }
 
     /// 复制一个对象。
@@ -206,7 +208,7 @@ impl ObjectPtr {
                 name.as_ref().map_or(ptr::null(), |value| value.as_ptr()),
             )
         };
-        (!object.is_null()).then_some(Self::from_raw(object))
+        (!object.is_null()).then_some(unsafe { Self::from_raw(object) })
     }
 
     /// 按资产路径加载对象。
@@ -216,7 +218,7 @@ impl ObjectPtr {
 
         // SAFETY: 路径以 NUL 结尾，且在加载期间保持有效。
         let object = unsafe { (reflection.load_object)(path.as_ptr()) };
-        (!object.is_null()).then_some(Self::from_raw(object))
+        (!object.is_null()).then_some(unsafe { Self::from_raw(object) })
     }
 
     /// 按资产路径加载类。
@@ -226,7 +228,7 @@ impl ObjectPtr {
 
         // SAFETY: 与 `load` 相同。
         let class = unsafe { (reflection.load_class)(path.as_ptr()) };
-        (!class.is_null()).then_some(Self::from_raw(class))
+        (!class.is_null()).then_some(unsafe { Self::from_raw(class) })
     }
 
     /// 销毁对象；仅在游戏线程上调用。
@@ -1632,7 +1634,7 @@ impl CallBuffer {
         // the frame is alive.
         let raw =
             unsafe { self.base_const().add(offset as usize).cast::<usize>().read_unaligned() };
-        Some(ObjectPtr::from_raw(raw as *mut c_void))
+        Some(unsafe { ObjectPtr::from_raw(raw as *mut c_void) })
     }
 
     /// 读取 FString 参数槽为 UTF-8 字符串。
