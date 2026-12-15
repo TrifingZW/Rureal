@@ -33,9 +33,17 @@ void FRsInstanceTable::Shutdown()
 	bInitialized = false;
 
 	// 模块注销回调之前，先让每个仍存活的存储条目完成析构。
-	// Copy: callbacks may unregister themselves through the host.
-	const TArray<FDeletionCallback> Snapshot = DeletionCallbacks;
+	// Snapshot both maps: callbacks may reenter the host and mutate them.
+	TArray<TPair<uint64, void*>> StorageSnapshot;
+	StorageSnapshot.Reserve(StorageById.Num());
 	for (const TPair<uint64, void*>& Pair : StorageById)
+	{
+		StorageSnapshot.Emplace(Pair);
+	}
+	StorageById.Empty();
+	const TArray<FDeletionCallback> Snapshot = DeletionCallbacks;
+	DeletionCallbacks.Reset();
+	for (const TPair<uint64, void*>& Pair : StorageSnapshot)
 	{
 		for (const FDeletionCallback& Callback : Snapshot)
 		{
@@ -103,7 +111,14 @@ int32 FRsInstanceTable::Num() const
 
 void FRsInstanceTable::NotifyUObjectDeleted(const UObjectBase* Object, int32 Index)
 {
-	const uint64 ObjectId = Rureal::Interop::MakeObjectIdFromIndex(Index);
+	const FUObjectItem* Item = Index > 0 ? GUObjectArray.IndexToObject(Index) : nullptr;
+	const int32 Serial = Item != nullptr ? Item->GetSerialNumber() : 0;
+	if (Serial == 0)
+	{
+		return;
+	}
+	const uint64 ObjectId = (static_cast<uint64>(static_cast<uint32>(Serial)) << 32)
+		| static_cast<uint32>(Index);
 
 	void* Storage = nullptr;
 	if (!StorageById.RemoveAndCopyValue(ObjectId, Storage))

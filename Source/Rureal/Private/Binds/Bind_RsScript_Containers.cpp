@@ -404,22 +404,20 @@ using namespace Rureal::Script;
 			return false;
 		}
 
-		TArray<uint8> KeyBuffer;
-		KeyBuffer.SetNumZeroed(KeyProperty->GetSize());
-		KeyProperty->InitializeValue(KeyBuffer.GetData());
-		TArray<uint8> ValueBuffer;
-		ValueBuffer.SetNumZeroed(ValueProperty->GetSize());
-		ValueProperty->InitializeValue(ValueBuffer.GetData());
+		void* KeyData = KeyProperty->AllocateAndInitializeValue();
+		void* ValueData = ValueProperty->AllocateAndInitializeValue();
+		uint8* KeyBytes = static_cast<uint8*>(KeyData);
+		uint8* ValueBytes = static_cast<uint8*>(ValueData);
 
-		const bool bApplied = ApplyScriptValue(KeyProperty, KeyBuffer.GetData(), *KeyValue)
-			&& ApplyScriptValue(ValueProperty, ValueBuffer.GetData(), *ValueValue);
+		const bool bApplied = ApplyScriptValue(KeyProperty, KeyBytes, *KeyValue)
+			&& ApplyScriptValue(ValueProperty, ValueBytes, *ValueValue);
 		if (bApplied)
 		{
-			Helper.AddPair(KeyBuffer.GetData(), ValueBuffer.GetData());
+			Helper.AddPair(KeyBytes, ValueBytes);
 		}
 
-		KeyProperty->DestroyValue(KeyBuffer.GetData());
-		ValueProperty->DestroyValue(ValueBuffer.GetData());
+		KeyProperty->DestroyAndFreeValue(KeyData);
+		ValueProperty->DestroyAndFreeValue(ValueData);
 		return bApplied;
 	}
 
@@ -439,17 +437,16 @@ using namespace Rureal::Script;
 			return false;
 		}
 
-		TArray<uint8> ElementBuffer;
-		ElementBuffer.SetNumZeroed(ElementProperty->GetSize());
-		ElementProperty->InitializeValue(ElementBuffer.GetData());
+		void* ElementData = ElementProperty->AllocateAndInitializeValue();
+		uint8* ElementBytes = static_cast<uint8*>(ElementData);
 
-		const bool bApplied = ApplyScriptValue(ElementProperty, ElementBuffer.GetData(), *Value);
+		const bool bApplied = ApplyScriptValue(ElementProperty, ElementBytes, *Value);
 		if (bApplied)
 		{
-			Helper.AddElement(ElementBuffer.GetData());
+			Helper.AddElement(ElementBytes);
 		}
 
-		ElementProperty->DestroyValue(ElementBuffer.GetData());
+		ElementProperty->DestroyAndFreeValue(ElementData);
 		return bApplied;
 	}
 #include "../../../../Rust/crates/rureal-core/keyed_bindings_rsscript_containers.inl"

@@ -68,6 +68,7 @@ using namespace Rureal::Script;
 					return nullptr;
 				}
 
+				Data = const_cast<uint8*>(static_cast<const uint8*>(Optional->GetValuePointerForRead(Data)));
 				return Optional->GetValueProperty();
 			}
 
@@ -138,6 +139,10 @@ using namespace Rureal::Script;
 			else if (!Optional->IsSet(Data))
 			{
 				return nullptr;
+			}
+			else
+			{
+				Data = const_cast<uint8*>(static_cast<const uint8*>(Optional->GetValuePointerForRead(Data)));
 			}
 
 			OutData = Data;
@@ -885,12 +890,17 @@ using namespace Rureal::Script;
 		}
 
 		int32 Current = 0;
-		for (TFieldIterator<FProperty> It(Function); It && (It->PropertyFlags & CPF_Parm); ++It, ++Current)
+		for (TFieldIterator<FProperty> It(Function); It && (It->PropertyFlags & CPF_Parm); ++It)
 		{
+			if ((It->PropertyFlags & CPF_ReturnParm) != 0)
+			{
+				continue;
+			}
 			if (Current == Index)
 			{
 				return It->GetOffset_ForInternal();
 			}
+			++Current;
 		}
 
 		return -1;
@@ -2690,6 +2700,15 @@ using namespace Rureal::Script;
 		TestEqual(TEXT("Copy empty string"), Read(String, EKind::String, Buffer, 1, &Length), 1);
 		TestEqual(TEXT("Empty byte count"), Length, 0);
 		TestTrue(TEXT("Empty copy writes a terminator"), Buffer[0] == '\0');
+
+		const FString LegacyText(TEXT("legacy-optional-value"));
+		StringValue->SetPropertyValue(Set(String), LegacyText);
+		ANSICHAR LegacyBuffer[128] = {};
+		TestEqual(TEXT("Legacy Optional string read length"),
+			GetParamOptionalString(Params, Function, StringIndex, LegacyBuffer, UE_ARRAY_COUNT(LegacyBuffer)),
+			LegacyText.Len());
+		TestEqual(TEXT("Legacy Optional string read value"),
+			FString(UTF8_TO_TCHAR(LegacyBuffer)), LegacyText);
 
 		NameValue->SetPropertyValue(Set(Name), NAME_None);
 		TestEqual(TEXT("Copy set NAME_None"), Read(Name, EKind::Name, Buffer, UE_ARRAY_COUNT(Buffer), &Length), 1);

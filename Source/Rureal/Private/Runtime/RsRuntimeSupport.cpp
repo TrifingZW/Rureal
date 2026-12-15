@@ -670,6 +670,7 @@ namespace Rureal::Internal
 			if (Inner == nullptr)
 			{
 				UE_LOG(LogRureal, Error, TEXT("Script property '%s': unsupported array element type."), *PropertyName.ToString());
+				delete Property;
 				return nullptr;
 			}
 			Property->AddCppProperty(Inner);
@@ -682,6 +683,7 @@ namespace Rureal::Internal
 			if (Element == nullptr)
 			{
 				UE_LOG(LogRureal, Error, TEXT("Script property '%s': unsupported set element type."), *PropertyName.ToString());
+				delete Property;
 				return nullptr;
 			}
 			Element->PropertyFlags |= CPF_HasGetValueTypeHash;
@@ -696,6 +698,9 @@ namespace Rureal::Internal
 			if (Key == nullptr || Value == nullptr)
 			{
 				UE_LOG(LogRureal, Error, TEXT("Script property '%s': unsupported map key/value type."), *PropertyName.ToString());
+				delete Key;
+				delete Value;
+				delete Property;
 				return nullptr;
 			}
 			Key->PropertyFlags |= CPF_HasGetValueTypeHash;

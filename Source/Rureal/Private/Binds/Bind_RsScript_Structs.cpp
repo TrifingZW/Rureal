@@ -189,7 +189,8 @@ using namespace Rureal::Script;
 	bool SetStructFieldObject(uint64 ObjectId, const ANSICHAR* PropertyName, const ANSICHAR* FieldName, uint64 Value)
 	{
 		uint8* Data = nullptr;
-		FProperty* Property = FindStructField(ResolveObject(ObjectId), PropertyName, FieldName, &Data, true);
+		FProperty* Property = FindStructField(
+			ResolveObject(ObjectId), PropertyName, FieldName, &Data, true, /*bKeepOptionalWrapper=*/true);
 		if (Property == nullptr || Data == nullptr)
 		{
 			return false;

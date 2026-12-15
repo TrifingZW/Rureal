@@ -105,6 +105,7 @@ namespace
 			return;
 		}
 
+		Struct->DestroyChildPropertiesAndResetPropertyLinks();
 		Struct->PropertyLink = nullptr;
 		Struct->DestructorLink = nullptr;
 		Struct->ChildProperties = nullptr;
@@ -112,7 +113,6 @@ namespace
 		Struct->PropertiesSize = 0;
 		Struct->RefLink = nullptr;
 		Struct->SetSuperStruct(nullptr);
-		Struct->DestroyChildPropertiesAndResetPropertyLinks();
 		Struct->Script.Empty();
 		Struct->MinAlignment = 0;
 		Struct->ScriptAndPropertyObjectReferences.Empty();
@@ -524,11 +524,17 @@ bool FRurealRuntimeHost::RegisterScriptStruct(const Rureal::Interop::FRsScriptSt
 			continue;
 		}
 
-		FProperty* Property = CreateScriptPropertyFromType(NewStruct, FName(*FieldName), Field.TypeTree);
+		FProperty* Property = Field.TypeTree != nullptr
+			? CreateScriptPropertyFromType(NewStruct, FName(*FieldName), Field.TypeTree)
+			: CreateScriptProperty(NewStruct, FName(*FieldName), Field.Kind, Field.TypePath);
 		if (Property == nullptr)
 		{
 			UE_LOG(LogRureal, Error, TEXT("Script struct '%s': field '%s' has unsupported type %u."), *StructName, *FieldName, Field.Kind);
-			continue;
+			for (FProperty* Created : Properties)
+			{
+				delete Created;
+			}
+			return false;
 		}
 
 		ApplyScriptPropertyFlags(Property, Field.Flags);
@@ -559,6 +565,7 @@ bool FRurealRuntimeHost::RegisterScriptStruct(const Rureal::Interop::FRsScriptSt
 		switch (static_cast<Rureal::Interop::EScriptTypeKind>(Field.Kind))
 		{
 		case Rureal::Interop::EScriptTypeKind::Int32:
+		case Rureal::Interop::EScriptTypeKind::UInt32:
 		case Rureal::Interop::EScriptTypeKind::Float:
 		case Rureal::Interop::EScriptTypeKind::Double:
 		case Rureal::Interop::EScriptTypeKind::Bool:
@@ -566,9 +573,15 @@ bool FRurealRuntimeHost::RegisterScriptStruct(const Rureal::Interop::FRsScriptSt
 		case Rureal::Interop::EScriptTypeKind::Int16:
 		case Rureal::Interop::EScriptTypeKind::UInt16:
 		case Rureal::Interop::EScriptTypeKind::Int8:
+		case Rureal::Interop::EScriptTypeKind::Enum:
 			NumericDefaults.Add(FieldName, Field.DefaultValue);
 			break;
 		case Rureal::Interop::EScriptTypeKind::String:
+		case Rureal::Interop::EScriptTypeKind::Name:
+		case Rureal::Interop::EScriptTypeKind::Text:
+		case Rureal::Interop::EScriptTypeKind::Utf8String:
+		case Rureal::Interop::EScriptTypeKind::SoftObject:
+		case Rureal::Interop::EScriptTypeKind::SoftClass:
 			if (Field.DefaultString != nullptr)
 			{
 				StringDefaults.Add(FieldName, FString(UTF8_TO_TCHAR(Field.DefaultString)));
@@ -786,6 +799,7 @@ bool FRurealRuntimeHost::RegisterScriptInterface(const Rureal::Interop::FRsScrip
 	const uint32 OutFlag = static_cast<uint32>(Rureal::Interop::EScriptParamFlags::Out);
 	const uint32 ReturnFlag = static_cast<uint32>(Rureal::Interop::EScriptParamFlags::Return);
 	const uint32 ReferenceFlag = static_cast<uint32>(Rureal::Interop::EScriptParamFlags::Reference);
+	const uint32 ConstFlag = static_cast<uint32>(Rureal::Interop::EScriptParamFlags::Const);
 
 	for (int32 Index = 0; Index < FunctionCount; ++Index)
 	{
@@ -841,6 +855,10 @@ bool FRurealRuntimeHost::RegisterScriptInterface(const Rureal::Interop::FRsScrip
 					ParamProperty->PropertyFlags |= CPF_ReferenceParm;
 				}
 				bHasOutParams = true;
+			}
+			else if ((ParamDescriptor.Flags & ConstFlag) != 0)
+			{
+				ParamProperty->PropertyFlags |= CPF_ConstParm;
 			}
 			Parameters.Add(ParamProperty);
 		}

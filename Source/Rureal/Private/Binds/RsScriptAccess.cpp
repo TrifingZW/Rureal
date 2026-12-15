@@ -1377,6 +1377,7 @@ namespace Rureal::Script
 				return 0;
 			}
 
+			Data = const_cast<uint8*>(static_cast<const uint8*>(Optional->GetValuePointerForRead(Data)));
 			return GetValueString(Optional->GetValueProperty(), Data, Out, Capacity);
 		}
 
@@ -1496,6 +1497,7 @@ namespace Rureal::Script
 				return nullptr;
 			}
 
+			Data = const_cast<uint8*>(static_cast<const uint8*>(Optional->GetValuePointerForRead(Data)));
 			return GetObjectFromValue(Optional->GetValueProperty(), Data);
 		}
 

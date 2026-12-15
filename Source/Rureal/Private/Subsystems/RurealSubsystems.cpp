@@ -133,7 +133,17 @@ void URurealWorldSubsystem::Tick(float DeltaTime)
 	ReceiveTick(DeltaTime);
 }
 
-TStatId URurealWorldSubsystem::GetStatId() const
-{
-	RETURN_QUICK_DECLARE_CYCLE_STAT(URurealWorldSubsystem, STATGROUP_Tickables);
-}
+	ETickableTickType URurealWorldSubsystem::GetTickableTickType() const
+	{
+		return bIsTickable ? ETickableTickType::Conditional : ETickableTickType::Never;
+	}
+
+	bool URurealWorldSubsystem::IsTickable() const
+	{
+		return bIsTickable && !IsTemplate();
+	}
+
+	TStatId URurealWorldSubsystem::GetStatId() const
+	{
+		RETURN_QUICK_DECLARE_CYCLE_STAT(URurealWorldSubsystem, STATGROUP_Tickables);
+	}

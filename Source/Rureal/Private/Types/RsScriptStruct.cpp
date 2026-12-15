@@ -58,6 +58,10 @@ void URsScriptStruct::ApplyDefaults(void* Dest, int32 ArrayDim) const
 				{
 					IntProperty->SetPropertyValue(Data, static_cast<int32>(*DefaultValue));
 				}
+				else if (FUInt32Property* UInt32Property = CastField<FUInt32Property>(Property))
+				{
+					UInt32Property->SetPropertyValue(Data, static_cast<uint32>(*DefaultValue));
+				}
 				else if (FFloatProperty* FloatProperty = CastField<FFloatProperty>(Property))
 				{
 					FloatProperty->SetPropertyValue(Data, static_cast<float>(*DefaultValue));
@@ -73,6 +77,18 @@ void URsScriptStruct::ApplyDefaults(void* Dest, int32 ArrayDim) const
 				else if (FByteProperty* ByteProperty = CastField<FByteProperty>(Property))
 				{
 					ByteProperty->SetPropertyValue(Data, static_cast<uint8>(*DefaultValue));
+				}
+				else if (FInt16Property* Int16Property = CastField<FInt16Property>(Property))
+				{
+					Int16Property->SetPropertyValue(Data, static_cast<int16>(*DefaultValue));
+				}
+				else if (FUInt16Property* UInt16Property = CastField<FUInt16Property>(Property))
+				{
+					UInt16Property->SetPropertyValue(Data, static_cast<uint16>(*DefaultValue));
+				}
+				else if (FInt8Property* Int8Property = CastField<FInt8Property>(Property))
+				{
+					Int8Property->SetPropertyValue(Data, static_cast<int8>(*DefaultValue));
 				}
 				else if (FEnumProperty* EnumProperty = CastField<FEnumProperty>(Property))
 				{
@@ -99,6 +115,11 @@ void URsScriptStruct::ApplyDefaults(void* Dest, int32 ArrayDim) const
 				else if (FSoftObjectProperty* SoftProperty = CastField<FSoftObjectProperty>(Property))
 				{
 					SoftProperty->SetPropertyValue(Data, FSoftObjectPtr(FSoftObjectPath(*DefaultString)));
+				}
+				else if (FUtf8StrProperty* Utf8Property = CastField<FUtf8StrProperty>(Property))
+				{
+					const FTCHARToUTF8 Utf8(**DefaultString);
+					Utf8Property->SetPropertyValue(Data, FUtf8String(reinterpret_cast<const UTF8CHAR*>(Utf8.Get())));
 				}
 			}
 			else if (FStructProperty* StructProperty = CastField<FStructProperty>(Property))

@@ -170,10 +170,7 @@ bool FRurealRuntimeHost::Shutdown(bool bForHotReload)
 	{
 		UE_LOG(LogRureal, Error, TEXT("Rureal shutdown refused: script work did not drain; keeping %d module(s) loaded."),
 			LoadedModules.Num());
-		if (bForHotReload)
-		{
-			Rureal::Interop::ResetTaskTracker();
-		}
+		Rureal::Interop::ResetTaskTracker();
 		return false;
 	}
 
@@ -182,10 +179,7 @@ bool FRurealRuntimeHost::Shutdown(bool bForHotReload)
 		|| (bForHotReload && GetNumLiveScriptInstances() > 0))
 	{
 		UE_LOG(LogRureal, Error, TEXT("Rureal shutdown refused: script calls or instances appeared while draining work."));
-		if (bForHotReload)
-		{
-			Rureal::Interop::ResetTaskTracker();
-		}
+		Rureal::Interop::ResetTaskTracker();
 		return false;
 	}
 
@@ -275,14 +269,13 @@ bool FRurealRuntimeHost::Shutdown(bool bForHotReload)
 
 bool FRurealRuntimeHost::ReloadModules()
 {
-	const int32 PreviousModuleCount = GetNumLoadedModules();
 	if (!Shutdown(/*bForHotReload=*/true))
 	{
 		return false;
 	}
 	const bool bAllLoaded = Initialize();
 	FinalizeHotReload();
-	return bAllLoaded && GetNumLoadedModules() >= PreviousModuleCount;
+	return bAllLoaded;
 }
 
 int32 FRurealRuntimeHost::RunPanicSelfTest()
@@ -1389,14 +1382,22 @@ TArray<FString> FRurealRuntimeHost::GetNonUnloadableModules() const
 
 UObject* FRurealRuntimeHost::ResolveObjectId(uint64 ObjectId) const
 {
+	const auto IsLive = [](UObject* Object)
+	{
+		return Object != nullptr && IsValid(Object) && !Object->IsUnreachable()
+			&& !Object->HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed)
+			&& (Object->GetClass() == nullptr
+				|| (Object->GetClass()->ClassFlags & CLASS_NewerVersionExists) == 0);
+	};
+
 	if (UObject* ScriptObject = FindScriptObject(ObjectId))
 	{
-		return ScriptObject;
+		return IsLive(ScriptObject) ? ScriptObject : nullptr;
 	}
 
 	if (UObject* PooledObject = ReferencePool.FindObject(ObjectId))
 	{
-		return PooledObject;
+		return IsLive(PooledObject) ? PooledObject : nullptr;
 	}
 
 	int32 Index = 0;
@@ -1427,7 +1428,8 @@ UObject* FRurealRuntimeHost::ResolveObjectId(uint64 ObjectId) const
 		return nullptr;
 	}
 
-	return static_cast<UObject*>(Item->GetObject());
+	UObject* Object = static_cast<UObject*>(Item->GetObject());
+	return IsLive(Object) ? Object : nullptr;
 }
 
 void FRsScriptInstanceTracker::NotifyUObjectDeleted(const UObjectBase* Object, int32 Index)

@@ -118,7 +118,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealInstancedStruct)
 	bool WriteBytes(uint64 ObjectId, const ANSICHAR* PropertyName, const ANSICHAR* StructPath, const uint8* Data, int32 Length)
 	{
 		FInstancedStruct* Value = GetValue(ObjectId, PropertyName);
-		if (Value == nullptr || StructPath == nullptr)
+		if (Value == nullptr || StructPath == nullptr || Length < 0 || (Length > 0 && Data == nullptr))
 		{
 			return false;
 		}
@@ -246,7 +246,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealDataTable)
 		}
 
 		const UScriptStruct* RowStruct = Table->GetRowStruct();
-		if (RowStruct == nullptr)
+		if (RowStruct == nullptr || (RowStruct->StructFlags & STRUCT_IsPlainOldData) == 0)
 		{
 			return -1;
 		}
@@ -546,7 +546,8 @@ DECLARE_RUREAL_BINDER(Bind_URurealWorldLifecycle)
 				}
 
 				const uint64 WorldId = Rureal::Interop::MakeObjectId(World);
-				for (FWorldCleanupFn Callback : WorldCleanupCallbacks)
+				const TArray<FWorldCleanupFn> Snapshot = WorldCleanupCallbacks;
+				for (FWorldCleanupFn Callback : Snapshot)
 				{
 					if (Callback != nullptr)
 					{

@@ -123,7 +123,15 @@ FString FRsReferencePool::GetReferencerName() const
 
 void FRsReferencePool::NotifyUObjectDeleted(const UObjectBase* Object, int32 Index)
 {
-	Entries.Remove(Rureal::Interop::MakeObjectIdFromIndex(Index));
+	const FUObjectItem* Item = Index > 0 ? GUObjectArray.IndexToObject(Index) : nullptr;
+	const int32 Serial = Item != nullptr ? Item->GetSerialNumber() : 0;
+	if (Serial == 0)
+	{
+		return;
+	}
+	const uint64 ObjectId = (static_cast<uint64>(static_cast<uint32>(Serial)) << 32)
+		| static_cast<uint32>(Index);
+	Entries.Remove(ObjectId);
 }
 
 void FRsReferencePool::OnUObjectArrayShutdown()

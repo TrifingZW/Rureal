@@ -319,7 +319,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealGameplay)
 	{
 		UUserWidget* Widget = Cast<UUserWidget>(RurealGameplay::ResolveObject(WidgetId));
 		APlayerController* Controller = Cast<APlayerController>(RurealGameplay::ResolveObject(ControllerId));
-		if (Widget == nullptr)
+		if (Widget == nullptr || (ControllerId != 0 && Controller == nullptr))
 		{
 			return false;
 		}

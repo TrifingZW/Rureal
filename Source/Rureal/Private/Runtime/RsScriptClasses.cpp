@@ -2518,24 +2518,34 @@ void FRurealRuntimeHost::RollbackModuleScriptClasses(const TSet<FRsCompiledScrip
 	}
 }
 
-void FRurealRuntimeHost::ShutdownScriptClasses()
-{
-	Rureal::Script::ResetScriptPropertyCache();
-	TSet<FRsCompiledScriptClass*> ReleasedRegistrations;
-	for (TPair<UClass*, FRsCompiledScriptClass*>& Pair : CompiledClasses)
+	void FRurealRuntimeHost::ShutdownScriptClasses()
 	{
-		if (Pair.Value == nullptr || ReleasedRegistrations.Contains(Pair.Value))
+		Rureal::Script::ResetScriptPropertyCache();
+		for (const TPair<UClass*, FRsCompiledScriptClass*>& Pair : CompiledClasses)
 		{
-			continue;
+			if (Pair.Key != nullptr)
+			{
+				for (TFieldIterator<URsFunction> It(Pair.Key, EFieldIteratorFlags::ExcludeSuper); It; ++It)
+				{
+					It->RustBinding = nullptr;
+				}
+			}
 		}
-		ReleasedRegistrations.Add(Pair.Value);
+		TSet<FRsCompiledScriptClass*> ReleasedRegistrations;
+		for (TPair<UClass*, FRsCompiledScriptClass*>& Pair : CompiledClasses)
+		{
+			if (Pair.Value == nullptr || ReleasedRegistrations.Contains(Pair.Value))
+			{
+				continue;
+			}
+			ReleasedRegistrations.Add(Pair.Value);
 
-		for (FRsRustFunctionBinding* Binding : Pair.Value->FunctionBindings)
-		{
-			delete Binding;
+			for (FRsRustFunctionBinding* Binding : Pair.Value->FunctionBindings)
+			{
+				delete Binding;
+			}
+			delete Pair.Value;
 		}
-		delete Pair.Value;
-	}
 
 	CompiledClasses.Empty();
 	DuplicatedScriptClasses.Empty();

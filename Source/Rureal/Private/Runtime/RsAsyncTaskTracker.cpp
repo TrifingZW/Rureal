@@ -401,6 +401,8 @@ bool FRsAsyncTaskTracker::PrepareForModuleUnload(double TimeoutSeconds)
 		const double Remaining = Deadline - FPlatformTime::Seconds();
 		if (Remaining <= 0.0)
 		{
+			FScopeLock Lock(&Mutex);
+			bAccepting = true;
 			return false;
 		}
 		if (WakeEvent != nullptr)
