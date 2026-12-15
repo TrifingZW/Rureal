@@ -18,6 +18,8 @@ void FRsInstanceTable::Initialize()
 		return;
 	}
 
+	// 监听器注册之前不可能收到删除通知；清掉上一轮可能遗留的 id。
+	PendingDeletions.Empty();
 	GUObjectArray.AddUObjectDeleteListener(this);
 	bInitialized = true;
 }
@@ -29,8 +31,12 @@ void FRsInstanceTable::Shutdown()
 		return;
 	}
 
+	// 对象数组的监听器锁保证：移除返回后不再有通知在执行或入队。
 	GUObjectArray.RemoveUObjectDeleteListener(this);
 	bInitialized = false;
+
+	// 排队的 id 属于即将注销的回调，不能留到下一次 Initialize。
+	PendingDeletions.Empty();
 
 	// 模块注销回调之前，先让每个仍存活的存储条目完成析构。
 	// Snapshot both maps: callbacks may reenter the host and mutate them.
@@ -111,22 +117,62 @@ int32 FRsInstanceTable::Num() const
 
 void FRsInstanceTable::NotifyUObjectDeleted(const UObjectBase* Object, int32 Index)
 {
+	// 删除通知不得为未固定序列号的对象新建弱引用身份。
 	const FUObjectItem* Item = Index > 0 ? GUObjectArray.IndexToObject(Index) : nullptr;
 	const int32 Serial = Item != nullptr ? Item->GetSerialNumber() : 0;
 	if (Serial == 0)
 	{
 		return;
 	}
+	// 并行清扫可能已将槽位交给新对象；迟到通知不得摘掉新对象的存储。
+	if (const UObjectBase* Occupant = Item->GetObject(); Occupant != nullptr && Occupant != Object)
+	{
+		return;
+	}
 	const uint64 ObjectId = (static_cast<uint64>(static_cast<uint32>(Serial)) << 32)
 		| static_cast<uint32>(Index);
 
-	void* Storage = nullptr;
-	if (!StorageById.RemoveAndCopyValue(ObjectId, Storage))
+	if (!IsInGameThread())
+	{
+		// 存储、回调列表和 Rust 删除回调均由游戏线程独占；清扫线程只入队。
+		// 按 id 幂等，重复排队或排队后又同步处理都不会二次调用回调。
+		PendingDeletions.Enqueue(ObjectId);
+		return;
+	}
+
+	ProcessDeletion(ObjectId);
+}
+
+void FRsInstanceTable::DrainDeletions()
+{
+	if (!IsInGameThread())
 	{
 		return;
 	}
 
-	const TArray<FDeletionCallback> Snapshot = DeletionCallbacks;
+	uint64 ObjectId = 0;
+	while (PendingDeletions.Dequeue(ObjectId))
+	{
+		ProcessDeletion(ObjectId);
+	}
+}
+
+void FRsInstanceTable::ProcessDeletion(uint64 ObjectId)
+{
+	check(IsInGameThread());
+
+	void* Storage = nullptr;
+	if (!StorageById.RemoveAndCopyValue(ObjectId, Storage) || Storage == nullptr)
+	{
+		return;
+	}
+
+	// 先拷贝再调用：回调可能注册/注销回调，或触发同一表的另一次删除。
+	TArray<FDeletionCallback> Snapshot;
+	if (DeletionCallbacks.Num() > 0)
+	{
+		Snapshot = DeletionCallbacks;
+	}
 	for (const FDeletionCallback& Callback : Snapshot)
 	{
 		Callback.Function(ObjectId, Storage);
@@ -137,6 +183,8 @@ void FRsInstanceTable::OnUObjectArrayShutdown()
 {
 	GUObjectArray.RemoveUObjectDeleteListener(this);
 	bInitialized = false;
+	// 引擎关闭后不会再排空；丢弃排队 id 以免注销回调后仍被引用。
+	PendingDeletions.Empty();
 	StorageById.Empty();
 	DeletionCallbacks.Reset();
 }

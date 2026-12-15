@@ -224,6 +224,56 @@ int32 FRsAsyncTaskTracker::CountStartedTasksForToken(uint64 Token) const
 	return Count;
 }
 
+int32 FRsAsyncTaskTracker::CountTasksForToken(uint64 Token) const
+{
+	if (Token == 0)
+	{
+		return 0;
+	}
+
+	FScopeLock Lock(&Mutex);
+	int32 Count = 0;
+	for (const TPair<uint64, TSharedPtr<FTask, ESPMode::ThreadSafe>>& Pair : Tasks)
+	{
+		if (Pair.Value.IsValid() && Pair.Value->Token == Token)
+		{
+			++Count;
+		}
+	}
+	return Count;
+}
+
+bool FRsAsyncTaskTracker::WaitForTasksForToken(uint64 Token, double TimeoutSeconds)
+{
+	if (!IsInGameThread())
+	{
+		UE_LOG(LogRureal, Error, TEXT("Task tracker: token wait must run on the game thread."));
+		return false;
+	}
+
+	if (Token == 0)
+	{
+		return true;
+	}
+
+	const double Deadline = FPlatformTime::Seconds() + FMath::Max(0.0, TimeoutSeconds);
+	for (;;)
+	{
+		if (CountTasksForToken(Token) == 0)
+		{
+			return true;
+		}
+
+		if (FPlatformTime::Seconds() >= Deadline)
+		{
+			return false;
+		}
+		// Poll instead of using WakeEvent: an unrelated background task may keep
+		// BackgroundPending above zero and the event silent.
+		FPlatformProcess::Sleep(0.001f);
+	}
+}
+
 void FRsAsyncTaskTracker::Dispatch(const TSharedPtr<FTask, ESPMode::ThreadSafe>& Task)
 {
 	// The process-wide tracker outlives its TaskGraph work.
@@ -414,31 +464,10 @@ bool FRsAsyncTaskTracker::PrepareForModuleUnload(double TimeoutSeconds)
 
 void FRsAsyncTaskTracker::Reset()
 {
-	TArray<FCanceledPayload> PayloadsToDestroy;
-	{
-		FScopeLock Lock(&Mutex);
-		bAccepting = true;
-
-		TArray<uint64> ToRemove;
-		for (const TPair<uint64, TSharedPtr<FTask, ESPMode::ThreadSafe>>& Pair : Tasks)
-		{
-			const TSharedPtr<FTask, ESPMode::ThreadSafe>& Task = Pair.Value;
-			if (!Task.IsValid() || Task->bStarted)
-			{
-				continue;
-			}
-
-			CancelTaskLocked(*Task, PayloadsToDestroy);
-			ToRemove.Add(Pair.Key);
-		}
-		for (uint64 Id : ToRemove)
-		{
-			Tasks.Remove(Id);
-		}
-		SignalNoBackgroundWorkLocked();
-	}
-
-	DestroyCanceledPayloads(PayloadsToDestroy);
+	// Restore acceptance only. Queued work may belong to another live module,
+	// so Reset must not cancel it.
+	FScopeLock Lock(&Mutex);
+	bAccepting = true;
 }
 
 namespace
@@ -470,7 +499,9 @@ namespace
 bool Rureal::Interop::RunTaskLifecycleSelfTest()
 {
 	FRsAsyncTaskTracker& Tracker = FRsAsyncTaskTracker::Get();
-	Tracker.Reset();
+	// A private token keeps the self-test from cancelling work owned by live modules.
+	static std::atomic<uint64> NextSelfTestToken{0x5253525445535401ULL};
+	const uint64 Token = NextSelfTestToken.fetch_add(1, std::memory_order_relaxed);
 
 	constexpr int32 MaxWaitMilliseconds = 5000;
 
@@ -479,48 +510,49 @@ bool Rureal::Interop::RunTaskLifecycleSelfTest()
 	GTaskSelfTestScheduleAccepted.store(false);
 	const int32 GameCallbacksBefore = GTaskSelfTestCallbacks.load();
 	const int32 GameDestroysBefore = GTaskSelfTestDestroys.load();
-	AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [&Tracker]()
+	AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [&Tracker, Token]()
 	{
 		GTaskSelfTestScheduleAccepted.store(
-			Tracker.ScheduleGameThread(TaskSelfTestCallback, TaskSelfTestDestroy, nullptr));
+			Tracker.ScheduleGameThreadForToken(TaskSelfTestCallback, TaskSelfTestDestroy, nullptr, Token));
 		GTaskSelfTestScheduled.store(true);
 	});
 	for (int32 Attempt = 0; Attempt < MaxWaitMilliseconds && !GTaskSelfTestScheduled.load(); ++Attempt)
 	{
 		FPlatformProcess::Sleep(0.001f);
 	}
-	const bool bGameDrained = Tracker.PrepareForModuleUnload(2.0);
+	const int32 GameCanceled = Tracker.CancelQueuedTasksForToken(Token);
 	const bool bGamePassed = GTaskSelfTestScheduleAccepted.load()
-		&& bGameDrained
+		&& GameCanceled == 1
 		&& GTaskSelfTestCallbacks.load() == GameCallbacksBefore
 		&& GTaskSelfTestDestroys.load() == GameDestroysBefore + 1;
 	UE_LOG(LogRureal, Log,
-		TEXT("Task self-test detail: game accepted=%d scheduled=%d drained=%d callbacks %d->%d destroys %d->%d."),
+		TEXT("Task self-test detail: game accepted=%d scheduled=%d canceled=%d callbacks %d->%d destroys %d->%d."),
 		GTaskSelfTestScheduleAccepted.load() ? 1 : 0,
 		GTaskSelfTestScheduled.load() ? 1 : 0,
-		bGameDrained ? 1 : 0,
+		GameCanceled,
 		GameCallbacksBefore,
 		GTaskSelfTestCallbacks.load(),
 		GameDestroysBefore,
 		GTaskSelfTestDestroys.load());
-	Tracker.Reset();
 
-	// 等待后台任务真正开始后再卸载，验证 Prepare 会等待运行中的任务而不是取消它。
+	// 等待后台任务真正开始后再等待，验证运行中的任务不会被取消。
 	GTaskSelfTestBackgroundStarted.store(false);
 	const int32 BackgroundCallbacksBefore = GTaskSelfTestCallbacks.load();
 	const int32 BackgroundDestroysBefore = GTaskSelfTestDestroys.load();
-	const bool bBackgroundAccepted =
-		Tracker.ScheduleBackground(TaskSelfTestBackgroundCallback, TaskSelfTestDestroy, nullptr);
+	const bool bBackgroundAccepted = Tracker.ScheduleBackgroundForToken(
+		TaskSelfTestBackgroundCallback, TaskSelfTestDestroy, nullptr, Token);
 	for (int32 Attempt = 0; Attempt < MaxWaitMilliseconds && !GTaskSelfTestBackgroundStarted.load(); ++Attempt)
 	{
 		FPlatformProcess::Sleep(0.001f);
 	}
-	const bool bBackgroundDrained = Tracker.PrepareForModuleUnload(5.0);
+	const bool bBackgroundDrained = Tracker.WaitForTasksForToken(Token, 5.0);
 	const bool bBackgroundPassed = bBackgroundAccepted
+		&& GTaskSelfTestBackgroundStarted.load()
 		&& bBackgroundDrained
 		&& GTaskSelfTestCallbacks.load() == BackgroundCallbacksBefore + 1
 		&& GTaskSelfTestDestroys.load() == BackgroundDestroysBefore;
-	Tracker.Reset();
+	// Best-effort cleanup if the background task never started.
+	Tracker.CancelQueuedTasksForToken(Token);
 
 	const bool bPassed = bGamePassed && bBackgroundPassed;
 	UE_LOG(LogRureal, Log,

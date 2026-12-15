@@ -63,6 +63,15 @@ public:
 	/** 该模块已开始但尚未结束的任务数；用于报告无法撤销的工作。 */
 	int32 CountStartedTasksForToken(uint64 Token) const;
 
+	/** 该模块仍被跟踪的任务数（含已开始与未开始）。 */
+	int32 CountTasksForToken(uint64 Token) const;
+
+	/**
+	 * 等待该模块的任务全部结束；不影响全局接收状态，也不取消其它模块的任务。
+	 * 必须在游戏线程调用。
+	 */
+	bool WaitForTasksForToken(uint64 Token, double TimeoutSeconds);
+
 	/** 当前仍被跟踪的任务数（含已开始与未开始）。 */
 	int32 GetPendingCount() const;
 
@@ -76,7 +85,7 @@ public:
 	 */
 	bool PrepareForModuleUnload(double TimeoutSeconds);
 
-	/** 在成功卸载或模块重新初始化后恢复接收任务。 */
+	/** 在成功卸载或模块重新初始化后恢复接收任务；保留其它模块已排队的任务。 */
 	void Reset();
 
 private:

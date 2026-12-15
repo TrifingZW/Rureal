@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Containers/Queue.h"
 #include "UObject/GCObject.h"
 #include "UObject/ObjectPtr.h"
 #include "UObject/UObjectArray.h"
@@ -49,6 +50,12 @@ public:
 	/** 已注册对象的数量。 */
 	int32 Num() const;
 
+	/**
+	 * 在游戏线程处理并行清扫线程排队的删除。非游戏线程调用时为空操作，
+	 * 重复排队的 id 在条目已移除后为空操作。
+	 */
+	void DrainDeletions();
+
 	// FGCObject 接口
 	virtual void AddReferencedObjects(FReferenceCollector& Collector) override;
 	virtual FString GetReferencerName() const override;
@@ -64,6 +71,11 @@ private:
 		int32 StrongCount = 0;
 	};
 
+	/** 仅在游戏线程移除条目。 */
+	void ProcessDeletion(uint64 ObjectId);
+
 	TMap<uint64, FEntry> Entries;
+	/** 并行清扫线程只入队 id；Entries 仍由游戏线程独占。 */
+	TQueue<uint64, EQueueMode::Mpsc> PendingDeletions;
 	bool bInitialized = false;
 };

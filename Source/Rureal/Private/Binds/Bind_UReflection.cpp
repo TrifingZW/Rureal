@@ -86,6 +86,8 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 		int32 ActiveCallbackOperations = 0;
 		bool bCallbacksDraining = false;
 		bool bCallbackDrainInProgress = false;
+		bool bCallbackDrainPrepared = false;
+		bool bCallbacksDrainingRestoreValue = false;
 		bool bClearingWorldCallbacks = false;
 
 		bool CanEnqueueScriptCallback()
@@ -3018,6 +3020,23 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 		Rureal::Script::TryDecodeTextWire(Utf8, *reinterpret_cast<FText*>(Slot));
 	}
 
+	bool SetTextParamChecked(uint8* Slot, const ANSICHAR* Utf8)
+	{
+		if (Slot == nullptr || Utf8 == nullptr)
+		{
+			return false;
+		}
+
+		FText Decoded;
+		if (!Rureal::Script::TryDecodeTextWire(Utf8, Decoded))
+		{
+			UE_LOG(LogRureal, Warning, TEXT("SetTextParamChecked: malformed RFT2 text wire rejected."));
+			return false;
+		}
+		*reinterpret_cast<FText*>(Slot) = MoveTemp(Decoded);
+		return true;
+	}
+
 	int32 CopyTextParam(const uint8* Slot, ANSICHAR* Out, int32 Capacity)
 	{
 		if (Slot == nullptr)
@@ -3561,7 +3580,7 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 
 namespace Rureal::Interop
 {
-	bool PrepareForModuleUnload(double TimeoutSeconds)
+	bool BeginModuleUnload(double TimeoutSeconds)
 	{
 		using namespace Bind_UReflection;
 		if (!IsInGameThread() || ActiveCallbackOperations != 0 || bCallbackDrainInProgress)
@@ -3571,6 +3590,7 @@ namespace Rureal::Interop
 
 		TGuardValue<bool> Drain(bCallbackDrainInProgress, true);
 		const bool bWasDraining = bCallbacksDraining;
+		bCallbacksDrainingRestoreValue = bWasDraining;
 		bCallbacksDraining = true;
 		if (!FRsAsyncTaskTracker::Get().PrepareForModuleUnload(TimeoutSeconds))
 		{
@@ -3578,7 +3598,59 @@ namespace Rureal::Interop
 			return false;
 		}
 
+		bCallbackDrainPrepared = true;
+		return true;
+	}
+
+	bool CommitModuleUnload()
+	{
+		using namespace Bind_UReflection;
+		if (!IsInGameThread() || ActiveCallbackOperations != 0 || bCallbackDrainInProgress
+			|| !bCallbackDrainPrepared)
+		{
+			return false;
+		}
+
+		TGuardValue<bool> Drain(bCallbackDrainInProgress, true);
+		bCallbacksDraining = true;
 		ClearAllTimersAndDefers();
+		bCallbackDrainPrepared = false;
+		return true;
+	}
+
+	bool AbortModuleUnload()
+	{
+		using namespace Bind_UReflection;
+		if (!IsInGameThread() || ActiveCallbackOperations != 0 || bCallbackDrainInProgress)
+		{
+			return false;
+		}
+
+		TGuardValue<bool> Drain(bCallbackDrainInProgress, true);
+		if (bCallbackDrainPrepared)
+		{
+			const bool bRestore = bCallbacksDrainingRestoreValue;
+			bCallbacksDraining = bRestore;
+			bCallbackDrainPrepared = false;
+			if (!bRestore)
+			{
+				FRsAsyncTaskTracker::Get().Reset();
+			}
+		}
+		return true;
+	}
+
+	bool PrepareForModuleUnload(double TimeoutSeconds)
+	{
+		if (!BeginModuleUnload(TimeoutSeconds))
+		{
+			return false;
+		}
+		if (!CommitModuleUnload())
+		{
+			AbortModuleUnload();
+			return false;
+		}
 		return true;
 	}
 
@@ -3591,9 +3663,9 @@ namespace Rureal::Interop
 		}
 
 		TGuardValue<bool> Reset(bCallbackDrainInProgress, true);
-		bCallbacksDraining = true;
 		FRsAsyncTaskTracker::Get().Reset();
 		bCallbacksDraining = false;
+		bCallbackDrainPrepared = false;
 	}
 
 	int32 GetPendingTaskCount()

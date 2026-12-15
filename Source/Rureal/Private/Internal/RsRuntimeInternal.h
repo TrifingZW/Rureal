@@ -95,11 +95,20 @@ namespace Rureal::Internal
 		return ReportScriptPointerContractViolation(Violation.Field, Violation.Nullability, Context);
 	}
 
+	/** 为一次脚本调用建立独立 panic 诊断作用域。 */
+	uint64 BeginPendingScriptExceptionScope();
+
+	/** 结束脚本调用诊断作用域。 */
+	void EndPendingScriptExceptionScope(uint64 Token);
+
 	/** 清除为下一次脚本调用捕获的 panic 信息。 */
 	void ClearPendingScriptException();
 
 	/** 取出上一次脚本调用期间捕获的 panic 信息。 */
 	bool ConsumePendingScriptException(FString& OutMessage);
+
+	/** 按调用作用域取出 panic 信息；失败调用可选择携带未归属的工作线程诊断。 */
+	bool ConsumePendingScriptException(uint64 Token, FString& OutMessage, bool bIncludeUnscoped);
 
 	/** 按对象路径或原生短名解析类。 */
 	UClass* ResolveClassPath(const ANSICHAR* Path);

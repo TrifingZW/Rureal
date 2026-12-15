@@ -50,6 +50,7 @@ using Rureal::Internal::NotifyScriptTypeRegistered;
 using Rureal::Internal::ValidateBorrowedTable;
 using Rureal::Internal::ValidateScriptMetadataTable;
 
+
 namespace
 {
 	bool ValidateScriptClassDescriptorHeader(
@@ -617,6 +618,49 @@ namespace
 #endif
 
 		NewClass->MarkAsGarbage();
+	}
+
+	/**
+	 * 移除失败入口新增脚本类的普通路径/短名可见性，同时保留已被引用的对象。
+	 * 不标记垃圾：CDO、Blueprint 或 C++ 仍可能持有这些字段。
+	 */
+	void QuarantineFailedScriptClass(UClass* Class)
+	{
+		if (Class == nullptr)
+		{
+			return;
+		}
+
+		const FString OriginalPath = Class->GetPathName();
+#if WITH_EDITORONLY_DATA
+		UObject* OwningBlueprint = Class->ClassGeneratedBy;
+#endif
+
+		Class->ClearFlags(RF_Public | RF_Standalone);
+		Class->SetFlags(RF_Transient);
+		Class->RemoveFromRoot();
+
+		UPackage* TransientPackage = GetTransientPackage();
+		const FString QuarantineName = MakeUniqueObjectName(
+			TransientPackage, Class->GetClass(), FName(TEXT("RurealFailedEntry"))).ToString();
+		if (!Class->UObject::Rename(*QuarantineName, TransientPackage,
+			REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty))
+		{
+			UE_LOG(LogRureal, Error,
+				TEXT("Failed to quarantine script class '%s'; UE lookups may still find it."), *OriginalPath);
+		}
+
+#if WITH_EDITORONLY_DATA
+		if (OwningBlueprint != nullptr)
+		{
+			OwningBlueprint->ClearFlags(RF_Public | RF_Standalone);
+			OwningBlueprint->SetFlags(RF_Transient);
+			const FString BlueprintQuarantineName = MakeUniqueObjectName(
+				TransientPackage, OwningBlueprint->GetClass(), FName(TEXT("RurealFailedEntry"))).ToString();
+			OwningBlueprint->Rename(*BlueprintQuarantineName, TransientPackage,
+				REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty);
+		}
+#endif
 	}
 
 	/** 脚本类从父类继承的类标志。 */
@@ -2185,14 +2229,16 @@ void FRurealRuntimeHost::OnScriptInstanceCreated(UObject* Object)
 			continue;
 		}
 		// void(u64) 的 ABI 不变。宏包装器在未安装状态（包括 panic）时上报异常。
-		Rureal::Internal::ClearPendingScriptException();
+		const uint64 ExceptionToken = Rureal::Internal::BeginPendingScriptExceptionScope();
 		Current->CreateInstance(ObjectId);
 		FString Failure;
+		const bool bReportedFailure = Rureal::Internal::ConsumePendingScriptException(ExceptionToken, Failure, false);
+		Rureal::Internal::EndPendingScriptExceptionScope(ExceptionToken);
 		// 构造回调返回后必须重新核对对象标志和声明链：对象可能已进入销毁或垃圾
 		// 状态，同 ID 的嵌套删除会把 ChangingScriptInstances 翻成 false。任一失效
 		// 都从当前层开始逆序撤销，不发布半成品链，也不清除嵌套回调留下的失效标记。
 		const UObject* LiveObject = WeakObject.Get();
-		if (Rureal::Internal::ConsumePendingScriptException(Failure) || !ChangingScriptInstances.FindRef(ObjectId)
+		if (bReportedFailure || !ChangingScriptInstances.FindRef(ObjectId)
 			|| LiveObject == nullptr
 			|| LiveObject->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject | RF_BeginDestroyed | RF_FinishDestroyed | RF_NewerVersionExists)
 			|| ResolveScriptDeclarationChain(LiveObject->GetClass()) != Leaf)
@@ -2353,8 +2399,10 @@ void FRurealRuntimeHost::DestroyScriptDeclarations(uint64 ObjectId, FRsCompiledS
 	{
 		if (It->DestroyInstance != nullptr)
 		{
+			const uint64 ExceptionToken = Rureal::Internal::BeginPendingScriptExceptionScope();
 			It->DestroyInstance(ObjectId);
-			Rureal::Internal::ClearPendingScriptException(); // Drop panic 已上报，不中断其它声明。
+			// Drop 期间的 panic 已上报，不影响其它声明的清理。
+			Rureal::Internal::EndPendingScriptExceptionScope(ExceptionToken);
 		}
 	}
 }
@@ -2468,6 +2516,17 @@ void FRurealRuntimeHost::RollbackModuleScriptClasses(const TSet<FRsCompiledScrip
 		}
 	}
 
+	// A rebuilt class and its previous registration share the same UClass. Only
+	// classes introduced by this failed entry may be quarantined.
+	TSet<UClass*> PreviouslyRegisteredClasses;
+	for (FRsCompiledScriptClass* Previous : PreviousRegistrations)
+	{
+		if (Previous != nullptr && Previous->Class != nullptr)
+		{
+			PreviouslyRegisteredClasses.Add(Previous->Class);
+		}
+	}
+
 	Rureal::Script::ResetScriptPropertyCache();
 	for (UClass* Class : ClassesToRemove)
 	{
@@ -2509,6 +2568,10 @@ void FRurealRuntimeHost::RollbackModuleScriptClasses(const TSet<FRsCompiledScrip
 		{
 			ScriptClasses.Remove(Class->GetScriptClassName());
 			// Keep any UE object already referenced by a CDO or Blueprint alive but inert.
+			if (!PreviouslyRegisteredClasses.Contains(Class))
+			{
+				QuarantineFailedScriptClass(Class);
+			}
 		}
 		for (FRsRustFunctionBinding* Binding : Compiled->FunctionBindings)
 		{

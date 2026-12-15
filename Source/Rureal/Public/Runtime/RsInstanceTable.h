@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Containers/Queue.h"
 #include "UObject/UObjectArray.h"
 
 /**
@@ -43,6 +44,12 @@ public:
 	/** 已关联的存储条目数量。 */
 	int32 Num() const;
 
+	/**
+	 * 在游戏线程处理并行清扫线程排队的删除。非游戏线程调用时为空操作，
+	 * 重复排队的 id 在条目已移除后为空操作。
+	 */
+	void DrainDeletions();
+
 	// FUObjectArray::FUObjectDeleteListener 接口
 	virtual void NotifyUObjectDeleted(const UObjectBase* Object, int32 Index) override;
 	virtual void OnUObjectArrayShutdown() override;
@@ -54,7 +61,12 @@ private:
 		uint64 EntryId;
 	};
 
+	/** 仅在游戏线程移除存储并调用回调。 */
+	void ProcessDeletion(uint64 ObjectId);
+
 	TMap<uint64, void*> StorageById;
 	TArray<FDeletionCallback> DeletionCallbacks;
+	/** 并行清扫线程只入队 id；存储和回调仍由游戏线程独占。 */
+	TQueue<uint64, EQueueMode::Mpsc> PendingDeletions;
 	bool bInitialized = false;
 };

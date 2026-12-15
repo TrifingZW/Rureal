@@ -82,6 +82,7 @@ lazy_reflection_bind!(get_param_optional_text_checked, Bind_RsScript, GetParamOp
 lazy_reflection_bind!(get_param_optional_bits, Bind_RsScript, GetParamOptionalBits => GetParamOptionalBitsFn);
 lazy_reflection_bind!(set_param_optional_bits, Bind_RsScript, SetParamOptionalBits => SetParamOptionalBitsFn);
 lazy_reflection_bind!(set_return_optional_bits, Bind_RsScript, SetReturnOptionalBits => SetReturnOptionalBitsFn);
+
 lazy_reflection_bind!(get_param_element_bits_checked, Bind_RsScript, GetParamElementBitsChecked => GetParamElementBitsCheckedFn);
 lazy_reflection_bind!(get_param_element_bits_checked_v2, Bind_RsScript, GetParamElementBitsCheckedV2 => GetParamElementBitsCheckedV2Fn);
 lazy_reflection_bind!(get_param_element_object_checked, Bind_RsScript, GetParamElementObjectChecked => GetParamElementObjectCheckedFn);
@@ -411,15 +412,25 @@ pub unsafe fn write_param_text(
     let Some(params) = params(context) else {
         return false;
     };
-    let Some(reflection) = binds::reflection() else {
-        return false;
-    };
     let Some(value) = value.try_to_wire().and_then(|wire| CString::new(wire).ok()) else {
         return false;
     };
 
     // SAFETY: 该槽位持有已初始化的 FText。
-    unsafe { (reflection.set_text_param)(params.add(offset as usize), value.as_ptr()) };
+    write_text_slot(unsafe { params.add(offset as usize) }, &value)
+}
+
+/// 优先使用校验版 setter；旧宿主没有该绑定时退回未校验写入。
+fn write_text_slot(slot: *mut u8, wire: &CString) -> bool {
+    let Some(reflection) = binds::reflection() else {
+        return false;
+    };
+    if let Some(checked) = reflection.set_text_param_checked {
+        // SAFETY: 槽位持有已初始化的 FText，wire 以 NUL 结尾。
+        return unsafe { checked(slot, wire.as_ptr()) };
+    }
+    // SAFETY: 槽位持有已初始化的 FText，wire 以 NUL 结尾。
+    unsafe { (reflection.set_text_param)(slot, wire.as_ptr()) };
     true
 }
 
@@ -805,18 +816,12 @@ pub unsafe fn write_return_text(
     let Some(address) = return_address(context) else {
         return false;
     };
-    let Some(reflection) = binds::reflection() else {
-        return false;
-    };
     let Some(value) = value.try_to_wire().and_then(|wire| CString::new(wire).ok()) else {
         return false;
     };
 
     // SAFETY: 返回槽位持有已初始化的 FText。
-    unsafe {
-        (reflection.set_text_param)(address, value.as_ptr());
-    }
-    true
+    write_text_slot(address, &value)
 }
 
 /// 写入 `FSoftObjectPtr` 返回路径。

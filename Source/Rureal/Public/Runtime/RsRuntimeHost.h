@@ -436,6 +436,8 @@ private:
 	TMap<uint64, TWeakObjectPtr<UObject>> ScriptObjects;
 	TUniquePtr<FRsScriptInstanceTracker> ScriptInstanceTracker;
 	FDelegateHandle ScriptDeletionHandle;
+	FDelegateHandle InstanceTableDeletionHandle;
+	FDelegateHandle ReferencePoolDeletionHandle;
 	/** 依赖项尚未注册的脚本类。 */
 	TArray<FPendingScriptClass> PendingScriptClasses;
 	TArray<TWeakObjectPtr<UClass>> PreviousScriptClasses;

@@ -20,6 +20,7 @@ RUREAL_KEYED_BINDING(Bind_UReflection, CopyStringParam, "Bind_UReflection_CopySt
 RUREAL_KEYED_BINDING(Bind_UReflection, SetNameParam, "Bind_UReflection_SetNameParam_v1_void_bytes_utf8_c64", Void, Bytes, Utf8)
 RUREAL_KEYED_BINDING(Bind_UReflection, CopyNameParam, "Bind_UReflection_CopyNameParam_v1_i32_constbytes_utf8out_i32_c64", I32, ConstBytes, Utf8Out, I32)
 RUREAL_KEYED_BINDING(Bind_UReflection, SetTextParam, "Bind_UReflection_SetTextParam_v1_void_bytes_utf8_c64", Void, Bytes, Utf8)
+RUREAL_KEYED_BINDING(Bind_UReflection, SetTextParamChecked, "Bind_UReflection_SetTextParamChecked_v1_bool_bytes_utf8_c64", Bool, Bytes, Utf8)
 RUREAL_KEYED_BINDING(Bind_UReflection, CopyTextParam, "Bind_UReflection_CopyTextParam_v1_i32_constbytes_utf8out_i32_c64", I32, ConstBytes, Utf8Out, I32)
 RUREAL_KEYED_BINDING(Bind_UReflection, SetSoftPathParam, "Bind_UReflection_SetSoftPathParam_v1_void_bytes_utf8_c64", Void, Bytes, Utf8)
 RUREAL_KEYED_BINDING(Bind_UReflection, CopySoftPathParam, "Bind_UReflection_CopySoftPathParam_v1_i32_constbytes_utf8out_i32_c64", I32, ConstBytes, Utf8Out, I32)

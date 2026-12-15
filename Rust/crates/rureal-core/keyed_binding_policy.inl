@@ -47,6 +47,7 @@ RUREAL_BINDING_POLICY(ReflectionRequired, Bind_UReflection, CopyStringParam, cop
 RUREAL_BINDING_POLICY(ReflectionRequired, Bind_UReflection, SetNameParam, set_name_param)
 RUREAL_BINDING_POLICY(ReflectionRequired, Bind_UReflection, CopyNameParam, copy_name_param)
 RUREAL_BINDING_POLICY(ReflectionRequired, Bind_UReflection, SetTextParam, set_text_param)
+RUREAL_BINDING_POLICY(ReflectionOptional, Bind_UReflection, SetTextParamChecked, set_text_param_checked)
 RUREAL_BINDING_POLICY(ReflectionRequired, Bind_UReflection, CopyTextParam, copy_text_param)
 RUREAL_BINDING_POLICY(ReflectionRequired, Bind_UReflection, SetSoftPathParam, set_soft_path_param)
 RUREAL_BINDING_POLICY(ReflectionRequired, Bind_UReflection, CopySoftPathParam, copy_soft_path_param)

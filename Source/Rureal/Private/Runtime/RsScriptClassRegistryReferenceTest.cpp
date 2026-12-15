@@ -184,6 +184,35 @@ bool FRsScriptClassRegistryReferenceTest::RunTest(const FString& Parameters)
 			Host.FindScriptClass(FName(*Registration.Name)));
 	}
 
+	// Unresolved object/interface references must be rejected instead of widening
+	// the declared type to UObject/UInterface.
+	{
+		FRsScriptPropertyDescriptor ObjectProperty;
+		ObjectProperty.Name = "Target";
+		ObjectProperty.Kind = static_cast<uint32>(EScriptTypeKind::Object);
+		ObjectProperty.TypePath = "/Script/Missing.MissingObject";
+		const FRegistration Registration = MakeProbe({}, {ObjectProperty}, ActorBase);
+		AddExpectedError(TEXT("object class not found"), EAutomationExpectedErrorFlags::Contains, 1);
+		AddExpectedError(TEXT("has an unsupported declared type"), EAutomationExpectedErrorFlags::Contains, 1);
+		TestFalse(TEXT("An unresolved object type path is rejected"),
+			Host.RegisterScriptClass(Registration.Descriptor));
+		TestNull(TEXT("The class with an unresolved object type is not registered"),
+			Host.FindScriptClass(FName(*Registration.Name)));
+	}
+	{
+		FRsScriptPropertyDescriptor InterfaceProperty;
+		InterfaceProperty.Name = "Target";
+		InterfaceProperty.Kind = static_cast<uint32>(EScriptTypeKind::Interface);
+		InterfaceProperty.TypePath = "/Script/Missing.MissingInterface";
+		const FRegistration Registration = MakeProbe({}, {InterfaceProperty}, ActorBase);
+		AddExpectedError(TEXT("interface class not found"), EAutomationExpectedErrorFlags::Contains, 1);
+		AddExpectedError(TEXT("has an unsupported declared type"), EAutomationExpectedErrorFlags::Contains, 1);
+		TestFalse(TEXT("An unresolved interface type path is rejected"),
+			Host.RegisterScriptClass(Registration.Descriptor));
+		TestNull(TEXT("The class with an unresolved interface type is not registered"),
+			Host.FindScriptClass(FName(*Registration.Name)));
+	}
+
 	return true;
 }
 

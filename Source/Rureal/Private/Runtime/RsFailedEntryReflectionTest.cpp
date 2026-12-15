@@ -360,6 +360,16 @@ bool FRsFailedEntryScriptClassTest::RunTest(const FString& Parameters)
 		Staged != nullptr && !Host.CompiledClasses.Contains(Staged));
 	TestTrue(TEXT("Failed class function binding cleared"),
 		StagedFunction != nullptr && StagedFunction->RustBinding == nullptr);
+	// Quarantine must remove the failed generation from ordinary UE lookup while
+	// leaving the referenced class and function objects alive above.
+	const FString FailedClassPath = TEXT("/Script/RurealGenerated.") + Name + TEXT("_C");
+	TestNull(TEXT("Failed class path no longer resolves"), FindObject<UClass>(nullptr, *FailedClassPath));
+	TestNull(TEXT("Failed blueprint path no longer resolves"),
+		FindObject<UObject>(nullptr, *(TEXT("/Script/RurealGenerated.") + Name)));
+	TestNull(TEXT("Failed class short name no longer resolves"),
+		FindFirstObject<UClass>(*(Name + TEXT("_C")), EFindFirstObjectOptions::NativeFirst));
+	TestNull(TEXT("Failed class friendly short name no longer resolves"),
+		FindFirstObject<UClass>(*Name, EFindFirstObjectOptions::NativeFirst));
 	TestNotNull(TEXT("Existing fixture class remains registered"),
 		Host.FindScriptClass(FName(TEXT("ATestRustActor"))));
 	return true;

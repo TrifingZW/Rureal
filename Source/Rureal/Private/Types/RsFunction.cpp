@@ -15,8 +15,10 @@
 #include "UObject/Stack.h"
 #include "UObject/UnrealType.h"
 
-using Rureal::Internal::ClearPendingScriptException;
+#include "Misc/ScopeExit.h"
+
 using Rureal::Internal::ConsumePendingScriptException;
+
 
 namespace
 {
@@ -369,7 +371,8 @@ bool URsFunction::DispatchRust(UObject* ObjectToInvokeOn, FFrame& Stack, uint8* 
 		Host->BindDeclaredScriptDelegates(ObjectToInvokeOn);
 	}
 
-	ClearPendingScriptException();
+	const uint64 ExceptionToken = Rureal::Internal::BeginPendingScriptExceptionScope();
+	ON_SCOPE_EXIT { Rureal::Internal::EndPendingScriptExceptionScope(ExceptionToken); };
 	const uint64 ObjectId = ObjectToInvokeOn != nullptr
 		? Rureal::Interop::MakeObjectId(ObjectToInvokeOn)
 		: 0;
@@ -421,7 +424,7 @@ bool URsFunction::DispatchRust(UObject* ObjectToInvokeOn, FFrame& Stack, uint8* 
 	}
 
 	FString ExceptionMessage;
-	if (!ConsumePendingScriptException(ExceptionMessage))
+	if (!ConsumePendingScriptException(ExceptionToken, ExceptionMessage, /*bIncludeUnscoped=*/true))
 	{
 		ExceptionMessage = FString::Printf(
 			TEXT("Rust script function '%s' failed with code %d."),

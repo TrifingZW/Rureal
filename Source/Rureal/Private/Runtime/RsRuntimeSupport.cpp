@@ -20,11 +20,20 @@
 #include "UObject/UnrealType.h"
 
 #include "Misc/Paths.h"
+#include "HAL/PlatformTLS.h"
+
+#include <atomic>
 
 namespace
 {
 	constexpr TCHAR ScriptPackageName[] = TEXT("/Script/RurealGenerated");
 	thread_local FString GPendingScriptException;
+	thread_local TArray<uint64> GScriptExceptionScopes;
+	std::atomic<uint64> GNextScriptExceptionToken{1};
+	FCriticalSection GScriptExceptionMutex;
+	TMap<uint64, FString> GScriptExceptionsByToken;
+	TArray<TPair<uint32, FString>> GUnscopedScriptExceptions;
+	constexpr int32 MaxUnscopedScriptExceptions = 32;
 }
 
 namespace Rureal::Internal
@@ -59,7 +68,29 @@ namespace Rureal::Internal
 		const FString Text = Message != nullptr ? FString(UTF8_TO_TCHAR(Message)) : FString();
 		if (Code == static_cast<int32>(Rureal::Interop::EResult::Panic))
 		{
-			GPendingScriptException = Text;
+			if (!GScriptExceptionScopes.IsEmpty())
+			{
+				// Attach to the innermost scope so nested callbacks cannot erase an
+				// outer call's diagnostic.
+				const uint64 Token = GScriptExceptionScopes.Last();
+				FScopeLock Lock(&GScriptExceptionMutex);
+				GScriptExceptionsByToken.Add(Token, Text);
+			}
+			else if (IsInGameThread())
+			{
+				GPendingScriptException = Text;
+			}
+			else
+			{
+				// A worker-thread panic has no scope to drain it. Keep it for the next
+				// consumer instead of losing it with the worker's thread-local state.
+				FScopeLock Lock(&GScriptExceptionMutex);
+				if (GUnscopedScriptExceptions.Num() >= MaxUnscopedScriptExceptions)
+				{
+					GUnscopedScriptExceptions.RemoveAt(0, 1, EAllowShrinking::No);
+				}
+				GUnscopedScriptExceptions.Emplace(FPlatformTLS::GetCurrentThreadId(), Text);
+			}
 		}
 		UE_LOG(LogRureal, Error, TEXT("[%s] %s (code %d)"), *Crate, *Text, Code);
 	}
@@ -390,21 +421,75 @@ namespace Rureal::Internal
 		return false;
 	}
 
+	uint64 BeginPendingScriptExceptionScope()
+	{
+		const uint64 Token = GNextScriptExceptionToken.fetch_add(1, std::memory_order_relaxed);
+		GScriptExceptionScopes.Add(Token);
+		return Token;
+	}
+
+	void EndPendingScriptExceptionScope(uint64 Token)
+	{
+		{
+			FScopeLock Lock(&GScriptExceptionMutex);
+			GScriptExceptionsByToken.Remove(Token);
+		}
+		if (!GScriptExceptionScopes.IsEmpty() && GScriptExceptionScopes.Last() == Token)
+		{
+			GScriptExceptionScopes.Pop();
+		}
+		else
+		{
+			GScriptExceptionScopes.RemoveSingle(Token);
+		}
+	}
+
+	bool ConsumePendingScriptException(uint64 Token, FString& OutMessage, bool bIncludeUnscoped)
+	{
+		FScopeLock Lock(&GScriptExceptionMutex);
+		if (FString* Found = GScriptExceptionsByToken.Find(Token))
+		{
+			OutMessage = MoveTemp(*Found);
+			GScriptExceptionsByToken.Remove(Token);
+			return true;
+		}
+
+		// A script call already reported failure, so surface an unattributed worker
+		// panic here rather than losing it with the worker's thread-local state.
+		if (bIncludeUnscoped && !GUnscopedScriptExceptions.IsEmpty())
+		{
+			OutMessage = MoveTemp(GUnscopedScriptExceptions[0].Value);
+			GUnscopedScriptExceptions.RemoveAt(0, 1, EAllowShrinking::No);
+			return true;
+		}
+		return false;
+	}
+
 	void ClearPendingScriptException()
 	{
+		if (!GScriptExceptionScopes.IsEmpty())
+		{
+			FScopeLock Lock(&GScriptExceptionMutex);
+			GScriptExceptionsByToken.Remove(GScriptExceptionScopes.Last());
+			return;
+		}
 		GPendingScriptException.Reset();
 	}
 
 	bool ConsumePendingScriptException(FString& OutMessage)
 	{
-		if (GPendingScriptException.IsEmpty())
+		if (!GScriptExceptionScopes.IsEmpty()
+			&& ConsumePendingScriptException(GScriptExceptionScopes.Last(), OutMessage, false))
 		{
-			return false;
+			return true;
 		}
-
-		OutMessage = MoveTemp(GPendingScriptException);
-		GPendingScriptException.Reset();
-		return true;
+		if (!GPendingScriptException.IsEmpty())
+		{
+			OutMessage = MoveTemp(GPendingScriptException);
+			GPendingScriptException.Reset();
+			return true;
+		}
+		return false;
 	}
 
 	void NotifyScriptTypeRegistered(UField* Field, ENotifyRegistrationType RegistrationType)
@@ -568,6 +653,13 @@ namespace Rureal::Internal
 			Property->PropertyClass = ResolveClassPath(Type->TypePath);
 			if (Property->PropertyClass == nullptr)
 			{
+				if (Type->TypePath != nullptr)
+				{
+					UE_LOG(LogRureal, Error, TEXT("Script property '%s': object class not found: %s"),
+						*PropertyName.ToString(), UTF8_TO_TCHAR(Type->TypePath));
+					delete Property;
+					return nullptr;
+				}
 				Property->PropertyClass = UObject::StaticClass();
 			}
 			return Property;
@@ -578,6 +670,13 @@ namespace Rureal::Internal
 			Property->PropertyClass = ResolveClassPath(Type->TypePath);
 			if (Property->PropertyClass == nullptr)
 			{
+				if (Type->TypePath != nullptr)
+				{
+					UE_LOG(LogRureal, Error, TEXT("Script property '%s': weak object class not found: %s"),
+						*PropertyName.ToString(), UTF8_TO_TCHAR(Type->TypePath));
+					delete Property;
+					return nullptr;
+				}
 				Property->PropertyClass = UObject::StaticClass();
 			}
 			return Property;
@@ -588,6 +687,13 @@ namespace Rureal::Internal
 			Property->PropertyClass = ResolveClassPath(Type->TypePath);
 			if (Property->PropertyClass == nullptr)
 			{
+				if (Type->TypePath != nullptr)
+				{
+					UE_LOG(LogRureal, Error, TEXT("Script property '%s': lazy object class not found: %s"),
+						*PropertyName.ToString(), UTF8_TO_TCHAR(Type->TypePath));
+					delete Property;
+					return nullptr;
+				}
 				Property->PropertyClass = UObject::StaticClass();
 			}
 			return Property;
@@ -616,6 +722,13 @@ namespace Rureal::Internal
 			}
 			if (InterfaceClass == nullptr)
 			{
+				if (Type->TypePath != nullptr)
+				{
+					UE_LOG(LogRureal, Error, TEXT("Script property '%s': interface class not found: %s"),
+						*PropertyName.ToString(), UTF8_TO_TCHAR(Type->TypePath));
+					delete Property;
+					return nullptr;
+				}
 				InterfaceClass = UInterface::StaticClass();
 			}
 			Property->SetInterfaceClass(InterfaceClass);
@@ -630,6 +743,13 @@ namespace Rureal::Internal
 			FClassProperty* Property = new FClassProperty(Outer, PropertyName);
 			Property->PropertyClass = UClass::StaticClass();
 			UClass* MetaClass = ResolveClassPath(Type->TypePath);
+			if (MetaClass == nullptr && Type->TypePath != nullptr)
+			{
+				UE_LOG(LogRureal, Error, TEXT("Script property '%s': meta class not found: %s"),
+					*PropertyName.ToString(), UTF8_TO_TCHAR(Type->TypePath));
+				delete Property;
+				return nullptr;
+			}
 			Property->SetMetaClass(MetaClass != nullptr ? MetaClass : UObject::StaticClass());
 			return Property;
 		}
@@ -639,6 +759,13 @@ namespace Rureal::Internal
 		{
 			FSoftObjectProperty* Property = new FSoftObjectProperty(Outer, PropertyName);
 			UClass* PropertyClass = ResolveClassPath(Type->TypePath);
+			if (PropertyClass == nullptr && Type->TypePath != nullptr)
+			{
+				UE_LOG(LogRureal, Error, TEXT("Script property '%s': soft object class not found: %s"),
+					*PropertyName.ToString(), UTF8_TO_TCHAR(Type->TypePath));
+				delete Property;
+				return nullptr;
+			}
 			Property->PropertyClass = PropertyClass != nullptr ? PropertyClass : UObject::StaticClass();
 			return Property;
 		}
@@ -647,6 +774,13 @@ namespace Rureal::Internal
 			FSoftClassProperty* Property = new FSoftClassProperty(Outer, PropertyName);
 			Property->PropertyClass = UClass::StaticClass();
 			UClass* MetaClass = ResolveClassPath(Type->TypePath);
+			if (MetaClass == nullptr && Type->TypePath != nullptr)
+			{
+				UE_LOG(LogRureal, Error, TEXT("Script property '%s': soft class meta class not found: %s"),
+					*PropertyName.ToString(), UTF8_TO_TCHAR(Type->TypePath));
+				delete Property;
+				return nullptr;
+			}
 			Property->SetMetaClass(MetaClass != nullptr ? MetaClass : UObject::StaticClass());
 			return Property;
 		}

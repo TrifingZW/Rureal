@@ -85,6 +85,18 @@ namespace Rureal::Interop
 	 */
 	RUREAL_API bool PrepareForModuleUnload(double TimeoutSeconds = 5.0);
 
+	/**
+	 * 卸载的第一阶段：排空任务并关闭回调入口，但保留计时器、异步加载和延迟
+	 * 回调，以便在最终提交检查失败时中止卸载而不丢失它们。
+	 */
+	RUREAL_API bool BeginModuleUnload(double TimeoutSeconds = 5.0);
+
+	/** 卸载的提交阶段：在 BeginModuleUnload 通过最终检查后销毁计时器、加载和延迟回调。 */
+	RUREAL_API bool CommitModuleUnload();
+
+	/** 中止卸载：恢复回调排空状态与任务接收，不销毁任何保留的计时器或加载。 */
+	RUREAL_API bool AbortModuleUnload();
+
 	/** 在成功卸载或模块重新初始化后恢复任务接收。 */
 	RUREAL_API void ResetTaskTracker();
 
@@ -103,7 +115,7 @@ namespace Rureal::Interop
 	/** 在临时 Actor 上验证四个直接绑定。 */
 	RUREAL_API bool RunFastPathSelfTest();
 
-	/** 任务跟踪器自检：取消排队任务、等待后台任务、Reset 后可继续调度。 */
+	/** 任务跟踪器自检：取消排队任务、等待后台任务；只操作本次自检的令牌。 */
 	RUREAL_API bool RunTaskLifecycleSelfTest();
 
 	/** 自检相邻位域 bool 写入不会改写其它位。 */

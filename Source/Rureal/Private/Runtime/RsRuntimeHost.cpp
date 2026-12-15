@@ -66,6 +66,10 @@ bool FRurealRuntimeHost::Initialize()
 	// 增量 GC 的 PostGarbageCollect 可能早于并行清扫完成，须在 purge 之后排空。
 	ScriptDeletionHandle = FCoreUObjectDelegates::GetPostPurgeGarbageDelegate().AddRaw(
 		ScriptInstanceTracker.Get(), &FRsScriptInstanceTracker::DrainDeletions);
+	InstanceTableDeletionHandle = FCoreUObjectDelegates::GetPostPurgeGarbageDelegate().AddRaw(
+		&InstanceTable, &FRsInstanceTable::DrainDeletions);
+	ReferencePoolDeletionHandle = FCoreUObjectDelegates::GetPostPurgeGarbageDelegate().AddRaw(
+		&ReferencePool, &FRsReferencePool::DrainDeletions);
 
 	bEngineReady = GIsRunning;
 	EngineInitHandle = FCoreDelegates::GetOnPostEngineInit().AddRaw(this, &FRurealRuntimeHost::HandlePostEngineInit);
@@ -166,11 +170,11 @@ bool FRurealRuntimeHost::Shutdown(bool bForHotReload)
 		return false;
 	}
 
-	if (!Rureal::Interop::PrepareForModuleUnload(5.0))
+	if (!Rureal::Interop::BeginModuleUnload(5.0))
 	{
 		UE_LOG(LogRureal, Error, TEXT("Rureal shutdown refused: script work did not drain; keeping %d module(s) loaded."),
 			LoadedModules.Num());
-		Rureal::Interop::ResetTaskTracker();
+		Rureal::Interop::AbortModuleUnload();
 		return false;
 	}
 
@@ -179,7 +183,17 @@ bool FRurealRuntimeHost::Shutdown(bool bForHotReload)
 		|| (bForHotReload && GetNumLiveScriptInstances() > 0))
 	{
 		UE_LOG(LogRureal, Error, TEXT("Rureal shutdown refused: script calls or instances appeared while draining work."));
-		Rureal::Interop::ResetTaskTracker();
+		// Abort restores acceptance and callback draining without destroying timers,
+		// async loads, or deferred work that the failed shutdown must not consume.
+		Rureal::Interop::AbortModuleUnload();
+		return false;
+	}
+
+	// Final commit: only now cancel timers, async loads, and deferred callbacks.
+	if (!Rureal::Interop::CommitModuleUnload())
+	{
+		UE_LOG(LogRureal, Error, TEXT("Rureal shutdown refused: module unload commit was rejected."));
+		Rureal::Interop::AbortModuleUnload();
 		return false;
 	}
 
@@ -190,6 +204,8 @@ bool FRurealRuntimeHost::Shutdown(bool bForHotReload)
 	{
 		ScriptInstanceTracker->DrainDeletions();
 	}
+	InstanceTable.DrainDeletions();
+	ReferencePool.DrainDeletions();
 
 	// 关闭已提交，旧 CDO 仍可用。只注销正式注册的类，不为 PIE 副本重复广播。
 	// 注销可能重入宿主，不能跨回调持有注册表的迭代器。
@@ -256,6 +272,10 @@ bool FRurealRuntimeHost::Shutdown(bool bForHotReload)
 		GUObjectArray.RemoveUObjectDeleteListener(ScriptInstanceTracker.Get());
 		ScriptInstanceTracker.Reset();
 	}
+	FCoreUObjectDelegates::GetPostPurgeGarbageDelegate().Remove(InstanceTableDeletionHandle);
+	InstanceTableDeletionHandle.Reset();
+	FCoreUObjectDelegates::GetPostPurgeGarbageDelegate().Remove(ReferencePoolDeletionHandle);
+	ReferencePoolDeletionHandle.Reset();
 
 	FCoreDelegates::GetOnPostEngineInit().Remove(EngineInitHandle);
 	FCoreDelegates::OnFEngineLoopInitComplete.Remove(EngineLoopInitCompleteHandle);
@@ -1466,6 +1486,8 @@ void FRsScriptInstanceTracker::DrainDeletions()
 	{
 		Host.OnScriptInstanceDeleted(ObjectId);
 	}
+	Host.GetInstanceTable().DrainDeletions();
+	Host.GetReferencePool().DrainDeletions();
 }
 
 void FRsScriptInstanceTracker::OnUObjectArrayShutdown()
