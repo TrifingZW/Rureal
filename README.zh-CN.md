@@ -22,7 +22,7 @@ Rureal 以 [UnrealSharp](https://github.com/UnrealSharp/UnrealSharp)（Unreal �
 
 Rureal 以脚本类型为中心组织能力。
 
-**源码状态**：2026-12-14 已用本次修订重建 Win64 / UE 5.8 Development Editor，175 项自动化全部通过。项目当前只支持 Windows x64；Mac、Linux、LinuxArm64、Arm64 不在计划内。Win64 Client/Server 因安装版引擎不支持标为 `Unsupported`；其它 UE 版本仍为 `NotRun`。
+**源码状态**：2026-12-14 当前工作树已重建 Win64 / UE 5.8 Development Editor，177 项自动化全部通过。这些改动仍未提交；任何后续编辑后都应重新运行全量队列。此前 M601 构建的 175 项为历史结果。项目当前只支持 Windows x64；Mac、Linux、LinuxArm64、Arm64 不在计划内。Win64 Client/Server 因安装版引擎不支持标为 `Unsupported`；其它 UE 版本仍为 `NotRun`。
 
 - **脚本类型**：支持从引擎类派生脚本类，并允许蓝图继续派生。Rust 类直接继承 Rust 类另有[限制](#限制)。脚本类可以声明属性、函数、默认组件、组件覆盖、复制规则、远程调用和生命周期行为，设计者可以在蓝图层调整默认值与组件配置。
 - **反射契约**：支持脚本结构体、枚举、接口和委托。结构体可用于字段级同步和按值调用；枚举可进入属性与函数签名；接口和委托可用于蓝图与 Rust 之间的契约表达。类型在编译期生成描述符，在模块加载时注册到引擎反射系统。
@@ -77,7 +77,7 @@ Rureal 安装后会同时占用插件自身目录与项目级的脚本、构建�
 
 **宿主、导出器和所有脚本 crate 必须一起升级。** 遇到 `ABI mismatch` 或 `descriptor ABI/size mismatch` 要重建并重新投放，不能只给 DLL 改名。遇到 `incompatible reflection snapshot` 要用同版 `RurealGlue` 重新导出；生产输入不接受 schema v1 或缺少当前 IR 的 v2。不要手改版本号。投放清单格式、绑定键版本和能力位均独立于上表。
 
-保留的过渡入口连同期限、移除证据与唯一替代入口列在 [ABI 契约的发布检查](Docs/Abi-Contract.zh-CN.md#发布检查)中，并在下一次宿主 ABI 破坏性发布前结束，不构成第二套版本声明。
+保留的过渡入口连同稳定键、当前状态、期限、所需证据与唯一替代入口列在 [ABI 契约的发布检查](Docs/Abi-Contract.zh-CN.md#发布检查)中；每项在证据到位前保持 `Present / Not removed`，预检会拒绝删行、重复或已移除的声明。它们在下一次宿主 ABI 破坏性发布前结束，不构成第二套版本声明。
 
 1. **停用并备份。** 关闭编辑器、游戏、watch/热重载和构建进程。备份源码、Cargo 清单与锁文件、资产、配置和回滚集。**投放前**逐目标记录平台、架构、配置、feature、模块依赖和卸载策略；`stage` 可能继承清单元数据并移除同包无身份旧清单 `<module>.RurealLoad.json`。
 2. **隔离失效产物。** 首选全新工作副本和独立 Cargo 目标目录。原地迁移时，只将确认归属的产物移出构建和加载路径：项目 `Intermediate/Rureal/Reflection/` 下的 `*.rureal.json` 分片及配套的 `RurealSchema.json`（如有）、相关 UE 宿主/导出器中间物与收据、Cargo `OUT_DIR` 绑定及可能存在的 `target/rureal/generated.rs` 检视副本。核对 `RUREAL_REFLECTION_DIR`、`CARGO_TARGET_DIR` 覆盖值。将 `Binaries/Rust/<Platform>/` 中失效的清单、顺序文件、库与相关收据**成组隔离**；不要整目录清空，保留其它目标、用户文件及仍被引用的库。
@@ -103,7 +103,7 @@ Rureal 安装后会同时占用插件自身目录与项目级的脚本、构建�
 
 Rureal 仍在成长阶段，当前不适合被描述为 UnrealSharp 或 C++ 的完整替代品。
 
-- **类型与调用**：生成绑定包括普通原生实例与静态调用、枚举/flags、属性访问器、已证结构体、常用容器和类型化单播、多播、稀疏委托。部分非嵌套数组、Map、Set 有委托输入及单播输出和返回的源码路径，Map 键和 Set 元素限于受支持的整数类型；标量/字符串 InOut 和对象/类/接口参数仍须按签名判断。普通脚本函数可返回单值、数组、Map、Set，Optional 容器仍走出参。`FText` 保留显示文本、命名空间、键和源字符串。不支持的委托元素、浮点 Map 键、嵌套容器帧及前向调用的 Optional/Weak/Lazy 槽按成员隔离并记录原因码。
+- **类型与调用**：生成绑定包括普通原生实例与静态调用、枚举/flags、属性访问器、已证结构体、常用容器和类型化单播、多播、稀疏委托。部分非嵌套数组、Map、Set 有委托输入及单播输出和返回的源码路径；这里的生成委托容器路径中，Map 键和 Set 元素限于受支持的整数类型；标量/字符串 InOut 和对象/类/接口参数仍须按签名判断。普通脚本函数可返回单值、数组、Map、Set，Optional 容器仍走出参。`FText` 保留显示文本、命名空间、键和源字符串。不支持的委托元素、浮点 Map 键、嵌套容器帧及前向调用的 Optional/Weak/Lazy 槽按成员隔离并记录原因码。
 - **脚本继承**：新 `#[uclass]` 分片置 `DeclaredInstanceState`（`1 << 1`）。同 ABI 的旧分片未置位时仍可独立使用，不能作为 Rust 继承链的父层或子层，须一起重建父子模块。每层都要有成对的创建与销毁回调；Rust 父类必须是直接、已登记的原类。蓝图可继续派生，但不能夹在两层 Rust 之间。禁止遮蔽继承的属性或普通方法、覆盖 RPC；只允许覆盖反射签名匹配且可重写的事件。
 - **挂接与父调用**：同一存活 UObject ID 上，宿主从基类到派生类逐层创建独立 Rust 值，全链成功才发布挂接，逆序清理。方法借用其声明层的状态。实例分派期间，`invoke_parent` 在同一接收者上从当前声明类的父类向上查找，只能调用无参、无返回的 Rust 实例方法或已反射的原生蓝图事件，不能调用任意 C++ 虚函数。
 - **RPC**：脚本 Server、Client、NetMulticast 方法通过生成的 `T::rpc_<方法名>(&target, ...) -> bool` 发送；直接调用 Rust 方法体不发包。输入限于可编码的标量、字符串/名称、枚举、受检对象/类/接口引用及部分扁平 `RsArray`，不接受可变参数、出参或同步返回值。`InvokeRpc` 经 `ProcessEvent` 按 callspace 分派，`true` 仅表示宿主分派，不代表远端收到或校验通过。前向调用 UE RPC 仍要求合规的原生签名；结果另发响应 RPC。
