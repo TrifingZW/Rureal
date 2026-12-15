@@ -72,29 +72,220 @@ namespace
 		return ObjectPath.Mid(Separator + 1).Equals(Name, ESearchCase::CaseSensitive);
 	}
 
-	/** 字段的 Rust 内存表示是否与引擎属性逐字节兼容。 */
-	bool IsByteCompatibleFieldKind(uint32 Kind)
+	/**
+	 * 逐字节兼容字段在 Rust 侧的存储大小与对齐。
+	 *
+	 * 只有 Rust 原始数值类型才在引擎中有完全相同的字节表示。对象、接口与类
+	 * 在 Rust 侧是宿主 id 句柄，字符串、名称、文本、软引用、容器、枚举与嵌套
+	 * 结构体也各自使用不同的存储，因此它们都属于仅按字段名同步的类型。
+	 */
+	bool GetByteCompatibleFieldExtent(uint32 Kind, int32& OutSize, int32& OutAlignment)
 	{
 		switch (static_cast<Rureal::Interop::EScriptTypeKind>(Kind))
 		{
-		case Rureal::Interop::EScriptTypeKind::Int32:
-		case Rureal::Interop::EScriptTypeKind::Float:
-		case Rureal::Interop::EScriptTypeKind::Double:
+		case Rureal::Interop::EScriptTypeKind::Int8:
 		case Rureal::Interop::EScriptTypeKind::UInt8:
-		case Rureal::Interop::EScriptTypeKind::Int64:
-		case Rureal::Interop::EScriptTypeKind::UInt64:
+			OutSize = 1;
+			OutAlignment = 1;
+			return true;
 		case Rureal::Interop::EScriptTypeKind::Int16:
 		case Rureal::Interop::EScriptTypeKind::UInt16:
-		case Rureal::Interop::EScriptTypeKind::Int8:
-		case Rureal::Interop::EScriptTypeKind::Object:
-		case Rureal::Interop::EScriptTypeKind::Interface:
-		case Rureal::Interop::EScriptTypeKind::Class:
+			OutSize = 2;
+			OutAlignment = 2;
+			return true;
+		case Rureal::Interop::EScriptTypeKind::Int32:
+		case Rureal::Interop::EScriptTypeKind::UInt32:
+		case Rureal::Interop::EScriptTypeKind::Float:
+			OutSize = 4;
+			OutAlignment = 4;
+			return true;
+		case Rureal::Interop::EScriptTypeKind::Int64:
+		case Rureal::Interop::EScriptTypeKind::UInt64:
+		case Rureal::Interop::EScriptTypeKind::Double:
+			OutSize = 8;
+			OutAlignment = 8;
 			return true;
 		default:
-			// 字符串、名称、文本、软引用、容器、枚举与嵌套结构体在 Rust 侧没有
-			// 与引擎存储逐字节对应的表示，只能通过按名称访问的同步路径读写。
 			return false;
 		}
+	}
+
+	/** 字段的 Rust 内存表示是否与引擎属性逐字节兼容。 */
+	bool IsByteCompatibleFieldKind(uint32 Kind)
+	{
+		int32 Size = 0;
+		int32 Alignment = 0;
+		return GetByteCompatibleFieldExtent(Kind, Size, Alignment);
+	}
+
+	/**
+	 * 校验描述符自身的 Rust 布局声明；不接触任何引擎结构体。
+	 *
+	 * 只有逐字节兼容的布局才约束偏移：其余结构体按字段名同步，其 Rust 存储
+	 * （String、Vec 等）本来就不对应引擎表示。非法尺寸、对齐、越界或重叠的
+	 * 偏移在任何结构体变更之前就被拒绝。
+	 */
+	bool ValidateScriptStructLayoutClaim(
+		const Rureal::Interop::FRsScriptStructDescriptor& Descriptor,
+		int32 FieldCount,
+		bool bByteCompatibleLayout,
+		const FString& StructName)
+	{
+		const int32 StructSize = Descriptor.StructSize;
+		const int32 StructAlign = Descriptor.StructAlign;
+		if (StructSize < 0 || StructAlign < 0)
+		{
+			UE_LOG(LogRureal, Error,
+				TEXT("Script struct '%s': invalid Rust layout (size %d, alignment %d)."),
+				*StructName, StructSize, StructAlign);
+			return false;
+		}
+
+		// 旧描述符与仅按字段同步的结构体可以省略整个镜像布局声明。
+		if (StructSize == 0 && StructAlign == 0)
+		{
+			return true;
+		}
+
+		if (StructAlign <= 0 || !FMath::IsPowerOfTwo(StructAlign))
+		{
+			UE_LOG(LogRureal, Error,
+				TEXT("Script struct '%s': Rust alignment %d is not a positive power of two."),
+				*StructName, StructAlign);
+			return false;
+		}
+		if (StructSize % StructAlign != 0)
+		{
+			UE_LOG(LogRureal, Error,
+				TEXT("Script struct '%s': Rust size %d is not a multiple of its %d-byte alignment."),
+				*StructName, StructSize, StructAlign);
+			return false;
+		}
+
+		if (!bByteCompatibleLayout)
+		{
+			return true;
+		}
+		if (FieldCount > 0 && StructSize <= 0)
+		{
+			UE_LOG(LogRureal, Error,
+				TEXT("Script struct '%s': Rust layout claims %d field(s) but no storage."),
+				*StructName, FieldCount);
+			return false;
+		}
+
+		TArray<TPair<int32, int32>> Ranges;
+		Ranges.Reserve(FieldCount);
+		for (int32 Index = 0; Index < FieldCount; ++Index)
+		{
+			const Rureal::Interop::FRsScriptStructFieldDescriptor& Field = Descriptor.Fields[Index];
+			int32 FieldSize = 0;
+			int32 FieldAlignment = 0;
+			if (!GetByteCompatibleFieldExtent(Field.Kind, FieldSize, FieldAlignment))
+			{
+				continue;
+			}
+
+			const FString FieldName = Field.Name != nullptr ? FString(UTF8_TO_TCHAR(Field.Name)) : FString();
+			if (Field.Offset < 0 || Field.Offset % FieldAlignment != 0)
+			{
+				UE_LOG(LogRureal, Error,
+					TEXT("Script struct '%s' field %d ('%s'): Rust offset %d is not aligned to %d bytes."),
+					*StructName, Index, *FieldName, Field.Offset, FieldAlignment);
+				return false;
+			}
+			if (static_cast<int64>(Field.Offset) + FieldSize > StructSize)
+			{
+				UE_LOG(LogRureal, Error,
+					TEXT("Script struct '%s' field %d ('%s'): Rust offset %d with %d byte(s) exceeds the %d-byte Rust struct."),
+					*StructName, Index, *FieldName, Field.Offset, FieldSize, StructSize);
+				return false;
+			}
+			Ranges.Emplace(Field.Offset, Field.Offset + FieldSize);
+		}
+
+		Ranges.Sort([](const TPair<int32, int32>& Left, const TPair<int32, int32>& Right)
+		{
+			return Left.Key < Right.Key;
+		});
+		for (int32 Index = 1; Index < Ranges.Num(); ++Index)
+		{
+			if (Ranges[Index].Key < Ranges[Index - 1].Value)
+			{
+				UE_LOG(LogRureal, Error,
+					TEXT("Script struct '%s': Rust field ranges overlap at offset %d."),
+					*StructName, Ranges[Index].Key);
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * 比较链接后的引擎布局与描述符声明的 Rust 镜像布局。
+	 *
+	 * 仅在声明了镜像布局且所有字段逐字节兼容时调用；仅按字段同步的结构体
+	 * 不能套用逐字节契约。
+	 */
+	bool ValidateScriptStructLayout(
+		const URsScriptStruct& Struct,
+		const Rureal::Interop::FRsScriptStructDescriptor& Descriptor,
+		const TArray<FProperty*>& Properties,
+		const FString& StructName)
+	{
+		const int32 ActualSize = Struct.GetStructureSize();
+		const int32 ActualAlignment = Struct.GetMinAlignment();
+		bool bValid = true;
+
+		if (ActualSize != Descriptor.StructSize)
+		{
+			UE_LOG(LogRureal, Error,
+				TEXT("Script struct '%s': engine layout is %d byte(s) but the Rust mirror is %d byte(s); use #[repr(C)] with matching field types."),
+				*StructName, ActualSize, Descriptor.StructSize);
+			bValid = false;
+		}
+		if (ActualAlignment != Descriptor.StructAlign)
+		{
+			UE_LOG(LogRureal, Error,
+				TEXT("Script struct '%s': engine alignment is %d but the Rust mirror alignment is %d."),
+				*StructName, ActualAlignment, Descriptor.StructAlign);
+			bValid = false;
+		}
+
+		for (int32 Index = 0; Index < Descriptor.FieldCount; ++Index)
+		{
+			const Rureal::Interop::FRsScriptStructFieldDescriptor& Field = Descriptor.Fields[Index];
+			const FString FieldName = Field.Name != nullptr ? FString(UTF8_TO_TCHAR(Field.Name)) : FString();
+			if (!Properties.IsValidIndex(Index) || Properties[Index] == nullptr)
+			{
+				UE_LOG(LogRureal, Error,
+					TEXT("Script struct '%s': field %d ('%s') has no linked engine property."),
+					*StructName, Index, *FieldName);
+				bValid = false;
+				continue;
+			}
+
+			const FProperty* Property = Properties[Index];
+			if (Property->GetOffset_ForInternal() != Field.Offset)
+			{
+				UE_LOG(LogRureal, Error,
+					TEXT("Script struct '%s': field '%s' is at engine offset %d but the Rust mirror offset is %d."),
+					*StructName, *FieldName, Property->GetOffset_ForInternal(), Field.Offset);
+				bValid = false;
+			}
+
+			int32 FieldSize = 0;
+			int32 FieldAlignment = 0;
+			if (GetByteCompatibleFieldExtent(Field.Kind, FieldSize, FieldAlignment)
+				&& (Property->GetSize() != FieldSize || Property->GetMinAlignment() != FieldAlignment))
+			{
+				UE_LOG(LogRureal, Error,
+					TEXT("Script struct '%s': field '%s' stores %d byte(s) at alignment %d but the Rust mirror field stores %d byte(s) at alignment %d."),
+					*StructName, *FieldName, Property->GetSize(), Property->GetMinAlignment(), FieldSize, FieldAlignment);
+				bValid = false;
+			}
+		}
+		return bValid;
 	}
 
 	/** 在重建之前释放脚本结构体已生成的成员。 */
@@ -467,6 +658,39 @@ bool FRurealRuntimeHost::RegisterScriptStruct(const Rureal::Interop::FRsScriptSt
 		}
 	}
 
+	// 逐字节镜像契约只有在描述符声明了布局、且所有字段在 Rust 侧与引擎属性具有
+	// 相同表示时才适用；其余结构体按字段名同步。
+	const bool bHasContainerFields = [&Descriptor, FieldCount]()
+	{
+		for (int32 Index = 0; Index < FieldCount; ++Index)
+		{
+			if (TypeTreeContainsContainer(Descriptor->Fields[Index].TypeTree))
+			{
+				return true;
+			}
+		}
+		return false;
+	}();
+
+	const bool bByteCompatibleLayout = !bHasContainerFields
+		&& [&Descriptor, FieldCount]()
+		{
+			for (int32 Index = 0; Index < FieldCount; ++Index)
+			{
+				if (!IsByteCompatibleFieldKind(Descriptor->Fields[Index].Kind))
+				{
+					return false;
+				}
+			}
+			return true;
+		}();
+
+	const bool bHasMirrorLayout = Descriptor->StructSize > 0 || Descriptor->StructAlign > 0;
+	if (!ValidateScriptStructLayoutClaim(*Descriptor, FieldCount, bByteCompatibleLayout, StructName))
+	{
+		return false;
+	}
+
 	// Rebuilding a struct in place can change the layout that an owned frame's
 	// detached field describes. Retire those frames before touching the struct.
 	Rureal::Script::ResetScriptPropertyCache();
@@ -495,26 +719,11 @@ bool FRurealRuntimeHost::RegisterScriptStruct(const Rureal::Interop::FRsScriptSt
 	UPackage* Package = GetScriptPackage();
 	URsScriptStruct* ExistingStruct = FindObject<URsScriptStruct>(Package, *StructName);
 	URsScriptStruct* NewStruct = NewObject<URsScriptStruct>(Package, URsScriptStruct::StaticClass(), FName(*StructName), RF_Public);
-	if (ExistingStruct != nullptr && ExistingStruct == NewStruct && NewStruct->GetStructureSize() > 0)
-	{
-#if WITH_EDITOR
-		// 在依赖字段重建（reinstance）期间保留旧布局。
-		NewStruct->PrepareForRecompile();
-#endif
-		PurgeScriptStruct(NewStruct);
-	}
-#if WITH_EDITORONLY_DATA
-	NewStruct->ErrorMessage.Empty();
-	NewStruct->PrimaryStruct = nullptr;
-	NewStruct->EditorData = nullptr;
-#endif
-	NewStruct->Status = UDSS_UpToDate;
-	if (!NewStruct->Guid.IsValid())
-	{
-		NewStruct->Guid = FGuid::NewGuid();
-	}
 
+	// 在任何结构体变更之前建好整张属性表：任一字段失败都会删除本代已分配的属性，
+	// 并保留先前已注册的布局不变。
 	TArray<FProperty*> Properties;
+	Properties.Reserve(FieldCount);
 	for (int32 Index = 0; Index < FieldCount; ++Index)
 	{
 		const Rureal::Interop::FRsScriptStructFieldDescriptor& Field = Descriptor->Fields[Index];
@@ -537,13 +746,33 @@ bool FRurealRuntimeHost::RegisterScriptStruct(const Rureal::Interop::FRsScriptSt
 			return false;
 		}
 
+		Properties.Add(Property);
+
 		ApplyScriptPropertyFlags(Property, Field.Flags);
 		ApplyScriptPropertyMetadata(
 			Property,
 			FString::Printf(TEXT("Rureal|%s"), *StructName),
 			FString::Printf(TEXT("Rust struct field '%s' on '%s'."), *FieldName, *StructName));
 		ApplyScriptMetadata(Property, Field.Metadata, Field.MetadataCount);
-		Properties.Add(Property);
+	}
+
+	if (ExistingStruct != nullptr && ExistingStruct == NewStruct && NewStruct->GetStructureSize() > 0)
+	{
+#if WITH_EDITOR
+		// 在依赖字段重建（reinstance）期间保留旧布局。
+		NewStruct->PrepareForRecompile();
+#endif
+		PurgeScriptStruct(NewStruct);
+	}
+#if WITH_EDITORONLY_DATA
+	NewStruct->ErrorMessage.Empty();
+	NewStruct->PrimaryStruct = nullptr;
+	NewStruct->EditorData = nullptr;
+#endif
+	NewStruct->Status = UDSS_UpToDate;
+	if (!NewStruct->Guid.IsValid())
+	{
+		NewStruct->Guid = FGuid::NewGuid();
 	}
 
 	for (int32 PropertyIndex = Properties.Num() - 1; PropertyIndex >= 0; --PropertyIndex)
@@ -595,65 +824,26 @@ bool FRurealRuntimeHost::RegisterScriptStruct(const Rureal::Interop::FRsScriptSt
 
 	NewStruct->Bind();
 	NewStruct->StaticLink(true);
-	NewStruct->InitializeScriptStruct();
 
-	const bool bHasContainerFields = [&Descriptor, FieldCount]()
+	// 引擎按属性链接结果计算大小、对齐与偏移；镜像必须与 Rust 声明完全一致，
+	// 否则按字节拷贝会读写错误的内存。
+	if (bHasMirrorLayout && bByteCompatibleLayout
+		&& !ValidateScriptStructLayout(*NewStruct, *Descriptor, Properties, StructName))
 	{
-		for (int32 Index = 0; Index < FieldCount; ++Index)
+		// 不把不匹配的属性链留在名字下：清空结构体并从宿主注册表移除。
+		PurgeScriptStruct(NewStruct);
+		NewStruct->Bind();
+		NewStruct->StaticLink(true);
+		NewStruct->InitializeScriptStruct();
+		if (UScriptStruct** Registered = ScriptStructs.Find(FName(*StructName));
+			Registered != nullptr && *Registered == NewStruct)
 		{
-			if (TypeTreeContainsContainer(Descriptor->Fields[Index].TypeTree))
-			{
-				return true;
-			}
+			ScriptStructs.Remove(FName(*StructName));
 		}
 		return false;
-	}();
-
-	const bool bByteCompatibleLayout = !bHasContainerFields
-		&& [&Descriptor, FieldCount]()
-		{
-			for (int32 Index = 0; Index < FieldCount; ++Index)
-			{
-				if (!IsByteCompatibleFieldKind(Descriptor->Fields[Index].Kind))
-				{
-					return false;
-				}
-			}
-			return true;
-		}();
-
-	if (bByteCompatibleLayout && NewStruct->GetPropertiesSize() != Descriptor->StructSize)
-	{
-		UE_LOG(LogRureal, Warning,
-			TEXT("Script struct '%s': engine layout is %d bytes, Rust layout is %d bytes; use #[repr(C)] and matching field types."),
-			*StructName, NewStruct->GetPropertiesSize(), Descriptor->StructSize);
 	}
 
-	if (bByteCompatibleLayout)
-	{
-		for (int32 Index = 0; Index < FieldCount; ++Index)
-		{
-			const Rureal::Interop::FRsScriptStructFieldDescriptor& Field = Descriptor->Fields[Index];
-			if (Field.Name == nullptr)
-			{
-				continue;
-			}
-
-			const FString FieldName(UTF8_TO_TCHAR(Field.Name));
-			FProperty* Property = FindFProperty<FProperty>(NewStruct, FName(*FieldName));
-			if (Property == nullptr)
-			{
-				continue;
-			}
-
-			if (Property->GetOffset_ForInternal() != Field.Offset)
-			{
-				UE_LOG(LogRureal, Warning,
-					TEXT("Script struct '%s': field '%s' is at engine offset %d but Rust offset %d."),
-					*StructName, *FieldName, Property->GetOffset_ForInternal(), Field.Offset);
-			}
-		}
-	}
+	NewStruct->InitializeScriptStruct();
 
 	ApplyScriptTypeMetadata(
 		NewStruct,
@@ -670,7 +860,7 @@ bool FRurealRuntimeHost::RegisterScriptStruct(const Rureal::Interop::FRsScriptSt
 		EntryReflection->Types.Add({FName(*StructName), NewStruct, ExistingStruct == NewStruct});
 	}
 
-	UE_LOG(LogRureal, Log, TEXT("Script struct registered: %s (%d field(s), %d bytes)."), *StructName, Properties.Num(), NewStruct->GetPropertiesSize());
+	UE_LOG(LogRureal, Log, TEXT("Script struct registered: %s (%d field(s), %d bytes)."), *StructName, Properties.Num(), NewStruct->GetStructureSize());
 	return true;
 }
 
