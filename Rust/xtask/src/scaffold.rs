@@ -189,7 +189,7 @@ fn new_project_module(
         ""
     };
     let crate_toml = format!(
-        "[package]\nname = \"{module}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nrureal = {{ path = \"../../Plugins/Rureal/Rust/crates/rureal\" }}\n\n# Panics are contained at the C ABI boundary.\n[profile.dev]\npanic = \"unwind\"\n\n[profile.release]\npanic = \"unwind\"\n{workspace_section}"
+        "[package]\nname = \"{module}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nrureal = {{ path = \"../../Plugins/Rureal/Rust/crates/rureal\" }}\nrureal-engine = {{ path = \"../../Plugins/Rureal/Rust/crates/rureal-engine\" }}\n\n# Panics are contained at the C ABI boundary.\n[profile.dev]\npanic = \"unwind\"\n\n[profile.release]\npanic = \"unwind\"\n{workspace_section}"
     );
     let lib_rs = format!(
         "//! Rureal script module `{module}`.\n\nuse rureal::prelude::*;\n\n#[entry]\nfn on_load(context: &mut InitContext) {{\n    context.log_info(\"{module} online\");\n}}\n"
@@ -328,7 +328,7 @@ pub(crate) fn new_plugin(project_root: &Path, plugin: &str) -> Result<(), String
 
     let crate_dir = plugin_root.join("Rust").join(plugin);
     let crate_toml = format!(
-        "[package]\nname = \"{plugin}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nrureal = {{ path = \"../../../Rureal/Rust/crates/rureal\" }}\n"
+        "[package]\nname = \"{plugin}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nrureal = {{ path = \"../../../Rureal/Rust/crates/rureal\" }}\nrureal-engine = {{ path = \"../../../Rureal/Rust/crates/rureal-engine\" }}\n"
     );
     let lib_rs = format!(
         "//! Rureal script module `{plugin}`.\n\nuse rureal::prelude::*;\n\n#[entry]\nfn on_load(context: &mut InitContext) {{\n    context.log_info(\"{plugin} online\");\n}}\n"
