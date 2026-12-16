@@ -66,8 +66,8 @@ pub use script::vector4::{FVector2f, FVector3f, FVector4, FVector4f};
 pub use script::weak_ptr::{StrongObjectPtr, WeakObjectPtr};
 
 pub use api::{
-    IActor, IAsyncAction, IEditorSubsystem, IEngineSubsystem, IGameInstanceSubsystem,
-    ILocalPlayerSubsystem, IObject, IWorldSubsystem,
+    EEndPlayReason, IActor, IAsyncAction, IEditorSubsystem, IEngineSubsystem,
+    IGameInstanceSubsystem, ILocalPlayerSubsystem, IObject, IWorldSubsystem,
 };
 pub use async_load::{
     AsyncClass, AsyncObject, AsyncPrimaryAsset, load_class_async, load_class_async_in_world,

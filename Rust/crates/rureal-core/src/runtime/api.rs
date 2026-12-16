@@ -4,6 +4,7 @@
 //! 事件。未实现的方法保持引擎默认行为，与 Blueprint 的 `Super` 语义一致。
 
 use crate::object::UObj;
+use crate::script::value::ScriptEnum;
 
 /// 接口 trait 中对象参数的标记类型。
 ///
@@ -57,13 +58,52 @@ pub mod marker {
     pub struct UCancellableAsyncAction;
 }
 
+/// Actor 结束播放的原因（Blueprint `ReceiveEndPlay` 的 `EndPlayReason`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(i32)]
+pub enum EEndPlayReason {
+    /// Actor 被显式销毁。
+    Destroyed = 0,
+    /// 世界因关卡切换而卸载。
+    LevelTransition = 1,
+    /// 世界因 PIE 结束而卸载。
+    EndPlayInEditor = 2,
+    /// Actor 所属关卡被流式卸载。
+    RemovedFromWorld = 3,
+    /// 应用程序正在退出。
+    Quit = 4,
+}
+
+impl ScriptEnum for EEndPlayReason {
+    fn from_i64(value: i64) -> Option<Self> {
+        match value {
+            0 => Some(Self::Destroyed),
+            1 => Some(Self::LevelTransition),
+            2 => Some(Self::EndPlayInEditor),
+            3 => Some(Self::RemovedFromWorld),
+            4 => Some(Self::Quit),
+            _ => None,
+        }
+    }
+
+    fn as_i64(&self) -> i64 {
+        *self as i64
+    }
+
+    fn default_value() -> Self {
+        Self::Destroyed
+    }
+}
+
 /// Actor 事件集合。
 pub trait IActor {
     /// 在 Actor 开始游戏时调用（Blueprint `ReceiveBeginPlay`）。
     fn begin_play(&mut self) {}
 
     /// 在 Actor 结束游戏时调用（Blueprint `ReceiveEndPlay`）。
-    fn end_play(&mut self) {}
+    fn end_play(&mut self, reason: EEndPlayReason) {
+        let _ = reason;
+    }
 
     /// 在 tick 期间每帧调用（Blueprint `ReceiveTick`）。
     fn tick(&mut self, delta_seconds: f32) {
