@@ -202,4 +202,56 @@ bool FRsReferencePoolDeferredDeletionTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsDeferredDeletionSerialResetTest, "Rureal.Runtime.DeferredDeletionSerialReset",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRsDeferredDeletionSerialResetTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	UDataTable* const TableObject = NewObject<UDataTable>(GetTransientPackage(), NAME_None, RF_Transient);
+	const uint64 TableObjectId = Rureal::Interop::MakeObjectId(TableObject);
+	const int32 TableIndex = TableObject != nullptr ? TableObject->GetUniqueID() : 0;
+	FUObjectItem* const TableItem = TableIndex > 0 ? GUObjectArray.IndexToObject(TableIndex) : nullptr;
+	if (!TestTrue(TEXT("Table object has a locked serial"),
+		TableObjectId != 0 && TableIndex > 0 && TableItem != nullptr && TableItem->GetSerialNumber() != 0))
+	{
+		return false;
+	}
+	const int32 TableSerial = TableItem->GetSerialNumber();
+
+	// UE 5.8 ConditionalFinishDestroy resets the slot serial before notifying listeners.
+	FRsInstanceTable Table;
+	FDeferredDeletionProbe Probe;
+	Table.RegisterDeletionCallback(OnDeferredProbeDeleted);
+	Table.Attach(TableObjectId, &Probe);
+	TableItem->SerialNumber = 0;
+	Table.NotifyUObjectDeleted(TableObject, TableIndex);
+	TestTrue(TEXT("Serial reset still removes table storage"), Table.Find(TableObjectId) == nullptr);
+	TestEqual(TEXT("Serial reset still invokes table callback"), Probe.Calls.load(), 1);
+	TableItem->SerialNumber = TableSerial;
+
+	FRsReferencePool Pool;
+	UDataTable* const PoolObject = NewObject<UDataTable>(GetTransientPackage(), NAME_None, RF_Transient);
+	const uint64 PoolObjectId = Pool.RegisterObject(PoolObject);
+	const int32 PoolIndex = PoolObject != nullptr ? PoolObject->GetUniqueID() : 0;
+	FUObjectItem* const PoolItem = PoolIndex > 0 ? GUObjectArray.IndexToObject(PoolIndex) : nullptr;
+	if (!TestTrue(TEXT("Pool object has a locked serial"),
+		PoolObjectId != 0 && PoolIndex > 0 && PoolItem != nullptr && PoolItem->GetSerialNumber() != 0))
+	{
+		return false;
+	}
+	const int32 PoolSerial = PoolItem->GetSerialNumber();
+	PoolItem->SerialNumber = 0;
+	Async(EAsyncExecution::Thread, [&Pool, PoolObject, PoolIndex]
+	{
+		Pool.NotifyUObjectDeleted(PoolObject, PoolIndex);
+	}).Wait();
+	TestTrue(TEXT("Serial reset still queues worker deletion"), Pool.HasEntry(PoolObjectId));
+	Pool.DrainDeletions();
+	TestFalse(TEXT("Serial reset drain removes pool entry"), Pool.HasEntry(PoolObjectId));
+	PoolItem->SerialNumber = PoolSerial;
+	TestNull(TEXT("Removed pool entry no longer resolves"), Pool.FindObject(PoolObjectId));
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

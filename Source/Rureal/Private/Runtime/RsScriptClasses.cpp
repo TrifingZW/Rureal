@@ -2223,6 +2223,10 @@ void FRurealRuntimeHost::OnScriptInstanceCreated(UObject* Object)
 
 	TGuardValue<bool> Transition(bLifecycleTransition, true);
 	ChangingScriptInstances.Add(ObjectId, true);
+	if (ScriptInstanceTracker.IsValid())
+	{
+		ScriptInstanceTracker->TrackObject(Object, ObjectId);
+	}
 	ON_SCOPE_EXIT { ChangingScriptInstances.Remove(ObjectId); };
 	const TWeakObjectPtr<UObject> WeakObject(Object);
 	TArray<FRsCompiledScriptClass*, TInlineAllocator<4>> Chain;
@@ -2350,6 +2354,10 @@ void FRurealRuntimeHost::MapDuplicatedScriptClass(URsClass* DuplicateClass, URsC
 	}
 	DuplicatedScriptClasses.Add(DuplicateId, DuplicateClass);
 	CompiledClasses.Add(DuplicateClass, Compiled);
+	if (ScriptInstanceTracker.IsValid())
+	{
+		ScriptInstanceTracker->TrackObject(DuplicateClass, DuplicateId);
+	}
 
 	UE_LOG(LogRureal, Verbose, TEXT("Duplicated script class mapped: %s -> %s."),
 		*DuplicateClass->GetName(), *SourceClass->GetName());

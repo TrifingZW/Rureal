@@ -20,6 +20,7 @@ void FRsInstanceTable::Initialize()
 
 	// 监听器注册之前不可能收到删除通知；清掉上一轮可能遗留的 id。
 	PendingDeletions.Empty();
+	TrackedIds.Reset();
 	GUObjectArray.AddUObjectDeleteListener(this);
 	bInitialized = true;
 }
@@ -37,6 +38,7 @@ void FRsInstanceTable::Shutdown()
 
 	// 排队的 id 属于即将注销的回调，不能留到下一次 Initialize。
 	PendingDeletions.Empty();
+	TrackedIds.Reset();
 
 	// 模块注销回调之前，先让每个仍存活的存储条目完成析构。
 	// Snapshot both maps: callbacks may reenter the host and mutate them.
@@ -93,6 +95,12 @@ bool FRsInstanceTable::Attach(uint64 ObjectId, void* Storage)
 		return false;
 	}
 
+	int32 Index = 0;
+	int32 Serial = 0;
+	if (Rureal::Interop::DecodeObjectId(ObjectId, Index, Serial))
+	{
+		TrackedIds.Track(nullptr, Index, ObjectId);
+	}
 	StorageById.Add(ObjectId, Storage);
 	return true;
 }
@@ -101,6 +109,7 @@ void* FRsInstanceTable::Detach(uint64 ObjectId)
 {
 	void* Storage = nullptr;
 	StorageById.RemoveAndCopyValue(ObjectId, Storage);
+	TrackedIds.Untrack(ObjectId);
 	return Storage;
 }
 
@@ -117,20 +126,23 @@ int32 FRsInstanceTable::Num() const
 
 void FRsInstanceTable::NotifyUObjectDeleted(const UObjectBase* Object, int32 Index)
 {
-	// 删除通知不得为未固定序列号的对象新建弱引用身份。
-	const FUObjectItem* Item = Index > 0 ? GUObjectArray.IndexToObject(Index) : nullptr;
-	const int32 Serial = Item != nullptr ? Item->GetSerialNumber() : 0;
-	if (Serial == 0)
+	uint64 ObjectId = TrackedIds.Take(Object, Index);
+	if (ObjectId == 0)
 	{
-		return;
+		// UE 5.8 在通知删除监听器前清零槽位序列号；未跟踪对象仅保留存活槽位回退路径。
+		const FUObjectItem* Item = Index > 0 ? GUObjectArray.IndexToObject(Index) : nullptr;
+		const int32 Serial = Item != nullptr ? Item->GetSerialNumber() : 0;
+		if (Serial == 0)
+		{
+			return;
+		}
+		if (const UObjectBase* Occupant = Item->GetObject(); Occupant != nullptr && Occupant != Object)
+		{
+			return;
+		}
+		ObjectId = (static_cast<uint64>(static_cast<uint32>(Serial)) << 32)
+			| static_cast<uint32>(Index);
 	}
-	// 并行清扫可能已将槽位交给新对象；迟到通知不得摘掉新对象的存储。
-	if (const UObjectBase* Occupant = Item->GetObject(); Occupant != nullptr && Occupant != Object)
-	{
-		return;
-	}
-	const uint64 ObjectId = (static_cast<uint64>(static_cast<uint32>(Serial)) << 32)
-		| static_cast<uint32>(Index);
 
 	if (!IsInGameThread())
 	{
@@ -160,6 +172,7 @@ void FRsInstanceTable::DrainDeletions()
 void FRsInstanceTable::ProcessDeletion(uint64 ObjectId)
 {
 	check(IsInGameThread());
+	TrackedIds.Untrack(ObjectId);
 
 	void* Storage = nullptr;
 	if (!StorageById.RemoveAndCopyValue(ObjectId, Storage) || Storage == nullptr)
@@ -185,6 +198,7 @@ void FRsInstanceTable::OnUObjectArrayShutdown()
 	bInitialized = false;
 	// 引擎关闭后不会再排空；丢弃排队 id 以免注销回调后仍被引用。
 	PendingDeletions.Empty();
+	TrackedIds.Reset();
 	StorageById.Empty();
 	DeletionCallbacks.Reset();
 }

@@ -22,6 +22,7 @@ void FRsReferencePool::Initialize()
 
 	// 监听器注册之前不可能收到删除通知；清掉上一轮可能遗留的 id。
 	PendingDeletions.Empty();
+	TrackedIds.Reset();
 	GUObjectArray.AddUObjectDeleteListener(this);
 	bInitialized = true;
 }
@@ -37,6 +38,7 @@ void FRsReferencePool::Shutdown()
 	GUObjectArray.RemoveUObjectDeleteListener(this);
 	bInitialized = false;
 	PendingDeletions.Empty();
+	TrackedIds.Reset();
 	Entries.Empty();
 }
 
@@ -48,6 +50,7 @@ uint64 FRsReferencePool::RegisterObject(UObject* Object)
 	}
 
 	const uint64 ObjectId = Rureal::Interop::MakeObjectId(Object);
+	TrackedIds.Track(Object, Object->GetUniqueID(), ObjectId);
 	FEntry& Entry = Entries.FindOrAdd(ObjectId);
 	Entry.Object = Object;
 	return ObjectId;
@@ -56,13 +59,13 @@ uint64 FRsReferencePool::RegisterObject(UObject* Object)
 UObject* FRsReferencePool::FindObject(uint64 ObjectId) const
 {
 	const FEntry* Entry = Entries.Find(ObjectId);
-	return Entry != nullptr ? Entry->Object : nullptr;
+	return Entry != nullptr ? Entry->Object.Get() : nullptr;
 }
 
 bool FRsReferencePool::AddStrong(uint64 ObjectId)
 {
 	FEntry* Entry = Entries.Find(ObjectId);
-	if (Entry == nullptr || Entry->Object == nullptr)
+	if (Entry == nullptr || Entry->Object.Get() == nullptr)
 	{
 		return false;
 	}
@@ -90,7 +93,7 @@ bool FRsReferencePool::ReleaseStrong(uint64 ObjectId)
 bool FRsReferencePool::IsObjectValid(uint64 ObjectId) const
 {
 	const FEntry* Entry = Entries.Find(ObjectId);
-	return Entry != nullptr && ::IsValid(Entry->Object);
+	return Entry != nullptr && ::IsValid(Entry->Object.Get());
 }
 
 bool FRsReferencePool::HasEntry(uint64 ObjectId) const
@@ -113,9 +116,13 @@ void FRsReferencePool::AddReferencedObjects(FReferenceCollector& Collector)
 {
 	for (TPair<uint64, FEntry>& Pair : Entries)
 	{
-		if (Pair.Value.StrongCount > 0 && Pair.Value.Object != nullptr)
+		if (Pair.Value.StrongCount > 0)
 		{
-			Collector.AddReferencedObject(Pair.Value.Object);
+			TObjectPtr<UObject> Object = Pair.Value.Object.Get();
+			if (Object != nullptr)
+			{
+				Collector.AddReferencedObject(Object);
+			}
 		}
 	}
 }
@@ -127,20 +134,23 @@ FString FRsReferencePool::GetReferencerName() const
 
 void FRsReferencePool::NotifyUObjectDeleted(const UObjectBase* Object, int32 Index)
 {
-	// 删除通知不得为未固定序列号的对象新建弱引用身份。
-	const FUObjectItem* Item = Index > 0 ? GUObjectArray.IndexToObject(Index) : nullptr;
-	const int32 Serial = Item != nullptr ? Item->GetSerialNumber() : 0;
-	if (Serial == 0)
+	uint64 ObjectId = TrackedIds.Take(Object, Index);
+	if (ObjectId == 0)
 	{
-		return;
+		// UE 5.8 在通知删除监听器前清零槽位序列号；未跟踪对象仅保留存活槽位回退路径。
+		const FUObjectItem* Item = Index > 0 ? GUObjectArray.IndexToObject(Index) : nullptr;
+		const int32 Serial = Item != nullptr ? Item->GetSerialNumber() : 0;
+		if (Serial == 0)
+		{
+			return;
+		}
+		if (const UObjectBase* Occupant = Item->GetObject(); Occupant != nullptr && Occupant != Object)
+		{
+			return;
+		}
+		ObjectId = (static_cast<uint64>(static_cast<uint32>(Serial)) << 32)
+			| static_cast<uint32>(Index);
 	}
-	// 并行清扫可能已将槽位交给新对象；迟到通知不得移除新对象的条目。
-	if (const UObjectBase* Occupant = Item->GetObject(); Occupant != nullptr && Occupant != Object)
-	{
-		return;
-	}
-	const uint64 ObjectId = (static_cast<uint64>(static_cast<uint32>(Serial)) << 32)
-		| static_cast<uint32>(Index);
 
 	if (!IsInGameThread())
 	{
@@ -169,6 +179,7 @@ void FRsReferencePool::DrainDeletions()
 void FRsReferencePool::ProcessDeletion(uint64 ObjectId)
 {
 	check(IsInGameThread());
+	TrackedIds.Untrack(ObjectId);
 	Entries.Remove(ObjectId);
 }
 
@@ -177,5 +188,6 @@ void FRsReferencePool::OnUObjectArrayShutdown()
 	GUObjectArray.RemoveUObjectDeleteListener(this);
 	bInitialized = false;
 	PendingDeletions.Empty();
+	TrackedIds.Reset();
 	Entries.Empty();
 }

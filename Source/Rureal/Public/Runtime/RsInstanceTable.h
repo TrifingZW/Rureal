@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Containers/Queue.h"
+#include "Runtime/RsObjectId.h"
 #include "UObject/UObjectArray.h"
 
 /**
@@ -66,6 +67,7 @@ private:
 
 	TMap<uint64, void*> StorageById;
 	TArray<FDeletionCallback> DeletionCallbacks;
+	Rureal::Interop::FRsTrackedObjectIds TrackedIds;
 	/** 并行清扫线程只入队 id；存储和回调仍由游戏线程独占。 */
 	TQueue<uint64, EQueueMode::Mpsc> PendingDeletions;
 	bool bInitialized = false;

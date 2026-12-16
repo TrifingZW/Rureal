@@ -2,9 +2,11 @@
 
 #include "CoreMinimal.h"
 #include "Containers/Queue.h"
+#include "Runtime/RsObjectId.h"
 #include "UObject/GCObject.h"
 #include "UObject/ObjectPtr.h"
 #include "UObject/UObjectArray.h"
+#include "UObject/WeakObjectPtrTemplates.h"
 
 class UObject;
 
@@ -67,7 +69,7 @@ public:
 private:
 	struct FEntry
 	{
-		TObjectPtr<UObject> Object = nullptr;
+		TWeakObjectPtr<UObject> Object;
 		int32 StrongCount = 0;
 	};
 
@@ -75,6 +77,7 @@ private:
 	void ProcessDeletion(uint64 ObjectId);
 
 	TMap<uint64, FEntry> Entries;
+	Rureal::Interop::FRsTrackedObjectIds TrackedIds;
 	/** 并行清扫线程只入队 id；Entries 仍由游戏线程独占。 */
 	TQueue<uint64, EQueueMode::Mpsc> PendingDeletions;
 	bool bInitialized = false;

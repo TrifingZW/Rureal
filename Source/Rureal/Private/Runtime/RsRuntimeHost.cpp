@@ -1473,21 +1473,33 @@ UObject* FRurealRuntimeHost::ResolveObjectId(uint64 ObjectId) const
 	return IsLive(Object) ? Object : nullptr;
 }
 
+void FRsScriptInstanceTracker::TrackObject(const UObjectBase* Object, uint64 ObjectId)
+{
+	if (Object == nullptr || ObjectId == 0)
+	{
+		return;
+	}
+	TrackedIds.Track(Object, static_cast<int32>(static_cast<uint32>(ObjectId)), ObjectId);
+}
+
 void FRsScriptInstanceTracker::NotifyUObjectDeleted(const UObjectBase* Object, int32 Index)
 {
-	// 在构造/副本登记时已固定序列号。删除时不得为未跟踪对象新建弱引用身份。
-	const FUObjectItem* Item = Index > 0 ? GUObjectArray.IndexToObject(Index) : nullptr;
-	const int32 Serial = Item != nullptr ? Item->GetSerialNumber() : 0;
-	if (Serial == 0)
+	uint64 ObjectId = TrackedIds.Take(Object, Index);
+	if (ObjectId == 0)
 	{
-		return;
+		// UE 5.8 在通知删除监听器前清零槽位序列号；未跟踪对象仅保留存活槽位回退路径。
+		const FUObjectItem* Item = Index > 0 ? GUObjectArray.IndexToObject(Index) : nullptr;
+		const int32 Serial = Item != nullptr ? Item->GetSerialNumber() : 0;
+		if (Serial == 0)
+		{
+			return;
+		}
+		if (const UObjectBase* Occupant = Item->GetObject(); Occupant != nullptr && Occupant != Object)
+		{
+			return;
+		}
+		ObjectId = (static_cast<uint64>(static_cast<uint32>(Serial)) << 32) | static_cast<uint32>(Index);
 	}
-	// 清扫可能已清空对象指针；若槽位已有其它对象，旧通知不得摘掉新实例。
-	if (const UObjectBase* Occupant = Item->GetObject(); Occupant != nullptr && Occupant != Object)
-	{
-		return;
-	}
-	const uint64 ObjectId = (static_cast<uint64>(static_cast<uint32>(Serial)) << 32) | static_cast<uint32>(Index);
 	if (!IsInGameThread())
 	{
 		PendingDeletions.Enqueue(ObjectId);
@@ -1514,4 +1526,5 @@ void FRsScriptInstanceTracker::DrainDeletions()
 void FRsScriptInstanceTracker::OnUObjectArrayShutdown()
 {
 	GUObjectArray.RemoveUObjectDeleteListener(this);
+	TrackedIds.Reset();
 }

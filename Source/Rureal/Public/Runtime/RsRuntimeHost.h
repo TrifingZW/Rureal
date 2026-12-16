@@ -5,6 +5,7 @@
 #include "Interop/RsInterop.h"
 #include "Misc/Optional.h"
 #include "Runtime/RsInstanceTable.h"
+#include "Runtime/RsObjectId.h"
 #include "Runtime/RsReferencePool.h"
 #include "Serialization/AsyncLoadingEvents.h"
 #include "Types/RsClass.h"
@@ -42,11 +43,14 @@ public:
 
 	virtual void NotifyUObjectDeleted(const UObjectBase* Object, int32 Index) override;
 	virtual void OnUObjectArrayShutdown() override;
+	/** 记录已发布或构造中的脚本对象，供删除监听器在序列号清零后识别。 */
+	void TrackObject(const UObjectBase* Object, uint64 ObjectId);
 	/** 并行清扫只传递带序列号的 id；Rust 值和宿主映射始终在游戏线程销毁。 */
 	void DrainDeletions();
 
 private:
 	FRurealRuntimeHost& Host;
+	Rureal::Interop::FRsTrackedObjectIds TrackedIds;
 	TQueue<uint64, EQueueMode::Mpsc> PendingDeletions;
 };
 
