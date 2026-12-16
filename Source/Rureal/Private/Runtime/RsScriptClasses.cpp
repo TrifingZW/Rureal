@@ -27,6 +27,7 @@
 #include "Subsystems/SubsystemCollection.h"
 #include "UObject/Class.h"
 #include "UObject/CoreNetTypes.h"
+#include "UObject/MetaData.h"
 #include "UObject/ObjectMacros.h"
 #include "UObject/Package.h"
 #include "UObject/PropertyOptional.h"
@@ -1267,19 +1268,6 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		// event is implemented, so it must remain importable (RF_Transient objects are skipped
 		// by the package harvester and fail the super-struct mapping assertion on save).
 		URsFunction* NewFunction = NewObject<URsFunction>(NewClass, URsFunction::StaticClass(), FName(*FunctionName), RF_Public);
-		ApplyScriptTypeMetadata(
-			NewFunction,
-			FString(),
-			MemberCategory,
-			FString::Printf(TEXT("Rust function '%s' on '%s'."), *FunctionName, *ClassName),
-			false);
-		ApplyScriptMetadata(NewFunction, FunctionDescriptor.Metadata, FunctionDescriptor.MetadataCount);
-#if WITH_EDITORONLY_DATA
-		if ((FunctionDescriptor.Flags & InternalFunctionFlag) != 0)
-		{
-			NewFunction->SetMetaData(TEXT("BlueprintInternalUseOnly"), TEXT("true"));
-		}
-#endif
 
 		const bool bIsEvent = (FunctionDescriptor.Flags & (EventFlag | TickFlag)) != 0;
 		const bool bIsPure = (FunctionDescriptor.Flags & PureFlag) != 0;
@@ -1325,6 +1313,11 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 					return Fail(*FString::Printf(TEXT("override '%s' has an invalid parent Super link."), *FunctionName));
 				}
 			}
+			// 与引擎 Blueprint 编译器一致继承父函数元数据（例如 BeginPlay 的 DisplayName），
+			// 脚本显式声明的元数据随后覆盖。
+#if WITH_METADATA
+			FMetaData::CopyMetadata(ParentFunction, NewFunction);
+#endif
 			constexpr EFunctionFlags InheritFlags = FUNC_FuncInherit | FUNC_Public | FUNC_Protected | FUNC_Private | FUNC_BlueprintPure | FUNC_BlueprintEvent | FUNC_Event | FUNC_HasOutParms;
 			NewFunction->FunctionFlags = ParentFunction->FunctionFlags & InheritFlags;
 			NewFunction->SetSuperStruct(ParentFunction);
@@ -1465,6 +1458,20 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 				NewFunction->FunctionFlags |= FUNC_HasOutParms;
 			}
 		}
+
+		ApplyScriptTypeMetadata(
+			NewFunction,
+			FString(),
+			MemberCategory,
+			FString::Printf(TEXT("Rust function '%s' on '%s'."), *FunctionName, *ClassName),
+			false);
+		ApplyScriptMetadata(NewFunction, FunctionDescriptor.Metadata, FunctionDescriptor.MetadataCount);
+#if WITH_EDITORONLY_DATA
+		if ((FunctionDescriptor.Flags & InternalFunctionFlag) != 0)
+		{
+			NewFunction->SetMetaData(TEXT("BlueprintInternalUseOnly"), TEXT("true"));
+		}
+#endif
 
 		const uint32 ImplementableEventFlag = static_cast<uint32>(Rureal::Interop::EScriptFunctionFlags::BlueprintImplementableEvent);
 		const bool bImplementableEvent = (FunctionDescriptor.Flags & ImplementableEventFlag) != 0;

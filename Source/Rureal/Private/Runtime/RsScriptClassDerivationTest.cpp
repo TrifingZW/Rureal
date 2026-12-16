@@ -377,6 +377,10 @@ bool FRsScriptEventOverrideAdmissionTest::RunTest(const FString& Parameters)
 	}
 
 	// Rust 参数名可以不同；传给 ProcessEvent 的帧仍由父声明的槽位决定。
+#if WITH_METADATA
+	Original->SetMetaData(TEXT("DisplayName"), TEXT("Compute State"));
+	Original->SetMetaData(TEXT("ProbeMetadata"), TEXT("inherited"));
+#endif
 	FRsScriptParamDescriptor OverrideSlots[] = {Slots[0], Slots[1]};
 	OverrideSlots[0].Name = "RustDelta";
 	OverrideSlots[1].Name = "RustResult";
@@ -439,6 +443,12 @@ bool FRsScriptEventOverrideAdmissionTest::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
+#if WITH_METADATA
+	TestEqual(TEXT("An override inherits the parent display name"),
+		Override->GetMetaData(TEXT("DisplayName")), FString(TEXT("Compute State")));
+	TestEqual(TEXT("An override inherits other parent metadata"),
+		Override->GetMetaData(TEXT("ProbeMetadata")), FString(TEXT("inherited")));
+#endif
 	const FIntProperty* Delta = FindFProperty<FIntProperty>(Override, TEXT("Delta"));
 	TestTrue(TEXT("The override owns the cloned inout and return slots"),
 		Delta != nullptr && Delta->GetOwnerStruct() == Override && Delta->HasAllPropertyFlags(CPF_OutParm | CPF_ReferenceParm)
@@ -456,6 +466,18 @@ bool FRsScriptEventOverrideAdmissionTest::RunTest(const FString& Parameters)
 	LeafMethod->SetSuperStruct(Original);
 	TestNull(TEXT("A stale Super cannot anchor another override"), RegisterOverride(Leaf));
 	LeafMethod->SetSuperStruct(Override);
+
+#if WITH_METADATA
+	FRsDerivationClassFixture NativeEvent(AActor::StaticClass(), true);
+	NativeEvent.Function.Name = "ReceiveBeginPlay";
+	URsClass* NativeEventClass = NativeEvent.Register(Host);
+	UFunction* NativeBeginPlay = NativeEventClass != nullptr
+		? NativeEventClass->FindFunctionByName(TEXT("ReceiveBeginPlay"), EIncludeSuperFlag::ExcludeSuper) : nullptr;
+	TestTrue(TEXT("An engine event override keeps the BeginPlay display name"),
+		NativeBeginPlay != nullptr
+		&& NativeBeginPlay->GetSuperFunction() == AActor::StaticClass()->FindFunctionByName(TEXT("ReceiveBeginPlay"))
+		&& NativeBeginPlay->GetDisplayNameText().ToString() == TEXT("BeginPlay"));
+#endif
 	return true;
 }
 
