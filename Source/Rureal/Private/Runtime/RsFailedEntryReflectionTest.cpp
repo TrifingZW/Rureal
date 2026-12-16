@@ -33,6 +33,7 @@ bool FRsFailedEntryReflectionTest::RunTest(const FString& Parameters)
 	const FString StructName = TEXT("FRsFailedStruct") + Suffix;
 	const FString InterfaceName = TEXT("IRsFailed") + Suffix;
 	const FString DelegateName = TEXT("FRsFailedDelegate") + Suffix;
+	const FString DelegateSignatureName = DelegateName.RightChop(1) + TEXT("__DelegateSignature");
 	const FName ClassName(TEXT("URsFailedEntryProbe"));
 	const FName PriorImpl(TEXT("PriorImpl"));
 	const FName NewImpl(TEXT("NewImpl"));
@@ -123,7 +124,7 @@ bool FRsFailedEntryReflectionTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Failed entry removes its module extension"),
 		Host.ScriptExtensions.Num(), ExtensionsBefore);
 
-	for (const FString& Name : {EnumName, StructName, InterfaceName, DelegateName})
+	for (const FString& Name : {EnumName, StructName, InterfaceName, DelegateSignatureName})
 	{
 		const FString Path = TEXT("/Script/RurealGenerated.") + Name;
 		TestNull(*FString::Printf(TEXT("UE path no longer resolves: %s"), *Path), FindObject<UField>(nullptr, *Path));

@@ -1187,9 +1187,12 @@ bool FRurealRuntimeHost::RegisterScriptDelegate(const Rureal::Interop::FRsScript
 		}
 	}
 
+	// UHT 的委托签名 UFunction 使用去掉前缀 F 的引擎名加 __DelegateSignature；
+	// 蓝图 FMemberReference 依赖该后缀把包级签名解析回所属包。
+	const FString SignatureName = DelegateName.RightChop(1) + HEADER_GENERATED_DELEGATE_SIGNATURE_SUFFIX;
 	UPackage* Package = GetScriptPackage();
-	UFunction* ExistingSignature = FindObject<UFunction>(Package, *DelegateName);
-	UFunction* Signature = NewObject<UFunction>(Package, FName(*DelegateName), RF_Public);
+	UFunction* ExistingSignature = FindObject<UFunction>(Package, *SignatureName);
+	UFunction* Signature = NewObject<UFunction>(Package, FName(*SignatureName), RF_Public);
 	if (ExistingSignature != nullptr && ExistingSignature == Signature)
 	{
 		// 热重载会复用签名对象；重建前先清除参数。

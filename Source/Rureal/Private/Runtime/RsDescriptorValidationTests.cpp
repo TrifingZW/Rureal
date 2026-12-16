@@ -1,9 +1,11 @@
 #include "Runtime/RsRuntimeHost.h"
 
+#include "Engine/MemberReference.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/Guid.h"
 #include "Rureal.h"
 #include "Types/RsClass.h"
+#include "UObject/Package.h"
 #include "UObject/UnrealType.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -26,6 +28,11 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FRsDescriptorFunctionTableValidationTest,
 	"Rureal.DescriptorFunctionTableRejections",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FRsScriptDelegateSignatureReferenceTest,
+	"Rureal.Runtime.ScriptDelegateSignatureReference",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 namespace
@@ -435,6 +442,44 @@ bool FRsDescriptorValidationTest::RunTest(const FString& Parameters)
 		}
 	}
 
+	return true;
+}
+
+bool FRsScriptDelegateSignatureReferenceTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	using namespace Rureal::Interop;
+	FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
+	const FString Name = FString::Printf(TEXT("FRsBlueprintSignal%s"), *FGuid::NewGuid().ToString(EGuidFormats::Digits));
+	const FString Path = FString::Printf(TEXT("/Script/RurealGenerated.%s"), *Name);
+	const FTCHARToUTF8 NameUtf8(*Name);
+	const FTCHARToUTF8 PathUtf8(*Path);
+	FRsScriptParamDescriptor Param{};
+	Param.Name = "Value";
+	Param.Kind = static_cast<uint32>(EScriptTypeKind::Int32);
+	FRsScriptDelegateDescriptor Descriptor{};
+	Descriptor.AbiVersion = ScriptTypeAbiVersion;
+	Descriptor.Size = sizeof(Descriptor);
+	Descriptor.Name = NameUtf8.Get();
+	Descriptor.Path = PathUtf8.Get();
+	Descriptor.Params = &Param;
+	Descriptor.ParamCount = 1;
+	if (!TestTrue(TEXT("A script delegate registers"), Host.RegisterScriptDelegate(&Descriptor)))
+	{
+		return false;
+	}
+	UFunction* Signature = Host.FindScriptDelegate(FName(*Name));
+	const FString ExpectedName = Name.RightChop(1) + HEADER_GENERATED_DELEGATE_SIGNATURE_SUFFIX;
+	if (!TestTrue(TEXT("The delegate signature keeps UHT's generated name and package outer"),
+		Signature != nullptr && Signature->GetName() == ExpectedName
+		&& Cast<UPackage>(Signature->GetOuter()) != nullptr))
+	{
+		return false;
+	}
+	FSimpleMemberReference Reference;
+	FMemberReference::FillSimpleMemberReference<UFunction>(Signature, Reference);
+	TestTrue(TEXT("The blueprint pin reference resolves to the signature"),
+		FMemberReference::ResolveSimpleMemberReference<UFunction>(Reference) == Signature);
 	return true;
 }
 
