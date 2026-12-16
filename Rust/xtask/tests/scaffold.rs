@@ -57,6 +57,7 @@ fn module_creation_writes_a_standalone_crate_without_root_workspace() {
     assert!(crate_toml.contains("crate-type = [\"cdylib\"]"));
     assert!(!crate_toml.contains("[workspace]"));
     assert!(crate_toml.contains("path = \"../../Plugins/Rureal/Rust/crates/rureal\""));
+    assert!(!crate_toml.contains("rureal-engine"));
     let lib_rs = fs::read_to_string(project.join("Rust/my-module/src/lib.rs")).unwrap();
     assert!(lib_rs.contains("#[entry]"));
 
