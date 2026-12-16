@@ -1,7 +1,6 @@
 #include "HotReload/RsHotReload.h"
 
 #include "Rureal.h"
-#include "HotReload/RsHotReloadSubsystem.h"
 #include "Navigation/RsSourceCodeNavigation.h"
 #include "RsPaths.h"
 #include "Runtime/RsRuntimeHost.h"
@@ -12,6 +11,7 @@
 #include "CoreGlobals.h"
 #include "Editor.h"
 #include "Engine/Blueprint.h"
+#include "Framework/Notifications/NotificationManager.h"
 #include "IPlacementModeModule.h"
 #include "Modules/ModuleManager.h"
 #include "HAL/FileManager.h"
@@ -23,8 +23,10 @@
 #include "Misc/App.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "SClassViewer.h"
 #include "SourceCodeNavigation.h"
 #include "UObject/UObjectIterator.h"
+#include "Widgets/Notifications/SNotificationList.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogRurealHotReload, Log, All);
 
@@ -33,6 +35,13 @@ namespace
 	bool IsPIEActive()
 	{
 		return GEditor != nullptr && (GEditor->PlayWorld != nullptr || GEditor->bIsSimulatingInEditor);
+	}
+
+	void NotifyHotReloadBlocked(const FString& Message)
+	{
+		FNotificationInfo Info(FText::FromString(Message));
+		Info.ExpireDuration = 8.0f;
+		FSlateNotificationManager::Get().AddNotification(Info);
 	}
 
 	bool RunCargoCommand(const FString& XTaskArguments, FString& OutMessage)
@@ -504,6 +513,7 @@ void RurealRefreshScriptTypeMenus()
 		return;
 	}
 	FBlueprintActionDatabase::Get().RefreshAll();
+	SClassViewer::RequestPopulateClassHierarchy();
 	RurealRefreshPlacementMode();
 }
 
@@ -594,37 +604,34 @@ bool RurealRunHotReload()
 	// A successful module rebuild replaces every script type. Recompile all subclasses, not only
 	// dirty ones, so structure, function and interface changes are picked up together.
 	RurealRecompileBlueprints(false);
-	RurealRefreshScriptTypeMenus();
 	Host.FinalizeHotReload();
+	RurealRefreshScriptTypeMenus();
 	return true;
 }
 
 void RurealRequestHotReload()
 {
-	if (GEditor != nullptr
-		&& FRurealModule::Get().GetRuntimeHost().GetNumLiveScriptInstances() > 0)
-	{
-		if (URsHotReloadSubsystem* Subsystem = GEditor->GetEditorSubsystem<URsHotReloadSubsystem>())
-		{
-			Subsystem->RequestReload();
-			UE_LOG(LogRurealHotReload, Log, TEXT("Hot reload queued until live script instances are destroyed."));
-			return;
-		}
-	}
-
 	if (IsPIEActive())
 	{
-		if (GEditor != nullptr)
-		{
-			if (URsHotReloadSubsystem* Subsystem = GEditor->GetEditorSubsystem<URsHotReloadSubsystem>())
-			{
-				Subsystem->RequestReload();
-				UE_LOG(LogRurealHotReload, Log, TEXT("Hot reload queued until PIE stops."));
-				return;
-			}
-		}
+		UE_LOG(LogRurealHotReload, Warning, TEXT("Hot reload refused: stop PIE before reloading Rust modules."));
+		NotifyHotReloadBlocked(TEXT("Rust hot reload refused while PIE is active. Stop PIE and reload again."));
+		return;
+	}
 
-		UE_LOG(LogRurealHotReload, Warning, TEXT("Hot reload deferred: stop PIE before reloading Rust modules."));
+	FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
+	const int32 LiveInstances = Host.GetNumLiveScriptInstances();
+	if (GEditor != nullptr && LiveInstances > 0)
+	{
+		const TArray<FString> Names = Host.GetLiveScriptInstanceNames();
+		const FString Detail = Names.IsEmpty()
+			? FString()
+			: FString::Printf(TEXT(" (%s)"), *FString::Join(Names, TEXT(", ")));
+		UE_LOG(LogRurealHotReload, Warning,
+			TEXT("Hot reload refused: %d live script instance(s) remain%s. Close Blueprint editor previews or remove placed script actors, then reload again."),
+			LiveInstances, *Detail);
+		NotifyHotReloadBlocked(FString::Printf(
+			TEXT("Rust hot reload refused: %d live script instance(s) remain. Close Blueprint editor previews or remove placed script actors, then reload again."),
+			LiveInstances));
 		return;
 	}
 

@@ -48,6 +48,7 @@
 #include "LevelEditor.h"
 #include "Misc/CoreDelegates.h"
 #include "Misc/Paths.h"
+#include "SClassViewer.h"
 #include "SourceCodeNavigation.h"
 #include "ToolMenu.h"
 #include "ToolMenuSection.h"
@@ -187,7 +188,7 @@ void FRurealEditorModule::StartupModule()
 
 	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
 		TEXT("rureal.HotReload"),
-		TEXT("Unloads, re-stages and reloads Rust modules, then recompiles Blueprint subclasses. PIE defers the request."),
+		TEXT("Unloads, re-stages and reloads Rust modules, then recompiles Blueprint subclasses. PIE or live script instances refuse the request."),
 		FConsoleCommandDelegate::CreateStatic(&RurealRequestHotReload)));
 
 	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
@@ -265,6 +266,7 @@ void FRurealEditorModule::StartupModule()
 				if (RegisteredClass != nullptr)
 				{
 					FBlueprintActionDatabase::Get().RefreshClassActions(RegisteredClass);
+					SClassViewer::RequestPopulateClassHierarchy();
 					RurealRefreshPlacementMode();
 				}
 			});

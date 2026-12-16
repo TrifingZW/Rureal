@@ -21,7 +21,7 @@ void RurealRefreshScriptTypeMenus();
 /** 卸载、重新暂存并重载所有 Rust 模块，然后重新编译依赖者；存在存活的脚本实例时拒绝执行。 */
 bool RurealRunHotReload();
 
-/** 排队一次带防抖的重载；PIE 期间会推迟到会话结束。 */
+/** 立即请求一次热重载；PIE 或存在存活脚本实例时拒绝并提示，不会自动重试。 */
 void RurealRequestHotReload();
 
 /** 通过 `cargo xtask generate` 重新生成引擎绑定。 */

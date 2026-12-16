@@ -11,15 +11,11 @@ class RUREALEDITOR_API URurealEditorFunctionLibrary : public UBlueprintFunctionL
 	GENERATED_BODY()
 
 public:
-	/** 自动热重载是否启用。 */
-	UFUNCTION(BlueprintPure, Category = "Rureal")
-	static bool IsAutomaticHotReloadEnabled();
-
 	/** 当前是否处于 PIE 或模拟运行。 */
 	UFUNCTION(BlueprintPure, Category = "Rureal")
 	static bool IsPIEActive();
 
-	/** 请求一次防抖热重载；PIE 或存活实例期间会排队。 */
+	/** 请求一次热重载；PIE 或存活实例期间拒绝并提示。 */
 	UFUNCTION(BlueprintCallable, Category = "Rureal")
 	static void RequestHotReload();
 

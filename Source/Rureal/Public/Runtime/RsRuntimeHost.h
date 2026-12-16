@@ -249,6 +249,9 @@ public:
 	/** 存活脚本实例数量，不含类默认对象与原型对象。 */
 	int32 GetNumLiveScriptInstances() const;
 
+	/** 返回存活脚本实例名称及其类名，最多 MaxCount 项并附省略标记。 */
+	TArray<FString> GetLiveScriptInstanceNames(int32 MaxCount = 8) const;
+
 	/** 已加载且标记为不可卸载的模块名。 */
 	TArray<FString> GetNonUnloadableModules() const;
 

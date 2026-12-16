@@ -1351,6 +1351,27 @@ int32 FRurealRuntimeHost::GetNumLiveScriptInstances() const
 	return Count;
 }
 
+TArray<FString> FRurealRuntimeHost::GetLiveScriptInstanceNames(int32 MaxCount) const
+{
+	TArray<FString> Names;
+	for (const TPair<uint64, TWeakObjectPtr<UObject>>& Pair : ScriptObjects)
+	{
+		const UObject* Object = Pair.Value.Get();
+		if (Object == nullptr || Object->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
+		{
+			continue;
+		}
+		Names.Add(FString::Printf(TEXT("%s (%s)"), *Object->GetName(), *GetNameSafe(Object->GetClass())));
+	}
+	Names.Sort();
+	if (MaxCount > 0 && Names.Num() > MaxCount)
+	{
+		Names.SetNum(MaxCount);
+		Names.Add(TEXT("..."));
+	}
+	return Names;
+}
+
 TArray<FString> FRurealRuntimeHost::GetNonUnloadableModules() const
 {
 	TArray<FString> Modules;

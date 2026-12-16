@@ -38,7 +38,7 @@ Rureal 以脚本类型为中心组织能力。
 1. **构建阶段**：UBT/UHT 运行 `RurealGlue` 导出器，按模块写出反射快照。`<Project>/Rust/` 下存在脚本模块时，插件的构建后步骤会发现全部模块，读取快照、生成绑定，并逐个构建和投放各模块的动态库及清单。每个模块是独立的 crate 目录（可以是独立 package，也可以属于自身 workspace）。外部脚本 crate 可在导出后单独投放。
 2. **加载阶段**：宿主从目标运行目录选择 `<module>.<Configuration>.<TargetType>.RurealLoad.json`。正常加载要求投放清单为 schema 2，模块、目标名与类型、配置、平台、架构、Rust 目标三元组及 profile 均匹配。完整的 `RurealLoadOrder.json` 可为已选模块排序；否则按依赖顺序加载，每批就绪模块按优先级和名称排序。各模块在入口登记枚举、结构体、委托、接口和脚本类。结构体按依赖重试，排队的脚本类在引擎初始化后先编译父类。`Saved/Rureal/Startup.txt` 记录待处理和失败的类计数，不能证明实例已挂接。
 3. **运行阶段**：脚本调用从对象进入 Rust 实例。调用前后按需同步脚本属性；引擎函数通过反射参数帧执行，输出参数与返回值回填。脚本 panic 在动态库边界被捕获并上报，不会穿透到引擎调用栈。对象销毁、世界清理和模块卸载会按各自的边界回收实例、引用、计时器、延迟任务和异步载荷。
-4. **编辑器阶段**：脚本类参与蓝图编译与父类解析；资产动作、源码导航、类型与模块向导和插件模板把脚本开发接入既有编辑器工作流。热重载会重新构建并加载模块；存在存活脚本实例时，请求进入队列，待实例销毁后再执行，以避免把旧动态库中的 Rust 状态迁移到新库。
+4. **编辑器阶段**：脚本类参与蓝图编译与父类解析；资产动作、源码导航、类型与模块向导和插件模板把脚本开发接入既有编辑器工作流。热重载由编辑器显式触发并重新构建、加载模块；PIE 进行中或存在存活脚本实例时，请求会被拒绝并列出阻塞对象，以避免把旧动态库中的 Rust 状态迁移到新库。
 5. **调度**：脚本执行保持在游戏线程；异步加载、计时器和延迟任务通过宿主调度回到游戏线程。对象引用以“索引加序列号”表达，弱引用解析时校验序列号；实例存储使用占用计数，使销毁期间的活跃访问可以安全完成。
 
 ## 布局
@@ -113,7 +113,7 @@ Rureal 仍在成长阶段，当前不适合被描述为 UnrealSharp 或 C++ 的�
 - **特殊 thunk**：原始 `CustomThunk` 和通配节点仍不进入普通帧。`RsTypedThunkLibrary` 提供七个具体入口：`ArrayAddInt`、`ArrayAddUniqueInt`、`ArrayAddUniqueString`、`ArrayFindInt`、`ArrayRemoveItemInt`、`MapFindIntString`、`SetContainsInt`。不推断任意引脚类型，也不改写原调用。
 - **FieldNotify**：动态类仍不能声明 `INotifyFieldValueChanged`，也不能把生成属性标为 `FieldNotify`。订阅的是独立的 `URsFieldNotifyAdapter`；每个适配器绑定一个蓝图可见、可写、非复制的脚本字段（`int32`、`int64`、`bool`、`FString` 或 `FName`）。只有 `int32` 另可走匹配的脚本 getter/setter 对。适配器写入并确认值变化后才通知，不拦截其它写入。
 - **结构体布局**：结构体镜像只覆盖经过验证的定长值类型。含引用、容器、位域或隐藏布局的结构体不会被按字节镜像，以避免内存错位；脚本结构体字段使用精确整数路径，不再经过 `f64` 中转。部分常用引擎能力仍需手写适配器。
-- **热重载**：没有托管运行时级别的原地补丁能力。存在存活脚本实例时，重载会排队等待实例销毁；标记为不可卸载的模块会阻止热重载；后台任务必须在模块释放前排空。这是安全取舍，不是完整的即时热更新。
+- **热重载**：没有托管运行时级别的原地补丁能力。PIE 进行中或存在存活脚本实例时，重载会被拒绝并列出阻塞对象；标记为不可卸载的模块会阻止热重载；后台任务必须在模块释放前排空。这是安全取舍，不是完整的即时热更新。
 - **平台支持**：项目当前只支持 Windows x64。既有 Win64 / UE 5.8 证据覆盖 Editor Development、Game Development 与 Shipping。Editor Shipping 因引擎不支持标为 `Unsupported`；Win64 Client/Server 因安装版引擎分发限制标为 `Unsupported`；Editor Cook/Package 为 `NotApplicable`；其它 UE 版本仍为 `NotRun`；Mac、Linux、LinuxArm64、Arm64 为 `OutOfScope`。
 - **模块与打包**：运行时依赖在加载清单中声明，由宿主排序，不能直接从 Cargo 依赖推断。既有 Game 夹具覆盖构建、Cook、Package 及打包后冷启动；每次发布仍需重新取证。Editor 不是打包目标，其 Cook/Package 为 `NotApplicable`。
 - **帧复用**：默认关闭。启动前显式设置 `RUREAL_FRAME_REUSE=1` 才启用有界布局与计划缓存及符合条件的小帧存储复用。帧 ID 不复用。缓存命中不代表性能提升，见[采样说明](Build/Scripts/MeasureBenchmark.zh-CN.md)。
