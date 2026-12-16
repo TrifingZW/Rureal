@@ -1,6 +1,7 @@
 #include "Runtime/RsRuntimeHost.h"
 
 #include "Camera/PlayerCameraManager.h"
+#include "Engine/EngineTypes.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/Guid.h"
 #include "Rureal.h"
@@ -111,6 +112,20 @@ namespace
 			if (CastField<FIntProperty>(Property) != nullptr)
 			{
 				return static_cast<uint32>(EScriptTypeKind::Int32);
+			}
+			if (const FEnumProperty* Enum = CastField<FEnumProperty>(Property))
+			{
+				if (Enum->GetEnum() == nullptr)
+				{
+					return 0;
+				}
+				OutTypePath = Intern(Enum->GetEnum()->GetPathName());
+				return static_cast<uint32>(EScriptTypeKind::Enum);
+			}
+			if (const FByteProperty* Byte = CastField<FByteProperty>(Property); Byte != nullptr && Byte->Enum != nullptr)
+			{
+				OutTypePath = Intern(Byte->Enum->GetPathName());
+				return static_cast<uint32>(EScriptTypeKind::Enum);
 			}
 			if (const FStructProperty* Struct = CastField<FStructProperty>(Property))
 			{
@@ -477,6 +492,43 @@ bool FRsScriptFunctionSlotValidationTest::RunTest(const FString& Parameters)
 			Host.RegisterScriptClass(&Fixture.Descriptor));
 		TestNull(TEXT("The reference-mismatched class is not registered"),
 			Host.FindScriptClass(FName(*ClassName)));
+	}
+
+	// Engine TEnumAsByte / Namespaced enums are reflected as FByteProperty with Enum
+	// metadata. Overrides must resolve to that same representation to register.
+	{
+		UClass* const ActorClass = AActor::StaticClass();
+		UFunction* const EndPlay = ActorClass != nullptr
+			? ActorClass->FindFunctionByName(TEXT("ReceiveEndPlay")) : nullptr;
+		if (TestNotNull(TEXT("The actor end-play event is available"), EndPlay))
+		{
+			FRsSlotOverrideFixture Fixture;
+			const FString ClassName = FString::Printf(TEXT("ARsSlotEnumOverride%s"), *Suffix);
+			Fixture.Reset(ClassName, ActorClass, "ReceiveEndPlay", RsSlotEvent);
+			if (TestTrue(TEXT("The enum override fixture builds from the parent slots"),
+				Fixture.BuildFromParent(EndPlay)))
+			{
+				const uint32 EnumKind = static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Enum);
+				if (TestEqual(TEXT("The fixture declares the enum input"), Fixture.ParamCount, 1)
+					&& TestEqual(TEXT("The enum input kind"), Fixture.Params[0].Kind, EnumKind))
+				{
+					TestTrue(TEXT("An engine namespaced enum slot matches by position"),
+						Host.RegisterScriptClass(&Fixture.Descriptor));
+					URsClass* const ScriptClass = Host.FindScriptClass(FName(*ClassName));
+					URsFunction* const Compiled = ScriptClass != nullptr
+						? Cast<URsFunction>(ScriptClass->FindFunctionByName(TEXT("ReceiveEndPlay"))) : nullptr;
+					if (TestNotNull(TEXT("The enum override is compiled"), Compiled))
+					{
+						const FProperty* const Reason = FindFProperty<FProperty>(Compiled, TEXT("EndPlayReason"));
+						const FByteProperty* const Byte = CastField<FByteProperty>(Reason);
+						TestTrue(TEXT("The compiled enum slot keeps the parent's byte representation"),
+							Byte != nullptr && Byte->Enum == StaticEnum<EEndPlayReason::Type>()
+							&& Byte->GetSize() == 1);
+						TestNotNull(TEXT("The compiled override keeps a Rust binding"), Compiled->RustBinding);
+					}
+				}
+			}
+		}
 	}
 
 	// A regular (non-override) function publishes exactly the descriptor's slots

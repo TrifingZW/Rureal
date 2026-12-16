@@ -232,11 +232,11 @@ impl RpcWrapper {
             ValueKind::String => quote! { __call.set_string(#offset, #borrowed) },
             ValueKind::Name => quote! { __call.set_name(#offset, #input.as_str()) },
             ValueKind::Utf8String => quote! { __call.set_utf8_string(#offset, #input.as_str()) },
-            // Script enum properties use an FIntProperty, even for engine enum paths.
             ValueKind::Enum => quote! {
-                <i32 as ::core::convert::TryFrom<i64>>::try_from(
-                    ::rureal::core::value::ScriptEnum::as_i64(#borrowed)
-                ).is_ok_and(|raw| __call.write_i32(#offset, raw))
+                __call.write_enum(
+                    #offset,
+                    ::rureal::core::value::ScriptEnum::as_i64(#borrowed),
+                )
             },
             ValueKind::Object | ValueKind::Class | ValueKind::Interface => {
                 let path = info.type_path.as_deref().ok_or_else(unsupported)?;
@@ -1063,10 +1063,10 @@ pub(crate) fn param_write(local: &Ident, info: &TypeInfo, index: usize) -> Token
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
             quote! {
-                ::rureal::core::script::param::write_param_i32(
+                ::rureal::core::script::param::write_param_enum(
                     context,
                     #index,
-                    <#rust_type as ::rureal::core::value::ScriptEnum>::as_i64(&#local) as i32,
+                    <#rust_type as ::rureal::core::value::ScriptEnum>::as_i64(&#local),
                 )
             }
         }
@@ -1265,7 +1265,7 @@ pub(crate) fn write_return_value(info: &TypeInfo) -> TokenStream2 {
             quote! { ::rureal::core::script::param::write_return_soft_path(context, result.as_str()) }
         }
         ValueKind::Enum => {
-            quote! { ::rureal::core::script::param::write_return_i32(context, result.as_i64() as i32) }
+            quote! { ::rureal::core::script::param::write_return_enum(context, result.as_i64()) }
         }
         ValueKind::Struct => {
             let rust_type = info

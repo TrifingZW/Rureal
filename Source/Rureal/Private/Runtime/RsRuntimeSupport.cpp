@@ -4,6 +4,7 @@
 #include "Internal/RsRuntimeAccess.h"
 #include "Runtime/RsRuntimeHost.h"
 #include "Rureal.h"
+#include "Types/RsEnum.h"
 
 #include "UObject/Class.h"
 #include "UObject/EnumProperty.h"
@@ -884,8 +885,37 @@ namespace Rureal::Internal
 				return nullptr;
 			}
 
+			// TEnumAsByte (Regular/Namespaced) is reflected as a byte property carrying Enum metadata.
+			// Open enums declared as `enum class` use FEnumProperty with their declared integer storage.
+			if (Enum->GetCppForm() != UEnum::ECppForm::EnumClass)
+			{
+				FByteProperty* Property = new FByteProperty(Outer, PropertyName);
+				Property->Enum = Enum;
+				return Property;
+			}
+
 			FEnumProperty* Property = new FEnumProperty(Outer, PropertyName);
-			FIntProperty* Underlying = new FIntProperty(Property, NAME_None);
+			FNumericProperty* Underlying = nullptr;
+			if (Cast<URsEnum>(Enum) != nullptr)
+			{
+				// Rust script enums are validated as signed 32-bit discriminants and use i32 storage.
+				Underlying = new FIntProperty(Property, NAME_None);
+			}
+			else
+			{
+				switch (Enum->GetUnderlyingType())
+				{
+				case UEnum::EUnderlyingType::int8: Underlying = new FInt8Property(Property, NAME_None); break;
+				case UEnum::EUnderlyingType::int16: Underlying = new FInt16Property(Property, NAME_None); break;
+				case UEnum::EUnderlyingType::int32: Underlying = new FIntProperty(Property, NAME_None); break;
+				case UEnum::EUnderlyingType::int64: Underlying = new FInt64Property(Property, NAME_None); break;
+				case UEnum::EUnderlyingType::uint8: Underlying = new FByteProperty(Property, NAME_None); break;
+				case UEnum::EUnderlyingType::uint16: Underlying = new FUInt16Property(Property, NAME_None); break;
+				case UEnum::EUnderlyingType::uint32: Underlying = new FUInt32Property(Property, NAME_None); break;
+				case UEnum::EUnderlyingType::uint64: Underlying = new FUInt64Property(Property, NAME_None); break;
+				default: Underlying = new FIntProperty(Property, NAME_None); break;
+				}
+			}
 			Property->AddCppProperty(Underlying);
 			Property->SetEnum(Enum);
 			return Property;

@@ -3837,6 +3837,199 @@ using namespace Rureal::Script;
 		return bApplied;
 	}
 
+	bool GetParamEnumChecked(uint8* Params, void* FunctionPtr, int32 ParamIndex, uint64* OutBits)
+	{
+		if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0 || OutBits == nullptr)
+		{
+			return false;
+		}
+		FProperty* Property = FindParamProperty(static_cast<UFunction*>(FunctionPtr), ParamIndex);
+		if (!IsExactParamElementEnumProperty(Property))
+		{
+			return false;
+		}
+		uint64 Bits = 0;
+		if (!TryGetValueBits(Property, Property->ContainerPtrToValuePtr<uint8>(Params),
+			static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Enum), Bits))
+		{
+			return false;
+		}
+		*OutBits = Bits;
+		return true;
+	}
+
+	bool SetParamEnumChecked(uint8* Params, void* FunctionPtr, int32 ParamIndex, uint64 Value)
+	{
+		if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0)
+		{
+			return false;
+		}
+		FProperty* Property = FindParamProperty(static_cast<UFunction*>(FunctionPtr), ParamIndex);
+		if (!IsExactParamElementEnumProperty(Property))
+		{
+			return false;
+		}
+		return SetValueBits(Property, Property->ContainerPtrToValuePtr<uint8>(Params),
+			static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Enum), Value);
+	}
+
+	bool SetReturnEnumChecked(uint8* ReturnAddress, void* FunctionPtr, uint64 Value)
+	{
+		if (!IsInGameThread() || ReturnAddress == nullptr || FunctionPtr == nullptr)
+		{
+			return false;
+		}
+		FProperty* Property = FindReturnProperty(static_cast<UFunction*>(FunctionPtr));
+		if (!IsExactParamElementEnumProperty(Property))
+		{
+			return false;
+		}
+		return SetValueBits(Property, ReturnAddress,
+			static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Enum), Value);
+	}
+
+	bool SetParamEnumByOffset(uint8* Params, void* FunctionPtr, int32 Offset, uint64 Value)
+	{
+		if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr)
+		{
+			return false;
+		}
+		FProperty* Property = FindParamPropertyByOffset(static_cast<UFunction*>(FunctionPtr), Offset);
+		if (Property == nullptr || Property->HasAnyPropertyFlags(CPF_ReturnParm)
+			|| !IsExactParamElementEnumProperty(Property))
+		{
+			return false;
+		}
+		return SetValueBits(Property, Property->ContainerPtrToValuePtr<uint8>(Params),
+			static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Enum), Value);
+	}
+
+#if WITH_DEV_AUTOMATION_TESTS
+	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsEnumParamBindingTest, "Rureal.Interop.EnumParamBindings",
+		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+	bool FRsEnumParamBindingTest::RunTest(const FString& Parameters)
+	{
+		(void)Parameters;
+		UEnum* NativeEnum = StaticEnum<EEndPlayReason::Type>();
+		if (!TestNotNull(TEXT("Engine enum fixture"), NativeEnum))
+		{
+			return false;
+		}
+
+		UFunction* Function = NewObject<UFunction>(GetTransientPackage());
+		auto* ByteParam = new FByteProperty(Function, TEXT("ByteReason"));
+		ByteParam->Enum = NativeEnum;
+		ByteParam->SetPropertyFlags(CPF_Parm);
+		Function->AddCppProperty(ByteParam);
+		auto* EnumParam = new FEnumProperty(Function, TEXT("EnumReason"));
+		EnumParam->AddCppProperty(new FIntProperty(EnumParam, NAME_None));
+		EnumParam->SetEnum(NativeEnum);
+		EnumParam->SetPropertyFlags(CPF_Parm);
+		Function->AddCppProperty(EnumParam);
+		auto* PlainByte = new FByteProperty(Function, TEXT("PlainByte"));
+		PlainByte->SetPropertyFlags(CPF_Parm);
+		Function->AddCppProperty(PlainByte);
+		auto* Return = new FByteProperty(Function, TEXT("ReturnValue"));
+		Return->Enum = NativeEnum;
+		Return->SetPropertyFlags(CPF_Parm | CPF_OutParm | CPF_ReturnParm);
+		Function->AddCppProperty(Return);
+		Function->StaticLink(true);
+
+		TArray<FProperty*> Params;
+		for (TFieldIterator<FProperty> It(Function, EFieldIteratorFlags::ExcludeSuper); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
+		{
+			if (!It->HasAnyPropertyFlags(CPF_ReturnParm))
+			{
+				Params.Add(*It);
+			}
+		}
+		if (!TestEqual(TEXT("Three non-return parameters"), Params.Num(), 3))
+		{
+			return false;
+		}
+
+		FStructOnScope Frame(Function);
+		uint8* FrameData = Frame.GetStructMemory();
+		uint8* ByteData = ByteParam->ContainerPtrToValuePtr<uint8>(FrameData);
+		uint8* EnumData = EnumParam->ContainerPtrToValuePtr<uint8>(FrameData);
+		uint8* ReturnData = Return->ContainerPtrToValuePtr<uint8>(FrameData);
+		const int32 ByteIndex = Params.Find(ByteParam);
+		const int32 EnumIndex = Params.Find(EnumParam);
+		const int32 PlainIndex = Params.Find(PlainByte);
+		if (!TestTrue(TEXT("Fixture parameter indices resolve"),
+			ByteIndex != INDEX_NONE && EnumIndex != INDEX_NONE && PlainIndex != INDEX_NONE))
+		{
+			return false;
+		}
+
+		ByteParam->SetPropertyValue(ByteData, static_cast<uint8>(4));
+		uint64 Bits = 0;
+		TestTrue(TEXT("Byte enum reads through its byte slot"),
+			GetParamEnumChecked(FrameData, Function, ByteIndex, &Bits));
+		TestEqual(TEXT("Byte enum read payload"), Bits, uint64{4});
+		TestTrue(TEXT("Byte enum writes within byte range"),
+			SetParamEnumChecked(FrameData, Function, ByteIndex, 2));
+		TestEqual(TEXT("Byte enum write payload"), ByteParam->GetPropertyValue(ByteData), uint8{2});
+		TestFalse(TEXT("Byte enum rejects overflow"),
+			SetParamEnumChecked(FrameData, Function, ByteIndex, 256));
+		TestEqual(TEXT("Rejected byte enum write preserves storage"), ByteParam->GetPropertyValue(ByteData), uint8{2});
+
+		EnumParam->GetUnderlyingProperty()->SetIntPropertyValue(EnumData, int64{3});
+		Bits = 0;
+		TestTrue(TEXT("FEnumProperty enum reads through its underlying storage"),
+			GetParamEnumChecked(FrameData, Function, EnumIndex, &Bits));
+		TestEqual(TEXT("FEnumProperty enum read payload"), Bits, uint64{3});
+		TestTrue(TEXT("FEnumProperty enum writes through its underlying storage"),
+			SetParamEnumChecked(FrameData, Function, EnumIndex, 1));
+		TestFalse(TEXT("A plain byte is not an enum parameter"),
+			GetParamEnumChecked(FrameData, Function, PlainIndex, &Bits));
+		TestFalse(TEXT("A plain byte rejects enum writes"),
+			SetParamEnumChecked(FrameData, Function, PlainIndex, 1));
+		TestFalse(TEXT("A null output is rejected"),
+			GetParamEnumChecked(FrameData, Function, ByteIndex, nullptr));
+		TestFalse(TEXT("A negative index is rejected"),
+			GetParamEnumChecked(FrameData, Function, -1, &Bits));
+		TestFalse(TEXT("An out-of-range index is rejected"),
+			GetParamEnumChecked(FrameData, Function, Params.Num(), &Bits));
+		TestFalse(TEXT("A null function is rejected"),
+			GetParamEnumChecked(FrameData, nullptr, ByteIndex, &Bits));
+		TestFalse(TEXT("A null frame is rejected"),
+			GetParamEnumChecked(nullptr, Function, ByteIndex, &Bits));
+		TestFalse(TEXT("An overloaded offset selector rejects the return slot"),
+			SetParamEnumByOffset(FrameData, Function, Return->GetOffset_ForInternal(), 1));
+		TestTrue(TEXT("An offset selector writes an enum parameter"),
+			SetParamEnumByOffset(FrameData, Function, ByteParam->GetOffset_ForInternal(), 4));
+		TestEqual(TEXT("Offset write payload"), ByteParam->GetPropertyValue(ByteData), uint8{4});
+
+		TestTrue(TEXT("Enum return writes through its slot"),
+			SetReturnEnumChecked(ReturnData, Function, 4));
+		TestEqual(TEXT("Enum return payload"), Return->GetPropertyValue(ReturnData), uint8{4});
+		TestFalse(TEXT("Enum return rejects overflow"),
+			SetReturnEnumChecked(ReturnData, Function, 256));
+		TestEqual(TEXT("Rejected return write preserves storage"), Return->GetPropertyValue(ReturnData), uint8{4});
+		TestFalse(TEXT("Enum return requires a function"),
+			SetReturnEnumChecked(ReturnData, nullptr, 1));
+
+		TestFalse(TEXT("Enum parameter reads reject off-game-thread calls"),
+			Async(EAsyncExecution::Thread, [&]()
+			{
+				return GetParamEnumChecked(FrameData, Function, ByteIndex, &Bits);
+			}).Get());
+		TestFalse(TEXT("Enum parameter writes reject off-game-thread calls"),
+			Async(EAsyncExecution::Thread, [&]()
+			{
+				return SetParamEnumChecked(FrameData, Function, ByteIndex, 1);
+			}).Get());
+		TestFalse(TEXT("Enum returns reject off-game-thread calls"),
+			Async(EAsyncExecution::Thread, [&]()
+			{
+				return SetReturnEnumChecked(ReturnData, Function, 1);
+			}).Get());
+		return true;
+	}
+#endif
+
 	bool InvokeParent(uint64 ObjectId, const ANSICHAR* FunctionName)
 	{
 		// Super 必须从当前跳板的声明类向上查找，不能从最派生接收者重新开始。

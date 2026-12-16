@@ -1288,6 +1288,22 @@ impl CallBuffer {
         self.write_struct(offset, &value)
     }
 
+    /// 写入枚举参数：按宿主反射的属性和元数据验证槽位宽度与枚举值。
+    pub fn write_enum(&mut self, offset: i32, value: i64) -> bool {
+        let Some(write) = binds::keyed::Bind_RsScript::SetParamEnumByOffset.resolve_optional()
+        else {
+            return false;
+        };
+        if !self.is_current() {
+            return false;
+        }
+        let Some(params) = self.raw_params() else {
+            return false;
+        };
+        // SAFETY: The frame is live and in bounds; the host validates the enum slot at this offset.
+        unsafe { write(params, self.function, offset, value as u64) }
+    }
+
     /// 写入 u32 参数。
     pub fn write_u32(&mut self, offset: i32, value: u32) -> bool {
         self.write_struct(offset, &value)

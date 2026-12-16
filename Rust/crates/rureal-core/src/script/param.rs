@@ -76,6 +76,9 @@ lazy_reflection_bind!(set_return_object, Bind_RsScript, SetReturnObject => SetRe
 
 lazy_reflection_bind!(get_param_optional_state_checked, Bind_RsScript, GetParamOptionalStateChecked => GetParamOptionalStateCheckedFn);
 lazy_reflection_bind!(get_param_optional_enum_checked, Bind_RsScript, GetParamOptionalEnumChecked => GetParamOptionalEnumCheckedFn);
+lazy_reflection_bind!(get_param_enum_checked, Bind_RsScript, GetParamEnumChecked => GetParamEnumCheckedFn);
+lazy_reflection_bind!(set_param_enum_checked, Bind_RsScript, SetParamEnumChecked => SetParamEnumCheckedFn);
+lazy_reflection_bind!(set_return_enum_checked, Bind_RsScript, SetReturnEnumChecked => SetReturnEnumCheckedFn);
 lazy_reflection_bind!(get_param_optional_scalar_checked, Bind_RsScript, GetParamOptionalScalarChecked => GetParamOptionalScalarCheckedFn);
 lazy_reflection_bind!(get_param_optional_object_checked, Bind_RsScript, GetParamOptionalObjectChecked => GetParamOptionalObjectCheckedFn);
 lazy_reflection_bind!(get_param_optional_text_checked, Bind_RsScript, GetParamOptionalTextChecked => GetParamOptionalTextCheckedFn);
@@ -110,21 +113,83 @@ macro_rules! read_scalar {
 
 read_scalar!(read_i32, i32);
 
-/// Reads a script enum's signed 32-bit storage without treating a missing slot as zero.
+/// Reads an enum parameter's exact discriminant through the host's reflected slot width.
 ///
 /// # Safety
-/// The parameter index must be declared by the callback's descriptor. A resolved slot
-/// must be initialized host-owned storage for the script enum's `FIntProperty`.
+/// The parameter index must be declared by the callback's descriptor. The host frame
+/// must remain live for the duration of this call.
 #[doc(hidden)]
 pub unsafe fn read_enum_discriminant(
     context: *const sys::RsScriptCallContext,
     index: usize,
 ) -> Option<i64> {
-    let offset = offset(context, index)?;
-    let params = params(context)?;
-    // SAFETY: The caller guarantees storage for a resolved script enum slot.
-    Some(i64::from(unsafe { ptr::read_unaligned(params.add(offset as usize).cast::<i32>()) }))
+    let (Some(params), Some(function), Ok(index)) =
+        (params(context), function(context), i32::try_from(index))
+    else {
+        return None;
+    };
+    #[cfg(test)]
+    let read = tests::enum_param_override().unwrap_or_else(get_param_enum_checked);
+    #[cfg(not(test))]
+    let read = get_param_enum_checked();
+    let read = read?;
+
+    let mut bits = 0u64;
+    // SAFETY: The frame is live and the host validates the parameter slot and its enum metadata.
+    if unsafe { read(params, function, index, &mut bits) } {
+        Some(bits as i64)
+    } else {
+        None
+    }
 }
+
+/// Writes an enum output parameter using the host's reflected slot width.
+///
+/// # Safety
+/// The context must be null or point to a live host call frame, and the parameter
+/// index must be declared by the callback's descriptor.
+#[doc(hidden)]
+pub unsafe fn write_param_enum(
+    context: *const sys::RsScriptCallContext,
+    index: usize,
+    value: i64,
+) -> bool {
+    let (Some(params), Some(function), Ok(index)) =
+        (params(context), function(context), i32::try_from(index))
+    else {
+        return false;
+    };
+    #[cfg(test)]
+    let write = tests::set_param_enum_override().unwrap_or_else(set_param_enum_checked);
+    #[cfg(not(test))]
+    let write = set_param_enum_checked();
+    let Some(write) = write else {
+        return false;
+    };
+    // SAFETY: The frame is live and the host validates the parameter slot and its enum metadata.
+    unsafe { write(params, function, index, value as u64) }
+}
+
+/// Writes an enum return value using the host's reflected slot width.
+///
+/// # Safety
+/// The context must be null or point to a live host call frame.
+#[doc(hidden)]
+pub unsafe fn write_return_enum(context: *const sys::RsScriptCallContext, value: i64) -> bool {
+    let (Some(address), Some(function)) = (return_address(context), function(context)) else {
+        return false;
+    };
+    #[cfg(test)]
+    let write = tests::set_return_enum_override().unwrap_or_else(set_return_enum_checked);
+    #[cfg(not(test))]
+    let write = set_return_enum_checked();
+    let Some(write) = write else {
+        return false;
+    };
+    // SAFETY: The return slot belongs to the live call frame, and the host validates its enum metadata.
+    unsafe { write(address, function, value as u64) }
+}
+
 read_scalar!(read_u32, u32);
 read_scalar!(read_f32, f32);
 read_scalar!(read_f64, f64);
@@ -4801,5 +4866,173 @@ mod tests {
                 Err(RurealError::InvalidArgument),
             );
         }
+    }
+
+    type EnumParamBinding = binds::keyed::Bind_RsScript::GetParamEnumCheckedFn;
+    type SetParamEnumBinding = binds::keyed::Bind_RsScript::SetParamEnumCheckedFn;
+    type SetReturnEnumBinding = binds::keyed::Bind_RsScript::SetReturnEnumCheckedFn;
+
+    thread_local! {
+        static ENUM_PARAM_OVERRIDE: Cell<Option<Option<EnumParamBinding>>> = const { Cell::new(None) };
+        static SET_PARAM_ENUM_OVERRIDE: Cell<Option<Option<SetParamEnumBinding>>> =
+            const { Cell::new(None) };
+        static SET_RETURN_ENUM_OVERRIDE: Cell<Option<Option<SetReturnEnumBinding>>> =
+            const { Cell::new(None) };
+    }
+
+    pub(super) fn enum_param_override() -> Option<Option<EnumParamBinding>> {
+        ENUM_PARAM_OVERRIDE.get()
+    }
+
+    pub(super) fn set_param_enum_override() -> Option<Option<SetParamEnumBinding>> {
+        SET_PARAM_ENUM_OVERRIDE.get()
+    }
+
+    pub(super) fn set_return_enum_override() -> Option<Option<SetReturnEnumBinding>> {
+        SET_RETURN_ENUM_OVERRIDE.get()
+    }
+
+    struct EnumFrame {
+        value: u64,
+        allow_read: bool,
+        allow_write: bool,
+        read_queries: Vec<i32>,
+        write_queries: Vec<(i32, u64)>,
+        return_queries: Vec<u64>,
+    }
+
+    unsafe extern "C" fn enum_read(
+        params: *mut u8,
+        _: *mut c_void,
+        index: i32,
+        out: *mut u64,
+    ) -> bool {
+        // SAFETY: The fixture supplies a live frame and a writable output pointer.
+        let frame = unsafe { &mut *params.cast::<EnumFrame>() };
+        frame.read_queries.push(index);
+        if frame.allow_read {
+            // SAFETY: The host contract requires a non-null output for a successful read.
+            unsafe { out.write(frame.value) };
+            true
+        } else {
+            false
+        }
+    }
+
+    unsafe extern "C" fn enum_write(
+        params: *mut u8,
+        _: *mut c_void,
+        index: i32,
+        value: u64,
+    ) -> bool {
+        // SAFETY: The fixture supplies a live frame.
+        let frame = unsafe { &mut *params.cast::<EnumFrame>() };
+        frame.write_queries.push((index, value));
+        frame.allow_write
+    }
+
+    unsafe extern "C" fn enum_return(_: *mut u8, function: *mut c_void, value: u64) -> bool {
+        // SAFETY: The fixture points `function` at the live frame for this mock only.
+        let frame = unsafe { &mut *function.cast::<EnumFrame>() };
+        frame.return_queries.push(value);
+        frame.allow_write
+    }
+
+    fn with_enum_overrides<T>(
+        read: Option<EnumParamBinding>,
+        write: Option<SetParamEnumBinding>,
+        write_return: Option<SetReturnEnumBinding>,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        struct Restore(
+            Option<Option<EnumParamBinding>>,
+            Option<Option<SetParamEnumBinding>>,
+            Option<Option<SetReturnEnumBinding>>,
+        );
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ENUM_PARAM_OVERRIDE.set(self.0);
+                SET_PARAM_ENUM_OVERRIDE.set(self.1);
+                SET_RETURN_ENUM_OVERRIDE.set(self.2);
+            }
+        }
+        let _restore = Restore(
+            ENUM_PARAM_OVERRIDE.replace(Some(read)),
+            SET_PARAM_ENUM_OVERRIDE.replace(Some(write)),
+            SET_RETURN_ENUM_OVERRIDE.replace(Some(write_return)),
+        );
+        run()
+    }
+
+    #[test]
+    fn checked_enum_parameters_use_reflected_slot_width_and_fail_closed() {
+        let run = |frame: &mut EnumFrame, index: usize| {
+            let frame_ptr: *mut EnumFrame = frame;
+            let context = sys::RsScriptCallContext {
+                params: frame_ptr.cast(),
+                param_offsets: ptr::null(),
+                return_address: frame_ptr.cast(),
+                reserved: 0,
+                function: frame_ptr.cast(),
+            };
+            // SAFETY: The fixture owns a live frame and the mock callbacks are synchronous.
+            unsafe {
+                (
+                    read_enum_discriminant(&context, index),
+                    write_param_enum(&context, index, -7),
+                    write_return_enum(&context, 9),
+                )
+            }
+        };
+
+        with_enum_overrides(Some(enum_read), Some(enum_write), Some(enum_return), || {
+            let mut frame = EnumFrame {
+                value: 255,
+                allow_read: true,
+                allow_write: true,
+                read_queries: Vec::new(),
+                write_queries: Vec::new(),
+                return_queries: Vec::new(),
+            };
+            assert_eq!(run(&mut frame, 3), (Some(255), true, true));
+            assert_eq!(frame.read_queries, [3]);
+            assert_eq!(frame.write_queries, [(3, (-7i64) as u64)]);
+            assert_eq!(frame.return_queries, [9]);
+
+            frame.value = (-7i64) as u64;
+            let frame_ptr: *mut EnumFrame = &mut frame;
+            let context = sys::RsScriptCallContext {
+                params: frame_ptr.cast(),
+                param_offsets: ptr::null(),
+                return_address: frame_ptr.cast(),
+                reserved: 0,
+                function: frame_ptr.cast(),
+            };
+            // SAFETY: The fixture owns this live frame.
+            assert_eq!(unsafe { read_enum_discriminant(&context, 0) }, Some(-7));
+
+            frame.allow_read = false;
+            frame.allow_write = false;
+            assert_eq!(run(&mut frame, 1), (None, false, false));
+            assert_eq!(unsafe { read_enum_discriminant(ptr::null(), 0) }, None);
+            assert_eq!(unsafe { read_enum_discriminant(&context, usize::MAX) }, None);
+            assert!(!unsafe { write_param_enum(ptr::null(), 0, 1) });
+            assert!(!unsafe { write_return_enum(ptr::null(), 1) });
+        });
+
+        with_enum_overrides(None, None, None, || {
+            let mut frame = EnumFrame {
+                value: 1,
+                allow_read: true,
+                allow_write: true,
+                read_queries: Vec::new(),
+                write_queries: Vec::new(),
+                return_queries: Vec::new(),
+            };
+            assert_eq!(run(&mut frame, 0), (None, false, false));
+            assert!(frame.read_queries.is_empty());
+            assert!(frame.write_queries.is_empty());
+            assert!(frame.return_queries.is_empty());
+        });
     }
 }

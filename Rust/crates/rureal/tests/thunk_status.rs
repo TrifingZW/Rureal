@@ -184,22 +184,14 @@ fn string_out_without_a_host_frame_fails_instead_of_succeeding() {
 }
 
 #[test]
-fn direct_enum_argument_rejects_unknown_discriminants() {
-    let mut result = -1;
-    assert_eq!(invoke_with_value("ReadMode", 0, &mut result, Some(1)), RESULT_OK);
-    assert_eq!(result, 20);
-    assert_eq!(invoke_with_value("ReadMode", 0, &mut result, Some(37)), RESULT_INVALID_ARGUMENT,);
-    assert_eq!(result, 20);
-    assert_eq!(invoke("ReadMode", 0, &mut result), RESULT_INVALID_ARGUMENT);
-    assert_eq!(result, 20);
-}
-
-#[test]
-fn reflection_backed_enum_arguments_require_a_host_frame() {
-    // A missing frame is an error, not an unset optional or empty container.
-    for name in ["ReadOptionalMode", "ReadModes", "ReadModeMap", "ReadModeSet"] {
+fn enum_arguments_require_a_host_frame() {
+    // Enum slots are validated through the host's reflected property, never read as raw i32.
+    for name in ["ReadMode", "ReadOptionalMode", "ReadModes", "ReadModeMap", "ReadModeSet"] {
         let mut result = -1;
         assert_eq!(invoke(name, 0, &mut result), RESULT_INVALID_ARGUMENT, "{name}");
         assert_eq!(result, -1, "{name} must not publish a return value");
     }
+    let mut result = -1;
+    assert_eq!(invoke_with_value("ReadMode", 0, &mut result, Some(1)), RESULT_INVALID_ARGUMENT);
+    assert_eq!(result, -1);
 }
