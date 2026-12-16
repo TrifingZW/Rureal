@@ -579,6 +579,8 @@ namespace
 		return Param.Kind == Property.Kind && SameTypePath(Param.TypePath, Property.TypePath);
 	}
 
+	void QuarantineFailedScriptClass(UObject* Object);
+
 	/** 释放构建到一半的脚本类，避免注册失败时留下孤儿对象。 */
 	void DiscardFailedScriptClass(
 		URsClass* NewClass,
@@ -609,41 +611,45 @@ namespace
 			return;
 		}
 
+		// 半成品类没有 ClassConstructor，仍留在脚本包中会被全局类遍历（例如
+		// WorldPartition）调用 GetDefaultObject 并触发断言。移到 Transient 包隔离。
+		QuarantineFailedScriptClass(NewClass);
 #if WITH_EDITORONLY_DATA
-		if (OwningBlueprint != nullptr)
+		if (OwningBlueprint != nullptr && NewClass->ClassGeneratedBy != OwningBlueprint)
 		{
-			NewClass->ClassGeneratedBy = nullptr;
-			OwningBlueprint->MarkAsGarbage();
+			QuarantineFailedScriptClass(OwningBlueprint);
 		}
 #endif
-
-		NewClass->MarkAsGarbage();
 	}
 
 	/**
 	 * 移除失败入口新增脚本类的普通路径/短名可见性，同时保留已被引用的对象。
 	 * 不标记垃圾：CDO、Blueprint 或 C++ 仍可能持有这些字段。
 	 */
-	void QuarantineFailedScriptClass(UClass* Class)
+	void QuarantineFailedScriptClass(UObject* Object)
 	{
-		if (Class == nullptr)
+		if (Object == nullptr)
 		{
 			return;
 		}
 
-		const FString OriginalPath = Class->GetPathName();
+		const FString OriginalPath = Object->GetPathName();
 #if WITH_EDITORONLY_DATA
-		UObject* OwningBlueprint = Class->ClassGeneratedBy;
+		UObject* OwningBlueprint = nullptr;
+		if (const UClass* Class = Cast<UClass>(Object))
+		{
+			OwningBlueprint = Class->ClassGeneratedBy;
+		}
 #endif
 
-		Class->ClearFlags(RF_Public | RF_Standalone);
-		Class->SetFlags(RF_Transient);
-		Class->RemoveFromRoot();
+		Object->ClearFlags(RF_Public | RF_Standalone);
+		Object->SetFlags(RF_Transient);
+		Object->RemoveFromRoot();
 
 		UPackage* TransientPackage = GetTransientPackage();
 		const FString QuarantineName = MakeUniqueObjectName(
-			TransientPackage, Class->GetClass(), FName(TEXT("RurealFailedEntry"))).ToString();
-		if (!Class->UObject::Rename(*QuarantineName, TransientPackage,
+			TransientPackage, Object->GetClass(), FName(TEXT("RurealFailedEntry"))).ToString();
+		if (!Object->UObject::Rename(*QuarantineName, TransientPackage,
 			REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty))
 		{
 			UE_LOG(LogRureal, Error,
@@ -1256,7 +1262,10 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 			return Fail(*FString::Printf(TEXT("function '%s' shadows an inherited property."), *FunctionName));
 		}
 
-		URsFunction* NewFunction = NewObject<URsFunction>(NewClass, URsFunction::StaticClass(), FName(*FunctionName), RF_Public | RF_Transient);
+		// Blueprint subclasses set an override function's SuperStruct to this function when the
+		// event is implemented, so it must remain importable (RF_Transient objects are skipped
+		// by the package harvester and fail the super-struct mapping assertion on save).
+		URsFunction* NewFunction = NewObject<URsFunction>(NewClass, URsFunction::StaticClass(), FName(*FunctionName), RF_Public);
 		ApplyScriptTypeMetadata(
 			NewFunction,
 			FString(),

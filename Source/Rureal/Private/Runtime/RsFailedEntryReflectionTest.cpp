@@ -347,6 +347,8 @@ bool FRsFailedEntryScriptClassTest::RunTest(const FString& Parameters)
 		{
 			StagedFunction = Cast<URsFunction>(Staged->FindFunctionByName(FName(TEXT("Probe"))));
 			TestNotNull(TEXT("Function is compiled"), StagedFunction);
+			TestFalse(TEXT("Function is not transient so Blueprint event overrides can map its super struct"),
+				StagedFunction != nullptr && StagedFunction->HasAnyFlags(RF_Transient));
 			TestTrue(TEXT("Function carries a Rust binding"),
 				StagedFunction != nullptr && StagedFunction->RustBinding != nullptr);
 		}
