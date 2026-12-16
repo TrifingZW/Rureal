@@ -128,7 +128,7 @@ RUREAL_SCRIPT_PAYLOAD_END()
 
 RUREAL_SCRIPT_PAYLOAD(RsScriptEnumValueDescriptor, FRsScriptEnumValueDescriptor, 32, 8, "One entry of a Rust enum exported as a UEnum.")
 RUREAL_SCRIPT_PAYLOAD_FIELD(RsScriptEnumValueDescriptor, utf8, name, Name, 0, "NUL-terminated entry name; must be non-null and non-empty.")
-RUREAL_SCRIPT_PAYLOAD_FIELD(RsScriptEnumValueDescriptor, int64, value, Value, 8, "Signed 64-bit discriminant; the host accepts only the int32 range.")
+RUREAL_SCRIPT_PAYLOAD_FIELD(RsScriptEnumValueDescriptor, int64, value, Value, 8, "Signed 64-bit discriminant; the host accepts only the Blueprint byte range (0..=255).")
 RUREAL_SCRIPT_PAYLOAD_FIELD(RsScriptEnumValueDescriptor, desc_RsScriptMetadataEntry, metadata, Metadata, 16, "Borrowed metadata table; non-null when metadata_count is positive.")
 RUREAL_SCRIPT_PAYLOAD_FIELD(RsScriptEnumValueDescriptor, int32, metadata_count, MetadataCount, 24, "Metadata entry count; a non-positive count reads no table.")
 RUREAL_SCRIPT_PAYLOAD_END()

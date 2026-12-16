@@ -204,7 +204,8 @@ using namespace Rureal::Script;
 					// Rust script enum identity is the registered UE name, not the descriptor's package alias.
 					const auto* Enum = CastField<FEnumProperty>(Property);
 					const FRurealRuntimeHost* Host = RsGetRuntimeHost();
-					return Enum != nullptr && CastField<FIntProperty>(Enum->GetUnderlyingProperty()) != nullptr
+					const FNumericProperty* Underlying = Enum != nullptr ? Enum->GetUnderlyingProperty() : nullptr;
+					return Underlying != nullptr && Underlying->IsInteger()
 						&& Host != nullptr && Enum->GetEnum() == Host->FindScriptEnum(FName(UTF8_TO_TCHAR(Expected->TypePath)));
 				}
 				return true;

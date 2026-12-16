@@ -90,7 +90,7 @@ bool FRsDescriptorValidationTest::RunTest(const FString& Parameters)
 		const FString Name = FString::Printf(TEXT("ERsOutOfRange%s"), *Suffix);
 		FTCHARToUTF8 NameUtf8(*Name);
 		const Rureal::Interop::FRsScriptEnumValueDescriptor Values[] = {
-			{"First", static_cast<int64>(MAX_int32) + 1, nullptr, 0},
+			{"First", static_cast<int64>(MAX_uint8) + 1, nullptr, 0},
 		};
 		Rureal::Interop::FRsScriptEnumDescriptor Descriptor;
 		Descriptor.AbiVersion = Rureal::Interop::ScriptTypeAbiVersion;
@@ -99,7 +99,7 @@ bool FRsDescriptorValidationTest::RunTest(const FString& Parameters)
 		Descriptor.Values = Values;
 		Descriptor.ValueCount = UE_ARRAY_COUNT(Values);
 
-		AddExpectedError(TEXT("signed 32-bit discriminant"), EAutomationExpectedErrorFlags::Contains, 1);
+		AddExpectedError(TEXT("invalid name or Blueprint byte discriminant"), EAutomationExpectedErrorFlags::Contains, 1);
 		TestFalse(TEXT("out-of-range enum discriminants are rejected"), Host.RegisterScriptEnum(&Descriptor));
 		TestNull(TEXT("rejected out-of-range enum is not registered"), Host.FindScriptEnum(FName(*Name)));
 	}

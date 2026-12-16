@@ -5,6 +5,7 @@
 #include "Misc/AutomationTest.h"
 #include "Misc/Guid.h"
 #include "Misc/ScopeExit.h"
+#include "Engine/UserDefinedEnum.h"
 #include "Types/RsClass.h"
 #include "UObject/Class.h"
 #include "UObject/EnumProperty.h"
@@ -29,7 +30,7 @@ bool FRsScriptEnumDefaultsTest::RunTest(const FString& Parameters)
 	const FString LateEnumName = TEXT("ERsLateDefault") + Suffix;
 	const FTCHARToUTF8 EnumPath(*(TEXT("/Script/RurealGenerated.") + EnumName));
 	const FTCHARToUTF8 LateEnumPath(*(TEXT("/Script/RurealGenerated.") + LateEnumName));
-	const FRsScriptEnumValueDescriptor Values[] = {{"Negative", -7}, {"Ready", 3}};
+	const FRsScriptEnumValueDescriptor Values[] = {{"Ready", 3}, {"Declared", 7}};
 	auto RegisterEnum = [&](const FString& Name)
 	{
 		const FTCHARToUTF8 NameUtf8(*Name);
@@ -51,7 +52,15 @@ bool FRsScriptEnumDefaultsTest::RunTest(const FString& Parameters)
 		return false;
 	}
 	const int64 GeneratedMax = Enum->GetMaxEnumValue();
-	if (!TestTrue(TEXT("Fixture has a generated MAX but no zero variant"), GeneratedMax > 3 && !Enum->IsValidEnumValue(0)))
+	if (!TestTrue(TEXT("Fixture has a generated MAX but no zero variant"), GeneratedMax > 7 && !Enum->IsValidEnumValue(0)))
+	{
+		return false;
+	}
+	const UUserDefinedEnum* UserEnum = Cast<UUserDefinedEnum>(Enum);
+	const FText* ReadyDisplay = UserEnum != nullptr
+		? UserEnum->DisplayNameMap.Find(FName(*(EnumName + TEXT("::Ready")))) : nullptr;
+	if (!TestTrue(TEXT("Enum entry displays its short variant name"),
+		ReadyDisplay != nullptr && ReadyDisplay->ToString() == TEXT("Ready")))
 	{
 		return false;
 	}
@@ -65,7 +74,7 @@ bool FRsScriptEnumDefaultsTest::RunTest(const FString& Parameters)
 	Omitted.TypeTree = &EnumType;
 	FRsScriptPropertyDescriptor Declared = Omitted;
 	Declared.Name = "Declared";
-	Declared.DefaultValue = -7;
+	Declared.DefaultValue = 7;
 	FRsScriptClassDescriptor Class;
 	Class.AbiVersion = ScriptAbiVersion;
 	Class.Size = sizeof(Class);
@@ -98,8 +107,8 @@ bool FRsScriptEnumDefaultsTest::RunTest(const FString& Parameters)
 	};
 	Reject(TEXT("Reject an unknown discriminant"), 2.0);
 	Reject(TEXT("Reject UE's generated MAX"), static_cast<double>(GeneratedMax));
-	Reject(TEXT("Reject a fraction that truncates to a variant"), -7.5);
-	Reject(TEXT("Reject overflow that narrows to a variant"), static_cast<double>(static_cast<uint32>(-7)));
+	Reject(TEXT("Reject a fraction that truncates to a variant"), 7.5);
+	Reject(TEXT("Reject overflow that narrows to a variant"), 263.0);
 	Reject(TEXT("Reject NaN"), std::numeric_limits<double>::quiet_NaN());
 	Reject(TEXT("Reject infinity"), std::numeric_limits<double>::infinity());
 	Reject(TEXT("Reject a string even when the numeric payload is zero"), 0.0, "Ready");
@@ -111,7 +120,7 @@ bool FRsScriptEnumDefaultsTest::RunTest(const FString& Parameters)
 		FRsScriptPropertyDescriptor Late = Declared;
 		Late.TypeTree = nullptr;
 		Late.TypePath = LateEnumPath.Get();
-		Late.DefaultValue = -7.5;
+		Late.DefaultValue = 7.5;
 		Class.ClassName = NameUtf8.Get();
 		Class.Properties = &Late;
 		Host.bEngineReady = false;
@@ -155,9 +164,9 @@ bool FRsScriptEnumDefaultsTest::RunTest(const FString& Parameters)
 			const uint8* OmittedData = OmittedProperty->ContainerPtrToValuePtr<uint8>(CDO);
 			const uint8* DeclaredData = DeclaredProperty->ContainerPtrToValuePtr<uint8>(CDO);
 			TestEqual(TEXT("Omitted default retains zero even without a zero variant"),
-				OmittedProperty->GetUnderlyingProperty()->GetSignedIntPropertyValue(OmittedData), int64(0));
-			TestEqual(TEXT("Declared signed default is written to the CDO"),
-				DeclaredProperty->GetUnderlyingProperty()->GetSignedIntPropertyValue(DeclaredData), int64(-7));
+				OmittedProperty->GetUnderlyingProperty()->GetUnsignedIntPropertyValue(OmittedData), uint64(0));
+			TestEqual(TEXT("Declared byte default is written to the CDO"),
+				DeclaredProperty->GetUnderlyingProperty()->GetUnsignedIntPropertyValue(DeclaredData), uint64(7));
 		}
 	}
 	return true;

@@ -896,25 +896,17 @@ namespace Rureal::Internal
 
 			FEnumProperty* Property = new FEnumProperty(Outer, PropertyName);
 			FNumericProperty* Underlying = nullptr;
-			if (Cast<URsEnum>(Enum) != nullptr)
+			switch (Enum->GetUnderlyingType())
 			{
-				// Rust script enums are validated as signed 32-bit discriminants and use i32 storage.
-				Underlying = new FIntProperty(Property, NAME_None);
-			}
-			else
-			{
-				switch (Enum->GetUnderlyingType())
-				{
-				case UEnum::EUnderlyingType::int8: Underlying = new FInt8Property(Property, NAME_None); break;
-				case UEnum::EUnderlyingType::int16: Underlying = new FInt16Property(Property, NAME_None); break;
-				case UEnum::EUnderlyingType::int32: Underlying = new FIntProperty(Property, NAME_None); break;
-				case UEnum::EUnderlyingType::int64: Underlying = new FInt64Property(Property, NAME_None); break;
-				case UEnum::EUnderlyingType::uint8: Underlying = new FByteProperty(Property, NAME_None); break;
-				case UEnum::EUnderlyingType::uint16: Underlying = new FUInt16Property(Property, NAME_None); break;
-				case UEnum::EUnderlyingType::uint32: Underlying = new FUInt32Property(Property, NAME_None); break;
-				case UEnum::EUnderlyingType::uint64: Underlying = new FUInt64Property(Property, NAME_None); break;
-				default: Underlying = new FIntProperty(Property, NAME_None); break;
-				}
+			case UEnum::EUnderlyingType::int8: Underlying = new FInt8Property(Property, NAME_None); break;
+			case UEnum::EUnderlyingType::int16: Underlying = new FInt16Property(Property, NAME_None); break;
+			case UEnum::EUnderlyingType::int32: Underlying = new FIntProperty(Property, NAME_None); break;
+			case UEnum::EUnderlyingType::int64: Underlying = new FInt64Property(Property, NAME_None); break;
+			case UEnum::EUnderlyingType::uint8: Underlying = new FByteProperty(Property, NAME_None); break;
+			case UEnum::EUnderlyingType::uint16: Underlying = new FUInt16Property(Property, NAME_None); break;
+			case UEnum::EUnderlyingType::uint32: Underlying = new FUInt32Property(Property, NAME_None); break;
+			case UEnum::EUnderlyingType::uint64: Underlying = new FUInt64Property(Property, NAME_None); break;
+			default: Underlying = new FIntProperty(Property, NAME_None); break;
 			}
 			Property->AddCppProperty(Underlying);
 			Property->SetEnum(Enum);

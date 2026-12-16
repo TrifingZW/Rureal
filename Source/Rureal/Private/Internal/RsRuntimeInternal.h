@@ -16,6 +16,12 @@ class UScriptStruct;
 /** 供运行时各编译单元共享的宿主内部辅助函数。 */
 namespace Rureal::Internal
 {
+	/** 脚本委托处理函数名；与同名委托属性区分，避免 Blueprint 函数/属性命名冲突。 */
+	inline FName ScriptDelegateHandlerName(const FName& PropertyName)
+	{
+		return FName(*(PropertyName.ToString() + TEXT("__Handler")));
+	}
+
 	/** 将库的 UTF-8 日志转发到 Rureal 日志通道。 */
 	void HostLogCallback(const ANSICHAR* CrateName, const ANSICHAR* Message, uint8 Level);
 

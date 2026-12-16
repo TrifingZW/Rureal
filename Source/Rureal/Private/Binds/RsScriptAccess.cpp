@@ -728,7 +728,7 @@ namespace Rureal::Script
 
 			if (const URsEnum* ScriptEnum = Cast<URsEnum>(Enum))
 			{
-				if (!CastField<FIntProperty>(Storage))
+				if (!CastField<FByteProperty>(Storage) && !CastField<FIntProperty>(Storage))
 				{
 					return false;
 				}

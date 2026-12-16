@@ -1955,8 +1955,9 @@ using namespace Rureal::Script;
 			return -1;
 		}
 
-		const FIntProperty* Storage = CastField<FIntProperty>(Enum->GetUnderlyingProperty());
-		if (Storage == nullptr || Storage->ArrayDim != 1)
+		const FNumericProperty* Storage = Enum->GetUnderlyingProperty();
+		if (Storage == nullptr || Storage->ArrayDim != 1
+			|| (!CastField<FByteProperty>(Storage) && !CastField<FIntProperty>(Storage)))
 		{
 			return -1;
 		}
@@ -1967,8 +1968,10 @@ using namespace Rureal::Script;
 			return 0;
 		}
 
-		// Sign-extend before encoding as bits. Rust validates the actual discriminant.
-		const int64 Raw = Storage->GetPropertyValue(Optional->GetValuePointerForRead(Data));
+		const void* Value = Optional->GetValuePointerForRead(Data);
+		const int64 Raw = CastField<FByteProperty>(Storage) != nullptr
+			? static_cast<int64>(Storage->GetUnsignedIntPropertyValue(Value))
+			: Storage->GetSignedIntPropertyValue(Value);
 		*OutBits = static_cast<uint64>(Raw);
 		return 1;
 	}
@@ -2874,6 +2877,10 @@ using namespace Rureal::Script;
 		auto* SignedEnum = new FEnumProperty(Signed, NAME_None);
 		auto* SignedStorage = new FIntProperty(SignedEnum, NAME_None);
 		AttachEnum(Signed, SignedEnum, SignedStorage);
+		auto* Byte = MakeOptional(TEXT("Byte"));
+		auto* ByteEnum = new FEnumProperty(Byte, NAME_None);
+		auto* ByteStorage = new FByteProperty(ByteEnum, NAME_None);
+		AttachEnum(Byte, ByteEnum, ByteStorage);
 		auto* Unsigned = MakeOptional(TEXT("Unsigned"));
 		auto* UnsignedEnum = new FEnumProperty(Unsigned, NAME_None);
 		AttachEnum(Unsigned, UnsignedEnum, new FUInt32Property(UnsignedEnum, NAME_None));
@@ -2885,6 +2892,7 @@ using namespace Rureal::Script;
 		OptionalInt->SetValueProperty(IntStorage);
 		auto* Plain = new FIntProperty(Function, TEXT("Plain"));
 		AddParam(Signed);
+		AddParam(Byte);
 		AddParam(Unsigned);
 		AddParam(Wide);
 		AddParam(OptionalInt);
@@ -2915,6 +2923,19 @@ using namespace Rureal::Script;
 			TestEqual(TEXT("Set enum"), GetParamOptionalEnumChecked(Params, Function, Index, &Bits), 1);
 			TestEqual(TEXT("Read transports the exact signed payload even if not a known discriminant"),
 				Bits, static_cast<uint64>(static_cast<int64>(Raw)));
+		}
+
+		uint8* ByteData = Byte->ContainerPtrToValuePtr<uint8>(Params);
+		const int32 ByteIndex = Indices.FindChecked(Byte);
+		Bits = Sentinel;
+		TestEqual(TEXT("Valid unset byte enum"), GetParamOptionalEnumChecked(Params, Function, ByteIndex, &Bits), 0);
+		TestEqual(TEXT("Unset byte leaves Out untouched"), Bits, Sentinel);
+		for (uint8 Raw : {uint8{0}, uint8{7}, uint8{MAX_uint8}})
+		{
+			ByteStorage->SetPropertyValue(Byte->MarkSetAndGetInitializedValuePointerToReplace(ByteData), Raw);
+			Bits = Sentinel;
+			TestEqual(TEXT("Set byte enum"), GetParamOptionalEnumChecked(Params, Function, ByteIndex, &Bits), 1);
+			TestEqual(TEXT("Read transports the exact byte payload"), Bits, static_cast<uint64>(Raw));
 		}
 
 		const auto Reject = [&](const TCHAR* Label, int32 BadIndex)

@@ -207,7 +207,14 @@ pub(crate) fn expand_uapi(attributes: TokenStream, item: TokenStream) -> TokenSt
             continue;
         }
 
-        let (ue_name, flags, kind) = api_method(&trait_name, &method.sig.ident);
+        let (property_name, mut flags, kind) = api_method(&trait_name, &method.sig.ident);
+        let ue_name = if kind == ApiMethodKind::Delegate {
+            flags = rureal_sys::SCRIPT_FUNCTION_CALLABLE
+                | rureal_sys::SCRIPT_FUNCTION_BLUEPRINT_INTERNAL_USE_ONLY;
+            format!("{property_name}__Handler")
+        } else {
+            property_name.clone()
+        };
 
         if let Err(error) = rureal_sys::syntax::signature(&method.sig, false)
             .and_then(|()| names.insert(&ue_name, "function", method.sig.ident.span()))
@@ -236,7 +243,7 @@ pub(crate) fn expand_uapi(attributes: TokenStream, item: TokenStream) -> TokenSt
         }
         if kind == ApiMethodKind::Delegate {
             delegate_impl = true;
-            delegate_property = Some(ue_name.clone());
+            delegate_property = Some(property_name);
         }
     }
 

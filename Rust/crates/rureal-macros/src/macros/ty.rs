@@ -179,8 +179,7 @@ fn emit_uenum(mut input: ItemEnum, args: TypeArgs) -> syn::Result<TokenStream2> 
             #value => ::core::option::Option::Some(Self::#variant_ident),
         });
 
-        let full_name = format!("{ue_name}::{}", variant.ident);
-        let name = c_lit(&full_name);
+        let name = c_lit(&variant.ident.to_string());
         let mut variant_metadata = Metadata::default();
         variant_metadata.apply_attributes(&variant.attrs)?;
         let (metadata_ptr, metadata_count) =
@@ -1029,7 +1028,7 @@ mod tests {
             syn::parse_quote!(
                 enum EFixture {
                     Zero,
-                    Negative = -1,
+                    High = 255,
                 }
             ),
             syn::parse_quote!(path = "/Script/RurealGenerated.EFixture"),
@@ -1038,5 +1037,8 @@ mod tests {
         .to_string();
         assert!(tokens.contains("encoder . leaf (:: rureal :: core :: value :: ToOwnedScriptValue :: to_owned_script_value (self))"));
         assert!(tokens.contains("number_bits (:: rureal :: sys :: SCRIPT_TYPE_ENUM"));
+        assert!(tokens.contains("\"Zero\""));
+        assert!(tokens.contains("\"High\""));
+        assert!(!tokens.contains("EFixture ::"));
     }
 }

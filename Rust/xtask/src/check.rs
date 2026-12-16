@@ -1931,23 +1931,21 @@ struct UGood {}
     }
 
     #[test]
-    fn enum_discriminants_outside_i32_are_reported() {
-        let item: syn::ItemEnum =
-            syn::parse_str("pub enum EBig { A = 2147483648 }").expect("parses");
+    fn enum_discriminants_outside_byte_are_reported() {
+        let item: syn::ItemEnum = syn::parse_str("pub enum EBig { A = 256 }").expect("parses");
         let mut findings = Vec::new();
         validate_enum_discriminants(Path::new("fixture.rs"), &item, &mut findings);
         assert_eq!(findings.len(), 1);
-        assert!(findings[0].message.contains("signed 32-bit"));
+        assert!(findings[0].message.contains("byte storage"));
     }
 
     #[test]
-    fn implicit_enum_discriminants_that_overflow_i32_are_reported() {
-        let item: syn::ItemEnum =
-            syn::parse_str("pub enum EEdge { A = 2147483647, B }").expect("parses");
+    fn implicit_enum_discriminants_that_overflow_byte_are_reported() {
+        let item: syn::ItemEnum = syn::parse_str("pub enum EEdge { A = 255, B }").expect("parses");
         let mut findings = Vec::new();
         validate_enum_discriminants(Path::new("fixture.rs"), &item, &mut findings);
         assert_eq!(findings.len(), 1);
-        assert!(findings[0].message.contains("2147483648"));
+        assert!(findings[0].message.contains("256"));
     }
 
     #[test]

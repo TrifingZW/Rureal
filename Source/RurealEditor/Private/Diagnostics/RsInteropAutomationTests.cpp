@@ -1388,7 +1388,7 @@ bool FRsInteropProcessEventEnumContainersAutomationTest::RunTest(const FString& 
 	{
 		const FEnumProperty* Enum = CastField<FEnumProperty>(Property);
 		return Enum != nullptr && Enum->GetEnum() == Color
-			&& CastField<FIntProperty>(Enum->GetUnderlyingProperty()) != nullptr
+			&& CastField<FByteProperty>(Enum->GetUnderlyingProperty()) != nullptr
 			&& (!bNeedsHash || (Enum->HasAnyPropertyFlags(CPF_HasGetValueTypeHash)
 				&& Enum->GetUnderlyingProperty()->HasAnyPropertyFlags(CPF_HasGetValueTypeHash)));
 	};
@@ -1454,27 +1454,63 @@ bool FRsInteropProcessEventEnumContainersAutomationTest::RunTest(const FString& 
 			}
 
 			const int32 SecondColor = bReject ? UnknownColor : Blue;
-			// The enum property has int32 storage, as checked above.
-			const int32 Keys[] = {bEnumKey ? Red : 11, bEnumKey ? SecondColor : 22};
-			const int32 Entries[] = {bEnumKey ? 7 : Red, bEnumKey ? 19 : SecondColor};
-			const FIntProperty* ValueStorage = bEnumKey ? CastField<FIntProperty>(Property->ValueProp)
-				: CastField<FIntProperty>(CastField<FEnumProperty>(Property->ValueProp)->GetUnderlyingProperty());
 			FScriptMapHelper Map(Property, Property->ContainerPtrToValuePtr<uint8>(Params));
-			for (int32 Index = 0; Index < UE_ARRAY_COUNT(Keys); ++Index)
+			if (bEnumKey)
 			{
-				Map.AddPair(&Keys[Index], &Entries[Index]);
-			}
-			TestEqual(Label + TEXT("seeded map size"), Map.Num(), 2);
-			Invoke();
-			TestEqual(Label + TEXT("caller map size"), Map.Num(), bReject ? 2 : 0);
-			if (bReject)
-			{
+				const uint8 Keys[] = {static_cast<uint8>(Red), static_cast<uint8>(SecondColor)};
+				const int32 Entries[] = {7, 19};
+				const FIntProperty* ValueStorage = CastField<FIntProperty>(Property->ValueProp);
+				if (!TestNotNull(Label + TEXT("int32 map value"), ValueStorage))
+				{
+					return false;
+				}
 				for (int32 Index = 0; Index < UE_ARRAY_COUNT(Keys); ++Index)
 				{
-					const FString EntryLabel = Label + FString::Printf(TEXT("preserves caller key %d"), Keys[Index]);
-					if (const uint8* Data = Map.FindValueFromHash(&Keys[Index]); TestNotNull(EntryLabel, Data))
+					Map.AddPair(&Keys[Index], &Entries[Index]);
+				}
+				TestEqual(Label + TEXT("seeded map size"), Map.Num(), 2);
+				Invoke();
+				TestEqual(Label + TEXT("caller map size"), Map.Num(), bReject ? 2 : 0);
+				if (bReject)
+				{
+					for (int32 Index = 0; Index < UE_ARRAY_COUNT(Keys); ++Index)
 					{
-						TestEqual(EntryLabel + TEXT(" and value"), ValueStorage->GetPropertyValue(Data), Entries[Index]);
+						const FString EntryLabel = Label + FString::Printf(TEXT("preserves caller key %d"), Keys[Index]);
+						if (const uint8* Data = Map.FindValueFromHash(&Keys[Index]); TestNotNull(EntryLabel, Data))
+						{
+							TestEqual(EntryLabel + TEXT(" and value"), ValueStorage->GetPropertyValue(Data), Entries[Index]);
+						}
+					}
+				}
+			}
+			else
+			{
+				const int32 Keys[] = {11, 22};
+				const uint8 Entries[] = {static_cast<uint8>(Red), static_cast<uint8>(SecondColor)};
+				const FEnumProperty* ValueEnum = CastField<FEnumProperty>(Property->ValueProp);
+				const FByteProperty* ValueStorage = ValueEnum != nullptr
+					? CastField<FByteProperty>(ValueEnum->GetUnderlyingProperty()) : nullptr;
+				if (!TestNotNull(Label + TEXT("byte-backed enum map value"), ValueStorage))
+				{
+					return false;
+				}
+				for (int32 Index = 0; Index < UE_ARRAY_COUNT(Keys); ++Index)
+				{
+					Map.AddPair(&Keys[Index], &Entries[Index]);
+				}
+				TestEqual(Label + TEXT("seeded map size"), Map.Num(), 2);
+				Invoke();
+				TestEqual(Label + TEXT("caller map size"), Map.Num(), bReject ? 2 : 0);
+				if (bReject)
+				{
+					for (int32 Index = 0; Index < UE_ARRAY_COUNT(Keys); ++Index)
+					{
+						const FString EntryLabel = Label + FString::Printf(TEXT("preserves caller key %d"), Keys[Index]);
+						if (const uint8* Data = Map.FindValueFromHash(&Keys[Index]); TestNotNull(EntryLabel, Data))
+						{
+							TestEqual(EntryLabel + TEXT(" and value"),
+								static_cast<int32>(ValueStorage->GetPropertyValue(Data)), static_cast<int32>(Entries[Index]));
+						}
 					}
 				}
 			}
@@ -1494,15 +1530,16 @@ bool FRsInteropProcessEventEnumContainersAutomationTest::RunTest(const FString& 
 		}
 
 		FScriptSetHelper Set(Property, Property->ContainerPtrToValuePtr<uint8>(Params));
-		const int32 SecondColor = bReject ? UnknownColor : Blue;
-		Set.AddElement(&Red);
+		const uint8 RedColor = static_cast<uint8>(Red);
+		const uint8 SecondColor = static_cast<uint8>(bReject ? UnknownColor : Blue);
+		Set.AddElement(&RedColor);
 		Set.AddElement(&SecondColor);
 		TestEqual(Label + TEXT("seeded set size"), Set.Num(), 2);
 		Invoke();
 		TestEqual(Label + TEXT("caller set size"), Set.Num(), bReject ? 2 : 0);
 		if (bReject)
 		{
-			TestTrue(Label + TEXT("preserves caller Red"), Set.FindElementIndexFromHash(&Red) != INDEX_NONE);
+			TestTrue(Label + TEXT("preserves caller Red"), Set.FindElementIndexFromHash(&RedColor) != INDEX_NONE);
 			TestTrue(Label + TEXT("preserves caller unknown element"), Set.FindElementIndexFromHash(&SecondColor) != INDEX_NONE);
 		}
 		return true;

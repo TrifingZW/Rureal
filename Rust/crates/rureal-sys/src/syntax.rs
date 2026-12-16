@@ -2073,11 +2073,11 @@ pub fn enum_values(item: &syn::ItemEnum) -> syn::Result<std::vec::Vec<i64>> {
             Some((_, expr)) => enum_integer(expr)?,
             None => next,
         };
-        if i32::try_from(value).is_err() {
+        if !(0..=i64::from(u8::MAX)).contains(&value) {
             return Err(syn::Error::new(
                 variant.span(),
                 format!(
-                    "script enum discriminant {value} does not fit Unreal's signed 32-bit storage"
+                    "script enum discriminant {value} does not fit Unreal's Blueprint byte storage (0..=255)"
                 ),
             ));
         }

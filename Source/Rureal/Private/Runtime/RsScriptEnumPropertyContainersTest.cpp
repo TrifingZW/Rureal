@@ -58,10 +58,10 @@ bool FRsScriptEnumPropertyContainersTest::RunTest(const FString& Parameters)
 		return false;
 	}
 
-	const auto EnumStorage = [Color](const FProperty* Property) -> const FIntProperty*
+	const auto EnumStorage = [Color](const FProperty* Property) -> const FByteProperty*
 	{
 		const auto* Enum = CastField<FEnumProperty>(Property);
-		return Enum != nullptr && Enum->GetEnum() == Color ? CastField<FIntProperty>(Enum->GetUnderlyingProperty()) : nullptr;
+		return Enum != nullptr && Enum->GetEnum() == Color ? CastField<FByteProperty>(Enum->GetUnderlyingProperty()) : nullptr;
 	};
 	const auto* Items = FindFProperty<FArrayProperty>(Fixture, TEXT("Items"));
 	const auto* ByColor = FindFProperty<FMapProperty>(Fixture, TEXT("ByColor"));
@@ -77,7 +77,7 @@ bool FRsScriptEnumPropertyContainersTest::RunTest(const FString& Parameters)
 	const auto* ItemsStorage = Items != nullptr ? EnumStorage(Items->Inner) : nullptr;
 	const auto* ValuesStorage = Values != nullptr ? EnumStorage(Values->Inner) : nullptr;
 	const auto* OptionalStorage = Optional != nullptr ? EnumStorage(Optional->GetValueProperty()) : nullptr;
-	if (!TestTrue(TEXT("Fixture has real reflected enum containers with signed 32-bit storage"),
+	if (!TestTrue(TEXT("Fixture has real reflected enum containers with byte storage"),
 		ItemsStorage != nullptr && ValuesStorage != nullptr && OptionalStorage != nullptr
 		&& OptionalFieldsInner != nullptr && OptionalFieldsInner->Struct == Fields->Struct
 		&& ByColor != nullptr && EnumStorage(ByColor->KeyProp) != nullptr && CastField<FIntProperty>(ByColor->ValueProp) != nullptr

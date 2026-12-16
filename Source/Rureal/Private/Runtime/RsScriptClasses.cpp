@@ -47,6 +47,7 @@ using Rureal::Internal::CreateScriptProperty;
 using Rureal::Internal::CreateScriptPropertyFromType;
 using Rureal::Internal::GetScriptPackage;
 using Rureal::Internal::NotifyScriptTypeRegistered;
+using Rureal::Internal::ScriptDelegateHandlerName;
 using Rureal::Internal::ValidateBorrowedTable;
 using Rureal::Internal::ValidateScriptMetadataTable;
 
@@ -95,12 +96,12 @@ namespace
 		{
 			// Before engine init the enum may not be registered yet. Check the payload now;
 			// compilation will validate membership against the resolved type.
-			return Value >= MIN_int32 && Value <= MAX_int32 && FMath::TruncToDouble(Value) == Value;
+			return Value >= 0 && Value <= MAX_uint8 && FMath::TruncToDouble(Value) == Value;
 		}
 
 		// Use the same field factory and codec as the CDO, without creating or purging a class.
 		TUniquePtr<FProperty> EnumProperty(CreateScriptProperty(GetTransientPackage(), NAME_None, ScriptEnumKind, EnumPath));
-		int32 Scratch = 0; // Descriptor enum properties use FIntProperty storage.
+		uint64 Scratch = 0;
 		return Rureal::Script::SetValueNumber(EnumProperty.Get(), reinterpret_cast<uint8*>(&Scratch), ScriptEnumKind, Value);
 	}
 
@@ -2189,7 +2190,11 @@ void FRurealRuntimeHost::BindDeclaredScriptDelegates(UObject* Object)
 			const UFunction* Signature = nullptr;
 			if (Multi != nullptr) { Signature = Multi->SignatureFunction; }
 			if (Single != nullptr) { Signature = Single->SignatureFunction; }
-			const UFunction* Target = Object->FindFunction(Name);
+			const UFunction* Target = Object->FindFunction(ScriptDelegateHandlerName(Name));
+			if (Target == nullptr)
+			{
+				Target = Object->FindFunction(Name);
+			}
 			const URsFunction* Handler = Cast<URsFunction>(Target);
 			if (Property == nullptr || Property->ArrayDim != 1 || !IsValid(Target)
 				|| (Handler != nullptr && !CanDispatchScriptFunction(Handler, Object))

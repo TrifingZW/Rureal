@@ -28,6 +28,7 @@ using Rureal::Internal::GetScriptPackage;
 using Rureal::Internal::NotifyScriptTypeRegistered;
 using Rureal::Internal::ResolveEnumPath;
 using Rureal::Internal::ResolveStructPath;
+using Rureal::Internal::ScriptDelegateHandlerName;
 using Rureal::Internal::TypeTreeContainsContainer;
 using Rureal::Internal::ValidateBorrowedTable;
 using Rureal::Internal::ValidateScriptMetadataTable;
@@ -507,9 +508,9 @@ bool FRurealRuntimeHost::RegisterScriptEnum(const Rureal::Interop::FRsScriptEnum
 		{
 			return false;
 		}
-		if (Value.Name == nullptr || Value.Name[0] == '\0' || Value.Value < MIN_int32 || Value.Value > MAX_int32)
+		if (Value.Name == nullptr || Value.Name[0] == '\0' || Value.Value < 0 || Value.Value > MAX_uint8)
 		{
-			UE_LOG(LogRureal, Error, TEXT("Script enum '%s': invalid name or signed 32-bit discriminant at index %d."), *EnumName, Index);
+			UE_LOG(LogRureal, Error, TEXT("Script enum '%s': invalid name or Blueprint byte discriminant (0..=255) at index %d."), *EnumName, Index);
 			return false;
 		}
 
@@ -549,7 +550,7 @@ bool FRurealRuntimeHost::RegisterScriptEnum(const Rureal::Interop::FRsScriptEnum
 	NewEnum->SetEnums(
 		Entries,
 		UEnum::ECppForm::EnumClass,
-		UEnum::EUnderlyingType::int64,
+		UEnum::EUnderlyingType::uint8,
 		EEnumFlags::None,
 		UEnum::EAddMaxKeyIfMissing::Yes);
 	NewEnum->DisplayNameMap = MoveTemp(DisplayNames);
@@ -1435,8 +1436,16 @@ void FRurealRuntimeHost::BindDelegatesForObject(UObject* Object, UClass* ScriptC
 	for (const FName& PropertyName : *Properties)
 	{
 		FProperty* Property = FindFProperty<FProperty>(ScriptClass, PropertyName);
-		// BindUFunction 最终在接收者上按名称分派；检查该实现，而不是父类的同名桩。
-		UFunction* Function = Object->FindFunction(PropertyName);
+		// BindUFunction 最终在接收者上按名称分派；处理函数与委托属性分开命名，
+		// 避免 Blueprint 编译拒绝同类的属性/函数同名。
+		const FName HandlerName = ScriptDelegateHandlerName(PropertyName);
+		UFunction* Function = Object->FindFunction(HandlerName);
+		FName BoundFunctionName = HandlerName;
+		if (Function == nullptr)
+		{
+			Function = Object->FindFunction(PropertyName);
+			BoundFunctionName = PropertyName;
+		}
 		FMulticastDelegateProperty* Multicast = CastField<FMulticastDelegateProperty>(Property);
 		FDelegateProperty* Single = CastField<FDelegateProperty>(Property);
 		UFunction* Signature = nullptr;
@@ -1462,7 +1471,7 @@ void FRurealRuntimeHost::BindDelegatesForObject(UObject* Object, UClass* ScriptC
 		}
 
 		FScriptDelegate ScriptDelegate;
-		ScriptDelegate.BindUFunction(Object, PropertyName);
+		ScriptDelegate.BindUFunction(Object, BoundFunctionName);
 		if (!ScriptDelegate.IsBound())
 		{
 			continue;
