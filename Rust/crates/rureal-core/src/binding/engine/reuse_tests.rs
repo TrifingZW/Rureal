@@ -56,6 +56,7 @@ fn test_layout(
 
 #[test]
 fn layout_cache_requires_full_signature_binding_and_generation() {
+    let _cache_guard = reuse::test_cache_guard();
     const GENERATION: u64 = 51_001;
     const CLASS: &str = "CacheFixture";
     const FUNCTION: &str = "Array";
@@ -91,6 +92,7 @@ fn layout_cache_requires_full_signature_binding_and_generation() {
 
 #[test]
 fn layout_cache_upper_bounds_are_rejections_not_partial_entries() {
+    let _cache_guard = reuse::test_cache_guard();
     use reuse::MAX_NAME_BYTES;
     const GENERATION: u64 = 52_001;
     const CLASS: &str = "CacheLimits";
@@ -123,6 +125,7 @@ fn layout_cache_upper_bounds_are_rejections_not_partial_entries() {
 
 #[test]
 fn colliding_slots_evict_but_never_serve_the_wrong_signature() {
+    let _cache_guard = reuse::test_cache_guard();
     const GENERATION: u64 = 53_001;
     const CLASS: &str = "CacheCollision";
     const FUNCTION: &str = "Array";
@@ -155,6 +158,7 @@ fn colliding_slots_evict_but_never_serve_the_wrong_signature() {
 
 #[test]
 fn stats_are_optional_when_disabled_and_reading_never_resets() {
+    let _cache_guard = reuse::test_cache_guard();
     reuse::with_mode(false, || {
         assert_eq!(frame_reuse_stats(), None);
     });

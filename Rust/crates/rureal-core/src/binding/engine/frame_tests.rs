@@ -300,6 +300,7 @@ static BINDS: LazyLock<DelegateTestBinds> = LazyLock::new(|| {
 
 #[test]
 fn checked_forward_cache_and_string_batches_preserve_host_guards() {
+    let _cache_guard = reuse::test_cache_guard();
     with_bindings(&BINDS, || {
         for enabled in [false, true] {
             reuse::with_mode(enabled, || {
@@ -376,6 +377,7 @@ fn checked_forward_cache_and_string_batches_preserve_host_guards() {
 
 #[test]
 fn bulk_array_access_resizes_once_and_stops_at_the_first_rejection() {
+    let _cache_guard = reuse::test_cache_guard();
     with_bindings(&BINDS, || {
         for enabled in [false, true] {
             reuse::with_mode(enabled, || {
@@ -469,6 +471,7 @@ fn at_expect_none(frame: &CallBuffer, kind: u32) {
 
 #[test]
 fn bulk_array_empty_kind_and_first_rejection_boundaries_hold() {
+    let _cache_guard = reuse::test_cache_guard();
     with_bindings(&BINDS, || {
         for enabled in [false, true] {
             reuse::with_mode(enabled, || {
@@ -671,6 +674,7 @@ fn layout_cache_indices_stay_inside_the_fixed_slots() {
 
 #[test]
 fn rejected_layout_inserts_keep_the_previous_entry_and_no_partial_state() {
+    let _cache_guard = reuse::test_cache_guard();
     static BINDING: LazyLock<ReflectionBinds> = LazyLock::new(ReflectionBinds::unused_for_test);
     const GENERATION: u64 = 54_001;
     const CLASS: &str = "RejectedInsert";

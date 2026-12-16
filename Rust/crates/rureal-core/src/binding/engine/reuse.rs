@@ -117,6 +117,15 @@ static CACHE: Mutex<Cache> = Mutex::new(Cache {
     },
 });
 
+#[cfg(test)]
+static TEST_CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+/// 串行化访问模块级布局缓存及其统计的测试。
+#[cfg(test)]
+pub(super) fn test_cache_guard() -> std::sync::MutexGuard<'static, ()> {
+    TEST_CACHE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// No mutex guard crosses reflection, logging or other host calls.
 pub(super) struct Query<'a> {
     epoch: (usize, u64),
