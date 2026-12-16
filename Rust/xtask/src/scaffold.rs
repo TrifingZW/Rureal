@@ -354,7 +354,7 @@ pub(crate) fn new_plugin(project_root: &Path, plugin: &str) -> Result<(), String
 
 pub(crate) fn pascal_case(value: &str) -> String {
     value
-        .split('_')
+        .split(['_', '-'])
         .filter(|part| !part.is_empty())
         .map(|part| {
             let mut chars = part.chars();
@@ -368,11 +368,17 @@ pub(crate) fn pascal_case(value: &str) -> String {
 
 pub(crate) fn validate_identifier(name: &str) -> Result<(), String> {
     if name.is_empty()
+        || !name.chars().next().is_some_and(|character| character.is_ascii_lowercase())
+        || name.ends_with('-')
         || !name.chars().all(|character| {
-            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || character == '_'
+                || character == '-'
         })
     {
-        return Err("names must be snake_case ASCII identifiers".to_string());
+        return Err("names must be kebab-case ASCII identifiers starting with a lowercase letter"
+            .to_string());
     }
     Ok(())
 }

@@ -5,8 +5,8 @@ namespace Rureal.Automation.BuildCommands;
 /// <summary>通过 cargo xtask 创建 Rureal 项目模块或插件模板。</summary>
 [Help("Creates a Rureal project module or plugin template through cargo xtask.")]
 [Help("Project=<Path>", "The Unreal project root directory.")]
-[Help("Module=<Name>", "snake_case project module to create.")]
-[Help("Plugin=<Name>", "snake_case plugin to create under Plugins/.")]
+[Help("Module=<Name>", "kebab-case project module to create (for example my-module).")]
+[Help("Plugin=<Name>", "kebab-case plugin name to create under Plugins/ (for example my-plugin).")]
 public class GenerateRustProject : BuildCommand
 {
     public override void ExecuteBuild()

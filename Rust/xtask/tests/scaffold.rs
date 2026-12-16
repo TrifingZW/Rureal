@@ -47,24 +47,24 @@ fn module_creation_writes_a_standalone_crate_without_root_workspace() {
     let project = dir.path().join("Game");
     fs::create_dir_all(&project).unwrap();
 
-    create_module(&project, "gameplay", &[]).unwrap();
+    create_module(&project, "my-module", &[]).unwrap();
 
     assert!(!project.join("Rust/Cargo.toml").exists());
-    let crate_toml = fs::read_to_string(project.join("Rust/gameplay/Cargo.toml")).unwrap();
-    assert!(crate_toml.contains("name = \"gameplay\""));
+    let crate_toml = fs::read_to_string(project.join("Rust/my-module/Cargo.toml")).unwrap();
+    assert!(crate_toml.contains("name = \"my-module\""));
     assert!(crate_toml.contains("version = \"0.1.0\""));
     assert!(crate_toml.contains("edition = \"2024\""));
     assert!(crate_toml.contains("crate-type = [\"cdylib\"]"));
     assert!(!crate_toml.contains("[workspace]"));
     assert!(crate_toml.contains("path = \"../../Plugins/Rureal/Rust/crates/rureal\""));
-    let lib_rs = fs::read_to_string(project.join("Rust/gameplay/src/lib.rs")).unwrap();
+    let lib_rs = fs::read_to_string(project.join("Rust/my-module/src/lib.rs")).unwrap();
     assert!(lib_rs.contains("#[entry]"));
 
     let modules = discover_project_modules(&project).unwrap();
     assert_eq!(modules.len(), 1);
-    assert_eq!(modules[0].name, "gameplay");
+    assert_eq!(modules[0].name, "my-module");
 
-    let error = create_module(&project, "gameplay", &[]).unwrap_err();
+    let error = create_module(&project, "my-module", &[]).unwrap_err();
     assert!(error.contains("module already exists"), "unexpected error: {error}");
 }
 
@@ -89,12 +89,12 @@ fn script_type_can_be_added_to_existing_independent_or_legacy_module() {
     let dir = TempDir::new("types");
     let project = dir.path().join("Game");
     fs::create_dir_all(&project).unwrap();
-    create_module(&project, "gameplay", &[]).unwrap();
-    create_module(&project, "gameplay", &["--class", "PauseMenu", "--kind", "actor"]).unwrap();
+    create_module(&project, "my-module", &[]).unwrap();
+    create_module(&project, "my-module", &["--class", "PauseMenu", "--kind", "actor"]).unwrap();
 
-    let source = project.join("Rust/gameplay/src/pause_menu.rs");
+    let source = project.join("Rust/my-module/src/pause_menu.rs");
     assert!(fs::read_to_string(&source).unwrap().contains("APauseMenu"));
-    let lib_rs = fs::read_to_string(project.join("Rust/gameplay/src/lib.rs")).unwrap();
+    let lib_rs = fs::read_to_string(project.join("Rust/my-module/src/lib.rs")).unwrap();
     assert!(lib_rs.contains("mod pause_menu;"));
 
     let rust_root = project.join("Rust");
@@ -109,4 +109,23 @@ fn script_type_can_be_added_to_existing_independent_or_legacy_module() {
         .unwrap();
     assert!(rust_root.join("crates/legacy_script/src/legacy_thing.rs").is_file());
     assert!(!rust_root.join("legacy_script").exists());
+}
+
+#[test]
+fn plugin_creation_uses_kebab_case_crate_and_pascal_case_folder() {
+    let dir = TempDir::new("plugin");
+    let project = dir.path().join("Game");
+    fs::create_dir_all(&project).unwrap();
+    new_module(vec![
+        "--plugin".to_string(),
+        "my-plugin".to_string(),
+        "--project".to_string(),
+        project.to_string_lossy().into_owned(),
+    ])
+    .unwrap();
+
+    let plugin_root = project.join("Plugins/MyPlugin");
+    assert!(plugin_root.join("MyPlugin.uplugin").is_file());
+    let crate_toml = fs::read_to_string(plugin_root.join("Rust/my-plugin/Cargo.toml")).unwrap();
+    assert!(crate_toml.contains("name = \"my-plugin\""));
 }

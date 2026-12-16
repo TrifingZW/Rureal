@@ -28,13 +28,14 @@ namespace
 
 	bool IsValidModuleName(const FString& Value)
 	{
-		if (Value.IsEmpty() || !IsAsciiLower(Value[0]))
+		if (Value.IsEmpty() || !IsAsciiLower(Value[0]) || Value.EndsWith(TEXT("-")))
 		{
 			return false;
 		}
 		for (const TCHAR Character : Value)
 		{
-			if (!IsAsciiLower(Character) && !IsAsciiDigit(Character) && Character != TEXT('_'))
+			if (!IsAsciiLower(Character) && !IsAsciiDigit(Character)
+				&& Character != TEXT('-') && Character != TEXT('_'))
 			{
 				return false;
 			}
@@ -85,7 +86,7 @@ void FRsModuleWizard::Open(const TFunction<void(const FString&)>& OnCreated)
 				+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 4.0f)
 				[
 					SAssignNew(NameBox, SEditableTextBox)
-					.Text(FText::FromString(TEXT("my_module")))
+					.Text(FText::FromString(TEXT("my-module")))
 				]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 4.0f)
 				[
@@ -113,7 +114,7 @@ void FRsModuleWizard::Open(const TFunction<void(const FString&)>& OnCreated)
 							const FString Module = NameBox->GetText().ToString().TrimStartAndEnd();
 							if (!IsValidModuleName(Module))
 							{
-								ErrorText->SetText(LOCTEXT("InvalidName", "Module name must be a snake_case ASCII identifier starting with a lowercase letter."));
+								ErrorText->SetText(LOCTEXT("InvalidName", "Module name must be a kebab-case ASCII identifier starting with a lowercase letter (for example my-module)."));
 								return FReply::Handled();
 							}
 							if (ModuleDirExists(Module))

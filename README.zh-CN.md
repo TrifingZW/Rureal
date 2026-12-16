@@ -54,7 +54,7 @@ Rureal 安装后会同时占用插件自身目录与项目级的脚本、构建�
 └─ Saved/                  日志、缓存与基准输出
 ```
 
-每个模块是位于 `<Project>/Rust/<Module>/Cargo.toml` 的独立 crate 目录；发现时以 `[package] name` 作为运行时模块名。模块可以是独立 package，可以属于可选 workspace，也可以通过 `[package.metadata.rureal]` 声明运行时 `dependencies`、`unloadable` 与 `priority`。由模块发现投放的清单会标记为项目受管：全量项目投放（`--all` 或默认选择）会清理已从 `<Project>/Rust/` 消失的受管模块清单、无引用动态库及收据条目，同时保留以 `--manifest` 投放的独立/插件 crate 以及其他目标身份的产物。
+每个模块是位于 `<Project>/Rust/<Module>/Cargo.toml` 的独立 crate 目录；发现时以 `[package] name` 作为运行时模块名。模块名与目录使用 `my-module` 这样的 kebab-case（Cargo 会将 Rust crate 标识符与动态库文件名规范化为 `my_module`；已有的下划线名称仍然兼容）。模块可以是独立 package，可以属于可选 workspace，也可以通过 `[package.metadata.rureal]` 声明运行时 `dependencies`、`unloadable` 与 `priority`。由模块发现投放的清单会标记为项目受管：全量项目投放（`--all` 或默认选择）会清理已从 `<Project>/Rust/` 消失的受管模块清单、无引用动态库及收据条目，同时保留以 `--manifest` 投放的独立/插件 crate 以及其他目标身份的产物。
 
 插件本体内部按职责划分：
 

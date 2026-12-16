@@ -150,7 +150,26 @@ namespace
 				}
 			}
 		}
-		return TEXT("my_module");
+		return TEXT("my-module");
+	}
+
+	bool IsValidWizardModuleName(const FString& Value)
+	{
+		if (Value.IsEmpty() || Value[0] < TEXT('a') || Value[0] > TEXT('z')
+			|| Value.EndsWith(TEXT("-")))
+		{
+			return false;
+		}
+		for (const TCHAR Character : Value)
+		{
+			if (!((Character >= TEXT('a') && Character <= TEXT('z'))
+				|| (Character >= TEXT('0') && Character <= TEXT('9'))
+				|| Character == TEXT('-') || Character == TEXT('_')))
+			{
+				return false;
+			}
+		}
+		return true;
 	}
 
 	bool IsValidIdentifier(const FString& Value)
@@ -287,10 +306,10 @@ void FRsTypeWizard::Open(const TFunction<void(const FString&)>& OnCreated)
 							const FString Module = ModuleBox->GetText().ToString().TrimStartAndEnd();
 							const FString Name = NameBox->GetText().ToString().TrimStartAndEnd();
 							const FString Kind = *SelectedKind;
-							if (!IsValidIdentifier(Module) || !IsValidIdentifier(Name))
+							if (!IsValidWizardModuleName(Module) || !IsValidIdentifier(Name))
 							{
 								UE_LOG(LogRurealEditor, Error,
-									TEXT("Rust type wizard: module and type name must be ASCII identifiers."));
+									TEXT("Rust type wizard: module must be a kebab-case ASCII identifier starting with a lowercase letter; type name must contain ASCII letters, digits or underscores."));
 								return FReply::Handled();
 							}
 
