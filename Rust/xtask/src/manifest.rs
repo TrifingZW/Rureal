@@ -28,6 +28,8 @@ pub struct Manifest {
     pub dependencies: Vec<String>,
     pub identity: Option<BuildIdentity>,
     pub schema: Option<SchemaInfo>,
+    /// 由项目 `Rust/` 目录发现的模块；仅此类模块参与删除清理。
+    pub project_managed: bool,
 }
 
 impl Manifest {
@@ -53,6 +55,9 @@ impl Manifest {
         if let Some(schema) = &self.schema {
             root.insert("schema".to_string(), schema.to_value());
         }
+        if self.project_managed {
+            root.insert("projectManaged".to_string(), json!(true));
+        }
 
         let text = serde_json::to_string_pretty(&Value::Object(root))
             .map_err(|error| format!("failed to render manifest: {error}"))?;
@@ -70,6 +75,7 @@ pub struct ManifestMetadata {
     pub unloadable: Option<bool>,
     pub dependencies: Vec<String>,
     pub identity: Option<BuildIdentity>,
+    pub project_managed: bool,
 }
 
 /// 解析模块清单；接受 schemaVersion 1 与 2。
@@ -109,6 +115,11 @@ pub fn parse_metadata(text: &str) -> Result<ManifestMetadata, String> {
     if schema_version == MANIFEST_SCHEMA_VERSION && identity.is_none() {
         return Err("schema 2 manifest is missing identity".to_string());
     }
+    let project_managed = match root.get("projectManaged") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err("invalid manifest 'projectManaged'".to_string()),
+    };
     Ok(ManifestMetadata {
         schema_version,
         name: root.get("name").and_then(Value::as_str).map(str::to_string),
@@ -117,6 +128,7 @@ pub fn parse_metadata(text: &str) -> Result<ManifestMetadata, String> {
         unloadable: root.get("unloadable").and_then(Value::as_bool),
         dependencies,
         identity,
+        project_managed,
     })
 }
 

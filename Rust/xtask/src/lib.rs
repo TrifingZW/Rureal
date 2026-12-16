@@ -14,6 +14,7 @@ pub mod manifest;
 pub mod modules;
 pub mod options;
 pub mod project;
+pub mod prune;
 pub mod receipt;
 pub mod scaffold;
 pub mod stage;

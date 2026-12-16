@@ -1,5 +1,6 @@
 //! 投放（stage）与监视（watch）命令。
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use crate::manifest::{self, LoadOrderEntry, Manifest, ManifestMetadata};
 use crate::modules::{self, ModuleMetadata, ModuleSpec};
 use crate::options::StageOptions;
 use crate::project::{default_target, find_project_root};
+use crate::prune;
 use crate::receipt;
 
 pub use crate::manifest::MANIFEST_SCHEMA_VERSION;
@@ -26,6 +28,7 @@ pub struct StageTarget {
     pub name: String,
     pub manifest: PathBuf,
     pub metadata: ModuleMetadata,
+    pub project_managed: bool,
 }
 
 /// 根据选择参数解析本次要投放的模块。
@@ -40,6 +43,7 @@ pub fn resolve_stage_targets(
             name: package,
             manifest: manifest.clone(),
             metadata: ModuleMetadata::default(),
+            project_managed: false,
         }]);
     }
 
@@ -78,6 +82,7 @@ fn to_target(spec: ModuleSpec) -> StageTarget {
         name: spec.name,
         manifest: spec.manifest,
         metadata: spec.metadata,
+        project_managed: true,
     }
 }
 
@@ -94,6 +99,8 @@ pub fn stage(options: &StageOptions) -> Result<(), String> {
     let mut options = options.clone();
     receipt::bind_ubt_architecture(&mut options)?;
     let targets = resolve_stage_targets(&options, &project_root)?;
+    let full_project_stage =
+        options.manifest.is_none() && options.package.is_none() && options.modules.is_empty();
 
     if options.load_order_only {
         let module_name =
@@ -111,6 +118,31 @@ pub fn stage(options: &StageOptions) -> Result<(), String> {
     }
 
     if targets.is_empty() {
+        if full_project_stage {
+            let mut identity = identity::resolve(&options, "project_modules")?;
+            if identity.target_name.is_none() {
+                options.target_name = Some(default_target(
+                    &project_root,
+                    identity.target_type.as_deref().ok_or("missing UE target type")?,
+                )?);
+                identity = identity::resolve(&options, "project_modules")?;
+            }
+            receipt::bind_receipts(&project_root, &mut identity, options.ubt_metadata.as_deref())?;
+            let runtime_dir = project_root.join(identity.runtime_relative());
+            let removed =
+                prune::prune_removed_project_modules(&runtime_dir, &identity, &BTreeSet::new())?;
+            if !removed.is_empty() {
+                let updated = receipt::remove_packages(&project_root, &identity, &removed)?;
+                if updated > 0 {
+                    println!("target receipts -> {updated} updated");
+                }
+                for name in &removed {
+                    println!("removed stale project module {name}");
+                }
+                prune::remove_unused_load_order(&runtime_dir)?;
+                prune::remove_empty_runtime_dirs(&project_root, &runtime_dir);
+            }
+        }
         println!("no Rust script modules found under {}", project_root.join("Rust").display());
         return Ok(());
     }
@@ -142,6 +174,23 @@ pub fn stage(options: &StageOptions) -> Result<(), String> {
             println!("target receipts -> {receipts} updated");
         }
         last_identity = Some(identity);
+    }
+
+    if full_project_stage {
+        let active_modules: BTreeSet<String> =
+            targets.iter().map(|target| target.name.clone()).collect();
+        let identity = last_identity.as_ref().ok_or("no modules were staged")?;
+        let removed =
+            prune::prune_removed_project_modules(&runtime_dir, identity, &active_modules)?;
+        if !removed.is_empty() {
+            let updated = receipt::remove_packages(&project_root, identity, &removed)?;
+            if updated > 0 {
+                println!("target receipts -> {updated} updated");
+            }
+            for name in &removed {
+                println!("removed stale project module {name}");
+            }
+        }
     }
 
     if options.load_order {
@@ -259,6 +308,7 @@ fn stage_target(
         dependencies,
         identity: Some(identity.clone()),
         schema: Some(schema.clone()),
+        project_managed: target.project_managed,
     };
     let manifest_bytes = module_manifest.render()?;
 

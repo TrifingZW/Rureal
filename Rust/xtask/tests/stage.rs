@@ -81,6 +81,7 @@ fn manifest_render_is_deterministic_and_parses_back() {
         dependencies: vec!["z_base".to_string(), "a_core".to_string(), "z_base".to_string()],
         identity: Some(sample_identity()),
         schema: Some(sample_schema()),
+        project_managed: true,
     };
 
     let first = manifest.render().expect("render");
@@ -95,12 +96,14 @@ fn manifest_render_is_deterministic_and_parses_back() {
     assert_eq!(value["schema"]["shards"].as_array().expect("shards").len(), 2);
     // Dependencies are sorted and deduplicated.
     assert_eq!(value["dependencies"], json!(["a_core", "z_base"]));
+    assert_eq!(value["projectManaged"], json!(true));
     assert!(first.ends_with('\n'));
 
     let metadata = manifest::parse_metadata(&first).expect("parse");
     assert_eq!(metadata.schema_version, 2);
     assert_eq!(metadata.name.as_deref(), Some("rureal_template"));
     assert_eq!(metadata.dependencies, vec!["a_core", "z_base"]);
+    assert!(metadata.project_managed);
     assert_eq!(
         metadata.identity.and_then(|identity| identity.ue_build_id),
         Some("build-42".to_string())
@@ -126,6 +129,7 @@ fn v1_manifest_metadata_remains_readable() {
     assert_eq!(metadata.unloadable, Some(false));
     assert_eq!(metadata.dependencies, vec!["base"]);
     assert!(metadata.identity.is_none());
+    assert!(!metadata.project_managed);
 
     assert!(manifest::parse_metadata(r#"{"schemaVersion": 9}"#).is_err());
     assert!(manifest::parse_metadata(r#"{"name": "missing-version"}"#).is_err());

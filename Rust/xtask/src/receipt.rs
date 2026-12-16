@@ -209,6 +209,59 @@ pub fn update(update: &ReceiptUpdate<'_>) -> Result<usize, String> {
     Ok(updated)
 }
 
+/// 从目标收据中移除指定模块的运行时依赖条目（清单与动态库）。
+pub fn remove_packages(
+    project_root: &Path,
+    identity: &BuildIdentity,
+    packages: &[String],
+) -> Result<usize, String> {
+    if packages.is_empty() {
+        return Ok(0);
+    }
+    let mut pending = Vec::new();
+    for path in receipt_paths(project_root, identity).into_iter().rev() {
+        if !path.try_exists().map_err(|error| error.to_string())? {
+            continue;
+        }
+        let mut root = read(&path)?;
+        let metadata = path.ends_with("TargetMetadata.json");
+        validate(&root, identity, metadata).map_err(|e| format!("{}: {e}", path.display()))?;
+        let receipt = if metadata {
+            &mut root["Receipt"]
+        } else {
+            &mut root
+        };
+        if !strip_package_dependencies(receipt, packages)? {
+            continue;
+        }
+        let mut rendered = serde_json::to_string_pretty(&root)
+            .map_err(|error| format!("cannot render target receipt {}: {error}", path.display()))?;
+        rendered.push('\n');
+        pending.push((path, rendered));
+    }
+    let mut updated = 0;
+    for (path, rendered) in pending {
+        if atomic::write_if_changed(&path, rendered.as_bytes())? == atomic::WriteOutcome::Changed {
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
+fn strip_package_dependencies(receipt: &mut Value, packages: &[String]) -> Result<bool, String> {
+    let dependencies = receipt
+        .get_mut("RuntimeDependencies")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "target receipt has no RuntimeDependencies array".to_string())?;
+    let before = dependencies.len();
+    dependencies.retain(|entry| {
+        entry.get("Path").and_then(Value::as_str).is_none_or(|path| {
+            !packages.iter().any(|package| is_package_runtime_file(path, package))
+        })
+    });
+    Ok(dependencies.len() != before)
+}
+
 fn patch_dependencies(
     receipt: &mut Value,
     update: &ReceiptUpdate<'_>,
@@ -373,6 +426,27 @@ mod tests {
         assert!(validate(&metadata, &identity(), true).is_err());
         metadata["Receipt"]["Architectures"]["Architectures"] = json!(["x64", "arm64"]);
         assert!(metadata_arch(&metadata).is_err());
+    }
+
+    #[test]
+    fn removing_packages_strips_only_the_requested_module_files() {
+        let mut root = json!({
+            "RuntimeDependencies": [
+                {"Path": "$(ProjectDir)/Binaries/Rust/Win64/rureal_template-0123456789abcdef.dll", "Type": "NonUFS"},
+                {"Path": "$(ProjectDir)/Binaries/Rust/Win64/rureal_template.RurealLoad.json", "Type": "NonUFS"},
+                {"Path": "$(ProjectDir)/Binaries/Rust/Win64/removed-0123456789abcdef.dll", "Type": "NonUFS"},
+                {"Path": "$(ProjectDir)/Binaries/Rust/Win64/removed.Development.Editor.RurealLoad.json", "Type": "NonUFS"},
+            ]
+        });
+        let packages = vec!["removed".to_string()];
+        assert!(strip_package_dependencies(&mut root, &packages).expect("strip"));
+        let dependencies = root["RuntimeDependencies"].as_array().expect("array");
+        assert_eq!(dependencies.len(), 2);
+        assert!(dependencies.iter().all(|entry| {
+            let path = entry["Path"].as_str().unwrap_or_default();
+            !path.contains("removed")
+        }));
+        assert!(!strip_package_dependencies(&mut root, &packages).expect("no-op"));
     }
 
     #[test]
