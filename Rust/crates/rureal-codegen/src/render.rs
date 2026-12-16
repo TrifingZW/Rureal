@@ -1183,7 +1183,13 @@ fn render_struct(
         fields.push((field, rust_name, rust_type));
     }
 
-    output.push_str("#[repr(C)]\n#[derive(Clone, Copy, Debug, Default, PartialEq)]\n");
+    match def.alignment {
+        Some(alignment) => {
+            let _ = writeln!(output, "#[repr(C, align({alignment}))]");
+        }
+        None => output.push_str("#[repr(C)]\n"),
+    }
+    output.push_str("#[derive(Clone, Copy, Debug, Default, PartialEq)]\n");
     let _ = writeln!(output, "pub struct {name} {{");
     for (_, rust_name, rust_type) in &fields {
         let _ = writeln!(output, "    pub {rust_name}: {rust_type},");

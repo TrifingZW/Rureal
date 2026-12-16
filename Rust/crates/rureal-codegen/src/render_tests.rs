@@ -79,6 +79,7 @@ fn structure(name: &str, path: &str, fields: Vec<(&str, TypeRef)>) -> StructDef 
                 property_replacement_unsupported: false,
             })
             .collect(),
+        alignment: None,
         metadata: BTreeMap::new(),
     }
 }
@@ -1147,6 +1148,23 @@ fn renders_plain_object_slots_and_checked_interface_slots() {
     assert!(generated.contains("call.write_object(layout.offset(0),"));
     assert!(generated.contains("call.write_interface_checked(layout.offset(0),"));
     assert!(!generated.contains("\"TakeInterface\""));
+}
+
+#[test]
+fn rendered_struct_mirrors_use_the_exported_alignment() {
+    let mut aligned =
+        structure("FMatrix", "/Script/CoreUObject.Matrix", vec![("X", TypeRef::Double)]);
+    aligned.alignment = Some(16);
+    let generated = render(&[], &[aligned], &[]).expect("render succeeds");
+    assert!(generated.contains(
+        "#[repr(C, align(16))]\n#[derive(Clone, Copy, Debug, Default, PartialEq)]\npub struct FMatrix {"
+    ));
+
+    let natural = structure("FPoint", "/Script/Test.Point", vec![("X", TypeRef::Double)]);
+    let generated = render(&[], &[natural], &[]).expect("render succeeds");
+    assert!(generated.contains(
+        "#[repr(C)]\n#[derive(Clone, Copy, Debug, Default, PartialEq)]\npub struct FPoint {"
+    ));
 }
 
 #[test]

@@ -252,12 +252,14 @@ fn basic_schema_generated_module_compiles() {
         r#"[{
             "name": "FPoint",
             "path": "/Script/RurealFixture.Point",
+            "alignment": 16,
             "fields": [
                 {"name": "X", "type": {"kind": "double"}},
                 {"name": "Y", "type": {"kind": "double"}}
             ]
         }]"#,
     );
+    assert!(source.contains("#[repr(C, align(16))]"));
     assert!(source.contains("pub fn scalars("));
     assert!(source.contains("pub fn containers("));
     assert!(source.contains("call.set_utf8_string("));

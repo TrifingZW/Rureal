@@ -559,6 +559,7 @@ pub(crate) struct StructDef {
     pub(crate) module: String,
     pub(crate) rust_name: Option<String>,
     pub(crate) fields: Vec<StructFieldDef>,
+    pub(crate) alignment: Option<u32>,
     pub(crate) metadata: BTreeMap<String, String>,
 }
 
@@ -570,6 +571,7 @@ impl Clone for StructDef {
             module: self.module.clone(),
             rust_name: self.rust_name.clone(),
             fields: self.fields.clone(),
+            alignment: self.alignment,
             metadata: self.metadata.clone(),
         }
     }

@@ -89,6 +89,23 @@ internal static class ReflectionExporter
     };
 
     /// <summary>
+    /// 引擎强制对齐与 Rust 自然对齐不一致的镜像结构体；UHT 元数据不携带
+    /// C++ 的 alignas/GetMinAlignment，因此在这里记录。
+    /// </summary>
+    private static readonly Dictionary<string, uint> MirroredStructAlignments = new(StringComparer.Ordinal)
+    {
+        ["FColor"] = 4,
+        ["FMatrix"] = 16,
+        ["FMatrix44f"] = 16,
+        ["FPlane"] = 16,
+        ["FPlane4f"] = 16,
+        ["FQuat"] = 16,
+        ["FQuat4f"] = 16,
+        ["FVector4"] = 16,
+        ["FVector4f"] = 16,
+    };
+
+    /// <summary>
     /// 显式声明的镜像夹具标记：非白名单结构体仅在声明了该 USTRUCT 元数据、且自身
     /// 布局可验证（无基类，恰好两个 int32 字段）时才参与镜像。夹具识别不再依赖
     /// 项目名、构建目标名或固定脚本路径。
@@ -782,6 +799,10 @@ internal static class ReflectionExporter
         Writer.WriteStartObject();
         Writer.WriteString("name", Struct.SourceName);
         Writer.WriteString("path", GetPath(Struct));
+        if (MirroredStructAlignments.TryGetValue(Struct.SourceName, out uint Alignment))
+        {
+            Writer.WriteNumber("alignment", Alignment);
+        }
 
         List<UhtProperty> Fields = [];
         CollectStructFields(Struct, Fields);

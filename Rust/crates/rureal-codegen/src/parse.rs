@@ -383,12 +383,18 @@ pub(crate) fn parse_struct(value: &Value, source: &str) -> Result<StructDef, Str
         });
     }
 
+    let alignment = optional_u32(value, "alignment", &context)?;
+    if alignment.is_some_and(|alignment| alignment == 0 || !alignment.is_power_of_two()) {
+        return Err(format!("{context}: 'alignment' must be a positive power of two"));
+    }
+
     Ok(StructDef {
         name,
         path,
         module,
         rust_name: optional_string(value, "rustName", &context)?,
         fields,
+        alignment,
         metadata: optional_metadata(value, "metadata", &context)?,
     })
 }
@@ -1125,6 +1131,41 @@ mod tests {
         let parsed = parse_struct(&structure, "Test.rureal.json").unwrap();
         assert_eq!(parsed.fields[0].ty, TypeRef::Double);
         assert_eq!(parsed.fields[1].ty, TypeRef::Enum(TypeName::from_path("/Script/Test.Kind")));
+    }
+
+    #[test]
+    fn parses_optional_struct_alignment_and_rejects_invalid_values() {
+        let mut structure = json!({
+            "name": "FPoint",
+            "path": "/Script/Test.Point",
+            "fields": [{"name": "X", "type": {"kind": "double"}}]
+        });
+        assert_eq!(parse_struct(&structure, "Test.rureal.json").unwrap().alignment, None);
+
+        for alignment in [1, 4, 16] {
+            structure["alignment"] = json!(alignment);
+            assert_eq!(
+                parse_struct(&structure, "Test.rureal.json").unwrap().alignment,
+                Some(alignment)
+            );
+        }
+
+        for invalid in [0, 3, 24] {
+            structure["alignment"] = json!(invalid);
+            let error = parse_struct(&structure, "Test.rureal.json").err().unwrap();
+            assert_eq!(
+                error,
+                "Test.rureal.json: struct '/Script/Test.Point': 'alignment' must be a positive power of two"
+            );
+        }
+        for invalid in [json!(null), json!("16"), json!(1.5), json!({})] {
+            structure["alignment"] = invalid;
+            let error = parse_struct(&structure, "Test.rureal.json").err().unwrap();
+            assert_eq!(
+                error,
+                "Test.rureal.json: struct '/Script/Test.Point': 'alignment' must be a 32-bit unsigned integer"
+            );
+        }
     }
 
     #[test]
