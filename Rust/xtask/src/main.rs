@@ -1,8 +1,8 @@
 //! Rureal 脚本 crate 的构建编排。
 //!
 //! 用法：
-//!   cargo xtask stage [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--unloadable] [--target <name>] [--target-type <type>] [--configuration <config>] [--ue-build-id <id>] [--schema-hash <hash>] [--platform <platform>] [--architecture <arch>] [--target-triple <triple>] [--ubt-metadata <path>] [--load-order | --load-order-only] [--load-order-output <path>] [--project <path>] [--manifest <path>]
-//!   cargo xtask watch [--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--unloadable] [--target <name>] [--target-type <type>] [--configuration <config>] [--ue-build-id <id>] [--schema-hash <hash>] [--platform <platform>] [--architecture <arch>] [--target-triple <triple>] [--ubt-metadata <path>] [--load-order | --load-order-only] [--load-order-output <path>] [--project <path>] [--manifest <path>]
+//!   cargo xtask stage [--package <name> | --module <name> ... | --manifest <path>] [--all] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--unloadable] [--target <name>] [--target-type <type>] [--configuration <config>] [--ue-build-id <id>] [--schema-hash <hash>] [--platform <platform>] [--architecture <arch>] [--target-triple <triple>] [--ubt-metadata <path>] [--load-order | --load-order-only] [--load-order-output <path>] [--project <path>] [--manifest <path>]
+//!   cargo xtask watch [--package <name> | --module <name> ... | --manifest <path>] [--all] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--unloadable] [--target <name>] [--target-type <type>] [--configuration <config>] [--ue-build-id <id>] [--schema-hash <hash>] [--platform <platform>] [--architecture <arch>] [--target-triple <triple>] [--ubt-metadata <path>] [--load-order | --load-order-only] [--load-order-output <path>] [--project <path>] [--manifest <path>]
 //!   cargo xtask generate [--project <path>]
 //!   cargo xtask content <primary-assets.tsv> <primary-assets.rs>
 //!   cargo xtask content gameplay-tags <gameplay-tags.tsv> <gameplay-tags.rs>
@@ -12,7 +12,6 @@
 //!   cargo xtask new --module <name> [--class <name> --kind actor|component|object|struct|enum|interface|subsystem] [--project <path>]
 //!   cargo xtask new --module <name> --list-kinds
 //!   cargo xtask new --plugin <name> [--project <path>]
-//!   cargo xtask new --game <name> [--destination <path>]
 //!
 //! `stage` 构建项目脚本 crate，并将动态库及其 `*.RurealLoad.json` 清单投放到
 //! `<project>/Binaries/Rust/<Platform>/`。Win64、Mac 的 ARM64 使用 `arm64/` 子目录，
@@ -28,7 +27,7 @@ use xtask::content::{
     STRING_TABLES_USAGE, content,
 };
 use xtask::generate::generate;
-use xtask::options::{DEFAULT_PACKAGE, StageOptions};
+use xtask::options::StageOptions;
 use xtask::scaffold::new_module;
 use xtask::stage::{stage, watch};
 
@@ -95,7 +94,8 @@ fn print_help() {
     println!();
     println!("Usage:");
     let stage_options = concat!(
-        "[--package <name>] [--release] [--offline] [--versioned] [--editor] [--features <list>] ",
+        "[--package <name> | --module <name> ... | --manifest <path>] [--all] [--release] ",
+        "[--offline] [--versioned] [--editor] [--features <list>] ",
         "[--dependency <name>] [--not-unloadable] [--unloadable] [--target <name>] ",
         "[--target-type <type>] [--configuration <config>] [--ue-build-id <id>] ",
         "[--schema-hash <hash>] [--platform <platform>] [--architecture <arch>] ",
@@ -115,13 +115,12 @@ fn print_help() {
     );
     println!("  cargo xtask new --module <name> --list-kinds");
     println!("  cargo xtask new --plugin <name> [--project <path>]");
-    println!("  cargo xtask new --game <name> [--destination <path>]");
     println!("  cargo xtask check [--project <path>]");
     println!();
     println!("Options:");
-    println!(
-        "  --package <name>  Script crate (default: RUREAL_STAGE_PACKAGE or {DEFAULT_PACKAGE})"
-    );
+    println!("  --package <name>  Legacy single-package selection from the project workspace");
+    println!("  --module <name>   Discovered module to stage; repeatable; defaults to all");
+    println!("  --all             Stage every discovered project module");
     println!("  --release         Select Shipping by default; Shipping and Test use release");
     println!("  --offline         Pass --offline to cargo");
     println!("  --versioned       Stage a content-addressed dylib and point the manifest at it");
@@ -155,5 +154,4 @@ fn print_help() {
     println!("  --manifest <path> Build a standalone plugin crate manifest");
     println!("  --class <name>    Add a script type to a newly created module");
     println!("  --kind <kind>     Script type kind for --class (default: actor)");
-    println!("  --destination <path>  Parent directory for --game (default: current directory)");
 }

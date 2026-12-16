@@ -23,9 +23,9 @@ void FRsEditorCommands::RegisterCommands()
 		FInputChord(EKeys::F5, EModifierKey::Control | EModifierKey::Alt));
 
 	UI_COMMAND(
-		CreateRustProject,
-		"Create Rust Game Project",
-		"Creates a new Unreal Engine project with a Rureal script module.",
+		CreateRustModule,
+		"Create Rust Module",
+		"Creates a new Rust script module in the project Rust directory.",
 		EUserInterfaceActionType::Button,
 		FInputChord());
 

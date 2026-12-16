@@ -12,7 +12,7 @@ public:
 	virtual void RegisterCommands() override;
 
 	TSharedPtr<FUICommandInfo> CompileAndReload;
-	TSharedPtr<FUICommandInfo> CreateRustProject;
+	TSharedPtr<FUICommandInfo> CreateRustModule;
 	TSharedPtr<FUICommandInfo> CreateRustType;
 	TSharedPtr<FUICommandInfo> GenerateBindings;
 	TSharedPtr<FUICommandInfo> OpenRustWorkspace;

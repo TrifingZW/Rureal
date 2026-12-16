@@ -30,7 +30,7 @@ namespace
 
 		MenuBuilder.BeginSection("RurealProject", LOCTEXT("ProjectSection", "Project"));
 		MenuBuilder.AddMenuEntry(
-			Commands.CreateRustProject,
+			Commands.CreateRustModule,
 			NAME_None,
 			TAttribute<FText>(),
 			TAttribute<FText>(),

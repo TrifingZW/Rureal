@@ -60,18 +60,18 @@
   ],
   "PostBuildSteps": {
     "Win64": [
-      "if not exist \"$(ProjectDir)\\Rust\\Cargo.toml\" exit /b 0",
+      "if not exist \"$(ProjectDir)\\Rust\" exit /b 0",
       "cd /d \"$(PluginDir)\\Rust\" || exit /b 1",
-      "cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\" --ubt-metadata \"%~dp0TargetMetadata.json\" || exit /b 1"
+      "cargo xtask stage --project \"$(ProjectDir)\" --all --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\" --ubt-metadata \"%~dp0TargetMetadata.json\" || exit /b 1"
     ],
     "Mac": [
-      "if [ -f \"$(ProjectDir)/Rust/Cargo.toml\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\" --ubt-metadata \"${0%/*}/TargetMetadata.json\"; fi"
+      "if [ -d \"$(ProjectDir)/Rust\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --all --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\" --ubt-metadata \"${0%/*}/TargetMetadata.json\"; fi"
     ],
     "Linux": [
-      "if [ -f \"$(ProjectDir)/Rust/Cargo.toml\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\" --ubt-metadata \"${0%/*}/TargetMetadata.json\"; fi"
+      "if [ -d \"$(ProjectDir)/Rust\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --all --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\" --ubt-metadata \"${0%/*}/TargetMetadata.json\"; fi"
     ],
     "LinuxArm64": [
-      "if [ -f \"$(ProjectDir)/Rust/Cargo.toml\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\" --ubt-metadata \"${0%/*}/TargetMetadata.json\"; fi"
+      "if [ -d \"$(ProjectDir)/Rust\" ]; then cd \"$(PluginDir)/Rust\" && cargo xtask stage --project \"$(ProjectDir)\" --all --versioned --target-type \"$(TargetType)\" --configuration \"$(TargetConfiguration)\" --target \"$(TargetName)\" --platform \"$(TargetPlatform)\" --ubt-metadata \"${0%/*}/TargetMetadata.json\"; fi"
     ],
   },
 }

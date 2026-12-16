@@ -22,7 +22,9 @@ namespace Rureal.Automation.BuildCommands;
 [Help("Dependencies=<List>", "Comma-separated Rureal module dependencies.")]
 [Help("NotUnloadable", "Mark the module as requiring a process restart to reload.")]
 [Help("Unloadable", "Force the module back to unloadable.")]
-[Help("Package=<Name>", "Optional script crate to stage.")]
+[Help("Package=<Name>", "Legacy single-package selection from the project workspace.")]
+[Help("Module=<Name>", "Optional discovered module names; comma-separated; defaults to all modules.")]
+[Help("All", "Stage every discovered project module (default when no selector is supplied).")]
 [Help("Manifest=<Path>", "Optional standalone plugin crate manifest.")]
 [Help("LoadOrder", "Emit the matching load order after staging.")]
 public class StageRureal : BuildCommand
@@ -59,8 +61,15 @@ public class StageRureal : BuildCommand
         else
         {
             Arguments.Add("--versioned");
+            if (ParseParam("All")) Arguments.Add("--all");
             Option("Package", "--package");
             Option("Manifest", "--manifest", true);
+            foreach (string Module in ParseParamValue("Module", string.Empty).Split(
+                         ',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                Arguments.Add("--module");
+                Arguments.Add(Module);
+            }
             Option("Features", "--features");
             Option("UeBuildId", "--ue-build-id");
             Option("SchemaHash", "--schema-hash");

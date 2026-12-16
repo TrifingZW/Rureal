@@ -2,11 +2,14 @@
 
 use std::path::PathBuf;
 
-pub const DEFAULT_PACKAGE: &str = "rureal_template";
-
 #[derive(Clone, Debug)]
 pub struct StageOptions {
-    pub package: String,
+    /// 显式选择的旧式包名；仅在未使用模块选择时生效。
+    pub package: Option<String>,
+    /// 选择的项目模块名；可重复。
+    pub modules: Vec<String>,
+    /// 显式选择全部项目模块。
+    pub all: bool,
     pub release: bool,
     pub offline: bool,
     pub versioned: bool,
@@ -50,10 +53,9 @@ impl StageOptions {
 
     pub fn parse(arguments: Vec<String>) -> Result<Self, String> {
         let mut options = Self {
-            package: std::env::var("RUREAL_STAGE_PACKAGE")
-                .ok()
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| DEFAULT_PACKAGE.to_string()),
+            package: None,
+            modules: Vec::new(),
+            all: false,
             release: false,
             offline: false,
             versioned: false,
@@ -81,8 +83,12 @@ impl StageOptions {
         while index < arguments.len() {
             match arguments[index].as_str() {
                 "--package" => {
-                    options.package = take_value(&arguments, &mut index, "--package")?;
+                    options.package = Some(take_value(&arguments, &mut index, "--package")?);
                 }
+                "--module" => {
+                    options.modules.push(take_value(&arguments, &mut index, "--module")?);
+                }
+                "--all" => options.all = true,
                 "--release" => options.release = true,
                 "--offline" => options.offline = true,
                 "--versioned" => options.versioned = true,
@@ -151,6 +157,25 @@ impl StageOptions {
             index += 1;
         }
 
+        if options.package.is_none()
+            && options.modules.is_empty()
+            && !options.all
+            && options.manifest.is_none()
+        {
+            options.package =
+                std::env::var("RUREAL_STAGE_PACKAGE").ok().filter(|name| !name.is_empty());
+        }
+        if options.manifest.is_some()
+            && (options.package.is_some() || !options.modules.is_empty() || options.all)
+        {
+            return Err("--manifest cannot be combined with --package, --module or --all".into());
+        }
+        if options.package.is_some() && (!options.modules.is_empty() || options.all) {
+            return Err("--package cannot be combined with --module or --all".into());
+        }
+        if options.all && !options.modules.is_empty() {
+            return Err("--all cannot be combined with --module".into());
+        }
         if options.load_order_output.is_some() && !options.load_order_only && !options.load_order {
             return Err("--load-order-output requires --load-order or --load-order-only".into());
         }

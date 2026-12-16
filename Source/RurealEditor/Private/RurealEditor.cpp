@@ -31,7 +31,7 @@
 #include "Misc/PackageName.h"
 #include "UObject/SavePackage.h"
 #include "Templates/RsPluginTemplateDescription.h"
-#include "Wizard/RsProjectWizard.h"
+#include "Wizard/RsModuleWizard.h"
 #include "Wizard/RsTypeWizard.h"
 
 #include "Editor.h"
@@ -64,10 +64,6 @@ namespace
 			*(FPaths::DirectoryExists(RustDir) ? RustDir : RsPaths::GetPluginRustDir()));
 	}
 
-	void OpenRustProjectWizard()
-	{
-		FRsProjectWizard::Open();
-	}
 
 	void OpenRurealSettings()
 	{
@@ -301,11 +297,17 @@ void FRurealEditorModule::StartupModule()
 			FUIAction(FExecuteAction::CreateLambda([]() { RurealRequestHotReload(); })));
 
 		Section.AddMenuEntry(
-			"RurealCreateProject",
-			FText::FromString(TEXT("Create Rust Game Project...")),
-			FText::FromString(TEXT("Creates a new Unreal Engine project with a Rureal script module.")),
+			"RurealCreateModule",
+			FText::FromString(TEXT("Create Rust Module...")),
+			FText::FromString(TEXT("Creates a new Rust script module in the project Rust directory.")),
 			FSlateIcon(),
-			FUIAction(FExecuteAction::CreateStatic(&OpenRustProjectWizard)));
+			FUIAction(FExecuteAction::CreateLambda([]()
+			{
+				FRsModuleWizard::Open([](const FString&)
+				{
+					RurealRequestHotReload();
+				});
+			})));
 
 		Section.AddMenuEntry(
 			"RurealCreateType",
@@ -420,9 +422,10 @@ void FRurealEditorModule::RegisterCommands()
 	EditorCommandList->MapAction(
 		Commands.CompileAndReload,
 		FExecuteAction::CreateRaw(this, &FRurealEditorModule::OnCompileAndReload));
+
 	EditorCommandList->MapAction(
-		Commands.CreateRustProject,
-		FExecuteAction::CreateRaw(this, &FRurealEditorModule::OnCreateRustProject));
+		Commands.CreateRustModule,
+		FExecuteAction::CreateRaw(this, &FRurealEditorModule::OnCreateRustModule));
 	EditorCommandList->MapAction(
 		Commands.CreateRustType,
 		FExecuteAction::CreateRaw(this, &FRurealEditorModule::OnCreateRustType));
@@ -550,9 +553,12 @@ void FRurealEditorModule::OnCompileAndReload()
 	RurealRequestHotReload();
 }
 
-void FRurealEditorModule::OnCreateRustProject()
+void FRurealEditorModule::OnCreateRustModule()
 {
-	FRsProjectWizard::Open();
+	FRsModuleWizard::Open([](const FString&)
+	{
+		RurealRequestHotReload();
+	});
 }
 
 void FRurealEditorModule::OnCreateRustType()

@@ -33,7 +33,7 @@ private:
 	void UnregisterAssetTypeActions();
 
 	void OnCompileAndReload();
-	void OnCreateRustProject();
+	void OnCreateRustModule();
 	void OnCreateRustType();
 	void OnGenerateBindings();
 	void OnOpenRustWorkspace();

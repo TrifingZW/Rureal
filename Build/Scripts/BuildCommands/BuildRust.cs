@@ -21,7 +21,9 @@ namespace Rureal.Automation.BuildCommands;
 [Help("Dependencies=<List>", "Comma-separated Rureal module dependencies.")]
 [Help("NotUnloadable", "Mark the module as requiring a process restart to reload.")]
 [Help("Unloadable", "Force the module back to unloadable.")]
-[Help("Package=<Name>", "Optional script crate to build; defaults to the project template crate.")]
+[Help("Package=<Name>", "Legacy single-package selection from the project workspace.")]
+[Help("Module=<Name>", "Optional discovered module names; comma-separated; defaults to all modules.")]
+[Help("All", "Build every discovered project module (default when no selector is supplied).")]
 [Help("Manifest=<Path>", "Optional standalone plugin crate manifest.")]
 public class BuildRust : StageRureal
 {

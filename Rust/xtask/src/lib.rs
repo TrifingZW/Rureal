@@ -11,6 +11,7 @@ pub mod generate;
 pub mod hash;
 pub mod identity;
 pub mod manifest;
+pub mod modules;
 pub mod options;
 pub mod project;
 pub mod receipt;

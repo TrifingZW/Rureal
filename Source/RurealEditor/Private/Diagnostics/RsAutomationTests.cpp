@@ -394,6 +394,7 @@ bool FRsEditorIntegrationAutomationTest::RunTest(const FString& Parameters)
 	TestTrue(
 		TEXT("Editor commands are registered"),
 		FRsEditorCommands::Get().CompileAndReload.IsValid()
+			&& FRsEditorCommands::Get().CreateRustModule.IsValid()
 			&& FRsEditorCommands::Get().CreateRustType.IsValid()
 			&& FRsEditorCommands::Get().OpenRustWorkspace.IsValid());
 

@@ -62,8 +62,6 @@ struct ScaffoldType {
 pub fn new_module(arguments: Vec<String>) -> Result<(), String> {
     let mut module: Option<String> = None;
     let mut plugin: Option<String> = None;
-    let mut game: Option<String> = None;
-    let mut destination: Option<PathBuf> = None;
     let mut project_root: Option<PathBuf> = None;
     let mut class: Option<String> = None;
     let mut kind = ScriptKind::Actor;
@@ -80,18 +78,6 @@ pub fn new_module(arguments: Vec<String>) -> Result<(), String> {
             "--plugin" => {
                 if let Some(value) = arguments.get(index + 1) {
                     plugin = Some(value.clone());
-                    index += 1;
-                }
-            }
-            "--game" => {
-                if let Some(value) = arguments.get(index + 1) {
-                    game = Some(value.clone());
-                    index += 1;
-                }
-            }
-            "--destination" => {
-                if let Some(value) = arguments.get(index + 1) {
-                    destination = Some(PathBuf::from(value));
                     index += 1;
                 }
             }
@@ -144,21 +130,12 @@ pub fn new_module(arguments: Vec<String>) -> Result<(), String> {
         return Ok(());
     }
 
-    let creations =
-        usize::from(module.is_some()) + usize::from(plugin.is_some()) + usize::from(game.is_some());
+    let creations = usize::from(module.is_some()) + usize::from(plugin.is_some());
     if creations != 1 {
-        return Err(
-            "new requires exactly one of --module <name>, --plugin <name> or --game <name>"
-                .to_string(),
-        );
+        return Err("new requires exactly one of --module <name> or --plugin <name>".to_string());
     }
     if class.is_some() && module.is_none() {
         return Err("--class requires --module <name>".to_string());
-    }
-
-    if let Some(game) = game {
-        let destination = destination.unwrap_or_else(|| PathBuf::from("."));
-        return new_game(&destination, &game);
     }
 
     let project_root = match project_root {
@@ -189,31 +166,43 @@ fn new_project_module(
     let rust_root = project_root.join("Rust");
     let workspace_file = rust_root.join("Cargo.toml");
     let module_dir = rust_root.join(module);
-    if module_dir.exists() {
+    let legacy_crates_dir = rust_root.join("crates").join(module);
+    let existing_dir = if module_dir.exists() {
+        Some(module_dir.clone())
+    } else if legacy_crates_dir.exists() {
+        Some(legacy_crates_dir)
+    } else {
+        None
+    };
+    if let Some(existing_dir) = existing_dir {
         if let Some(script) = script {
-            add_script_type(&module_dir, script)?;
-            println!("updated {}", module_dir.display());
+            add_script_type(&existing_dir, script)?;
+            println!("updated {}", existing_dir.display());
             return Ok(());
         }
-        return Err(format!("module already exists: {}", module_dir.display()));
+        return Err(format!("module already exists: {}", existing_dir.display()));
     }
 
+    let workspace_section = if workspace_file.exists() {
+        "\n[workspace]\nresolver = \"3\"\n"
+    } else {
+        ""
+    };
     let crate_toml = format!(
-        "[package]\nname = \"{module}\"\nversion.workspace = true\nedition.workspace = true\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nrureal = {{ path = \"../../Plugins/Rureal/Rust/crates/rureal\" }}\nrureal-engine = {{ path = \"../../Plugins/Rureal/Rust/crates/rureal-engine\" }}\n"
+        "[package]\nname = \"{module}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nrureal = {{ path = \"../../Plugins/Rureal/Rust/crates/rureal\" }}\nrureal-engine = {{ path = \"../../Plugins/Rureal/Rust/crates/rureal-engine\" }}\n\n# Panics are contained at the C ABI boundary.\n[profile.dev]\npanic = \"unwind\"\n\n[profile.release]\npanic = \"unwind\"\n{workspace_section}"
     );
     let lib_rs = format!(
         "//! Rureal script module `{module}`.\n\nuse rureal::prelude::*;\n\n#[entry]\nfn on_load(context: &mut InitContext) {{\n    context.log_info(\"{module} online\");\n}}\n"
     );
 
     write_module_files(&module_dir, &crate_toml, &lib_rs)?;
-    add_workspace_member(&workspace_file, module)?;
 
     if let Some(script) = script {
         add_script_type(&module_dir, script)?;
     }
 
     println!("created {}", module_dir.display());
-    println!("next: cargo xtask stage --package {module} --project {}", project_root.display());
+    println!("next: cargo xtask stage --module {module} --project {}", project_root.display());
     Ok(())
 }
 
@@ -363,112 +352,6 @@ pub(crate) fn new_plugin(project_root: &Path, plugin: &str) -> Result<(), String
     Ok(())
 }
 
-pub(crate) fn new_game(destination: &Path, game: &str) -> Result<(), String> {
-    validate_game_name(game)?;
-
-    let game_folder = pascal_case(game);
-    let module = snake_case(&game_folder);
-    let root = destination.join(&game_folder);
-    if root.exists() {
-        return Err(format!("project already exists: {}", root.display()));
-    }
-
-    let source_dir = root.join("Source").join(&game_folder);
-    let rust_dir = root.join("Rust").join(&module);
-    fs::create_dir_all(source_dir.join("src"))
-        .map_err(|error| format!("failed to create source directory: {error}"))?;
-    fs::create_dir_all(rust_dir.join("src"))
-        .map_err(|error| format!("failed to create Rust directory: {error}"))?;
-    fs::create_dir_all(root.join("Config"))
-        .map_err(|error| format!("failed to create Config directory: {error}"))?;
-
-    let uproject = format!(
-        "{{\n\t\"FileVersion\": 3,\n\t\"EngineAssociation\": \"5.8\",\n\t\"Category\": \"\",\n\t\"Description\": \"\",\n\t\"Modules\": [\n\t\t{{\n\t\t\t\"Name\": \"{game_folder}\",\n\t\t\t\"Type\": \"Runtime\",\n\t\t\t\"LoadingPhase\": \"Default\"\n\t\t}}\n\t],\n\t\"Plugins\": [\n\t\t{{\n\t\t\t\"Name\": \"Rureal\",\n\t\t\t\"Enabled\": true\n\t\t}}\n\t]\n}}\n"
-    );
-    write_file(&root.join(format!("{game_folder}.uproject")), &uproject)?;
-
-    let game_target = format!(
-        "using UnrealBuildTool;\n\npublic class {game_folder}Target : TargetRules\n{{\n\tpublic {game_folder}Target(TargetInfo target) : base(target)\n\t{{\n\t\tType = TargetType.Game;\n\t\tDefaultBuildSettings = BuildSettingsVersion.V7;\n\t\tIncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_8;\n\t\tExtraModuleNames.Add(\"{game_folder}\");\n\t}}\n}}\n"
-    );
-    write_file(&root.join("Source").join(format!("{game_folder}.Target.cs")), &game_target)?;
-
-    let editor_target = format!(
-        "using UnrealBuildTool;\n\npublic class {game_folder}EditorTarget : TargetRules\n{{\n\tpublic {game_folder}EditorTarget(TargetInfo target) : base(target)\n\t{{\n\t\tType = TargetType.Editor;\n\t\tDefaultBuildSettings = BuildSettingsVersion.V7;\n\t\tIncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_8;\n\t\tExtraModuleNames.Add(\"{game_folder}\");\n\t}}\n}}\n"
-    );
-    write_file(
-        &root.join("Source").join(format!("{game_folder}Editor.Target.cs")),
-        &editor_target,
-    )?;
-
-    let build_rules = format!(
-        "using UnrealBuildTool;\n\npublic class {game_folder} : ModuleRules\n{{\n\tpublic {game_folder}(ReadOnlyTargetRules target) : base(target)\n\t{{\n\t\tPCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;\n\n\t\tPublicDependencyModuleNames.AddRange(\n\t\t\t[\n\t\t\t\t\"Core\",\n\t\t\t\t\"CoreUObject\",\n\t\t\t\t\"Engine\",\n\t\t\t\t\"InputCore\"\n\t\t\t]\n\t\t);\n\t}}\n}}\n"
-    );
-    write_file(&source_dir.join(format!("{game_folder}.Build.cs")), &build_rules)?;
-
-    let module_header = "#pragma once\n\n#include \"CoreMinimal.h\"\n".to_string();
-    write_file(&source_dir.join(format!("{game_folder}.h")), &module_header)?;
-
-    let module_source = format!(
-        "#include \"{game_folder}.h\"\n\n#include \"Modules/ModuleManager.h\"\n\nIMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, {game_folder}, \"{game_folder}\");\n"
-    );
-    write_file(&source_dir.join(format!("{game_folder}.cpp")), &module_source)?;
-
-    let workspace = format!(
-        "[workspace]\nresolver = \"2\"\nmembers = [\"{module}\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n\n# Panics are contained at the C ABI boundary.\n[profile.dev]\npanic = \"unwind\"\n\n[profile.release]\npanic = \"unwind\"\n"
-    );
-    write_file(&root.join("Rust").join("Cargo.toml"), &workspace)?;
-
-    let crate_manifest = format!(
-        "[package]\nname = \"{module}\"\nversion.workspace = true\nedition.workspace = true\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nrureal = {{ path = \"../../Plugins/Rureal/Rust/crates/rureal\" }}\n"
-    );
-    write_file(&rust_dir.join("Cargo.toml"), &crate_manifest)?;
-
-    let script = format!(
-        "//! {game_folder} 的 Rureal 脚本模块。\n\nuse rureal::prelude::*;\n\n#[entry]\nfn on_load(context: &mut InitContext) {{\n    context.log_info(\"{game_folder} online\");\n}}\n\n#[uclass(name = \"A{game_folder}Actor\", base = \"/Script/Engine.Actor\")]\npub struct A{game_folder}Actor {{\n    base: Base<marker::AActor>,\n}}\n\nimpl Default for A{game_folder}Actor {{\n    fn default() -> Self {{\n        Self {{ base: Base::null() }}\n    }}\n}}\n\n#[ufunction]\nimpl A{game_folder}Actor {{\n    /// 返回 Actor 的固定探针值。\n    pub fn ping(&mut self) -> i32 {{\n        1\n    }}\n}}\n\n#[uapi]\nimpl IActor for A{game_folder}Actor {{\n    fn begin_play(&mut self) {{\n        info!(\"A{game_folder}Actor begins play\");\n    }}\n}}\n"
-    );
-    write_file(&rust_dir.join("src").join("lib.rs"), &script)?;
-    write_file(&root.join("Rust").join(".gitignore"), "target/\n")?;
-
-    write_file(
-        &root.join("Config").join("DefaultEngine.ini"),
-        "[/Script/EngineSettings.GameMapsSettings]\nGameDefaultMap=/Engine/Maps/Templates/OpenWorld\n",
-    )?;
-    write_file(
-        &root.join("Config").join("DefaultGame.ini"),
-        &format!("[/Script/EngineSettings.GeneralProjectSettings]\nProjectName={game_folder}\n"),
-    )?;
-    write_file(&root.join("Config").join("DefaultEditor.ini"), "")?;
-
-    let readme = format!(
-        "# {game_folder}\n\n由 Rureal `cargo xtask new --game` 生成的 Unreal Engine 5 + Rust 项目。\n\n## 首次构建\n\n1. 将 Rureal 插件放入 `Plugins/Rureal`（或从引擎安装）。\n2. 在 `Plugins/Rureal/Rust` 下执行：\n\n   ```\n   cargo xtask stage --package {module} --project {root}\n   ```\n\n3. 右键 `{game_folder}.uproject` 并选择 \"Generate Visual Studio project files\"。\n4. 构建 `{game_folder}Editor` 目标并打开编辑器。\n\n## 热重载\n\n编辑器中的 \"Tools > Rureal > Compile and Reload Rust\" 会重建并重载脚本模块。\n",
-        root = root.display()
-    );
-    write_file(&root.join("README.md"), &readme)?;
-
-    println!("created {}", root.display());
-    println!(
-        "next: cd {} && cargo xtask stage --package {module} --project {}",
-        root.join("Plugins").join("Rureal").join("Rust").display(),
-        root.display()
-    );
-    Ok(())
-}
-
-fn write_file(path: &Path, contents: &str) -> Result<(), String> {
-    fs::write(path, contents)
-        .map_err(|error| format!("failed to write {}: {error}", path.display()))
-}
-
-fn validate_game_name(name: &str) -> Result<(), String> {
-    if name.is_empty() || !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
-        return Err("project names must start with an ASCII letter".to_string());
-    }
-    if !name.chars().all(|character| character.is_ascii_alphanumeric() || character == '_') {
-        return Err("project names must contain ASCII letters, digits or underscores".to_string());
-    }
-    Ok(())
-}
-
 pub(crate) fn pascal_case(value: &str) -> String {
     value
         .split('_')
@@ -506,29 +389,4 @@ pub(crate) fn write_module_files(
     fs::write(module_dir.join("src/lib.rs"), lib_rs)
         .map_err(|error| format!("failed to write lib.rs: {error}"))?;
     Ok(())
-}
-
-pub(crate) fn add_workspace_member(workspace_file: &Path, member: &str) -> Result<(), String> {
-    let workspace = fs::read_to_string(workspace_file)
-        .map_err(|error| format!("failed to read {}: {error}", workspace_file.display()))?;
-    if workspace.contains(&format!("\"{member}\"")) {
-        return Ok(());
-    }
-
-    let start =
-        workspace.find("members = [").ok_or("Rust/Cargo.toml has no workspace members list")?;
-    let content_start = start + "members = [".len();
-    let end = workspace[content_start..]
-        .find(']')
-        .map(|offset| content_start + offset)
-        .ok_or("malformed members list in Rust/Cargo.toml")?;
-    let separator = if workspace[content_start..end].trim().is_empty() {
-        ""
-    } else {
-        ","
-    };
-    let mut updated = workspace;
-    updated.insert_str(end, &format!("{separator}\n    \"{member}\""));
-    fs::write(workspace_file, updated)
-        .map_err(|error| format!("failed to update {}: {error}", workspace_file.display()))
 }

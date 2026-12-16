@@ -42,39 +42,115 @@ namespace
 		};
 	}
 
+	bool TryReadPackageName(const FString& ManifestPath, FString& OutName)
+	{
+		FString Contents;
+		if (!FFileHelper::LoadFileToString(Contents, *ManifestPath))
+		{
+			return false;
+		}
+
+		TArray<FString> Lines;
+		Contents.ParseIntoArrayLines(Lines);
+		FString Section;
+		bool bHasCdylib = false;
+		bool bInCrateType = false;
+		for (const FString& RawLine : Lines)
+		{
+			const FString Line = RawLine.TrimStartAndEnd();
+			if (Line.StartsWith(TEXT("[")) && Line.EndsWith(TEXT("]")))
+			{
+				Section = Line;
+				bInCrateType = false;
+				continue;
+			}
+			if (Section == TEXT("[package]"))
+			{
+				int32 EqualsIndex = INDEX_NONE;
+				if (Line.FindChar(TEXT('='), EqualsIndex)
+					&& Line.Left(EqualsIndex).TrimStartAndEnd() == TEXT("name"))
+				{
+					const FString Value = Line.Mid(EqualsIndex + 1).TrimStartAndEnd();
+					if (Value.StartsWith(TEXT("\"")))
+					{
+						const int32 EndQuote = Value.Find(
+							TEXT("\""), ESearchCase::CaseSensitive, ESearchDir::FromStart, 1);
+						if (EndQuote > 1)
+						{
+							OutName = Value.Mid(1, EndQuote - 1);
+						}
+					}
+				}
+				continue;
+			}
+			if (Section != TEXT("[lib]"))
+			{
+				continue;
+			}
+			if (Line.Contains(TEXT("crate-type")))
+			{
+				bInCrateType = !Line.Contains(TEXT("]"));
+			}
+			if ((bInCrateType || Line.Contains(TEXT("crate-type"))) && Line.Contains(TEXT("cdylib")))
+			{
+				bHasCdylib = true;
+			}
+			if (bInCrateType && Line.Contains(TEXT("]")))
+			{
+				bInCrateType = false;
+			}
+		}
+		return !OutName.IsEmpty() && bHasCdylib;
+	}
+
 	FString DetectDefaultModule()
 	{
-		const FString Workspace = FPaths::Combine(FPaths::ProjectDir(), TEXT("Rust"), TEXT("Cargo.toml"));
+		const FString RustDir = FPaths::Combine(FPaths::ProjectDir(), TEXT("Rust"));
+		TArray<FString> DirectoryNames;
+		IFileManager::Get().FindFiles(
+			DirectoryNames, *FPaths::Combine(RustDir, TEXT("*")), false, true);
+		DirectoryNames.Sort();
+		for (const FString& Name : DirectoryNames)
+		{
+			if (Name.StartsWith(TEXT(".")) || Name == TEXT("target") || Name == TEXT("bin")
+				|| Name == TEXT("obj") || Name == TEXT("crates"))
+			{
+				continue;
+			}
+			FString PackageName;
+			if (TryReadPackageName(FPaths::Combine(RustDir, Name, TEXT("Cargo.toml")), PackageName))
+			{
+				return Name;
+			}
+		}
+
+		// 旧项目：从根 workspace 成员中取第一个模块目录名。
+		const FString Workspace = FPaths::Combine(RustDir, TEXT("Cargo.toml"));
 		FString Contents;
-		if (!FFileHelper::LoadFileToString(Contents, *Workspace))
+		if (FFileHelper::LoadFileToString(Contents, *Workspace))
 		{
-			return TEXT("rureal_template");
+			const int32 Members = Contents.Find(TEXT("members"));
+			const int32 QuoteStart = Members == INDEX_NONE
+				? INDEX_NONE
+				: Contents.Find(TEXT("\""), ESearchCase::CaseSensitive, ESearchDir::FromStart, Members);
+			const int32 QuoteEnd = QuoteStart == INDEX_NONE
+				? INDEX_NONE
+				: Contents.Find(TEXT("\""), ESearchCase::CaseSensitive, ESearchDir::FromStart, QuoteStart + 1);
+			if (QuoteStart != INDEX_NONE && QuoteEnd > QuoteStart + 1)
+			{
+				FString Member = Contents.Mid(QuoteStart + 1, QuoteEnd - QuoteStart - 1);
+				int32 Slash = INDEX_NONE;
+				if (Member.FindLastChar(TEXT('/'), Slash) || Member.FindLastChar(TEXT('\\'), Slash))
+				{
+					Member = Member.Mid(Slash + 1);
+				}
+				if (!Member.IsEmpty())
+				{
+					return Member;
+				}
+			}
 		}
-
-		int32 Members = Contents.Find(TEXT("members"));
-		if (Members == INDEX_NONE)
-		{
-			return TEXT("rureal_template");
-		}
-
-		const int32 QuoteStart = Contents.Find(TEXT("\""), ESearchCase::CaseSensitive, ESearchDir::FromStart, Members);
-		if (QuoteStart == INDEX_NONE)
-		{
-			return TEXT("rureal_template");
-		}
-		const int32 QuoteEnd = Contents.Find(TEXT("\""), ESearchCase::CaseSensitive, ESearchDir::FromStart, QuoteStart + 1);
-		if (QuoteEnd == INDEX_NONE || QuoteEnd <= QuoteStart + 1)
-		{
-			return TEXT("rureal_template");
-		}
-
-		FString Member = Contents.Mid(QuoteStart + 1, QuoteEnd - QuoteStart - 1);
-		int32 Slash = INDEX_NONE;
-		if (Member.FindLastChar(TEXT('/'), Slash) || Member.FindLastChar(TEXT('\\'), Slash))
-		{
-			Member = Member.Mid(Slash + 1);
-		}
-		return Member.IsEmpty() ? FString(TEXT("rureal_template")) : Member;
+		return TEXT("my_module");
 	}
 
 	bool IsValidIdentifier(const FString& Value)

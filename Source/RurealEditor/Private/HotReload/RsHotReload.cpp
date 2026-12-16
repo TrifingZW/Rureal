@@ -119,9 +119,31 @@ namespace
 	bool RunCargoStage(FString& OutMessage)
 	{
 		const FString Arguments = FString::Printf(
-			TEXT("stage --versioned --editor --configuration \"%s\""),
+			TEXT("stage --all --versioned --editor --configuration \"%s\""),
 			*RsPaths::GetRuntimeConfigurationName());
 		return RunCargoCommand(Arguments, OutMessage);
+	}
+
+	TArray<FString> ListModuleCrateDirectories()
+	{
+		TArray<FString> Directories;
+		const FString RustDir = FPaths::Combine(FPaths::ProjectDir(), TEXT("Rust"));
+		TArray<FString> Names;
+		IFileManager::Get().FindFiles(Names, *FPaths::Combine(RustDir, TEXT("*")), false, true);
+		for (const FString& Name : Names)
+		{
+			if (Name.StartsWith(TEXT(".")) || Name == TEXT("target") || Name == TEXT("bin")
+				|| Name == TEXT("obj") || Name == TEXT("crates"))
+			{
+				continue;
+			}
+			const FString Directory = FPaths::Combine(RustDir, Name);
+			if (FPaths::FileExists(FPaths::Combine(Directory, TEXT("Cargo.toml"))))
+			{
+				Directories.Add(Directory);
+			}
+		}
+		return Directories;
 	}
 
 	FString ResolveDiagnosticPath(const FString& Path, const FString& WorkingDirectory)
@@ -132,9 +154,14 @@ namespace
 		}
 
 		TArray<FString> Candidates;
-		Candidates.Add(FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectDir(), TEXT("Rust"), Path)));
+		const FString ProjectRustDir = FPaths::Combine(FPaths::ProjectDir(), TEXT("Rust"));
+		Candidates.Add(FPaths::ConvertRelativePathToFull(FPaths::Combine(ProjectRustDir, Path)));
 		Candidates.Add(FPaths::ConvertRelativePathToFull(FPaths::Combine(WorkingDirectory, Path)));
 		Candidates.Add(FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectDir(), Path)));
+		for (const FString& ModuleDir : ListModuleCrateDirectories())
+		{
+			Candidates.Add(FPaths::ConvertRelativePathToFull(FPaths::Combine(ModuleDir, Path)));
+		}
 
 		for (const FString& Candidate : Candidates)
 		{
