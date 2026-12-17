@@ -116,6 +116,18 @@ namespace Rureal::Internal
 	/** 按调用作用域取出 panic 信息；失败调用可选择携带未归属的工作线程诊断。 */
 	bool ConsumePendingScriptException(uint64 Token, FString& OutMessage, bool bIncludeUnscoped);
 
+	/** 开启一次动态接口调用的脚本失败捕获作用域。 */
+	uint64 BeginScriptFailureScope();
+
+	/** 结束作用域并报告该作用域内是否发生过脚本调用失败。 */
+	bool EndScriptFailureScope(uint64 Token);
+
+	/** 当前线程是否处于接口调用失败捕获作用域。 */
+	bool HasScriptFailureScope();
+
+	/** 将最近一次脚本调用标记为失败；无作用域时忽略。 */
+	void ReportScriptFailure();
+
 	/** 按对象路径或原生短名解析类。 */
 	UClass* ResolveClassPath(const ANSICHAR* Path);
 

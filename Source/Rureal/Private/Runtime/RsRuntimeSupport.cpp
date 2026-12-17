@@ -31,6 +31,13 @@ namespace
 	thread_local FString GPendingScriptException;
 	thread_local TArray<uint64> GScriptExceptionScopes;
 	std::atomic<uint64> GNextScriptExceptionToken{1};
+	struct FScriptFailureScope
+	{
+		uint64 Token = 0;
+		bool bFailed = false;
+	};
+	thread_local TArray<FScriptFailureScope> GScriptFailureScopes;
+	thread_local uint64 GNextScriptFailureToken = 1;
 	FCriticalSection GScriptExceptionMutex;
 	TMap<uint64, FString> GScriptExceptionsByToken;
 	TArray<TPair<uint32, FString>> GUnscopedScriptExceptions;
@@ -420,6 +427,40 @@ namespace Rureal::Internal
 			Field != nullptr ? Field : TEXT("<null>"),
 			Rureal::Interop::GetScriptPointerNullabilityName(Nullability));
 		return false;
+	}
+
+	uint64 BeginScriptFailureScope()
+	{
+		const uint64 Token = GNextScriptFailureToken++;
+		GScriptFailureScopes.Add({Token, false});
+		return Token;
+	}
+
+	bool EndScriptFailureScope(uint64 Token)
+	{
+		for (int32 Index = GScriptFailureScopes.Num() - 1; Index >= 0; --Index)
+		{
+			if (GScriptFailureScopes[Index].Token == Token)
+			{
+				const bool bFailed = GScriptFailureScopes[Index].bFailed;
+				GScriptFailureScopes.RemoveAt(Index);
+				return bFailed;
+			}
+		}
+		return false;
+	}
+
+	bool HasScriptFailureScope()
+	{
+		return !GScriptFailureScopes.IsEmpty();
+	}
+
+	void ReportScriptFailure()
+	{
+		if (!GScriptFailureScopes.IsEmpty())
+		{
+			GScriptFailureScopes.Last().bFailed = true;
+		}
 	}
 
 	uint64 BeginPendingScriptExceptionScope()

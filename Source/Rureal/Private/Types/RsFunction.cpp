@@ -319,6 +319,14 @@ void URsFunction::InvokeRust_Params(UObject* ObjectToInvokeOn, FFrame& Stack, RE
 
 bool URsFunction::DispatchRust(UObject* ObjectToInvokeOn, FFrame& Stack, uint8* Params, uint8* ReturnAddress)
 {
+	bool bSucceeded = false;
+	ON_SCOPE_EXIT
+	{
+		if (!bSucceeded)
+		{
+			Rureal::Internal::ReportScriptFailure();
+		}
+	};
 	if (!IsInGameThread())
 	{
 		return false;
@@ -420,6 +428,7 @@ bool URsFunction::DispatchRust(UObject* ObjectToInvokeOn, FFrame& Stack, uint8* 
 		{
 			Caller->bParentSucceeded = true;
 		}
+		bSucceeded = true;
 		return true;
 	}
 
@@ -440,7 +449,7 @@ bool URsFunction::DispatchRust(UObject* ObjectToInvokeOn, FFrame& Stack, uint8* 
 	{
 		ExceptionTarget = Function->GetOwnerClass()->GetDefaultObject();
 	}
-	if (ExceptionTarget != nullptr)
+	if (ExceptionTarget != nullptr && !Rureal::Internal::HasScriptFailureScope())
 	{
 		FBlueprintCoreDelegates::ThrowScriptException(ExceptionTarget, Stack, ExceptionInfo);
 	}

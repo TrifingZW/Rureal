@@ -471,7 +471,7 @@ impl<T: ?Sized> UInterface<T> {
     /// 以类型化参数调用 Blueprint 接口函数。
     ///
     /// 可变引用、输出参数及 `InterfaceResult` 无法表示的返回类型不受支持。
-    /// 参数或结果无法编组时返回 `None`。
+    /// 参数或结果无法编组、目标函数未实现，或同一实例重入借用被拒时返回 `None`。
     pub fn call(
         &self,
         function_name: &str,

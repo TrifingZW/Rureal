@@ -3,6 +3,7 @@
 #include "RsKeyedBinding.h"
 
 #include "Internal/RsRuntimeAccess.h"
+#include "Internal/RsRuntimeInternal.h"
 #include "Rureal.h"
 #include "Runtime/RsRuntimeHost.h"
 
@@ -1032,7 +1033,12 @@ using namespace Rureal::Script;
 			}
 		}
 
+		const uint64 FailureToken = Rureal::Internal::BeginScriptFailureScope();
 		Object->ProcessEvent(Function, Params);
+		if (Rureal::Internal::EndScriptFailureScope(FailureToken))
+		{
+			return false;
+		}
 		if (OutResult != nullptr)
 		{
 			if (ReturnProperty != nullptr && !FillScriptValue(ReturnProperty, ReturnSlot, &Result))
