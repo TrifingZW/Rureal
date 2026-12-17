@@ -1283,7 +1283,45 @@ fn slot(ty: &Type, flat: bool) -> syn::Result<()> {
             },
         ));
     }
-    validate_map_keys(ty)
+    validate_map_keys(ty)?;
+    validate_script_container_elements(ty)
+}
+
+fn validate_script_container_elements(ty: &Type) -> syn::Result<()> {
+    fn walk(shape: &TypeShape, span: Span) -> syn::Result<()> {
+        let TypeShape::Container(kind, arguments) = shape else {
+            return Ok(());
+        };
+        let struct_argument = |index: usize| {
+            matches!(arguments.get(index), Some(TypeShape::Scalar(TypeKind::Struct)))
+        };
+        if *kind == TypeKind::Map && struct_argument(0) {
+            return Err(syn::Error::new(
+                span,
+                "script function map keys cannot be script structs; use a scalar, string, enum, object or class value",
+            ));
+        }
+        let value_index = if *kind == TypeKind::Map {
+            1
+        } else {
+            0
+        };
+        if struct_argument(value_index) {
+            return Err(syn::Error::new(
+                span,
+                "script function containers cannot hold script structs; pass fields individually or expose a reflected struct property",
+            ));
+        }
+        for argument in arguments {
+            walk(argument, span)?;
+        }
+        Ok(())
+    }
+
+    if let Some(shape) = type_shape(ty) {
+        walk(&shape, ty.span())?;
+    }
+    Ok(())
 }
 
 fn validate_map_keys(ty: &Type) -> syn::Result<()> {
@@ -2726,6 +2764,27 @@ mod tests {
         let sig: Signature = syn::parse_quote!(fn fixture(value: RsArray<i32>));
         assert!(signature(&sig, false).is_ok());
         assert!(signature(&sig, true).is_err());
+    }
+
+    #[test]
+    fn script_function_containers_reject_script_structs_with_clear_errors() {
+        let array: Signature = syn::parse_quote!(fn fixture(values: RsArray<FProbeStats>) -> i32);
+        let error = signature(&array, false).unwrap_err();
+        assert!(error.to_string().contains("containers cannot hold script structs"));
+
+        let map_value: Signature =
+            syn::parse_quote!(fn fixture(values: RsMap<FName, FProbeStats>) -> i32);
+        let error = signature(&map_value, false).unwrap_err();
+        assert!(error.to_string().contains("containers cannot hold script structs"));
+
+        let map_key: Signature =
+            syn::parse_quote!(fn fixture(values: RsMap<FProbeStats, i32>) -> i32);
+        let error = signature(&map_key, false).unwrap_err();
+        assert!(error.to_string().contains("map keys cannot be script structs"));
+
+        let enum_map: Signature =
+            syn::parse_quote!(fn fixture(values: RsMap<EActorMode, i32>) -> i32);
+        assert!(signature(&enum_map, false).is_ok());
     }
 
     #[test]
