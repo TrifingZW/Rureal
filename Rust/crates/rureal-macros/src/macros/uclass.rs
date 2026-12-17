@@ -111,8 +111,7 @@ fn emit_class(mut input: ItemStruct, args: UClassArgs) -> syn::Result<TokenStrea
             ::rureal::sys::RsScriptPropertyDescriptor {
                 name: #name,
                 kind: #kind,
-                flags: ::rureal::sys::SCRIPT_PROPERTY_EDIT
-                    | ::rureal::sys::SCRIPT_PROPERTY_BLUEPRINT_VISIBLE
+                flags: ::rureal::sys::SCRIPT_PROPERTY_BLUEPRINT_VISIBLE
                     | ::rureal::sys::SCRIPT_PROPERTY_BLUEPRINT_ASSIGNABLE,
                 type_path: #type_path,
                 default_value: 0.0,
@@ -449,6 +448,21 @@ mod tests {
             assert!(tokens.contains("Some (__rureal_destroy_instance)"));
             assert!(tokens.contains("script_class_shard ! (__RUREAL_DESCRIPTOR)"));
         }
+    }
+
+    #[test]
+    fn delegate_properties_are_blueprint_assignable_without_editable_defaults() {
+        let tokens = emit_class(
+            syn::parse_quote!(
+                struct UFixture {}
+            ),
+            syn::parse_quote!(delegates = { value: "FSignal" }),
+        )
+        .unwrap()
+        .to_string();
+        assert!(tokens.contains("SCRIPT_PROPERTY_BLUEPRINT_VISIBLE"));
+        assert!(tokens.contains("SCRIPT_PROPERTY_BLUEPRINT_ASSIGNABLE"));
+        assert!(!tokens.contains("SCRIPT_PROPERTY_EDIT"));
     }
 
     #[test]
