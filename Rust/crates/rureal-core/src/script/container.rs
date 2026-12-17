@@ -14,6 +14,7 @@ use crate::script::gameplay_tag::GameplayTag;
 use crate::script::name::FName;
 use crate::script::text::FText;
 use crate::script::utf8_string::FUtf8String;
+use crate::script::value::ScriptEnum;
 
 /// 可作为映射键或集合元素的类型。
 ///
@@ -44,6 +45,16 @@ macro_rules! ordered_key {
 }
 
 ordered_key!(i8, i16, i32, i64, u8, u16, u32, u64, bool, String);
+
+impl<T: ScriptEnum + Clone> RurealKey for T {
+    fn key_eq(&self, other: &Self) -> bool {
+        self.as_i64() == other.as_i64()
+    }
+
+    fn key_hash<H: Hasher>(&self, state: &mut H) {
+        self.as_i64().hash(state);
+    }
+}
 
 /// 将浮点值规范化为可哈希的位模式。
 fn canonical_bits(value: f64) -> u64 {
@@ -696,6 +707,45 @@ mod tests {
         let mut entries: Vec<(i32, i32)> = map.iter().map(|(k, v)| (*k, *v)).collect();
         entries.sort_unstable();
         assert_eq!(entries, vec![(1, 10), (2, 20)]);
+    }
+
+    #[test]
+    fn script_enum_keys_compare_by_discriminant() {
+        use crate::script::value::ScriptEnum;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Mode {
+            Idle = 1,
+            Running = 2,
+        }
+
+        impl ScriptEnum for Mode {
+            fn from_i64(value: i64) -> Option<Self> {
+                match value {
+                    1 => Some(Self::Idle),
+                    2 => Some(Self::Running),
+                    _ => None,
+                }
+            }
+
+            fn as_i64(&self) -> i64 {
+                *self as i64
+            }
+
+            fn default_value() -> Self {
+                Self::Idle
+            }
+        }
+
+        let mut map: RsMap<Mode, i32> = RsMap::new();
+        map.insert(Mode::Idle, 10);
+        map.insert(Mode::Running, 20);
+        assert_eq!(map.get(&Mode::Idle), Some(&10));
+        assert_eq!(map.get(&Mode::Running), Some(&20));
+        assert_eq!(map.len(), 2);
+        let mut set: RsSet<Mode> = RsSet::new();
+        assert!(set.insert(Mode::Idle));
+        assert!(!set.insert(Mode::Idle));
     }
 
     #[test]

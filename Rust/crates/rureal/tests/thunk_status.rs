@@ -5,7 +5,7 @@
 use core::{ffi::CStr, ptr};
 use rureal::core::script::ScriptClass;
 use rureal::sys::{RESULT_INVALID_ARGUMENT, RESULT_OK, RESULT_PANIC, RsScriptCallContext};
-use rureal::{RsArray, RsMap, RsSet, RurealKey};
+use rureal::{RsArray, RsMap, RsSet};
 
 /// Script instance used by the generated callback fixture.
 #[derive(Default)]
@@ -20,16 +20,6 @@ impl ScriptClass for UThunkFixture {
 enum EThunkMode {
     Off = 0,
     On = 1,
-}
-
-impl RurealKey for EThunkMode {
-    fn key_eq(&self, other: &Self) -> bool {
-        self == other
-    }
-
-    fn key_hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        core::hash::Hash::hash(self, state);
-    }
 }
 
 #[rureal::ufunction]
