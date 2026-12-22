@@ -1,12 +1,14 @@
 //! 生成的类同步所使用的结构体字段访问器。
 
 use core::ffi::c_char;
-use std::ffi::CString;
-use std::ptr;
 
 use rureal_sys as sys;
 
-use crate::binds;
+use crate::script::convert::{
+    try_read_struct_field_bits, try_read_struct_field_number, try_read_struct_field_object,
+    try_read_struct_field_string, try_write_struct_field_bits, try_write_struct_field_number,
+    try_write_struct_field_object, try_write_struct_field_string,
+};
 
 /// 由 `#[ustruct]` 导出的引擎元数据，供按值传递的函数参数与返回值使用。
 pub trait ScriptStructInfo {
@@ -49,37 +51,11 @@ pub trait ScriptStructInfo {
 pub unsafe trait ScriptStructBlittable: ScriptStructInfo + Copy {}
 
 fn read_number(object_id: u64, property: &str, field: &str, kind: u32) -> f64 {
-    let Some(reflection) = binds::reflection() else {
-        return 0.0;
-    };
-    let (Ok(property), Ok(field)) = (CString::new(property), CString::new(field)) else {
-        return 0.0;
-    };
-
-    // SAFETY: 宿主按名称解析该结构体属性与字段。
-    unsafe {
-        (reflection.get_struct_field_number)(object_id, property.as_ptr(), field.as_ptr(), kind)
-    }
+    try_read_struct_field_number(object_id, property, field, kind).unwrap_or(0.0)
 }
 
 fn write_number(object_id: u64, property: &str, field: &str, kind: u32, value: f64) -> bool {
-    let Some(reflection) = binds::reflection() else {
-        return false;
-    };
-    let (Ok(property), Ok(field)) = (CString::new(property), CString::new(field)) else {
-        return false;
-    };
-
-    // SAFETY: 与 `read_number` 相同。
-    unsafe {
-        (reflection.set_struct_field_number)(
-            object_id,
-            property.as_ptr(),
-            field.as_ptr(),
-            kind,
-            value,
-        )
-    }
+    try_write_struct_field_number(object_id, property, field, kind, value).is_ok()
 }
 
 fn read_bits(object_id: u64, property: &str, field: &str, kind: u32) -> u64 {
@@ -87,32 +63,11 @@ fn read_bits(object_id: u64, property: &str, field: &str, kind: u32) -> u64 {
 }
 
 fn try_read_bits(object_id: u64, property: &str, field: &str, kind: u32) -> Option<u64> {
-    let read = binds::reflection()?.get_struct_field_bits_checked?;
-    let property = CString::new(property).ok()?;
-    let field = CString::new(field).ok()?;
-    let mut value = 0u64;
-    // SAFETY: 宿主按属性路径解析存活对象上的字段；种类不匹配时返回 false。
-    unsafe { read(object_id, property.as_ptr(), field.as_ptr(), kind, &mut value) }.then_some(value)
+    try_read_struct_field_bits(object_id, property, field, kind).ok()
 }
 
 fn write_bits(object_id: u64, property: &str, field: &str, kind: u32, value: u64) -> bool {
-    let Some(reflection) = binds::reflection() else {
-        return false;
-    };
-    let (Ok(property), Ok(field)) = (CString::new(property), CString::new(field)) else {
-        return false;
-    };
-
-    // SAFETY: 与 `read_bits` 相同。
-    unsafe {
-        (reflection.set_struct_field_bits)(
-            object_id,
-            property.as_ptr(),
-            field.as_ptr(),
-            kind,
-            value,
-        )
-    }
+    try_write_struct_field_bits(object_id, property, field, kind, value).is_ok()
 }
 
 /// 读取 `i32` 字段。
@@ -232,65 +187,12 @@ pub fn set_i8(object_id: u64, property: &str, field: &str, value: i8) -> bool {
 
 /// 读取字符串字段。
 pub fn get_string(object_id: u64, property: &str, field: &str) -> String {
-    let Some(reflection) = binds::reflection() else {
-        return String::new();
-    };
-    let (Ok(property), Ok(field)) = (CString::new(property), CString::new(field)) else {
-        return String::new();
-    };
-
-    // SAFETY: 先探测容量，再进行限定范围的拷贝。
-    let needed = unsafe {
-        (reflection.get_struct_field_string)(
-            object_id,
-            property.as_ptr(),
-            field.as_ptr(),
-            ptr::null_mut(),
-            0,
-        )
-    };
-    if needed < 0 {
-        return String::new();
-    }
-
-    let mut buffer = vec![0u8; needed as usize + 1];
-    let written = unsafe {
-        (reflection.get_struct_field_string)(
-            object_id,
-            property.as_ptr(),
-            field.as_ptr(),
-            buffer.as_mut_ptr() as *mut c_char,
-            buffer.len() as i32,
-        )
-    };
-    if written < 0 {
-        return String::new();
-    }
-
-    buffer.truncate(written as usize);
-    String::from_utf8(buffer).unwrap_or_default()
+    try_read_struct_field_string(object_id, property, field).unwrap_or_default()
 }
 
 /// 写入字符串字段。
 pub fn set_string(object_id: u64, property: &str, field: &str, value: &str) -> bool {
-    let Some(reflection) = binds::reflection() else {
-        return false;
-    };
-    let (Ok(property), Ok(field), Ok(value)) =
-        (CString::new(property), CString::new(field), CString::new(value))
-    else {
-        return false;
-    };
-
-    // SAFETY: 宿主会把 UTF-8 值拷贝到 FString 字段中。
-    unsafe {
-        (reflection.set_struct_field_string)(
-            object_id,
-            property.as_ptr(),
-            field.as_ptr(),
-            value.as_ptr(),
-        )
-    }
+    try_write_struct_field_string(object_id, property, field, value).is_ok()
 }
 
 /// 读取 `FName` 字段。
@@ -325,28 +227,10 @@ pub fn set_soft_path(object_id: u64, property: &str, field: &str, value: &str) -
 
 /// 读取对象字段 id。
 pub fn get_object(object_id: u64, property: &str, field: &str) -> u64 {
-    let Some(reflection) = binds::reflection() else {
-        return 0;
-    };
-    let (Ok(property), Ok(field)) = (CString::new(property), CString::new(field)) else {
-        return 0;
-    };
-
-    // SAFETY: 与 `read_number` 相同。
-    unsafe { (reflection.get_struct_field_object)(object_id, property.as_ptr(), field.as_ptr()) }
+    try_read_struct_field_object(object_id, property, field).unwrap_or(0)
 }
 
 /// 写入对象字段 id。
 pub fn set_object(object_id: u64, property: &str, field: &str, value: u64) -> bool {
-    let Some(reflection) = binds::reflection() else {
-        return false;
-    };
-    let (Ok(property), Ok(field)) = (CString::new(property), CString::new(field)) else {
-        return false;
-    };
-
-    // SAFETY: 与 `read_number` 相同。
-    unsafe {
-        (reflection.set_struct_field_object)(object_id, property.as_ptr(), field.as_ptr(), value)
-    }
+    try_write_struct_field_object(object_id, property, field, value).is_ok()
 }

@@ -180,25 +180,28 @@ namespace Rureal::Interop
 	/** 函数参数、属性与结构体字段共用的类型种类。 */
 	enum class EScriptTypeKind : uint32
 	{
-#define RUREAL_SCRIPT_TYPE(Kind, RustConstant, Tag, Reflection, Aliases, Traits) Kind = Tag,
+#define RUREAL_SCRIPT_TYPE(Kind, RustConstant, Tag, Reflection, Aliases) Kind = Tag,
 #include "../../../../Rust/crates/rureal-sys/script_types.inl"
 #undef RUREAL_SCRIPT_TYPE
 	};
 
 	namespace ScriptTypeRules
 	{
-		constexpr uint8 ScriptCall = 4;
-		constexpr uint8 FlatSignature = 8;
-		constexpr uint16 Known = 128;
-		constexpr uint16 PropertyReplacement = 256;
-		constexpr uint16 PropertyReplacementHash = 512;
+#define RUREAL_TYPE_CAPABILITY(Name, Bit, Label) constexpr uint16 Name = static_cast<uint16>(1u << (Bit));
+#define RUREAL_TYPE_CAPABILITIES(Kind, Capabilities)
+#include "../../../../Rust/crates/rureal-sys/type_capabilities.inl"
+#undef RUREAL_TYPE_CAPABILITY
+#undef RUREAL_TYPE_CAPABILITIES
+
 		constexpr uint16 TraitsFor(uint32 Tag)
 		{
 			switch (static_cast<EScriptTypeKind>(Tag))
 			{
-#define RUREAL_SCRIPT_TYPE(Kind, RustConstant, Tag, Reflection, Aliases, Traits) case EScriptTypeKind::Kind: return Traits | Known;
-#include "../../../../Rust/crates/rureal-sys/script_types.inl"
-#undef RUREAL_SCRIPT_TYPE
+#define RUREAL_TYPE_CAPABILITY(Name, Bit, Label)
+#define RUREAL_TYPE_CAPABILITIES(Kind, Capabilities) case EScriptTypeKind::Kind: return static_cast<uint16>((Capabilities) | Known);
+#include "../../../../Rust/crates/rureal-sys/type_capabilities.inl"
+#undef RUREAL_TYPE_CAPABILITY
+#undef RUREAL_TYPE_CAPABILITIES
 			default: return 0;
 			}
 		}

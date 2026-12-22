@@ -70,7 +70,7 @@ namespace Rureal::Internal
 		}
 	}
 
-	void HostErrorCallback(const ANSICHAR* CrateName, const ANSICHAR* Message, int32 Code)
+	RUREAL_API void HostErrorCallback(const ANSICHAR* CrateName, const ANSICHAR* Message, int32 Code)
 	{
 		const FString Crate = CrateName != nullptr ? FString(UTF8_TO_TCHAR(CrateName)) : FString(TEXT("rureal"));
 		const FString Text = Message != nullptr ? FString(UTF8_TO_TCHAR(Message)) : FString();
@@ -413,7 +413,38 @@ namespace Rureal::Internal
 		int32 Count,
 		const FString& Context)
 	{
-		return ValidateBorrowedTable(Count, Entries, Context, TEXT("metadata table"));
+		if (!ValidateBorrowedTable(Count, Entries, Context, TEXT("metadata table")))
+		{
+			return false;
+		}
+
+		TSet<FString> Keys;
+		for (int32 Index = 0; Index < Count; ++Index)
+		{
+			const Rureal::Interop::FRsScriptMetadataEntry& Entry = Entries[Index];
+			if (Entry.Key == nullptr || Entry.Key[0] == '\0')
+			{
+				UE_LOG(LogRureal, Error, TEXT("%s: metadata entry %d has a null or empty key."), *Context, Index);
+				return false;
+			}
+			if (Entry.Value == nullptr)
+			{
+				UE_LOG(LogRureal, Error, TEXT("%s: metadata entry %d ('%s') has a null value."),
+					*Context, Index, UTF8_TO_TCHAR(Entry.Key));
+				return false;
+			}
+
+			FString Key(UTF8_TO_TCHAR(Entry.Key));
+			Key.ToUpperInline();
+			if (Keys.Contains(Key))
+			{
+				UE_LOG(LogRureal, Error, TEXT("%s: duplicate metadata key '%s' at entry %d."),
+					*Context, UTF8_TO_TCHAR(Entry.Key), Index);
+				return false;
+			}
+			Keys.Add(Key);
+		}
+		return true;
 	}
 
 	bool ReportScriptPointerContractViolation(
@@ -1014,7 +1045,8 @@ namespace Rureal::Internal
 			Type.Inner = &Value;
 		}
 		else if (Kind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Array)
-			|| Kind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Set))
+			|| Kind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Set)
+			|| Kind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Optional))
 		{
 			Inner.Kind = InnerKind;
 			Inner.TypePath = InnerTypePath;

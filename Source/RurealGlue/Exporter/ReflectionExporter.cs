@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Threading;
@@ -12,10 +15,10 @@ using EpicGames.UHT.Utils;
 namespace RurealGlue.Exporter;
 
 /// <summary>
-/// 遍历 UHT 会话中的全部包，为每个模块写入 Rust 绑定 JSON。
+/// 遍历 UHT 会话中的全部包，为每个模块写入 Rureal IR v2 JSON（schema v3）。
 ///
-/// schema v2 记录完整类型路径、继承与接口、属性、枚举、委托签名、参数方向、
-/// 调用类别和元数据；不可表达的成员保留原 UHT 种类并交给生成器逐成员隔离。
+/// 导出内容包含规范类型路径、TypeShape、显式能力、镜像布局证明、外部类型声明、
+/// 引擎身份与诊断；不可表达的成员以显式 Unsupported 形状和能力标记隔离。
 /// </summary>
 internal static class ReflectionExporter
 {
@@ -142,6 +145,7 @@ internal static class ReflectionExporter
         // 第二层：不同 UHT 进程可能写入同一输出目录；文件锁覆盖本轮导出与陈旧清理的全过程。
         using FileStream CrossProcessLock = AcquireCrossProcessLock(OutputDirectory);
         HashSet<string> WrittenModules = new(StringComparer.Ordinal);
+        List<SchemaShardRecord> WrittenShards = [];
 
         foreach (IGrouping<string, UhtPackage> Module in Corpus.Packages
                      .GroupBy(GetModuleShortName, StringComparer.Ordinal)
@@ -164,9 +168,11 @@ internal static class ReflectionExporter
                 continue;
             }
 
-            byte[] Json = BuildModuleJson(ModuleName, Classes, Structs, Enums);
-            WriteIfChanged(Path.Combine(OutputDirectory, $"{ModuleName}.rureal.json"), Json);
+            byte[] Json = BuildModuleJson(Factory, ModuleName, Classes, Structs, Enums);
+            string ShardName = $"{ModuleName}.rureal.json";
+            WriteIfChanged(Path.Combine(OutputDirectory, ShardName), Json);
             WrittenModules.Add(ModuleName);
+            WrittenShards.Add(new SchemaShardRecord(ShardName, Sha256Hex(Json)));
         }
 
         // 类型被移除或模块不再参与导出时，删除上一轮的陈旧 JSON。
@@ -178,6 +184,13 @@ internal static class ReflectionExporter
             {
                 File.Delete(Existing);
             }
+        }
+
+        if (WrittenShards.Count > 0)
+        {
+            WriteSchemaIdentity(
+                Path.Combine(OutputDirectory, ReflectionSpecs.SchemaIdentityFile),
+                WrittenShards);
         }
     }
 
@@ -397,12 +410,114 @@ internal static class ReflectionExporter
         }
     }
 
+    private readonly record struct SchemaShardRecord(string Name, string Hash);
+    private readonly record struct TypeKeyRecord(string Path, string ShortName);
+    private readonly record struct FieldOffsetRecord(string Name, uint Offset, uint Size);
+    private readonly record struct MirrorLayout(uint Size, uint Align, List<FieldOffsetRecord> Fields);
+    private readonly record struct EngineIdentityRecord(
+        string Version,
+        string Target,
+        string Configuration,
+        string Platform,
+        string Architecture,
+        string Module);
+    private readonly record struct ExternalTypeRecord(string Path, string ShortName, ExportNominalKind Kind);
+    private readonly record struct ExportDiagnosticRecord(
+        string Code,
+        string Message,
+        TypeKeyRecord? TypeKey,
+        string? Member);
+
+    private enum ExportNominalKind
+    {
+        Class,
+        Interface,
+        Struct,
+        Enum,
+        Delegate,
+        Builtin,
+    }
+
+    private sealed class ExportContext
+    {
+        public ExportContext(
+            string ModuleName,
+            EngineIdentityRecord Engine,
+            Dictionary<string, ExportNominalKind> DefinedTypes)
+        {
+            this.ModuleName = ModuleName;
+            this.Engine = Engine;
+            this.DefinedTypes = DefinedTypes;
+        }
+
+        public string ModuleName { get; }
+        public EngineIdentityRecord Engine { get; }
+        public Dictionary<string, ExportNominalKind> DefinedTypes { get; }
+        public Dictionary<string, ExternalTypeRecord> ExternalTypes { get; } = new(StringComparer.Ordinal);
+        public List<ExportDiagnosticRecord> Diagnostics { get; } = [];
+
+        public void RecordReference(UhtType? Type, ExportNominalKind Kind)
+        {
+            if (Type == null)
+            {
+                return;
+            }
+
+            string Path = GetPath(Type);
+            if (DefinedTypes.ContainsKey(Path))
+            {
+                return;
+            }
+
+            if (ExternalTypes.TryGetValue(Path, out ExternalTypeRecord Existing))
+            {
+                if (Existing.Kind != Kind)
+                {
+                    // 会话中同一个反射路径可能同时作为类引用与接口引用出现；
+                    // 保留更具体的接口类别，其余情况以 Class 作为外部引用类别。
+                    ExportNominalKind Resolved = Existing.Kind == ExportNominalKind.Interface || Kind == ExportNominalKind.Interface
+                        ? ExportNominalKind.Interface
+                        : Existing.Kind == ExportNominalKind.Class || Kind == ExportNominalKind.Class
+                            ? ExportNominalKind.Class
+                            : Existing.Kind;
+                    ExternalTypes[Path] = Existing with { Kind = Resolved };
+                }
+                return;
+            }
+
+            ExternalTypes[Path] = new ExternalTypeRecord(Path, GetShortName(Path), Kind);
+        }
+
+        public void AddDiagnostic(string Code, string Message, TypeKeyRecord? TypeKey, string? Member)
+        {
+            Diagnostics.Add(new ExportDiagnosticRecord(Code, Message, TypeKey, Member));
+        }
+    }
+
     private static byte[] BuildModuleJson(
+        IUhtExportFactory Factory,
         string Module,
         List<UhtClass> Classes,
         List<UhtScriptStruct> Structs,
         List<UhtEnum> Enums)
     {
+        EngineIdentityRecord Engine = BuildEngineIdentity(Factory, Module);
+        Dictionary<string, ExportNominalKind> DefinedTypes = new(StringComparer.Ordinal);
+        foreach (UhtClass Class in Classes)
+        {
+            DefinedTypes[GetPath(Class)] = IsInterface(Class) ? ExportNominalKind.Interface : ExportNominalKind.Class;
+        }
+        foreach (UhtScriptStruct Struct in Structs)
+        {
+            DefinedTypes[GetPath(Struct)] = ExportNominalKind.Struct;
+        }
+        foreach (UhtEnum Enum in Enums)
+        {
+            DefinedTypes[GetPath(Enum)] = ExportNominalKind.Enum;
+        }
+
+        ExportContext Context = new(Module, Engine, DefinedTypes);
+
         using var Stream = new MemoryStream();
         using (var Writer = new Utf8JsonWriter(Stream, new JsonWriterOptions
         {
@@ -413,26 +528,49 @@ internal static class ReflectionExporter
             Writer.WriteStartObject();
             Writer.WriteNumber("schemaVersion", ReflectionSpecs.SchemaVersion);
             Writer.WriteNumber("irVersion", ReflectionSpecs.IrVersion);
-            Writer.WriteString("module", Module);
+            Writer.WriteString("exporterVersion", ReflectionSpecs.ExporterVersion);
+            WriteEngineIdentity(Writer, Engine);
+            WriteCapabilitiesManifest(Writer, Context);
 
-            Writer.WriteStartArray("classes");
-            foreach (UhtClass Class in Classes.OrderBy(GetPath, StringComparer.Ordinal))
+            List<(string Path, Action<Utf8JsonWriter> Write)> TypeEntries = [];
+            foreach (UhtClass Class in Classes)
             {
-                WriteClass(Writer, Class);
+                UhtClass Captured = Class;
+                TypeEntries.Add((GetPath(Captured), W => WriteClass(W, Captured, Context)));
+            }
+            foreach (UhtScriptStruct Struct in Structs)
+            {
+                UhtScriptStruct Captured = Struct;
+                TypeEntries.Add((GetPath(Captured), W => WriteStruct(W, Captured, Context)));
+            }
+            foreach (UhtEnum Enum in Enums)
+            {
+                UhtEnum Captured = Enum;
+                TypeEntries.Add((GetPath(Captured), W => WriteEnum(W, Captured)));
+            }
+
+            Writer.WriteStartArray("types");
+            foreach ((string _, Action<Utf8JsonWriter> Write) in TypeEntries.OrderBy(Item => Item.Path, StringComparer.Ordinal))
+            {
+                Write(Writer);
             }
             Writer.WriteEndArray();
 
-            Writer.WriteStartArray("structs");
-            foreach (UhtScriptStruct Struct in Structs.OrderBy(GetPath, StringComparer.Ordinal))
+            Writer.WriteStartArray("externalTypes");
+            foreach (ExternalTypeRecord External in Context.ExternalTypes.Values.OrderBy(Item => Item.Path, StringComparer.Ordinal))
             {
-                WriteStruct(Writer, Struct);
+                WriteExternalType(Writer, External);
             }
             Writer.WriteEndArray();
 
-            Writer.WriteStartArray("enums");
-            foreach (UhtEnum Enum in Enums.OrderBy(GetPath, StringComparer.Ordinal))
+            Writer.WriteStartArray("diagnostics");
+            foreach (ExportDiagnosticRecord Diagnostic in Context.Diagnostics
+                         .OrderBy(Item => Item.Code, StringComparer.Ordinal)
+                         .ThenBy(Item => Item.TypeKey?.Path ?? string.Empty, StringComparer.Ordinal)
+                         .ThenBy(Item => Item.Member ?? string.Empty, StringComparer.Ordinal)
+                         .ThenBy(Item => Item.Message, StringComparer.Ordinal))
             {
-                WriteEnum(Writer, Enum);
+                WriteDiagnostic(Writer, Diagnostic);
             }
             Writer.WriteEndArray();
 
@@ -442,16 +580,244 @@ internal static class ReflectionExporter
         return Stream.ToArray();
     }
 
-    private static void WriteClass(Utf8JsonWriter Writer, UhtClass Class)
+    private static EngineIdentityRecord BuildEngineIdentity(IUhtExportFactory Factory, string Module)
+    {
+        string Version = Factory.Session.EngineVersion.ToString();
+        if (string.IsNullOrWhiteSpace(Version) || Version == "0.0.0")
+        {
+            Version = "unknown";
+        }
+        string Target = Factory.Session.Manifest?.TargetName ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(Target))
+        {
+            Target = "UnknownTarget";
+        }
+        (string Configuration, string Platform, string Architecture) = ResolveBuildContext();
+        return new EngineIdentityRecord(Version, Target, Configuration, Platform, Architecture, Module);
+    }
+
+    private static (string Configuration, string Platform, string Architecture) ResolveBuildContext()
+    {
+        string? Configuration = Environment.GetEnvironmentVariable("RUREAL_EXPORT_CONFIGURATION");
+        string? Platform = Environment.GetEnvironmentVariable("RUREAL_EXPORT_PLATFORM");
+        string? Architecture = Environment.GetEnvironmentVariable("RUREAL_EXPORT_ARCHITECTURE");
+
+        foreach (string Argument in Environment.GetCommandLineArgs())
+        {
+            string Value = Argument.Trim();
+            if (string.IsNullOrEmpty(Value) || Value.StartsWith('-') || Value.Contains('/') || Value.Contains('\\'))
+            {
+                continue;
+            }
+            if (Configuration == null && TryCanonicalConfiguration(Value, out string MatchedConfiguration))
+            {
+                Configuration = MatchedConfiguration;
+            }
+            if (Platform == null && TryCanonicalPlatform(Value, out string MatchedPlatform))
+            {
+                Platform = MatchedPlatform;
+            }
+            if (Architecture == null && TryCanonicalArchitecture(Value, out string MatchedArchitecture))
+            {
+                Architecture = MatchedArchitecture;
+            }
+        }
+
+        if (Platform == null)
+        {
+            Platform = OperatingSystem.IsWindows() ? "Win64" : OperatingSystem.IsMacOS() ? "Mac" : "Linux";
+        }
+        if (Architecture == null)
+        {
+            Architecture = RuntimeInformation.ProcessArchitecture switch
+            {
+                System.Runtime.InteropServices.Architecture.X64 => "x64",
+                System.Runtime.InteropServices.Architecture.Arm64 => "arm64",
+                _ => "unknown",
+            };
+        }
+        Configuration ??= "Unknown";
+        return (Configuration, Platform, Architecture);
+    }
+
+    private static bool TryCanonicalConfiguration(string Value, out string Canonical)
+    {
+        foreach (string Candidate in new[] { "Debug", "DebugGame", "Development", "Shipping", "Test" })
+        {
+            if (Value.Equals(Candidate, StringComparison.OrdinalIgnoreCase))
+            {
+                Canonical = Candidate;
+                return true;
+            }
+        }
+        Canonical = string.Empty;
+        return false;
+    }
+
+    private static bool TryCanonicalPlatform(string Value, out string Canonical)
+    {
+        foreach (string Candidate in new[] { "Win64", "Mac", "Linux", "LinuxArm64" })
+        {
+            if (Value.Equals(Candidate, StringComparison.OrdinalIgnoreCase))
+            {
+                Canonical = Candidate;
+                return true;
+            }
+        }
+        Canonical = string.Empty;
+        return false;
+    }
+
+    private static bool TryCanonicalArchitecture(string Value, out string Canonical)
+    {
+        if (Value.Equals("x64", StringComparison.OrdinalIgnoreCase) || Value.Equals("x86_64", StringComparison.OrdinalIgnoreCase)
+            || Value.Equals("amd64", StringComparison.OrdinalIgnoreCase))
+        {
+            Canonical = "x64";
+            return true;
+        }
+        if (Value.Equals("arm64", StringComparison.OrdinalIgnoreCase) || Value.Equals("aarch64", StringComparison.OrdinalIgnoreCase))
+        {
+            Canonical = "arm64";
+            return true;
+        }
+        Canonical = string.Empty;
+        return false;
+    }
+
+    private static void WriteEngineIdentity(Utf8JsonWriter Writer, EngineIdentityRecord Engine)
+    {
+        Writer.WriteStartObject("engine");
+        Writer.WriteString("version", Engine.Version);
+        Writer.WriteString("target", Engine.Target);
+        Writer.WriteString("configuration", Engine.Configuration);
+        Writer.WriteString("platform", Engine.Platform);
+        Writer.WriteString("architecture", Engine.Architecture);
+        Writer.WriteString("module", Engine.Module);
+        Writer.WriteEndObject();
+    }
+
+    private static void WriteCapabilitiesManifest(Utf8JsonWriter Writer, ExportContext Context)
+    {
+        Writer.WriteStartObject("capabilities");
+        Writer.WriteStartArray("protocol");
+        Writer.WriteStringValue("rureal-ir-v2");
+        Writer.WriteEndArray();
+        Writer.WriteNumber("maxContainerDepth", ReflectionSpecs.MaxContainerDepth);
+        Writer.WriteStartObject("types");
+        foreach ((string Path, ExportNominalKind Kind) in Context.DefinedTypes.OrderBy(Item => Item.Key, StringComparer.Ordinal))
+        {
+            Writer.WritePropertyName(Path);
+            WriteTypeCapabilities(Writer, Kind);
+        }
+        Writer.WriteEndObject();
+        Writer.WriteEndObject();
+    }
+
+    private static void WriteTypeCapabilities(Utf8JsonWriter Writer, ExportNominalKind Kind)
     {
         Writer.WriteStartObject();
-        Writer.WriteString("name", Class.SourceName);
-        Writer.WriteString("path", GetPath(Class));
+        Writer.WriteBoolean("hashable", Kind is ExportNominalKind.Class or ExportNominalKind.Struct or ExportNominalKind.Enum or ExportNominalKind.Builtin);
+        Writer.WriteBoolean("valueParam", true);
+        Writer.WriteBoolean("outParam", true);
+        Writer.WriteBoolean("constRefParam", true);
+        Writer.WriteBoolean("returnValue", true);
+        Writer.WriteEndObject();
+    }
+
+    private static void WriteExternalType(Utf8JsonWriter Writer, ExternalTypeRecord External)
+    {
+        Writer.WriteStartObject();
+        Writer.WritePropertyName("key");
+        WriteTypeKey(Writer, new TypeKeyRecord(External.Path, External.ShortName));
+        Writer.WriteString("kind", NominalKindName(External.Kind));
+        Writer.WriteString("origin", "EngineNotExported");
+        Writer.WriteString("reason", "referenced by this module but exported by another shard or not mirrored");
+        Writer.WritePropertyName("capabilities");
+        WriteTypeCapabilities(Writer, External.Kind);
+        Writer.WriteEndObject();
+    }
+
+    private static void WriteDiagnostic(Utf8JsonWriter Writer, ExportDiagnosticRecord Diagnostic)
+    {
+        Writer.WriteStartObject();
+        Writer.WriteString("code", Diagnostic.Code);
+        Writer.WriteString("severity", "Warning");
+        Writer.WriteString("message", Diagnostic.Message);
+        if (Diagnostic.TypeKey is { } TypeKey)
+        {
+            Writer.WritePropertyName("typeKey");
+            WriteTypeKey(Writer, TypeKey);
+        }
+        if (!string.IsNullOrEmpty(Diagnostic.Member))
+        {
+            Writer.WriteString("member", Diagnostic.Member);
+        }
+        Writer.WriteEndObject();
+    }
+
+    private static string NominalKindName(ExportNominalKind Kind) => Kind switch
+    {
+        ExportNominalKind.Class => "Class",
+        ExportNominalKind.Interface => "Interface",
+        ExportNominalKind.Struct => "Struct",
+        ExportNominalKind.Enum => "Enum",
+        ExportNominalKind.Delegate => "Delegate",
+        _ => "Builtin",
+    };
+
+    private static void WriteTypeKey(Utf8JsonWriter Writer, TypeKeyRecord Key)
+    {
+        Writer.WriteStartObject();
+        Writer.WriteString("path", Key.Path);
+        Writer.WriteString("shortName", Key.ShortName);
+        Writer.WriteEndObject();
+    }
+
+    private static TypeKeyRecord MakeTypeKey(UhtType Type)
+    {
+        string Path = GetPath(Type);
+        return new TypeKeyRecord(Path, GetShortName(Path));
+    }
+
+    private static string GetShortName(string Path)
+    {
+        int Separator = Path.LastIndexOf('.');
+        return Separator >= 0 ? Path[(Separator + 1)..] : Path;
+    }
+
+    private static void WriteClass(Utf8JsonWriter Writer, UhtClass Class, ExportContext Context)
+    {
+        TypeKeyRecord Key = MakeTypeKey(Class);
+        bool InterfaceClass = IsInterface(Class);
+
+        Writer.WriteStartObject();
+        Writer.WriteString("kind", InterfaceClass ? "Interface" : "Class");
+        Writer.WritePropertyName("key");
+        WriteTypeKey(Writer, Key);
+        Writer.WriteString("sourceName", Class.SourceName);
+
+        if (InterfaceClass)
+        {
+            Writer.WriteStartArray("functions");
+            foreach (UhtFunction Function in Class.Functions
+                         .Where(IsExportedFunction)
+                         .OrderBy(Item => Item.SourceName, StringComparer.Ordinal))
+            {
+                WriteFunction(Writer, Function, Key, Context);
+            }
+            Writer.WriteEndArray();
+            WriteMetadata(Writer, Class.MetaData);
+            Writer.WriteEndObject();
+            return;
+        }
+
         if (Class.Super != null)
         {
-            Writer.WriteString("super", GetPath(Class.Super));
+            Context.RecordReference(Class.Super, ExportNominalKind.Class);
+            Writer.WritePropertyName("super");
+            WriteTypeKey(Writer, MakeTypeKey(Class.Super));
         }
-        Writer.WriteBoolean("isInterface", IsInterface(Class));
 
         Writer.WriteStartArray("interfaces");
         HashSet<string> Interfaces = new(StringComparer.OrdinalIgnoreCase);
@@ -464,7 +830,8 @@ internal static class ReflectionExporter
             string Path = GetPath(BaseClass);
             if (Interfaces.Add(Path))
             {
-                Writer.WriteStringValue(Path);
+                Context.RecordReference(BaseClass, ExportNominalKind.Interface);
+                WriteTypeKey(Writer, MakeTypeKey(BaseClass));
             }
         }
         Writer.WriteEndArray();
@@ -474,7 +841,7 @@ internal static class ReflectionExporter
                      .Where(Item => !string.IsNullOrEmpty(Item.SourceName))
                      .OrderBy(Item => Item.SourceName, StringComparer.Ordinal))
         {
-            WriteProperty(Writer, Property);
+            WriteProperty(Writer, Property, Key, Context);
         }
         Writer.WriteEndArray();
 
@@ -483,7 +850,7 @@ internal static class ReflectionExporter
                      .Where(IsExportedFunction)
                      .OrderBy(Item => Item.SourceName, StringComparer.Ordinal))
         {
-            WriteFunction(Writer, Function);
+            WriteFunction(Writer, Function, Key, Context);
         }
         Writer.WriteEndArray();
 
@@ -509,16 +876,18 @@ internal static class ReflectionExporter
         return !string.IsNullOrEmpty(Function.SourceName);
     }
 
-    private static void WriteFunction(Utf8JsonWriter Writer, UhtFunction Function)
+    private static void WriteFunction(
+        Utf8JsonWriter Writer,
+        UhtFunction Function,
+        TypeKeyRecord Owner,
+        ExportContext Context)
     {
         bool CustomThunk = Function.FunctionExportFlags.HasAnyFlags(UhtFunctionExportFlags.CustomThunk);
         bool Wildcard = HasMetadataKey(Function.MetaData, WildcardMetadataKeys);
         bool IsRpc = HasAnyNetworkFlag(Function.FunctionFlags);
         bool IsEvent = Function.FunctionFlags.HasAnyFlags(EFunctionFlags.BlueprintEvent | EFunctionFlags.Event);
         bool IsStatic = Function.FunctionFlags.HasAnyFlags(EFunctionFlags.Static);
-        // 没有原生入口的函数只能经 ProcessEvent 或专用适配器调用；生成器隔离它们，
-        // 不能把本地原生调用路径伪装成等价语义。
-        bool IsNative = Function.FunctionFlags.HasAnyFlags(EFunctionFlags.Native);
+        bool IsNativeFlag = Function.FunctionFlags.HasAnyFlags(EFunctionFlags.Native);
 
         string Kind = CustomThunk
             ? "custom_thunk"
@@ -528,31 +897,41 @@ internal static class ReflectionExporter
                     ? "rpc"
                     : IsEvent
                         ? "blueprint_event"
-                        : !IsNative && !IsStatic
+                        : !IsNativeFlag && !IsStatic
                             ? "native"
                             : IsStatic
                                 ? "static"
                                 : "normal";
+        bool IsNativeEntry = Kind == "native";
+        bool Restricted = IsRestrictedFunctionSignature(Function);
+        bool Callable = !IsNativeEntry && !CustomThunk && !Wildcard && !Restricted;
+        string ThunkKind = CustomThunk ? "CustomThunk" : Wildcard ? "Wildcard" : "Regular";
+
+        if (Restricted)
+        {
+            Context.AddDiagnostic(
+                "unsupported_callable_signature",
+                $"function '{Function.SourceName}' carries an unsupported parameter or return type",
+                Owner,
+                Function.SourceName);
+        }
 
         Writer.WriteStartObject();
         Writer.WriteString("name", Function.SourceName);
-        Writer.WriteBoolean("static", IsStatic);
         Writer.WriteNumber("flags", (uint)Function.FunctionFlags);
-        Writer.WriteString("kind", Kind);
-        Writer.WriteString("callspace", GetCallSpace(Function.FunctionFlags));
-        if (CustomThunk)
-        {
-            Writer.WriteBoolean("customThunk", true);
-        }
-        if (Wildcard)
-        {
-            Writer.WriteBoolean("wildcard", true);
-        }
+
+        Writer.WriteStartObject("capabilities");
+        Writer.WriteBoolean("callable", Callable);
+        Writer.WriteBoolean("event", IsEvent);
+        Writer.WriteBoolean("rpc", IsRpc);
+        Writer.WriteBoolean("frameLayoutVerified", Callable);
+        Writer.WriteString("thunkKind", ThunkKind);
+        Writer.WriteEndObject();
 
         if (Function.ReturnProperty != null)
         {
             Writer.WritePropertyName("return");
-            WriteType(Writer, Function.ReturnProperty, ForCallFrame: true);
+            WriteReturnParam(Writer, Function.ReturnProperty, Context);
         }
 
         Writer.WriteStartArray("params");
@@ -562,7 +941,7 @@ internal static class ReflectionExporter
             {
                 continue;
             }
-            WriteParameter(Writer, Parameter);
+            WriteParam(Writer, Parameter, Context);
         }
         Writer.WriteEndArray();
 
@@ -604,45 +983,78 @@ internal static class ReflectionExporter
         return Directions.ToArray();
     }
 
-    private static void WriteParameter(Utf8JsonWriter Writer, UhtProperty Parameter)
+    private static void WriteParam(Utf8JsonWriter Writer, UhtProperty Parameter, ExportContext Context)
     {
         bool IsOut = Parameter.PropertyFlags.HasAnyFlags(EPropertyFlags.OutParm);
         bool IsRef = Parameter.PropertyFlags.HasAnyFlags(EPropertyFlags.ReferenceParm);
         bool IsConst = Parameter.PropertyFlags.HasAnyFlags(EPropertyFlags.ConstParm);
-
-        // The shared table uses out/ref/const as bits 0/1/2, independent of UE and ABI flag values.
         int DirectionIndex = (IsOut ? 1 : 0) | (IsRef ? 2 : 0) | (IsConst ? 4 : 0);
 
         Writer.WriteStartObject();
         Writer.WriteString("name", Parameter.SourceName);
         Writer.WritePropertyName("type");
-        WriteType(Writer, Parameter, ForCallFrame: true);
+        WriteType(Writer, Parameter, Context);
         Writer.WriteString("direction", ParameterDirections[DirectionIndex]);
-        if (IsOut)
-        {
-            Writer.WriteBoolean("out", true);
-        }
-        if (IsRef)
-        {
-            Writer.WriteBoolean("ref", true);
-        }
-        if (IsConst)
-        {
-            Writer.WriteBoolean("const", true);
-        }
         WriteMetadata(Writer, Parameter.MetaData);
         Writer.WriteEndObject();
     }
 
-    private static void WriteProperty(Utf8JsonWriter Writer, UhtProperty Property)
+    private static void WriteReturnParam(Utf8JsonWriter Writer, UhtProperty Parameter, ExportContext Context)
     {
+        Writer.WriteStartObject();
+        Writer.WriteString("name", string.IsNullOrEmpty(Parameter.SourceName) ? "ReturnValue" : Parameter.SourceName);
+        Writer.WritePropertyName("type");
+        WriteType(Writer, Parameter, Context);
+        Writer.WriteString("direction", "out");
+        WriteMetadata(Writer, Parameter.MetaData);
+        Writer.WriteEndObject();
+    }
+
+    private static bool IsRestrictedFunctionSignature(UhtFunction Function)
+    {
+        if (Function.ReturnProperty != null
+            && (TypeContainsUnsupported(Function.ReturnProperty) || TypeContainsFieldPath(Function.ReturnProperty)))
+        {
+            return true;
+        }
+        foreach (UhtProperty Parameter in Function.Properties)
+        {
+            if (Parameter.PropertyFlags.HasAnyFlags(EPropertyFlags.ReturnParm))
+            {
+                continue;
+            }
+            if (TypeContainsUnsupported(Parameter) || TypeContainsFieldPath(Parameter))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void WriteProperty(
+        Utf8JsonWriter Writer,
+        UhtProperty Property,
+        TypeKeyRecord Owner,
+        ExportContext Context)
+    {
+        bool ReadOnly = Property.PropertyFlags.HasAllFlags(EPropertyFlags.BlueprintVisible | EPropertyFlags.BlueprintReadOnly);
+        bool Unsupported = TypeContainsUnsupported(Property);
+        bool ReplacementUnsupported = TypeMapping.IsPropertyReplacementUnsupported(Property);
+        bool Hashable = !Unsupported && IsPropertyTypeHashable(Property);
+
+        if (Unsupported)
+        {
+            Context.AddDiagnostic(
+                "unsupported_member_shape",
+                $"property '{Property.SourceName}' has an unsupported shape and is isolated",
+                Owner,
+                Property.SourceName);
+        }
+
         Writer.WriteStartObject();
         Writer.WriteString("name", Property.SourceName);
         Writer.WriteNumber("flags", MapPropertyFlags(Property));
-        if (Property.PropertyFlags.HasAllFlags(EPropertyFlags.BlueprintVisible | EPropertyFlags.BlueprintReadOnly))
-        {
-            Writer.WriteBoolean("readOnly", true);
-        }
+        Writer.WriteBoolean("readOnly", ReadOnly);
 
         string Getter = Property.MetaData.GetValueOrDefault("BlueprintGetter");
         if (!string.IsNullOrEmpty(Getter))
@@ -656,16 +1068,21 @@ internal static class ReflectionExporter
         }
 
         Writer.WritePropertyName("type");
-        WriteType(Writer, Property);
-        if (TypeMapping.IsPropertyReplacementUnsupported(Property))
-        {
-            Writer.WriteBoolean("propertyReplacementUnsupported", true);
-        }
+        WriteType(Writer, Property, Context);
+
+        Writer.WriteStartObject("capabilities");
+        Writer.WriteBoolean("readable", !Unsupported);
+        Writer.WriteBoolean("writable", !Unsupported && !ReadOnly);
+        Writer.WriteBoolean("replaceable", !Unsupported && !ReadOnly && !ReplacementUnsupported);
+        Writer.WriteBoolean("hashable", Hashable);
+        Writer.WriteBoolean("frameSlot", !Unsupported);
+        Writer.WriteBoolean("containerElement", !Unsupported);
+        Writer.WriteEndObject();
 
         if (TryGetDelegateSignature(Property, out UhtFunction? Signature) && Signature != null)
         {
             Writer.WritePropertyName("delegateSignature");
-            WriteDelegateSignature(Writer, Signature);
+            WriteDelegateSignature(Writer, Signature, Context);
         }
 
         WriteMetadata(Writer, Property.MetaData);
@@ -773,7 +1190,7 @@ internal static class ReflectionExporter
         }
     }
 
-    private static void WriteDelegateSignature(Utf8JsonWriter Writer, UhtFunction Function)
+    private static void WriteDelegateSignature(Utf8JsonWriter Writer, UhtFunction Function, ExportContext Context)
     {
         Writer.WriteStartObject();
         Writer.WriteStartArray("params");
@@ -783,29 +1200,38 @@ internal static class ReflectionExporter
             {
                 continue;
             }
-            WriteParameter(Writer, Parameter);
+            WriteParam(Writer, Parameter, Context);
         }
         Writer.WriteEndArray();
         if (Function.ReturnProperty != null)
         {
             Writer.WritePropertyName("return");
-            WriteType(Writer, Function.ReturnProperty, ForCallFrame: true);
+            WriteType(Writer, Function.ReturnProperty, Context);
         }
         Writer.WriteEndObject();
     }
 
-    private static void WriteStruct(Utf8JsonWriter Writer, UhtScriptStruct Struct)
+    private static void WriteStruct(Utf8JsonWriter Writer, UhtScriptStruct Struct, ExportContext Context)
     {
+        TypeKeyRecord Key = MakeTypeKey(Struct);
+        List<UhtProperty> Fields = [];
+        CollectStructFields(Struct, Fields);
+
+        if (!TryComputeMirrorLayout(Struct, out MirrorLayout Layout))
+        {
+            throw new InvalidOperationException(
+                $"RurealGlue: unable to compute mirror layout for '{Struct.SourceName}'.");
+        }
+
         Writer.WriteStartObject();
-        Writer.WriteString("name", Struct.SourceName);
-        Writer.WriteString("path", GetPath(Struct));
+        Writer.WriteString("kind", "Struct");
+        Writer.WritePropertyName("key");
+        WriteTypeKey(Writer, Key);
+        Writer.WriteString("sourceName", Struct.SourceName);
         if (MirroredStructAlignments.TryGetValue(Struct.SourceName, out uint Alignment))
         {
             Writer.WriteNumber("alignment", Alignment);
         }
-
-        List<UhtProperty> Fields = [];
-        CollectStructFields(Struct, Fields);
 
         Writer.WriteStartArray("fields");
         foreach (UhtProperty Property in Fields.Where(Item => !string.IsNullOrEmpty(Item.SourceName)))
@@ -813,7 +1239,7 @@ internal static class ReflectionExporter
             Writer.WriteStartObject();
             Writer.WriteString("name", Property.SourceName);
             Writer.WritePropertyName("type");
-            WriteType(Writer, Property);
+            WriteType(Writer, Property, Context);
             if (Property.PropertyFlags.HasAnyFlags(EPropertyFlags.BlueprintReadOnly))
             {
                 Writer.WriteBoolean("readOnly", true);
@@ -827,6 +1253,8 @@ internal static class ReflectionExporter
         }
         Writer.WriteEndArray();
 
+        Writer.WritePropertyName("layout");
+        WriteLayoutProof(Writer, Layout);
         WriteMetadata(Writer, Struct.MetaData);
         Writer.WriteEndObject();
     }
@@ -843,26 +1271,19 @@ internal static class ReflectionExporter
 
     private static void WriteEnum(Utf8JsonWriter Writer, UhtEnum Enum)
     {
-        string Underlying = Enum.UnderlyingType switch
-        {
-            UhtEnumUnderlyingType.Int8 => "int8",
-            UhtEnumUnderlyingType.Uint8 => "uint8",
-            UhtEnumUnderlyingType.Int16 => "int16",
-            UhtEnumUnderlyingType.Uint16 => "uint16",
-            UhtEnumUnderlyingType.Uint32 => "uint32",
-            UhtEnumUnderlyingType.Int64 => "int64",
-            UhtEnumUnderlyingType.Uint64 => "uint64",
-            _ => "int32",
-        };
-        bool IsUnsigned = Underlying is "uint8" or "uint16" or "uint32" or "uint64";
+        string Underlying = TypeMapping.EnumUnderlyingName(Enum);
+        bool IsUnsigned = Underlying is "UInt8" or "UInt16" or "UInt32" or "UInt64";
+        TypeKeyRecord Key = MakeTypeKey(Enum);
 
         Writer.WriteStartObject();
-        Writer.WriteString("name", Enum.SourceName);
-        Writer.WriteString("path", GetPath(Enum));
+        Writer.WriteString("kind", "Enum");
+        Writer.WritePropertyName("key");
+        WriteTypeKey(Writer, Key);
+        Writer.WriteString("sourceName", Enum.SourceName);
         Writer.WriteString("underlying", Underlying);
-        Writer.WriteBoolean("flags", Enum.EnumFlags.HasAnyFlags(EEnumFlags.Flags));
+        Writer.WriteBoolean("flags", TypeMapping.EnumIsFlags(Enum));
 
-        Writer.WriteStartArray("values");
+        Writer.WriteStartArray("variants");
         // 解析状态对整枚举一致，逐项重复计算只会让 O(n) 变成 O(n²)。
         bool HasParsedValues = TryHasParsedEnumValues(Enum);
         for (int Index = 0; Index < Enum.EnumValues.Count; ++Index)
@@ -893,88 +1314,414 @@ internal static class ReflectionExporter
         => Enum.GeneratedMaxValue != null && Enum.EnumValues.Any(Value =>
             !string.IsNullOrEmpty(Value.Name) && (Value.Value != -1 || Value.Name == Enum.GeneratedMaxName));
 
-    private static void WriteType(
-        Utf8JsonWriter Writer, UhtProperty Property, bool ForCallFrame = false, bool IsContainerElement = false)
+    private static void WriteType(Utf8JsonWriter Writer, UhtProperty Property, ExportContext Context)
     {
         Writer.WriteStartObject();
-
-        // 固定数组没有可表达的逐元素类型树；交给生成器按稳定原因码隔离。
-        if (!string.IsNullOrEmpty(Property.ArrayDimensions))
-        {
-            Writer.WriteString("kind", "fixed_array");
-            Writer.WriteEndObject();
-            return;
-        }
-
-        if (WriteContainerType(Writer, Property, ForCallFrame))
-        {
-            Writer.WriteEndObject();
-            return;
-        }
-
-        if (TypeMapping.TryGetKind(Property, ForCallFrame, IsContainerElement, out string Kind, out UhtType? Named))
-        {
-            Writer.WriteString("kind", Kind);
-            if (Named != null)
-            {
-                Writer.WriteString("path", GetPath(Named));
-                Writer.WriteString("name", Named.SourceName);
-            }
-            Writer.WriteEndObject();
-            return;
-        }
-
-        switch (Property)
-        {
-            case UhtDelegateProperty:
-                Writer.WriteString("kind", "delegate");
-                Writer.WriteString("delegateKind", "single");
-                break;
-            case UhtMulticastSparseDelegateProperty:
-                Writer.WriteString("kind", "delegate");
-                Writer.WriteString("delegateKind", "sparse");
-                break;
-            case UhtMulticastDelegateProperty:
-                Writer.WriteString("kind", "delegate");
-                Writer.WriteString("delegateKind", "multicast");
-                break;
-            default:
-                Writer.WriteString("kind", Property.EngineClassName);
-                break;
-        }
-
+        Writer.WritePropertyName("shape");
+        WriteShape(Writer, Property, Context);
         Writer.WriteEndObject();
     }
 
-    private static bool WriteContainerType(Utf8JsonWriter Writer, UhtProperty Property, bool ForCallFrame)
+    private static void WriteShape(Utf8JsonWriter Writer, UhtProperty Property, ExportContext Context)
     {
+        if (!string.IsNullOrEmpty(Property.ArrayDimensions))
+        {
+            WriteUnsupportedShape(Writer, "fixed_array", "fixed-size arrays are not represented as a single reflected element type");
+            return;
+        }
+
         switch (Property)
         {
             case UhtOptionalProperty Optional:
-                Writer.WriteString("kind", TypeMapping.ReflectionName("Optional"));
+                WriteShapeHeader(Writer, "Optional");
                 Writer.WritePropertyName("inner");
-                WriteType(Writer, Optional.ValueProperty, ForCallFrame, IsContainerElement: true);
-                return true;
+                WriteType(Writer, Optional.ValueProperty, Context);
+                Writer.WriteEndObject();
+                return;
             case UhtArrayProperty Array:
-                Writer.WriteString("kind", TypeMapping.ReflectionName("Array"));
-                Writer.WritePropertyName("inner");
-                WriteType(Writer, Array.ValueProperty, ForCallFrame, IsContainerElement: true);
-                return true;
+                WriteShapeHeader(Writer, "Array");
+                Writer.WritePropertyName("element");
+                WriteType(Writer, Array.ValueProperty, Context);
+                Writer.WriteEndObject();
+                return;
             case UhtSetProperty Set:
-                Writer.WriteString("kind", TypeMapping.ReflectionName("Set"));
-                Writer.WritePropertyName("inner");
-                WriteType(Writer, Set.ValueProperty, ForCallFrame, IsContainerElement: true);
-                return true;
+                WriteShapeHeader(Writer, "Set");
+                Writer.WritePropertyName("element");
+                WriteType(Writer, Set.ValueProperty, Context);
+                Writer.WriteEndObject();
+                return;
             case UhtMapProperty Map:
-                Writer.WriteString("kind", TypeMapping.ReflectionName("Map"));
+                WriteShapeHeader(Writer, "Map");
                 Writer.WritePropertyName("key");
-                WriteType(Writer, Map.KeyProperty, ForCallFrame, IsContainerElement: true);
+                WriteType(Writer, Map.KeyProperty, Context);
                 Writer.WritePropertyName("value");
-                WriteType(Writer, Map.ValueProperty, ForCallFrame, IsContainerElement: true);
+                WriteType(Writer, Map.ValueProperty, Context);
+                Writer.WriteEndObject();
+                return;
+            case UhtDelegateProperty:
+                WriteDelegateShape(Writer, "Single");
+                return;
+            case UhtMulticastSparseDelegateProperty:
+                WriteDelegateShape(Writer, "Sparse");
+                return;
+            case UhtMulticastDelegateProperty:
+                WriteDelegateShape(Writer, "Multicast");
+                return;
+        }
+
+        var (TypeClass, Named) = TypeMapping.Classify(Property);
+        if (TypeClass == null)
+        {
+            WriteUnsupportedShape(
+                Writer,
+                "unsupported_property",
+                $"property type '{Property.EngineClassName}' has no IR v2 shape");
+            return;
+        }
+
+        switch (TypeClass)
+        {
+            case "Double":
+            case "Float":
+            case "Bool":
+            case "UInt8":
+            case "Int32":
+            case "UInt32":
+            case "Int64":
+            case "UInt64":
+            case "Int16":
+            case "UInt16":
+            case "Int8":
+                WriteScalarShape(Writer, TypeClass);
+                return;
+            case "String":
+                WriteStringShape(Writer, Property is UhtAnsiStrProperty ? "Ansi" : "FString");
+                return;
+            case "Name":
+                WriteStringShape(Writer, "Name");
+                return;
+            case "Text":
+                WriteStringShape(Writer, "Text");
+                return;
+            case "Utf8String":
+                WriteStringShape(Writer, "Utf8String");
+                return;
+            case "FieldPath":
+                WriteShapeHeader(Writer, "FieldPath");
+                Writer.WriteEndObject();
+                return;
+            case "Struct":
+                WriteStructShape(Writer, Named, Context);
+                return;
+            case "Enum":
+                WriteEnumShape(Writer, Named, Context);
+                return;
+            case "Object":
+            case "Class":
+            case "Interface":
+            case "WeakObject":
+            case "LazyObject":
+            case "SoftObject":
+            case "SoftClass":
+                WriteObjectShape(Writer, TypeClass, Named, Context);
+                return;
+            default:
+                WriteUnsupportedShape(
+                    Writer,
+                    "unsupported_property",
+                    $"property type '{Property.EngineClassName}' has no IR v2 shape");
+                return;
+        }
+    }
+
+    private static void WriteStructShape(Utf8JsonWriter Writer, UhtType? Named, ExportContext Context)
+    {
+        if (Named is not UhtScriptStruct Struct)
+        {
+            WriteUnsupportedShape(Writer, "unsupported_struct", "struct property has no resolvable script struct");
+            return;
+        }
+        Context.RecordReference(Struct, ExportNominalKind.Struct);
+        WriteShapeHeader(Writer, "Struct");
+        Writer.WritePropertyName("key");
+        WriteTypeKey(Writer, MakeTypeKey(Struct));
+        if (IsMirrorableStruct(Struct) && TryComputeMirrorLayout(Struct, out MirrorLayout Layout))
+        {
+            Writer.WritePropertyName("layout");
+            WriteLayoutProof(Writer, Layout);
+        }
+        Writer.WriteEndObject();
+    }
+
+    private static void WriteEnumShape(Utf8JsonWriter Writer, UhtType? Named, ExportContext Context)
+    {
+        if (Named is not UhtEnum Enum)
+        {
+            WriteUnsupportedShape(Writer, "unsupported_enum", "enum property has no resolvable enum type");
+            return;
+        }
+        Context.RecordReference(Enum, ExportNominalKind.Enum);
+        WriteShapeHeader(Writer, "Enum");
+        Writer.WritePropertyName("key");
+        WriteTypeKey(Writer, MakeTypeKey(Enum));
+        Writer.WriteString("underlying", TypeMapping.EnumUnderlyingName(Enum));
+        Writer.WriteBoolean("flags", TypeMapping.EnumIsFlags(Enum));
+        Writer.WriteEndObject();
+    }
+
+    private static void WriteObjectShape(
+        Utf8JsonWriter Writer,
+        string TypeClass,
+        UhtType? Named,
+        ExportContext Context)
+    {
+        string Reference = TypeClass switch
+        {
+            "Class" => "Class",
+            "Interface" => "Interface",
+            "WeakObject" => "Weak",
+            "LazyObject" => "Lazy",
+            "SoftObject" => "SoftObject",
+            "SoftClass" => "SoftClass",
+            _ => "Object",
+        };
+        if (Named != null)
+        {
+            Context.RecordReference(Named, ExportNominalKind.Class);
+        }
+        WriteShapeHeader(Writer, "Object");
+        if (Named != null)
+        {
+            Writer.WritePropertyName("class");
+            WriteTypeKey(Writer, MakeTypeKey(Named));
+        }
+        Writer.WriteString("reference", Reference);
+        Writer.WriteEndObject();
+    }
+
+    private static void WriteScalarShape(Utf8JsonWriter Writer, string Scalar)
+    {
+        WriteShapeHeader(Writer, "Scalar");
+        Writer.WriteString("scalar", Scalar);
+        Writer.WriteEndObject();
+    }
+
+    private static void WriteStringShape(Utf8JsonWriter Writer, string Encoding)
+    {
+        WriteShapeHeader(Writer, "String");
+        Writer.WriteString("encoding", Encoding);
+        Writer.WriteEndObject();
+    }
+
+    private static void WriteDelegateShape(Utf8JsonWriter Writer, string DelegateKind)
+    {
+        WriteShapeHeader(Writer, "Delegate");
+        Writer.WriteString("delegateKind", DelegateKind);
+        Writer.WriteEndObject();
+    }
+
+    private static void WriteShapeHeader(Utf8JsonWriter Writer, string Kind)
+    {
+        Writer.WriteStartObject();
+        Writer.WriteString("kind", Kind);
+    }
+
+    private static void WriteUnsupportedShape(Utf8JsonWriter Writer, string Code, string Reason)
+    {
+        WriteShapeHeader(Writer, "Unsupported");
+        Writer.WriteString("code", Code);
+        Writer.WriteString("reason", Reason);
+        Writer.WriteEndObject();
+    }
+
+    private static void WriteLayoutProof(Utf8JsonWriter Writer, MirrorLayout Layout)
+    {
+        Writer.WriteStartObject();
+        Writer.WriteNumber("size", Layout.Size);
+        Writer.WriteNumber("align", Layout.Align);
+        Writer.WriteBoolean("mirrorable", true);
+        Writer.WriteStartArray("fieldOffsets");
+        foreach (FieldOffsetRecord Field in Layout.Fields)
+        {
+            Writer.WriteStartObject();
+            Writer.WriteString("name", Field.Name);
+            Writer.WriteNumber("offset", Field.Offset);
+            Writer.WriteNumber("size", Field.Size);
+            Writer.WriteEndObject();
+        }
+        Writer.WriteEndArray();
+        Writer.WriteEndObject();
+    }
+
+    private static bool TryComputeMirrorLayout(UhtScriptStruct Struct, out MirrorLayout Layout)
+        => TryComputeMirrorLayout(Struct, new HashSet<UhtScriptStruct>(ReferenceEqualityComparer.Instance), out Layout);
+
+    private static bool TryComputeMirrorLayout(
+        UhtScriptStruct Struct,
+        HashSet<UhtScriptStruct> Active,
+        out MirrorLayout Layout)
+    {
+        Layout = new MirrorLayout(0, 1, []);
+        if (!Active.Add(Struct))
+        {
+            return false;
+        }
+        try
+        {
+            if (!IsMirrorableStruct(Struct))
+            {
+                return false;
+            }
+
+            List<UhtProperty> Fields = [];
+            CollectStructFields(Struct, Fields);
+            List<FieldOffsetRecord> Offsets = [];
+            uint Offset = 0;
+            uint MaxAlign = 1;
+            foreach (UhtProperty Field in Fields.Where(Item => !string.IsNullOrEmpty(Item.SourceName)))
+            {
+                if (!TryGetMirrorFieldLayout(Field, Active, out uint Size, out uint Align))
+                {
+                    return false;
+                }
+                MaxAlign = Math.Max(MaxAlign, Align);
+                uint FieldOffset = AlignUp(Offset, Align);
+                Offsets.Add(new FieldOffsetRecord(Field.SourceName, FieldOffset, Size));
+                Offset = checked(FieldOffset + Size);
+            }
+
+            if (MirroredStructAlignments.TryGetValue(Struct.SourceName, out uint ForcedAlignment))
+            {
+                MaxAlign = Math.Max(MaxAlign, ForcedAlignment);
+            }
+            if (MaxAlign == 0 || (MaxAlign & (MaxAlign - 1)) != 0)
+            {
+                return false;
+            }
+
+            uint TotalSize = AlignUp(Offset, MaxAlign);
+            if (TotalSize == 0)
+            {
+                return false;
+            }
+
+            Layout = new MirrorLayout(TotalSize, MaxAlign, Offsets);
+            return true;
+        }
+        finally
+        {
+            Active.Remove(Struct);
+        }
+    }
+
+    private static uint AlignUp(uint Value, uint Alignment)
+        => Alignment <= 1 ? Value : (Value + Alignment - 1) / Alignment * Alignment;
+
+    private static bool TryGetMirrorFieldLayout(
+        UhtProperty Field,
+        HashSet<UhtScriptStruct> Active,
+        out uint Size,
+        out uint Align)
+    {
+        Size = 0;
+        Align = 0;
+        if (!string.IsNullOrEmpty(Field.ArrayDimensions))
+        {
+            return false;
+        }
+        if (Field is UhtStructProperty { ScriptStruct: { } Nested })
+        {
+            if (!TryComputeMirrorLayout(Nested, Active, out MirrorLayout NestedLayout))
+            {
+                return false;
+            }
+            Size = NestedLayout.Size;
+            Align = NestedLayout.Align;
+            return true;
+        }
+        if (Field is UhtByteProperty { Enum: not null } ByteEnum)
+        {
+            return TypeMapping.TryGetEnumLayout(ByteEnum.Enum, out Size, out Align);
+        }
+        if (Field is UhtEnumProperty EnumProperty)
+        {
+            return TypeMapping.TryGetEnumLayout(EnumProperty.Enum, out Size, out Align);
+        }
+        var (TypeClass, _) = TypeMapping.Classify(Field);
+        return TypeClass != null && TypeMapping.TryGetScalarLayout(TypeClass, out Size, out Align);
+    }
+
+    private static bool TypeContainsUnsupported(UhtProperty Property)
+    {
+        if (!string.IsNullOrEmpty(Property.ArrayDimensions))
+        {
+            return true;
+        }
+        switch (Property)
+        {
+            case UhtOptionalProperty Optional:
+                return TypeContainsUnsupported(Optional.ValueProperty);
+            case UhtArrayProperty Array:
+                return TypeContainsUnsupported(Array.ValueProperty);
+            case UhtSetProperty Set:
+                return TypeContainsUnsupported(Set.ValueProperty);
+            case UhtMapProperty Map:
+                return TypeContainsUnsupported(Map.KeyProperty) || TypeContainsUnsupported(Map.ValueProperty);
+            case UhtDelegateProperty:
+            case UhtMulticastDelegateProperty:
+                return false;
+        }
+        var (TypeClass, _) = TypeMapping.Classify(Property);
+        return TypeClass == null;
+    }
+
+    private static bool TypeContainsFieldPath(UhtProperty Property)
+    {
+        switch (Property)
+        {
+            case UhtFieldPathProperty:
                 return true;
+            case UhtOptionalProperty Optional:
+                return TypeContainsFieldPath(Optional.ValueProperty);
+            case UhtArrayProperty Array:
+                return TypeContainsFieldPath(Array.ValueProperty);
+            case UhtSetProperty Set:
+                return TypeContainsFieldPath(Set.ValueProperty);
+            case UhtMapProperty Map:
+                return TypeContainsFieldPath(Map.KeyProperty) || TypeContainsFieldPath(Map.ValueProperty);
             default:
                 return false;
         }
+    }
+
+    private static bool IsPropertyTypeHashable(UhtProperty Property)
+    {
+        if (!string.IsNullOrEmpty(Property.ArrayDimensions))
+        {
+            return false;
+        }
+        switch (Property)
+        {
+            case UhtOptionalProperty:
+            case UhtArrayProperty:
+            case UhtSetProperty:
+            case UhtMapProperty:
+            case UhtDelegateProperty:
+            case UhtMulticastDelegateProperty:
+            case UhtInterfaceProperty:
+                return false;
+            case UhtFieldPathProperty:
+            case UhtStructProperty:
+            case UhtEnumProperty:
+            case UhtByteProperty:
+            case UhtObjectProperty:
+            case UhtWeakObjectPtrProperty:
+            case UhtLazyObjectPtrProperty:
+            case UhtSoftObjectProperty:
+                return true;
+        }
+        var (TypeClass, _) = TypeMapping.Classify(Property);
+        return TypeClass != null && TypeClass is not ("Unsupported" or "Struct");
     }
 
     private static bool HasAnyNetworkFlag(EFunctionFlags Flags)
@@ -1007,7 +1754,7 @@ internal static class ReflectionExporter
 
     private static void WriteMetadata(Utf8JsonWriter Writer, UhtMetaData MetaData, int NameIndex = UhtMetaData.IndexNone)
     {
-        SortedList<UhtMetaDataKey, string>? Dictionary = MetaData.Dictionary;
+        IReadOnlyDictionary<UhtMetaDataKey, string>? Dictionary = MetaData.Dictionary;
         if (Dictionary == null)
         {
             return;
@@ -1045,6 +1792,49 @@ internal static class ReflectionExporter
             _ => Type.SourceName,
         };
         return $"{Type.Package.SourceName}.{Name}";
+    }
+
+    private static void WriteSchemaIdentity(string FilePath, List<SchemaShardRecord> Shards)
+    {
+        List<SchemaShardRecord> Ordered = Shards.OrderBy(Item => Item.Name, StringComparer.Ordinal).ToList();
+        StringBuilder Aggregate = new();
+        foreach (SchemaShardRecord Shard in Ordered)
+        {
+            Aggregate.Append(Shard.Name).Append('\0').Append(Shard.Hash).Append('\n');
+        }
+        string Hash = Sha256Hex(Encoding.UTF8.GetBytes(Aggregate.ToString()));
+
+        using var Stream = new MemoryStream();
+        using (var Writer = new Utf8JsonWriter(Stream, new JsonWriterOptions
+        {
+            Indented = true,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        }))
+        {
+            Writer.WriteStartObject();
+            Writer.WriteNumber("schemaVersion", ReflectionSpecs.SchemaVersion);
+            Writer.WriteNumber("irVersion", ReflectionSpecs.IrVersion);
+            Writer.WriteString("exporterVersion", ReflectionSpecs.ExporterVersion);
+            Writer.WriteString("hash", Hash);
+            Writer.WriteStartArray("shards");
+            foreach (SchemaShardRecord Shard in Ordered)
+            {
+                Writer.WriteStartObject();
+                Writer.WriteString("name", Shard.Name);
+                Writer.WriteString("hash", Shard.Hash);
+                Writer.WriteEndObject();
+            }
+            Writer.WriteEndArray();
+            Writer.WriteEndObject();
+        }
+
+        WriteIfChanged(FilePath, Stream.ToArray());
+    }
+
+    private static string Sha256Hex(byte[] Content)
+    {
+        byte[] Digest = SHA256.HashData(Content);
+        return "sha256:" + Convert.ToHexString(Digest).ToLowerInvariant();
     }
 
     private static void WriteIfChanged(string FilePath, byte[] Content)

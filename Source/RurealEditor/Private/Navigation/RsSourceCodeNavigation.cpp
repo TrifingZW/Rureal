@@ -50,7 +50,9 @@ namespace
 
 		if (const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("Rureal")))
 		{
-			OutRoots.Add(FPaths::Combine(Plugin->GetBaseDir(), TEXT("Rust")));
+			const FString PluginRoot = Plugin->GetBaseDir();
+			OutRoots.Add(FPaths::Combine(PluginRoot, TEXT("Rust")));
+			OutRoots.Add(FPaths::Combine(PluginRoot, TEXT("Tests"), TEXT("Fixtures"), TEXT("Rust")));
 		}
 	}
 

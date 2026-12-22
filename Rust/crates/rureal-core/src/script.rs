@@ -1,10 +1,12 @@
 //! 脚本类、类型注册表、容器、委派与值。
 
 pub mod access;
-pub mod array;
+pub(crate) mod cell;
 mod class;
 pub mod class_ref;
+pub mod codec;
 pub(crate) mod convert;
+pub mod descriptor;
 pub mod map;
 pub mod name;
 pub mod optional;
@@ -15,14 +17,17 @@ pub mod set;
 pub mod soft_ptr;
 pub mod structure;
 pub mod text;
+pub mod types;
 pub mod utf8_string;
 
 pub mod container;
 pub mod delegate;
+pub mod dynamic;
 pub mod field_path;
 pub mod gameplay_tag;
 pub mod gameplay_tag_container;
 pub mod gameplay_tag_query;
+pub mod handle;
 pub mod key;
 pub mod lazy_ptr;
 pub mod registry;

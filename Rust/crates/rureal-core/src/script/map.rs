@@ -7,6 +7,7 @@ use std::ptr;
 use rureal_sys as sys;
 
 use crate::binds;
+use crate::script::cell;
 use crate::script::value::OwnedScriptValue;
 
 /// 具名映射属性中的条目数量。
@@ -18,8 +19,19 @@ pub fn length(object_id: u64, name: &str) -> i32 {
         return 0;
     };
 
-    // SAFETY: 宿主按名称解析该映射属性。
-    unsafe { (reflection.get_map_length)(object_id, name.as_ptr()) }
+    let mut count = 0;
+    cell::container_op(
+        reflection,
+        object_id,
+        name.as_ptr(),
+        cell::REFLECTION_CONTAINER_OP_LENGTH,
+        cell::FRAME_ACCESS_MAP_KEY,
+        0,
+        ptr::null(),
+        ptr::null(),
+        &mut count,
+    );
+    count
 }
 
 fn get_number(object_id: u64, name: &str, index: i32, kind: u32, key: bool) -> f64 {
@@ -30,12 +42,23 @@ fn get_number(object_id: u64, name: &str, index: i32, kind: u32, key: bool) -> f
         return 0.0;
     };
 
-    // SAFETY: 与 `length` 相同。
-    if key {
-        unsafe { (reflection.get_map_key_number)(object_id, name.as_ptr(), index, kind) }
+    let access = if key {
+        cell::FRAME_ACCESS_MAP_KEY
     } else {
-        unsafe { (reflection.get_map_value_number)(object_id, name.as_ptr(), index, kind) }
-    }
+        cell::FRAME_ACCESS_MAP_VALUE
+    };
+    let (_, payload) = cell::container_element_read(
+        reflection,
+        object_id,
+        name.as_ptr(),
+        index,
+        access,
+        kind,
+        cell::MODE_NUMBER,
+        ptr::null_mut(),
+        0,
+    );
+    payload.number
 }
 
 macro_rules! map_getters {
@@ -98,39 +121,41 @@ fn get_string(object_id: u64, name: &str, index: i32, key: bool) -> String {
         return String::new();
     };
 
-    // SAFETY: 先探测容量，再进行限定范围的拷贝。
-    let needed = unsafe {
-        if key {
-            (reflection.get_map_key_string)(object_id, name.as_ptr(), index, ptr::null_mut(), 0)
-        } else {
-            (reflection.get_map_value_string)(object_id, name.as_ptr(), index, ptr::null_mut(), 0)
-        }
+    let access = if key {
+        cell::FRAME_ACCESS_MAP_KEY
+    } else {
+        cell::FRAME_ACCESS_MAP_VALUE
     };
+    let (_, probe) = cell::container_element_read(
+        reflection,
+        object_id,
+        name.as_ptr(),
+        index,
+        access,
+        0,
+        cell::MODE_TEXT,
+        ptr::null_mut(),
+        0,
+    );
+    let needed = probe.text_length;
     if needed < 0 {
         return String::new();
     }
 
     let mut buffer = vec![0u8; needed as usize + 1];
-    let written = unsafe {
-        if key {
-            (reflection.get_map_key_string)(
-                object_id,
-                name.as_ptr(),
-                index,
-                buffer.as_mut_ptr() as *mut c_char,
-                buffer.len() as i32,
-            )
-        } else {
-            (reflection.get_map_value_string)(
-                object_id,
-                name.as_ptr(),
-                index,
-                buffer.as_mut_ptr() as *mut c_char,
-                buffer.len() as i32,
-            )
-        }
-    };
-    if written < 0 {
+    let (ok, payload) = cell::container_element_read(
+        reflection,
+        object_id,
+        name.as_ptr(),
+        index,
+        access,
+        0,
+        cell::MODE_TEXT,
+        buffer.as_mut_ptr() as *mut c_char,
+        buffer.len() as i32,
+    );
+    let written = payload.text_length;
+    if !ok || written < 0 {
         return String::new();
     }
 
@@ -157,8 +182,18 @@ pub fn get_key_object(object_id: u64, name: &str, index: i32) -> u64 {
         return 0;
     };
 
-    // SAFETY: 与 `length` 相同。
-    unsafe { (reflection.get_map_key_object)(object_id, name.as_ptr(), index) }
+    let (_, payload) = cell::container_element_read(
+        reflection,
+        object_id,
+        name.as_ptr(),
+        index,
+        cell::FRAME_ACCESS_MAP_KEY,
+        0,
+        cell::MODE_OBJECT,
+        ptr::null_mut(),
+        0,
+    );
+    payload.object_id
 }
 
 /// 读取对象值 id。
@@ -170,8 +205,18 @@ pub fn get_value_object(object_id: u64, name: &str, index: i32) -> u64 {
         return 0;
     };
 
-    // SAFETY: 与 `length` 相同。
-    unsafe { (reflection.get_map_value_object)(object_id, name.as_ptr(), index) }
+    let (_, payload) = cell::container_element_read(
+        reflection,
+        object_id,
+        name.as_ptr(),
+        index,
+        cell::FRAME_ACCESS_MAP_VALUE,
+        0,
+        cell::MODE_OBJECT,
+        ptr::null_mut(),
+        0,
+    );
+    payload.object_id
 }
 
 /// 移除所有条目。
@@ -183,8 +228,18 @@ pub fn clear(object_id: u64, name: &str) -> bool {
         return false;
     };
 
-    // SAFETY: 与 `length` 相同。
-    unsafe { (reflection.clear_map)(object_id, name.as_ptr()) }
+    let mut ignored = 0;
+    cell::container_op(
+        reflection,
+        object_id,
+        name.as_ptr(),
+        cell::REFLECTION_CONTAINER_OP_CLEAR,
+        cell::FRAME_ACCESS_MAP_KEY,
+        0,
+        ptr::null(),
+        ptr::null(),
+        &mut ignored,
+    )
 }
 
 /// 添加或替换一个键值对。宿主在返回前复制键和值。
@@ -202,8 +257,18 @@ pub fn add(object_id: u64, name: &str, key: &OwnedScriptValue, value: &OwnedScri
         return false;
     };
 
-    // SAFETY: 名称及拥有式键和值均借用至宿主完成同步复制。
-    unsafe {
-        (reflection.add_map_value)(object_id, name.as_ptr(), &key.as_value(), &value.as_value())
-    }
+    let key_value = key.as_value();
+    let value_value = value.as_value();
+    let mut ignored = 0;
+    cell::container_op(
+        reflection,
+        object_id,
+        name.as_ptr(),
+        cell::REFLECTION_CONTAINER_OP_ADD_MAP,
+        cell::FRAME_ACCESS_MAP_KEY,
+        0,
+        &key_value,
+        &value_value,
+        &mut ignored,
+    )
 }

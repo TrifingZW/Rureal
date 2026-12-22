@@ -1,6 +1,7 @@
 #include "RsScriptAccess.h"
 
 #include "RsKeyedBinding.h"
+#include "Types/RsValueCodecBuilder.h"
 #include "Engine/World.h"
 #include "Internal/RsRuntimeAccess.h"
 #include "Runtime/RsObjectId.h"
@@ -13,11 +14,13 @@
 namespace Bind_RsScript
 {
 	UFunction* GetDelegateSignatureFunction(const FProperty* Property);
-	bool BroadcastDelegate(uint64 ObjectId, const ANSICHAR* PropertyName, uint8* Params);
+	bool BroadcastDelegateCore(uint64 ObjectId, const ANSICHAR* PropertyName, uint8* Params);
 }
 
 namespace Bind_RsScript::NativeDelegates
 {
+	namespace ValueCodecNs = Rureal::Interop::ValueCodec;
+	// Legacy delegate exports keep their symbols/signatures; property kind resolution uses the codec layer.
 	static const FName RurealBinderName(TEXT("Bind_RsScript"));
 
 	enum class EBindingOperation : uint8
@@ -89,7 +92,18 @@ namespace Bind_RsScript::NativeDelegates
 			return nullptr;
 		}
 		FProperty* Property = Rureal::Script::FindScriptProperty(Owner, PropertyName);
-		return Rureal::Script::CanAccessPropertyStorage(Property, bForWrite) ? Property : nullptr;
+		if (!Rureal::Script::CanAccessPropertyStorage(Property, bForWrite))
+		{
+			return nullptr;
+		}
+		// Legacy delegate exports classify the resolved property through the generic value codec.
+		const ValueCodecNs::FRsValueCodec* Codec = ValueCodecNs::GetPropertyCodec(Property);
+		if (Codec == nullptr || (Codec->Kind != Rureal::Interop::EScriptTypeKind::Delegate
+			&& Codec->Kind != Rureal::Interop::EScriptTypeKind::DelegateSingle))
+		{
+			return nullptr;
+		}
+		return Property;
 	}
 
 	static bool ApplyBinding(EBindingOperation Operation, uint64 OwnerId, const ANSICHAR* PropertyName,
@@ -155,12 +169,12 @@ namespace Bind_RsScript::NativeDelegates
 		return false;
 	}
 
-	static bool AddDelegate(uint64 OwnerId, const ANSICHAR* PropertyName, uint64 TargetId, const ANSICHAR* FunctionName)
+	static bool AddDelegateImpl(uint64 OwnerId, const ANSICHAR* PropertyName, uint64 TargetId, const ANSICHAR* FunctionName)
 	{
 		return ApplyBinding(EBindingOperation::Add, OwnerId, PropertyName, TargetId, FunctionName);
 	}
 
-	static bool RemoveDelegate(uint64 OwnerId, const ANSICHAR* PropertyName, uint64 TargetId, const ANSICHAR* FunctionName)
+	static bool RemoveDelegateImpl(uint64 OwnerId, const ANSICHAR* PropertyName, uint64 TargetId, const ANSICHAR* FunctionName)
 	{
 		if (TargetId != 0)
 		{
@@ -195,12 +209,12 @@ namespace Bind_RsScript::NativeDelegates
 		return true;
 	}
 
-	static bool ContainsDelegate(uint64 OwnerId, const ANSICHAR* PropertyName, uint64 TargetId, const ANSICHAR* FunctionName)
+	static bool ContainsDelegateImpl(uint64 OwnerId, const ANSICHAR* PropertyName, uint64 TargetId, const ANSICHAR* FunctionName)
 	{
 		return ApplyBinding(EBindingOperation::Contains, OwnerId, PropertyName, TargetId, FunctionName);
 	}
 
-	static bool BroadcastDelegate(uint64 OwnerId, const ANSICHAR* PropertyName, uint8* Params)
+	static bool BroadcastDelegateImpl(uint64 OwnerId, const ANSICHAR* PropertyName, uint8* Params)
 	{
 		UObject* Owner = nullptr;
 		FProperty* Property = ResolveProperty(OwnerId, PropertyName, false, Owner);
@@ -250,7 +264,70 @@ namespace Bind_RsScript::NativeDelegates
 			}
 		}
 		// Keep owned-frame admission, snapshot dispatch and generation checks on the existing path.
-		return ::Bind_RsScript::BroadcastDelegate(OwnerId, PropertyName, Params);
+		return ::Bind_RsScript::BroadcastDelegateCore(OwnerId, PropertyName, Params);
+	}
+
+	static bool FindDelegateCell(
+		uint64 ObjectId,
+		const ANSICHAR* PropertyName,
+		UFunction*& OutFunction)
+	{
+		OutFunction = nullptr;
+		UObject* Object = Rureal::Script::ResolveObject(ObjectId);
+		FProperty* Property = Rureal::Script::FindScriptProperty(Object, PropertyName);
+		if (FMulticastDelegateProperty* Multicast = CastField<FMulticastDelegateProperty>(Property))
+		{
+			OutFunction = Multicast->SignatureFunction;
+		}
+		else if (FDelegateProperty* Single = CastField<FDelegateProperty>(Property))
+		{
+			OutFunction = Single->SignatureFunction;
+		}
+		return OutFunction != nullptr;
+	}
+
+
+	RUREAL_API bool ValueCodecReflectionDelegateOp(
+		uint64 OwnerId,
+		const ANSICHAR* PropertyName,
+		uint32 Op,
+		uint64 TargetId,
+		const ANSICHAR* FunctionName,
+		uint8* Params,
+		void** OutFunction,
+		Rureal::Interop::ValueCodec::FRsValueError* Error)
+	{
+		if (Error != nullptr)
+		{
+			Error->Clear();
+		}
+		if (Op == 0) // FindSignature
+		{
+			UFunction* Function = nullptr;
+			const bool bFound = FindDelegateCell(OwnerId, PropertyName, Function);
+			if (OutFunction != nullptr)
+			{
+				*OutFunction = bFound ? static_cast<void*>(Function) : nullptr;
+			}
+			return bFound;
+		}
+		if (Op == 1) // Add
+		{
+			return AddDelegateImpl(OwnerId, PropertyName, TargetId, FunctionName);
+		}
+		if (Op == 2) // Remove
+		{
+			return RemoveDelegateImpl(OwnerId, PropertyName, TargetId, FunctionName);
+		}
+		if (Op == 3) // Contains
+		{
+			return ContainsDelegateImpl(OwnerId, PropertyName, TargetId, FunctionName);
+		}
+		if (Op == 4) // Broadcast
+		{
+			return BroadcastDelegateImpl(OwnerId, PropertyName, Params);
+		}
+		return false;
 	}
 
 // Select the checked entry points without changing the wire binder, keys or native signature checks.
@@ -258,6 +335,6 @@ namespace Bind_RsScript::NativeDelegates
 #undef RUREAL_KEYED_BINDING
 #define RUREAL_KEYED_BINDING(Binder, FunctionName, Key, Result, ...) \
 	RUREAL_KEYED_BINDING_IMPL(Binder::NativeDelegates, FunctionName, Key, -1, Result, __VA_ARGS__)
-#include "../../../../Rust/crates/rureal-core/keyed_bindings_rsscript_delegates.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_rsscript_delegatecells.inl"
 #pragma pop_macro("RUREAL_KEYED_BINDING")
 }

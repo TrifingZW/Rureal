@@ -1,14 +1,8 @@
-//! 从导出的 JSON 解析得到的反射模型。
+//! 供渲染层消费的代码生成模型。
 //!
-//! 输入使用 schema v2，并携带独立的 IR 版本。
+//! 该模型由 `adapter` 从 `rureal-ir` 的已验证快照转换得到，不直接解析 JSON。
 
 use std::collections::BTreeMap;
-
-/// UHT JSON 的模式版本。
-pub const SCHEMA_VERSION: u64 = 2;
-
-/// UHT 导出与绑定生成之间的 IR 版本。
-pub const IR_VERSION: u64 = 1;
 
 /// 实际发射的具体适配入口。不同具体类型可以覆盖同一个 UE 通配节点。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,11 +15,24 @@ pub struct TypedThunkAdapter {
     pub rust_method: String,
 }
 
+/// 单个输入分片的受保护 ABI 指纹。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShardAbiFingerprint {
+    /// 报告与诊断使用的输入文件来源。
+    pub source: String,
+    /// 该快照计算得到的 ABI 指纹（`sha256:...`）。
+    pub fingerprint: String,
+}
+
 /// 一次生成运行的摘要。
 #[derive(Clone, Debug)]
 pub struct GenerateReport {
     /// 参与本次生成的输入文件。
     pub inputs: Vec<String>,
+    /// 完整输入集的 ABI 指纹（嵌入生成代码）。
+    pub abi_fingerprint: String,
+    /// 各输入分片的 ABI 指纹与来源，按输入文件排序顺序保留。
+    pub shard_fingerprints: Vec<ShardAbiFingerprint>,
     /// 解析到的类数量。
     pub classes: usize,
     /// 解析到的结构体数量。
@@ -38,7 +45,9 @@ pub struct GenerateReport {
     pub typed_thunk_adapters: Vec<TypedThunkAdapter>,
     /// 被网络语义隔离的函数及原因；包含完整 UE 身份，不计为可调用入口。
     pub rpc_exclusions: Vec<String>,
-    /// 本次生成是否改写了输出文件。
+    /// 本次生成对应的 C++ 胶水文件路径（模块 `.inl` 与目标聚合 `.inl`，按路径排序）。
+    pub generated_cpp_glue: Vec<String>,
+    /// 本次生成是否改写了 Rust 输出文件。
     pub changed: bool,
 }
 
@@ -200,56 +209,6 @@ pub(crate) enum ParamDirection {
 }
 
 impl ParamDirection {
-    pub(crate) fn from_snapshot_name(name: &str) -> Option<Self> {
-        match name {
-            "value" => Some(Self::In),
-            "in_out" | "ref" => Some(Self::InOut),
-            "constref" | "const" => Some(Self::ConstRef),
-            _ => Self::from_canonical_snapshot_name(name),
-        }
-    }
-
-    fn from_canonical_snapshot_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "in" => Self::In,
-            "out" => Self::Out,
-            "inout" => Self::InOut,
-            "const_ref" => Self::ConstRef,
-            _ => return None,
-        })
-    }
-
-    /// Classify a complete set of flags using the same table as the UHT exporter.
-    pub(crate) fn from_uht_flags(out: bool, by_ref: bool, is_const: bool) -> Self {
-        match rureal_sys::ue_param_direction(out, by_ref, is_const) {
-            rureal_sys::PARAM_DIRECTION_IN => Self::In,
-            rureal_sys::PARAM_DIRECTION_OUT => Self::Out,
-            rureal_sys::PARAM_DIRECTION_INOUT => Self::InOut,
-            rureal_sys::PARAM_DIRECTION_CONST_REF => Self::ConstRef,
-            _ => unreachable!("invalid UE parameter direction code"),
-        }
-    }
-
-    /// Partial flags may corroborate an explicit direction without fully determining it.
-    pub(crate) fn matches_uht_flags(
-        self,
-        out: Option<bool>,
-        by_ref: Option<bool>,
-        is_const: Option<bool>,
-    ) -> bool {
-        let possibilities = |flag: Option<bool>| flag.map_or([false, true], |bit| [bit; 2]);
-        for out in possibilities(out) {
-            for by_ref in possibilities(by_ref) {
-                for is_const in possibilities(is_const) {
-                    if Self::from_uht_flags(out, by_ref, is_const) == self {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
     pub(crate) fn reads_output(self) -> bool {
         matches!(self, Self::Out | Self::InOut)
     }
@@ -304,6 +263,7 @@ impl ParamDef {
 }
 
 /// 函数的反射入口类别。
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FunctionKind {
     Normal,
@@ -319,20 +279,6 @@ pub(crate) enum FunctionKind {
 }
 
 impl FunctionKind {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::Static => "static",
-            Self::BlueprintEvent => "blueprint_event",
-            Self::BlueprintPure => "blueprint_pure",
-            Self::Native => "native",
-            Self::Rpc => "rpc",
-            Self::CustomThunk => "custom_thunk",
-            Self::Wildcard => "wildcard",
-            Self::Cdo => "cdo",
-        }
-    }
-
     pub(crate) fn is_static_entry(self) -> bool {
         matches!(self, Self::Static | Self::Cdo)
     }

@@ -48,7 +48,6 @@
 #include "Kismet/KismetMathLibrary.h"
 #include "Kismet/KismetStringLibrary.h"
 #include "Misc/AutomationTest.h"
-#include "Types/RsDelegateTest.h"
 #endif
 
 DECLARE_RUREAL_BINDER(Bind_UReflection)
@@ -460,14 +459,14 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 
 		namespace OwnedFrameTraits
 		{
-			// Frame bits from the shared script_types.inl trait column. The host must not
-			// redefine the admission rule as separate property switches.
-			constexpr uint16 FrameLeaf = 1024;
-			constexpr uint16 FrameStruct = 2048;
-			constexpr uint16 FrameReference = 4096;
-			constexpr uint16 FrameEnum = 8192;
-			constexpr uint16 FrameContainer = 16384;
-			constexpr uint16 FrameContainerElement = 32768;
+			// Named frame capabilities from the shared type_capabilities.inl manifest.
+			// The host must not redefine the admission rule as separate property switches.
+			constexpr uint16 FrameLeaf = Rureal::Interop::ScriptTypeRules::DetachableFrameLeaf;
+			constexpr uint16 FrameStruct = Rureal::Interop::ScriptTypeRules::ForwardFrameStruct;
+			constexpr uint16 FrameReference = Rureal::Interop::ScriptTypeRules::ForwardFrameReference;
+			constexpr uint16 FrameEnum = Rureal::Interop::ScriptTypeRules::ForwardFrameEnum;
+			constexpr uint16 FrameContainer = Rureal::Interop::ScriptTypeRules::ForwardFrameContainer;
+			constexpr uint16 FrameContainerElement = Rureal::Interop::ScriptTypeRules::ForwardFrameContainerElement;
 
 			bool Has(Rureal::Interop::EScriptTypeKind Kind, uint16 Trait)
 			{
@@ -1123,12 +1122,12 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 		}
 	}
 
-	bool IsOwnedCallFrameBusy()
+	RUREAL_API bool IsOwnedCallFrameBusy()
 	{
 		return !IsInGameThread() || bInvalidatingOwnedCallFrames || ActiveOwnedCallOperations != 0;
 	}
 
-	FrameReuse::FSnapshot FrameReuse::Snapshot()
+	RUREAL_API FrameReuse::FSnapshot FrameReuse::Snapshot()
 	{
 		if (!IsInGameThread())
 		{
@@ -1147,7 +1146,7 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 	}
 
 #if WITH_DEV_AUTOMATION_TESTS
-	bool FrameReuse::SetModeForTest(bool bEnabled)
+	RUREAL_API bool FrameReuse::SetModeForTest(bool bEnabled)
 	{
 		if (!CanAccessOwnedFrames() || IsOwnedCallFrameBusy() || !OwnedCallFrames.IsEmpty())
 		{
@@ -1361,7 +1360,7 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 	}
 
 	// Count -1 queries only the shape. Leave the complete caller buffer untouched on failure.
-	int32 DescribeCallFrameV1(const void* RawFunction, const ANSICHAR* const* Names, int32 Count, int32* Out)
+	RUREAL_API int32 DescribeCallFrameV1(const void* RawFunction, const ANSICHAR* const* Names, int32 Count, int32* Out)
 	{
 		if (Out == nullptr || Count < -1 || Count > MAX_uint8 || (Count > 0 && Names == nullptr))
 		{
@@ -1425,7 +1424,7 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 
 
 	// The caller must already have resolved a live UFunction in the current generation.
-	void* CreateOwnedCallFrameV1(const void* RawFunction, int32 Size, int32 Alignment, uint64* OutId)
+	RUREAL_API void* CreateOwnedCallFrameV1(const void* RawFunction, int32 Size, int32 Alignment, uint64* OutId)
 	{
 		if (OutId == nullptr)
 		{
@@ -1546,7 +1545,7 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 		return Params;
 	}
 
-	void ReleaseOwnedCallFrameV1(uint64 Id)
+	RUREAL_API void ReleaseOwnedCallFrameV1(uint64 Id)
 	{
 		// Rust owns only the token and must release it on the game thread.
 		if (ensureMsgf(IsInGameThread(), TEXT("Owned call frames must be released on the game thread.")))
@@ -1626,7 +1625,7 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 			&& GetSlotCodecWidth(*Property, Codec.Slot) > 0;
 	}
 
-	int32 OwnedCallFrameContainerMatchV1(uint64 Id, const void* Params, int32 Index,
+	RUREAL_API int32 OwnedCallFrameContainerMatchV1(uint64 Id, const void* Params, int32 Index,
 		int32 Kind, int32 First, int32 Second)
 	{
 		if (!CanAccessOwnedFrames() || Index < -1)
@@ -2433,7 +2432,7 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 		return Invocation.IsCurrent();
 	}
 
-	bool InvokeRpc(UObject* Context, UFunction* Function, uint8* Params, uint8* ReturnAddress)
+	RUREAL_API bool InvokeRpc(UObject* Context, UFunction* Function, uint8* Params, uint8* ReturnAddress)
 	{
 		FOwnedCallInvocation Invocation;
 		FCallFramePlan Plan;
@@ -2559,66 +2558,6 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 	}
 
 #if WITH_DEV_AUTOMATION_TESTS
-	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsOwnedRpcCallFrameTest, "Rureal.Interop.OwnedRpcCallFrame",
-		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-	bool FRsOwnedRpcCallFrameTest::RunTest(const FString& Parameters)
-	{
-		TStrongObjectPtr<URsDelegateTestListener> Context(NewObject<URsDelegateTestListener>());
-		TStrongObjectPtr<UFunction> Function(NewObject<UFunction>(Context->GetClass()));
-		Function->FunctionFlags = FUNC_Native | FUNC_Net | FUNC_NetServer;
-		auto* String = new FStrProperty(Function.Get(), TEXT("Input"));
-		String->SetPropertyFlags(CPF_Parm);
-		Function->AddCppProperty(String);
-		Function->StaticLink(true);
-		Context->RpcProbeFunction = Function.Get();
-
-		FCallFramePlan Plan;
-		if (!TestTrue(TEXT("Build a one-string RPC frame without a return slot"), BuildCallFramePlan(Function.Get(), Plan)
-			&& Plan.Parameters.Num() == 1 && Plan.Return == nullptr))
-		{
-			return false;
-		}
-
-		uint64 ControlId = 0;
-		uint8* ControlParams = static_cast<uint8*>(CreateOwnedCallFrameV1(Function.Get(), Plan.Size, Plan.Alignment, &ControlId));
-		if (!TestNotNull(TEXT("Allocate the control frame"), ControlParams))
-		{
-			return false;
-		}
-		TestTrue(TEXT("A live frame dispatches locally"), InvokeRpc(Context.Get(), Function.Get(), ControlParams, nullptr));
-		TestEqual(TEXT("One local dispatch"), Context->RpcProbeLocalDispatches, 1);
-		ReleaseOwnedCallFrameV1(ControlId);
-
-		uint64 Id = 0;
-		uint8* Params = static_cast<uint8*>(CreateOwnedCallFrameV1(Function.Get(), Plan.Size, Plan.Alignment, &Id));
-		if (!TestNotNull(TEXT("Allocate the frame to retire"), Params))
-		{
-			return false;
-		}
-		*String->ContainerPtrToValuePtr<FString>(Params) = FString::ChrN(128, TEXT('x'));
-		const uint64 Before = DestroyedOwnedStringSlots;
-		bool bQueriedCallspace = false;
-		Context->OnRpcProbeCallspace.BindLambda([&]
-		{
-			bQueriedCallspace = true;
-			Rureal::Script::BumpReflectionGeneration();
-			TestTrue(TEXT("Retirement keeps the frame registered during callspace lookup"), OwnedCallFrames.Contains(Id));
-			TestEqual(TEXT("Destruction waits until InvokeRpc unwinds"), DestroyedOwnedStringSlots, Before);
-		});
-		TestFalse(TEXT("Retiring the frame during callspace lookup rejects the RPC"),
-			InvokeRpc(Context.Get(), Function.Get(), Params, nullptr));
-		Context->OnRpcProbeCallspace.Unbind();
-		TestTrue(TEXT("Callspace was queried"), bQueriedCallspace);
-		TestEqual(TEXT("Retired frame did not dispatch locally"), Context->RpcProbeLocalDispatches, 1);
-		TestEqual(TEXT("No remote dispatch"), Context->RpcProbeRemoteDispatches, 0);
-		TestFalse(TEXT("The retired frame is removed on return"), OwnedCallFrames.Contains(Id));
-		TestEqual(TEXT("The retired string slot is destroyed once"), DestroyedOwnedStringSlots, Before + 1);
-		ReleaseOwnedCallFrameV1(Id);
-		TestEqual(TEXT("Releasing the retired ID does not destroy again"), DestroyedOwnedStringSlots, Before + 1);
-		return true;
-	}
-
 	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsOwnedDelegateCallFrameTest, "Rureal.Interop.OwnedDelegateCallFrame",
 		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -3574,6 +3513,32 @@ DECLARE_RUREAL_BINDER(Bind_UReflection)
 		return FRsAsyncTaskTracker::Get().ScheduleBackgroundForToken(Callback, Destroy, Payload, Token);
 	}
 
+#if WITH_DEV_AUTOMATION_TESTS
+	namespace OwnedFrameTestSupport
+	{
+		RUREAL_API bool TestBuildCallFramePlan(UFunction* Function, int32& OutSize, int32& OutAlignment, int32& OutParamCount)
+		{
+			FCallFramePlan Plan;
+			if (!BuildCallFramePlan(Function, Plan)) { return false; }
+			OutSize = Plan.Size;
+			OutAlignment = Plan.Alignment;
+			OutParamCount = Plan.Parameters.Num();
+			return true;
+		}
+		RUREAL_API uint8* TestCreateOwnedCallFrame(const void* Function, int32 Size, int32 Alignment, uint64* OutId)
+		{
+			return static_cast<uint8*>(CreateOwnedCallFrameV1(Function, Size, Alignment, OutId));
+		}
+		RUREAL_API void TestReleaseOwnedCallFrame(uint64 Id) { ReleaseOwnedCallFrameV1(Id); }
+		RUREAL_API bool TestInvokeRpc(UObject* Context, UFunction* Function, uint8* Params)
+		{
+			return InvokeRpc(Context, Function, Params, nullptr);
+		}
+		RUREAL_API uint64 TestGetDestroyedOwnedStringSlots() { return DestroyedOwnedStringSlots; }
+		RUREAL_API bool TestOwnedFramesContains(uint64 Id) { return OwnedCallFrames.Contains(Id); }
+		RUREAL_API void TestBumpReflectionGeneration() { Rureal::Script::BumpReflectionGeneration(); }
+	}
+#endif
 #include "../../../../Rust/crates/rureal-core/keyed_bindings_ureflection.inl"
 #include "../../../../Rust/crates/rureal-core/reflection_bindings_ureflection.inl"
 }

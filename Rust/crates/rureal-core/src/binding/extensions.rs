@@ -9,6 +9,7 @@ use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 
 use crate::binding::binds;
+use crate::error::{ScriptError, ScriptErrorCode, ScriptResult};
 use crate::script::instanced_struct::FInstancedStruct;
 use crate::script::matrix::FMatrix;
 use crate::script::primary_asset::FPrimaryAssetId;
@@ -165,22 +166,46 @@ impl AssetManager {
         .unwrap_or_default()
     }
 
-    /// 主资产对应的软引用路径。
-    pub fn primary_asset_path(id: &FPrimaryAssetId) -> Option<FSoftObjectPath> {
-        let path = asset_manager_path()?;
+    /// 主资产对应的软引用路径；失败时保留具体错误分类。
+    pub(crate) fn try_primary_asset_path(id: &FPrimaryAssetId) -> ScriptResult<FSoftObjectPath> {
+        let target = format!("primary asset '{id}'");
+        if !id.is_valid() {
+            return Err(ScriptError::new(ScriptErrorCode::InvalidArgument)
+                .with_context("primary asset id is invalid")
+                .with_target(target, "primary_asset_path"));
+        }
         let (Ok(type_name), Ok(asset_name)) = (
             CString::new(id.primary_asset_type().as_str()),
             CString::new(id.primary_asset_name().as_str()),
         ) else {
-            return None;
+            return Err(ScriptError::new(ScriptErrorCode::InvalidUtf8)
+                .with_context("primary asset id contains NUL")
+                .with_target(target, "primary_asset_path"));
         };
-
-        read_text(|out, capacity| {
+        let Some(path) = asset_manager_path() else {
+            return Err(ScriptError::new(ScriptErrorCode::BindingsUnavailable)
+                .with_context("asset manager bindings unavailable")
+                .with_target(target, "primary_asset_path"));
+        };
+        let text = read_text(|out, capacity| {
             // SAFETY: 两个名称均以 NUL 结尾。
             unsafe { path(type_name.as_ptr(), asset_name.as_ptr(), out, capacity) }
         })
-        .and_then(|text| FSoftObjectPath::parse(&text))
-        .filter(FSoftObjectPath::is_valid)
+        .ok_or_else(|| {
+            ScriptError::new(ScriptErrorCode::NotFound)
+                .with_context("primary asset path could not be resolved")
+                .with_target(target.clone(), "primary_asset_path")
+        })?;
+        FSoftObjectPath::parse(&text).filter(FSoftObjectPath::is_valid).ok_or_else(|| {
+            ScriptError::new(ScriptErrorCode::NotFound)
+                .with_context("primary asset path could not be resolved")
+                .with_target(target, "primary_asset_path")
+        })
+    }
+
+    /// 主资产对应的软引用路径。
+    pub fn primary_asset_path(id: &FPrimaryAssetId) -> Option<FSoftObjectPath> {
+        Self::try_primary_asset_path(id).ok()
     }
 
     /// 主资产是否存在。
@@ -199,9 +224,17 @@ impl AssetManager {
         unsafe { has_asset(type_name.as_ptr(), asset_name.as_ptr()) }
     }
 
-    /// 同步加载主资产。
+    /// 同步加载主资产；兼容包装，内部保留具体错误分类。
     pub fn load_primary_asset(id: &FPrimaryAssetId) -> Option<ObjectPtr> {
-        Self::primary_asset_path(id)?.resolve_object()
+        Self::try_load_primary_asset(id).ok()
+    }
+
+    /// 同步加载主资产，区分无效标识、非法 UTF-8、缺少绑定和解析失败。
+    pub(crate) fn try_load_primary_asset(id: &FPrimaryAssetId) -> ScriptResult<ObjectPtr> {
+        let target = format!("primary asset '{id}'");
+        let path = Self::try_primary_asset_path(id)
+            .map_err(|error| error.with_target(target.clone(), "load_primary_asset"))?;
+        load_primary_asset_from_path(&target, &path)
     }
 
     /// 异步加载主资产。
@@ -210,6 +243,12 @@ impl AssetManager {
     ) -> crate::runtime::async_load::AsyncPrimaryAsset<T> {
         crate::runtime::async_load::load_primary_asset(id)
     }
+}
+
+/// 将主资产路径解析为对象，并保留主资产加载的诊断位置。
+fn load_primary_asset_from_path(target: &str, path: &FSoftObjectPath) -> ScriptResult<ObjectPtr> {
+    path.try_resolve_object()
+        .map_err(|error| error.with_target(target.to_string(), "load_primary_asset"))
 }
 
 /// 数据表行访问。
@@ -226,7 +265,7 @@ impl DataTable {
         }
     }
 
-    /// 按资产路径加载数据表。
+    /// 按资产路径加载数据表；兼容包装，内部通过 `ObjectPtr::load` 的 `ScriptResult` 桥接后丢弃错误。
     pub fn load(path: &str) -> Option<Self> {
         ObjectPtr::load(path).map(Self::from_object)
     }
@@ -324,71 +363,123 @@ impl DataTable {
     }
 }
 
-fn subsystem_object(read: impl FnOnce() -> *mut c_void) -> Option<UObj<()>> {
-    let raw = read();
-    if raw.is_null() {
-        return None;
-    }
-
-    let id = unsafe { ObjectPtr::from_raw(raw) }.id();
-    (id != 0).then(|| UObj::from_id(id))
+fn subsystem_error(
+    code: ScriptErrorCode,
+    message: &str,
+    class_path: &str,
+    operation: &str,
+) -> ScriptError {
+    ScriptError::new(code)
+        .with_context(message)
+        .with_target(format!("subsystem '{class_path}'"), operation)
 }
 
-/// 获取引擎子系统。
-pub fn engine_subsystem<T: ?Sized>(class_path: &str) -> Option<UObj<T>> {
-    let get = subsystem_engine()?;
-    let class_path = CString::new(class_path).ok()?;
+fn subsystem_path(class_path: &str, operation: &str) -> ScriptResult<CString> {
+    if class_path.is_empty() {
+        return Err(subsystem_error(
+            ScriptErrorCode::InvalidArgument,
+            "subsystem class path is empty",
+            class_path,
+            operation,
+        ));
+    }
+    CString::new(class_path).map_err(|_| {
+        subsystem_error(
+            ScriptErrorCode::InvalidUtf8,
+            "subsystem class path contains NUL",
+            class_path,
+            operation,
+        )
+    })
+}
+
+fn subsystem_binding_missing(class_path: &str, operation: &str) -> ScriptError {
+    subsystem_error(
+        ScriptErrorCode::BindingsUnavailable,
+        "subsystem bindings unavailable",
+        class_path,
+        operation,
+    )
+}
+
+fn acquire_subsystem<T: ?Sized>(
+    raw: *mut c_void,
+    class_path: &str,
+    operation: &str,
+) -> ScriptResult<UObj<T>> {
+    if raw.is_null() {
+        return Err(subsystem_error(
+            ScriptErrorCode::NotFound,
+            "subsystem object not found",
+            class_path,
+            operation,
+        ));
+    }
+    // SAFETY: 非空指针由宿主子系统解析返回，仅用于读取对象 id 与取得强引用。
+    let id = unsafe { ObjectPtr::from_raw(raw) }.id();
+    if id == 0 {
+        return Err(subsystem_error(
+            ScriptErrorCode::NotFound,
+            "subsystem resolution returned an invalid object id",
+            class_path,
+            operation,
+        ));
+    }
+    UObj::acquire(id)
+        .map_err(|error| error.with_target(format!("subsystem '{class_path}'"), operation))
+}
+
+/// 获取引擎子系统并持有拥有强引用的非空句柄；失败返回带上下文的错误。
+pub fn engine_subsystem<T: ?Sized>(class_path: &str) -> ScriptResult<UObj<T>> {
+    let path = subsystem_path(class_path, "engine_subsystem")?;
+    let get = subsystem_engine()
+        .ok_or_else(|| subsystem_binding_missing(class_path, "engine_subsystem"))?;
 
     // SAFETY: 类路径以 NUL 结尾且在调用期间有效。
-    let raw = unsafe { get(class_path.as_ptr()) };
-    if raw.is_null() {
-        return None;
-    }
-
-    let id = unsafe { ObjectPtr::from_raw(raw) }.id();
-    (id != 0).then(|| UObj::from_id(id))
+    let raw = unsafe { get(path.as_ptr()) };
+    acquire_subsystem(raw, class_path, "engine_subsystem")
 }
 
-/// 获取 GameInstance 子系统。
+/// 获取 GameInstance 子系统并持有拥有强引用的非空句柄；失败返回带上下文的错误。
 pub fn game_instance_subsystem<T: ?Sized>(
     world_context: ObjectPtr,
     class_path: &str,
-) -> Option<UObj<T>> {
-    let get = subsystem_game_instance()?;
-    let class_path = CString::new(class_path).ok()?;
+) -> ScriptResult<UObj<T>> {
+    let path = subsystem_path(class_path, "game_instance_subsystem")?;
+    let get = subsystem_game_instance()
+        .ok_or_else(|| subsystem_binding_missing(class_path, "game_instance_subsystem"))?;
 
-    subsystem_object(|| {
-        // SAFETY: 两个参数在调用期间有效。
-        unsafe { get(world_context.id(), class_path.as_ptr()) }
-    })
-    .map(|object| UObj::from_id(object.id()))
+    // SAFETY: 两个参数在调用期间有效。
+    let raw = unsafe { get(world_context.id(), path.as_ptr()) };
+    acquire_subsystem(raw, class_path, "game_instance_subsystem")
 }
 
-/// 获取本地玩家子系统。
+/// 获取本地玩家子系统并持有拥有强引用的非空句柄；失败返回带上下文的错误。
 pub fn local_player_subsystem<T: ?Sized>(
     player_context: ObjectPtr,
     class_path: &str,
-) -> Option<UObj<T>> {
-    let get = subsystem_local_player()?;
-    let class_path = CString::new(class_path).ok()?;
+) -> ScriptResult<UObj<T>> {
+    let path = subsystem_path(class_path, "local_player_subsystem")?;
+    let get = subsystem_local_player()
+        .ok_or_else(|| subsystem_binding_missing(class_path, "local_player_subsystem"))?;
 
-    subsystem_object(|| {
-        // SAFETY: 两个参数在调用期间有效。
-        unsafe { get(player_context.id(), class_path.as_ptr()) }
-    })
-    .map(|object| UObj::from_id(object.id()))
+    // SAFETY: 两个参数在调用期间有效。
+    let raw = unsafe { get(player_context.id(), path.as_ptr()) };
+    acquire_subsystem(raw, class_path, "local_player_subsystem")
 }
 
-/// 获取世界子系统。
-pub fn world_subsystem<T: ?Sized>(world_context: ObjectPtr, class_path: &str) -> Option<UObj<T>> {
-    let get = subsystem_world()?;
-    let class_path = CString::new(class_path).ok()?;
+/// 获取世界子系统并持有拥有强引用的非空句柄；失败返回带上下文的错误。
+pub fn world_subsystem<T: ?Sized>(
+    world_context: ObjectPtr,
+    class_path: &str,
+) -> ScriptResult<UObj<T>> {
+    let path = subsystem_path(class_path, "world_subsystem")?;
+    let get = subsystem_world()
+        .ok_or_else(|| subsystem_binding_missing(class_path, "world_subsystem"))?;
 
-    subsystem_object(|| {
-        // SAFETY: 两个参数在调用期间有效。
-        unsafe { get(world_context.id(), class_path.as_ptr()) }
-    })
-    .map(|object| UObj::from_id(object.id()))
+    // SAFETY: 两个参数在调用期间有效。
+    let raw = unsafe { get(world_context.id(), path.as_ptr()) };
+    acquire_subsystem(raw, class_path, "world_subsystem")
 }
 
 /// 字符串表查询。
@@ -1221,7 +1312,49 @@ mod tests {
         assert!(table.row_names().is_empty());
         assert!(!table.has_row("Row"));
         assert_eq!(table.row_struct_path(), None);
-        assert_eq!(engine_subsystem::<()>("/Script/Engine.Test"), None);
+        let unavailable = engine_subsystem::<()>("/Script/Engine.Test").unwrap_err();
+        assert_eq!(unavailable.code(), ScriptErrorCode::BindingsUnavailable);
+        let context = unavailable.context().expect("context");
+        assert_eq!(context.target.as_deref(), Some("subsystem '/Script/Engine.Test'"));
+        assert_eq!(context.member.as_deref(), Some("engine_subsystem"));
+        assert_eq!(context.message, "subsystem bindings unavailable");
+
+        let empty = engine_subsystem::<()>("").unwrap_err();
+        assert_eq!(empty.code(), ScriptErrorCode::InvalidArgument);
+        assert_eq!(empty.context().expect("context").message, "subsystem class path is empty");
+        let nul = engine_subsystem::<()>("bad\0path").unwrap_err();
+        assert_eq!(nul.code(), ScriptErrorCode::InvalidUtf8);
+        assert_eq!(nul.context().expect("context").message, "subsystem class path contains NUL");
+
+        assert_eq!(
+            AssetManager::try_primary_asset_path(&FPrimaryAssetId::default()).unwrap_err().code(),
+            ScriptErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            AssetManager::try_primary_asset_path(&FPrimaryAssetId::new("Character", "Hero"))
+                .unwrap_err()
+                .code(),
+            ScriptErrorCode::BindingsUnavailable
+        );
+
+        for function_name in
+            ["game_instance_subsystem", "local_player_subsystem", "world_subsystem"]
+        {
+            let error = match function_name {
+                "game_instance_subsystem" => {
+                    game_instance_subsystem::<()>(ObjectPtr::null(), "/Script/Engine.Test")
+                        .unwrap_err()
+                }
+                "local_player_subsystem" => {
+                    local_player_subsystem::<()>(ObjectPtr::null(), "/Script/Engine.Test")
+                        .unwrap_err()
+                }
+                _ => world_subsystem::<()>(ObjectPtr::null(), "/Script/Engine.Test").unwrap_err(),
+            };
+            assert_eq!(error.code(), ScriptErrorCode::BindingsUnavailable);
+            let context = error.context().expect("context");
+            assert_eq!(context.member.as_deref(), Some(function_name));
+        }
         assert!(!is_gameplay_tag_valid("Test.Tag"));
         assert_eq!(register_gameplay_tag("Test.Tag", ""), None);
     }

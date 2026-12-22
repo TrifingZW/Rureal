@@ -3,8 +3,11 @@
 #include "CoreMinimal.h"
 #include "Framework/Commands/Commands.h"
 
+class FRsEditorCommands;
+UE_DECLARE_TCOMMANDS(class FRsEditorCommands, RUREALEDITOR_API)
+
 /** Rureal 的编辑器命令集合。 */
-class FRsEditorCommands : public TCommands<FRsEditorCommands>
+class RUREALEDITOR_API FRsEditorCommands : public TCommands<FRsEditorCommands>
 {
 public:
 	FRsEditorCommands();

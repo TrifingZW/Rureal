@@ -345,17 +345,10 @@ namespace Rureal::Benchmark
 			FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
 			// 身份记录本轮选定的目标，成功注册和实际执行另由各行状态证明。
 			const bool bRequireDedicatedRust = FParse::Param(FCommandLine::Get(), TEXT("RurealBenchmarkRequireRust"));
-			const TCHAR* RustFixture = TEXT("ARurealBenchmarkActor");
-			URsClass* Rust = Host.FindScriptClass(RustFixture);
+			FString RustFixture = TEXT("ARurealBenchmarkActor");
+			FParse::Value(FCommandLine::Get(), TEXT("RurealBenchmarkRust="), RustFixture);
+			URsClass* Rust = Host.FindScriptClass(FName(*RustFixture));
 			const bool bDedicatedRust = Rust != nullptr;
-			if (!Rust && !bRequireDedicatedRust)
-			{
-				Rust = Host.FindScriptClass(TEXT("ATestRustActor"));
-				if (Rust)
-				{
-					RustFixture = TEXT("ATestRustActor");
-				}
-			}
 			const TCHAR* SharpError = nullptr;
 			UClass* Sharp = FindSharpClass(SharpError);
 			const bool bRequireSharp = Sharp || SharpError
@@ -372,10 +365,10 @@ namespace Rureal::Benchmark
 				}
 				else
 				{
-					Test->AddInfo(TEXT("Dedicated Rust fixture absent; only the legacy Rust workloads are required."));
+					Test->AddInfo(TEXT("Dedicated ARurealBenchmarkActor fixture absent; Rust rows remain NotRun."));
 				}
 			}
-			const FString Identity = MakeIdentity(RustFixture);
+			const FString Identity = MakeIdentity(*RustFixture);
 			if (Identity.IsEmpty())
 			{
 				UE_LOG(LogRurealEditor, Error, TEXT("Stack benchmark: incomplete or invalid machine/build identity."));

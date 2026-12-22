@@ -9,6 +9,7 @@ use core::ops::{Add, Div, Mul, Neg, Sub};
 use rureal_sys as sys;
 
 use crate::script::class::StructSync;
+use crate::script::dynamic;
 use crate::script::structure::{ScriptStructBlittable, ScriptStructInfo};
 use crate::script::value::{Path, PropertyValueEncoder, RurealValue};
 
@@ -116,13 +117,34 @@ macro_rules! define_vector {
 
         impl StructSync for $name {
             fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
-                let path = Path::new(property_name);
-                $(self.$field = <$scalar>::read_property(object_id, &path.with_field($ue));)+
+                $(self.$field = dynamic::read_field(object_id, property_name, $ue);)+
+            }
+
+            fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+                let Some(value) = (|| {
+                    Some(Self::new($(
+                        dynamic::try_read_field::<$scalar>(object_id, property_name, $ue)?
+                    ),+))
+                })() else {
+                    return false;
+                };
+                *self = value;
+                true
             }
 
             fn sync_to_host(&self, object_id: u64, property_name: &str) {
-                let path = Path::new(property_name);
-                $(self.$field.write_property(object_id, &path.with_field($ue));)+
+                $(dynamic::write_field(object_id, property_name, $ue, &self.$field);)+
+            }
+
+            fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+                $(dynamic::try_write_field_number(
+                    object_id,
+                    property_name,
+                    $ue,
+                    <$scalar as RurealValue>::KIND,
+                    self.$field as f64,
+                ) &&)+
+                true
             }
         }
 
@@ -131,6 +153,12 @@ macro_rules! define_vector {
 
             fn read_property(object_id: u64, path: &Path) -> Self {
                 Self::new($(<$scalar>::read_property(object_id, &path.with_field($ue))),+)
+            }
+
+            fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+                Some(Self::new($(
+                    <$scalar>::try_read_property(object_id, &path.with_field($ue))?
+                ),+))
             }
 
             fn write_property(&self, object_id: u64, path: &Path) {
@@ -289,6 +317,129 @@ define_vector!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CStr;
+    use std::sync::LazyLock;
+
+    use crate::binds::{ReflectionBinds, delegate_test_support::with_reflection};
+
+    unsafe extern "C" fn path_read(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        out: *mut sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if out.is_null()
+            || path.is_null()
+            || !matches!(kind, sys::SCRIPT_TYPE_FLOAT | sys::SCRIPT_TYPE_DOUBLE)
+            || mode != sys::VALUE_MODE_NUMBER as u32
+        {
+            return false;
+        }
+        // SAFETY: The host lends a live path and writes only into the provided payload.
+        unsafe {
+            let path = &*path;
+            let field = if path.field.is_null() {
+                ""
+            } else {
+                match CStr::from_ptr(path.field).to_str() {
+                    Ok(field) => field,
+                    Err(_) => return false,
+                }
+            };
+            let component = match field {
+                "X" => 1.0,
+                "Y" => 2.0,
+                "Z" => 3.0,
+                "W" => 4.0,
+                _ => return false,
+            };
+            let fraction = if kind == sys::SCRIPT_TYPE_FLOAT {
+                0.5
+            } else {
+                0.0
+            };
+            (*out).number = match object_id {
+                1 => 0.0,
+                2 => component + fraction,
+                _ => return false,
+            };
+        }
+        true
+    }
+
+    unsafe extern "C" fn path_write(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        payload: *const sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if object_id != 2
+            || path.is_null()
+            || payload.is_null()
+            || !matches!(kind, sys::SCRIPT_TYPE_FLOAT | sys::SCRIPT_TYPE_DOUBLE)
+            || mode != sys::VALUE_MODE_NUMBER as u32
+        {
+            return false;
+        }
+        // SAFETY: The host lends a live path and reads only the provided payload.
+        unsafe {
+            let path = &*path;
+            let field = if path.field.is_null() {
+                ""
+            } else {
+                match CStr::from_ptr(path.field).to_str() {
+                    Ok(field) => field,
+                    Err(_) => return false,
+                }
+            };
+            matches!(field, "X" | "Y" | "Z" | "W")
+        }
+    }
+
+    static REFLECTION: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+        let mut reflection = ReflectionBinds::unused_for_test();
+        reflection.value_codec_reflection_path_read = path_read;
+        reflection.value_codec_reflection_path_write = path_write;
+        reflection
+    });
+
+    #[test]
+    fn checked_sync_and_read_accept_zero_and_report_host_failures() {
+        with_reflection(&REFLECTION, || {
+            let path = Path::new("Vector");
+            let mut vector2 = FVector2f::new(9.0, 9.0);
+            assert!(vector2.try_sync_from_host(1, "Vector"));
+            assert_eq!(vector2, FVector2f::ZERO);
+            assert!(vector2.try_sync_from_host(2, "Vector"));
+            assert_eq!(vector2, FVector2f::new(1.5, 2.5));
+            assert!(!vector2.try_sync_from_host(3, "Vector"));
+            assert_eq!(vector2, FVector2f::new(1.5, 2.5));
+            assert!(vector2.try_sync_to_host(2, "Vector"));
+            assert!(!vector2.try_sync_to_host(3, "Vector"));
+            assert_eq!(FVector2f::try_read_property(1, &path), Some(FVector2f::ZERO));
+            assert_eq!(FVector2f::try_read_property(2, &path), Some(FVector2f::new(1.5, 2.5)));
+            assert_eq!(FVector2f::try_read_property(3, &path), None);
+
+            let mut vector4 = FVector4::new(9.0, 9.0, 9.0, 9.0);
+            assert!(vector4.try_sync_from_host(2, "Vector"));
+            assert_eq!(vector4, FVector4::new(1.0, 2.0, 3.0, 4.0));
+            assert!(vector4.try_sync_to_host(2, "Vector"));
+            assert!(!vector4.try_sync_to_host(3, "Vector"));
+            assert_eq!(
+                FVector4::try_read_property(2, &path),
+                Some(FVector4::new(1.0, 2.0, 3.0, 4.0))
+            );
+            assert_eq!(FVector4::try_read_property(3, &path), None);
+        });
+    }
 
     #[test]
     fn vector_arithmetic() {

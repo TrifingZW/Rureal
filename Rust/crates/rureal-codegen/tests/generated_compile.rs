@@ -1,9 +1,23 @@
 //! Compiles representative generated bindings without an Unreal Editor session.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rureal_codegen::compile_fixture::compile_module;
+use serde_json::{Value, json};
+
+use common::{
+    FUNC_EVENT, FUNC_NATIVE, FUNC_NET, FUNC_NET_SERVER, array_type, capabilities, class,
+    class_type, class_with_interfaces, class_with_super, delegate_property, enum_type, enumeration,
+    external_type, field, field_path_type, function_with, interface, interface_type,
+    lazy_object_type, map_type, object_type, object_type_path, optional_type, ordinary_function,
+    ordinary_function_with_metadata, param, param_with_default, property, property_with_default,
+    property_with_metadata, read_only_field, read_only_property, scalar, set_type,
+    snapshot_with_external, soft_object_type, static_function, string, struct_type, structure,
+    structure_with_alignment, unsupported_type, variant, weak_object_type,
+};
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
@@ -20,20 +34,14 @@ fn schema_directory(shards: &[(&str, &str)]) -> PathBuf {
     directory
 }
 
-/// Generate a current module with no enums and return its source.
-fn generate_basic(classes: &str, structs: &str) -> String {
-    generate_extended(classes, structs, "[]")
+fn generate_types(types: Vec<Value>) -> String {
+    generate_with_external(types, Vec::new())
 }
 
-/// Generate a current module from a class/struct/enum shard.
-fn generate_extended(classes: &str, structs: &str, enums: &str) -> String {
-    let schema = rureal_codegen::SCHEMA_VERSION;
-    let ir = rureal_codegen::IR_VERSION;
+fn generate_with_external(types: Vec<Value>, external: Vec<Value>) -> String {
     let input = schema_directory(&[(
         "Fixture.rureal.json",
-        &format!(
-            "{{\"schemaVersion\": {schema}, \"irVersion\": {ir}, \"classes\": {classes}, \"structs\": {structs}, \"enums\": {enums}}}"
-        ),
+        &snapshot_with_external(types, external).to_string(),
     )]);
     let output = input.join("generated.rs");
     let report = rureal_codegen::generate(&input, &output).expect("generation succeeds");
@@ -45,45 +53,53 @@ fn generate_extended(classes: &str, structs: &str, enums: &str) -> String {
 
 #[test]
 fn mirror_write_capabilities_generated_module_compiles() {
-    let source = generate_basic(
-        r#"[{
-            "name": "UWriteFixture", "path": "/Script/Fixture.WriteFixture",
-            "interfaces": [], "functions": [],
-            "properties": [
-                {"name": "Partial", "type": {"kind": "struct", "path": "/Script/Fixture.Partial"}},
-                {"name": "Blocked", "type": {"kind": "struct", "path": "/Script/Fixture.Blocked"}},
-                {"name": "AllReadOnly", "type": {"kind": "struct", "path": "/Script/Fixture.AllReadOnly"}},
-                {"name": "Empty", "type": {"kind": "struct", "path": "/Script/Fixture.Empty"}},
-                {"name": "Complete", "type": {"kind": "struct", "path": "/Script/Fixture.Complete"}},
-                {"name": "ArrayOk", "type": {"kind": "array", "inner": {"kind": "struct", "path": "/Script/Fixture.Complete"}}},
-                {"name": "ArrayPartial", "type": {"kind": "array", "inner": {"kind": "struct", "path": "/Script/Fixture.Partial"}}},
-                {"name": "OptionalOk", "type": {"kind": "optional", "inner": {"kind": "struct", "path": "/Script/Fixture.Complete"}}},
-                {"name": "OptionalPartial", "type": {"kind": "optional", "inner": {"kind": "struct", "path": "/Script/Fixture.Partial"}}},
-                {"name": "MapOk", "type": {"kind": "map", "key": {"kind": "int32"}, "value": {"kind": "struct", "path": "/Script/Fixture.Complete"}}},
-                {"name": "MapPartial", "type": {"kind": "map", "key": {"kind": "int32"}, "value": {"kind": "struct", "path": "/Script/Fixture.Partial"}}},
-                {"name": "MapBlocked", "type": {"kind": "map", "key": {"kind": "int32"}, "value": {"kind": "struct", "path": "/Script/Fixture.Blocked"}}},
-                {"name": "NestedOk", "type": {"kind": "array", "inner": {"kind": "array", "inner": {"kind": "struct", "path": "/Script/Fixture.Complete"}}}},
-                {"name": "NestedPartial", "type": {"kind": "array", "inner": {"kind": "array", "inner": {"kind": "struct", "path": "/Script/Fixture.Partial"}}}}
-            ]
-        }]"#,
-        r#"[
-            {"name": "FPartial", "path": "/Script/Fixture.Partial", "fields": [
-                {"name": "ReadOnlyValue", "type": {"kind": "int32"}, "readOnly": true},
-                {"name": "WritableValue", "type": {"kind": "int32"}}
-            ]},
-            {"name": "FBlocked", "path": "/Script/Fixture.Blocked", "fields": [
-                {"name": "OtherwiseWritable", "type": {"kind": "int32"}},
-                {"name": "NativeSetter", "type": {"kind": "int32"}, "propertyReplacementUnsupported": true}
-            ]},
-            {"name": "FAllReadOnly", "path": "/Script/Fixture.AllReadOnly", "fields": [
-                {"name": "Count", "type": {"kind": "int32"}, "readOnly": true}
-            ]},
-            {"name": "FEmpty", "path": "/Script/Fixture.Empty", "fields": []},
-            {"name": "FComplete", "path": "/Script/Fixture.Complete", "fields": [
-                {"name": "CompleteValue", "type": {"kind": "int32"}}
-            ]}
-        ]"#,
-    );
+    let partial = "/Script/Fixture.Partial";
+    let blocked = "/Script/Fixture.Blocked";
+    let all_read_only = "/Script/Fixture.AllReadOnly";
+    let empty = "/Script/Fixture.Empty";
+    let complete = "/Script/Fixture.Complete";
+    let source = generate_types(vec![
+        class(
+            "UWriteFixture",
+            "/Script/Fixture.WriteFixture",
+            vec![
+                property("Partial", struct_type(partial)),
+                property("Blocked", struct_type(blocked)),
+                property("AllReadOnly", struct_type(all_read_only)),
+                property("Empty", struct_type(empty)),
+                property("Complete", struct_type(complete)),
+                property("ArrayOk", array_type(struct_type(complete))),
+                property("ArrayPartial", array_type(struct_type(partial))),
+                property("OptionalOk", optional_type(struct_type(complete))),
+                property("OptionalPartial", optional_type(struct_type(partial))),
+                property("MapOk", map_type(scalar("Int32"), struct_type(complete))),
+                property("MapPartial", map_type(scalar("Int32"), struct_type(partial))),
+                property("MapBlocked", map_type(scalar("Int32"), struct_type(blocked))),
+                property("NestedOk", array_type(array_type(struct_type(complete)))),
+                property("NestedPartial", array_type(array_type(struct_type(partial)))),
+            ],
+            Vec::new(),
+        ),
+        structure(
+            "FPartial",
+            partial,
+            vec![
+                read_only_field("ReadOnlyValue", scalar("Int32")),
+                field("WritableValue", scalar("Int32")),
+            ],
+        ),
+        structure(
+            "FBlocked",
+            blocked,
+            vec![
+                field("OtherwiseWritable", scalar("Int32")),
+                common::no_replacement_field("NativeSetter", scalar("Int32")),
+            ],
+        ),
+        structure("FAllReadOnly", all_read_only, vec![read_only_field("Count", scalar("Int32"))]),
+        structure("FEmpty", empty, Vec::new()),
+        structure("FComplete", complete, vec![field("CompleteValue", scalar("Int32"))]),
+    ]);
 
     for property in ["partial", "complete", "array_ok", "optional_ok", "map_ok", "nested_ok"] {
         assert!(source.contains(&format!("pub fn {property}(")), "missing getter for {property}");
@@ -142,32 +158,24 @@ fn mirror_write_capabilities_generated_module_compiles() {
 
 #[test]
 fn enum_mirror_getters_use_checked_option_reads() {
-    let mut source = generate_extended(
-        r#"[{
-            "name": "UEnumReadFixture",
-            "path": "/Script/Fixture.EnumReadFixture",
-            "interfaces": [], "functions": [],
-            "properties": [
-                {"name": "Kind", "type": {"kind": "enum", "path": "/Script/Fixture.Kind"}},
-                {"name": "Kinds", "type": {"kind": "array", "inner": {"kind": "enum", "path": "/Script/Fixture.Kind"}}},
-                {"name": "MaybeKind", "type": {"kind": "optional", "inner": {"kind": "enum", "path": "/Script/Fixture.Kind"}}},
-                {"name": "State", "type": {"kind": "struct", "path": "/Script/Fixture.State"}},
-                {"name": "Count", "type": {"kind": "int32"}}
-            ]
-        }]"#,
-        r#"[{
-            "name": "FState",
-            "path": "/Script/Fixture.State",
-            "fields": [{"name": "Kind", "type": {"kind": "enum", "path": "/Script/Fixture.Kind"}}]
-        }]"#,
-        r#"[{
-            "name": "EKind",
-            "path": "/Script/Fixture.Kind",
-            "underlying": "uint8",
-            "flags": false,
-            "values": [{"name": "Zero", "value": 0}, {"name": "One", "value": 1}]
-        }]"#,
-    );
+    let kind = "/Script/Fixture.Kind";
+    let state = "/Script/Fixture.State";
+    let mut source = generate_types(vec![
+        class(
+            "UEnumReadFixture",
+            "/Script/Fixture.EnumReadFixture",
+            vec![
+                property("Kind", enum_type(kind, "UInt8", false)),
+                property("Kinds", array_type(enum_type(kind, "UInt8", false))),
+                property("MaybeKind", optional_type(enum_type(kind, "UInt8", false))),
+                property("State", struct_type(state)),
+                property("Count", scalar("Int32")),
+            ],
+            Vec::new(),
+        ),
+        structure("FState", state, vec![field("Kind", enum_type(kind, "UInt8", false))]),
+        enumeration("EKind", kind, "UInt8", false, vec![variant("Zero", 0), variant("One", 1)]),
+    ]);
 
     for method in ["kind", "kinds", "maybe_kind", "state"] {
         assert!(
@@ -176,12 +184,12 @@ fn enum_mirror_getters_use_checked_option_reads() {
         );
         let (_, rest) = source.split_once(&format!("pub fn {method}(&self)")).expect("getter");
         let (body, _) = rest.split_once("\n    }\n").expect("getter body");
-        assert!(body.contains("::try_read_property("), "unchecked {method}");
-        assert!(!body.contains("::read_property("), "infallible {method}");
+        assert!(body.contains(&format!("self.try_get_{method}()")), "unchecked {method}");
+        assert!(!body.contains("Path::new"), "legacy path in {method}");
     }
     assert!(source.contains("pub fn count(&self) -> i32"));
     assert!(source.contains("Some(Self::from_raw(bits as u8))"));
-    assert!(source.contains("try_get_element_bits("));
+    assert!(source.contains("try_get_element_bits_path("));
 
     source.push_str(
         "\nconst _: fn(&UEnumReadFixture) -> Option<EKind> = UEnumReadFixture::kind;\n\
@@ -209,60 +217,102 @@ fn stale_snapshots_require_regeneration() {
 /// Representative generated call shapes must type-check.
 #[test]
 fn basic_schema_generated_module_compiles() {
-    let mut source = generate_basic(
-        r#"[{
-            "name": "UCompileFixture",
-            "path": "/Script/RurealFixture.CompileFixture",
-                        "interfaces": [], "properties": [],
-            "functions": [
-                {"name": "Scalars", "params": [
-                    {"name": "I", "type": {"kind": "int32"}},
-                    {"name": "W", "type": {"kind": "uint64"}},
-                    {"name": "B", "type": {"kind": "bool"}},
-                    {"name": "S", "type": {"kind": "string"}},
-                    {"name": "Utf8", "type": {"kind": "utf8_string"}}
-                ]},
-                {"name": "UnsupportedStruct", "params": [
-                    {"name": "V", "type": {"kind": "struct", "name": "FPoint"}}
-                ]},
-                {"name": "Returns", "params": [], "return": {"kind": "int64"}},
-                {"name": "Containers", "params": [
-                    {"name": "Values", "type": {"kind": "array", "inner": {"kind": "int32"}}},
-                    {"name": "Names", "type": {"kind": "map", "key": {"kind": "string"}, "value": {"kind": "name"}}},
-                    {"name": "Tags", "type": {"kind": "set", "inner": {"kind": "string"}}}
-                ]},
-                {"name": "References", "params": [
-                    {"name": "Input", "type": {"kind": "object"}},
-                    {"name": "ConstRef", "type": {"kind": "interface"}, "ref": true, "const": true}
-                ]},
-                {"name": "AnsiLabels", "params": [
-                    {"name": "Labels", "type": {"kind": "array", "inner": {"kind": "AnsiStrProperty"}}}
-                ]},
-                {"name": "VerseType", "params": [], "return": {"kind": "VerseClassProperty"}},
-                {"name": "ObjectArray", "params": [], "return": {
-                    "kind": "array", "inner": {"kind": "object", "path": "/Script/Engine.Actor"}
-                }},
-                {"name": "NameKey", "params": [
-                    {"name": "Lookup", "type": {"kind": "map", "key": {"kind": "name"}, "value": {"kind": "int32"}}}
-                ]},
-                {"name": "NameSet", "params": [], "return": {"kind": "set", "inner": {"kind": "name"}}},
-                {"name": "Static", "static": true, "params": [], "return": {"kind": "int64"}}
-            ]
-        }]"#,
-        r#"[{
-            "name": "FPoint",
-            "path": "/Script/RurealFixture.Point",
-            "alignment": 16,
-            "fields": [
-                {"name": "X", "type": {"kind": "double"}},
-                {"name": "Y", "type": {"kind": "double"}}
-            ]
-        }]"#,
+    let point = "/Script/RurealFixture.Point";
+    let actor = "/Script/Engine.Actor";
+    let restricted = || capabilities(false, false, false, "Regular");
+    let mut source = generate_with_external(
+        vec![
+            class(
+                "UCompileFixture",
+                "/Script/RurealFixture.CompileFixture",
+                Vec::new(),
+                vec![
+                    ordinary_function(
+                        "Scalars",
+                        vec![
+                            param("I", scalar("Int32"), "in"),
+                            param("W", scalar("UInt64"), "in"),
+                            param("B", scalar("Bool"), "in"),
+                            param("S", string("FString"), "in"),
+                            param("Utf8", string("Utf8String"), "in"),
+                        ],
+                        None,
+                    ),
+                    function_with(
+                        "UnsupportedStruct",
+                        FUNC_NATIVE,
+                        restricted(),
+                        vec![param("V", unsupported_type("unsupported_property"), "in")],
+                        None,
+                        json!({}),
+                    ),
+                    ordinary_function("Returns", Vec::new(), Some(scalar("Int64"))),
+                    ordinary_function(
+                        "Containers",
+                        vec![
+                            param("Values", array_type(scalar("Int32")), "in"),
+                            param("Names", map_type(string("FString"), string("Name")), "in"),
+                            param("Tags", set_type(string("FString")), "in"),
+                        ],
+                        None,
+                    ),
+                    ordinary_function(
+                        "References",
+                        vec![
+                            param("Input", object_type("Object", None), "in"),
+                            param("ConstRef", object_type("Interface", None), "const_ref"),
+                        ],
+                        None,
+                    ),
+                    function_with(
+                        "AnsiLabels",
+                        FUNC_NATIVE,
+                        restricted(),
+                        vec![param("Labels", array_type(string("Ansi")), "in")],
+                        None,
+                        json!({}),
+                    ),
+                    function_with(
+                        "VerseType",
+                        FUNC_NATIVE,
+                        restricted(),
+                        Vec::new(),
+                        Some(unsupported_type("unsupported_property")),
+                        json!({}),
+                    ),
+                    ordinary_function(
+                        "ObjectArray",
+                        Vec::new(),
+                        Some(array_type(object_type_path(Some(actor)))),
+                    ),
+                    ordinary_function(
+                        "NameKey",
+                        vec![param("Lookup", map_type(string("Name"), scalar("Int32")), "in")],
+                        None,
+                    ),
+                    ordinary_function("NameSet", Vec::new(), Some(set_type(string("Name")))),
+                    static_function("Static", Vec::new(), Some(scalar("Int64"))),
+                ],
+            ),
+            structure_with_alignment(
+                "FPoint",
+                point,
+                16,
+                vec![field("X", scalar("Double")), field("Y", scalar("Double"))],
+            ),
+        ],
+        vec![external_type("Class", actor)],
     );
     assert!(source.contains("#[repr(C, align(16))]"));
     assert!(source.contains("pub fn scalars("));
+    assert!(source.contains("pub fn try_scalars("));
     assert!(source.contains("pub fn containers("));
-    assert!(source.contains("call.set_utf8_string("));
+    assert!(source.contains("pub fn try_containers("));
+    assert!(source.contains("ScriptShape::Scalar(rureal_core::script::types::ScalarKind::Uint64)"));
+    assert!(source.contains("StringEncoding::FString"));
+    assert!(source.contains("StringEncoding::Utf8"));
+    assert!(source.contains("frame.write_str_arg(3, s)?;"));
+    assert!(source.contains("frame.write_str_arg(4, utf8)?;"));
     assert!(source.contains("pub fn r#static()"));
     for name in [
         "UnsupportedStruct",
@@ -277,21 +327,18 @@ fn basic_schema_generated_module_compiles() {
     }
     assert!(!source.contains("pub fn name_key("));
     assert!(!source.contains("pub fn name_set("));
-    let (_, rest) = source.split_once("pub fn containers(").expect("safe container method");
+    let (_, rest) = source.split_once("pub fn try_containers(").expect("typed container method");
     let (body, _) = rest.split_once("\n    }\n").expect("container method body");
-    for (call, locals) in [
-        ("call.add_param_map_value(", &["key_c", "value_c"][..]),
-        ("call.add_param_set_value(", &["value_c"][..]),
-    ] {
-        let (before, after) = body.split_once(call).expect("container write");
-        let (prelude, _) = before.rsplit_once("if !unsafe {").expect("explicit unsafe block");
-        let (_, loop_body) = prelude.rsplit_once(".iter() {").expect("entry loop");
-        let (args, _) = after.split_once("return None;").expect("failed write exits");
-        for local in locals {
-            assert!(loop_body.contains(&format!("let {local} = std::ffi::CString::new(")));
-            assert!(args.contains(&format!("{local}.as_ptr()")));
-        }
-    }
+    assert!(body.contains("TypedCallFrame::begin(&layout, plan)?;"));
+    assert!(body.contains("frame.write_arg(0, &values)?;"));
+    assert!(body.contains("frame.write_arg(1, &names)?;"));
+    assert!(body.contains("frame.write_arg(2, &tags)?;"));
+    assert!(body.contains("frame.invoke_instance(self.raw())?;"));
+    assert!(!source.contains("call.add_param_map_value("));
+    assert!(!source.contains("call.add_param_set_value("));
+    assert!(!body.contains("OwnedScriptValue"));
+    assert!(!body.contains("ToOwnedScriptValue"));
+    assert!(!body.contains("Path::new"));
     source.push_str(
         "\nconst _: fn(&UCompileFixture, rureal_core::RsArray<i32>, rureal_core::RsMap<String, String>, rureal_core::RsSet<String>)\n\
              -> Option<()> = UCompileFixture::containers;\n",
@@ -301,39 +348,57 @@ fn basic_schema_generated_module_compiles() {
 
 #[test]
 fn byte_backed_enum_call_slot_uses_byte_codec() {
-    let mut source = generate_extended(
-        r#"[{
-            "name": "URadialForceComponent", "path": "/Script/Engine.RadialForceComponent",
-            "interfaces": [], "properties": [],
-            "functions": [
-                {"name": "AddObjectTypeToAffect", "params": [
-                    {"name": "ObjectType", "type": {"kind": "uint8"}}
-                ]},
-                {"name": "EchoEnum", "params": [
-                    {"name": "Value", "type": {"kind": "enum", "path": "/Script/Engine.EObjectTypeQuery"}}
-                ], "return": {"kind": "enum", "path": "/Script/Engine.EObjectTypeQuery"}},
-                {"name": "EnumArray", "params": [
-                    {"name": "Values", "type": {"kind": "array", "inner": {
-                        "kind": "enum", "path": "/Script/Engine.EObjectTypeQuery"
-                    }}}
-                ]}
-            ]
-        }]"#,
-        "[]",
-        r#"[{
-            "name": "EObjectTypeQuery", "path": "/Script/Engine.EObjectTypeQuery",
-            "underlying": "int32", "values": [{"name": "ObjectTypeQuery1", "value": 0}]
-        }]"#,
-    );
+    let object_type_query = "/Script/Engine.EObjectTypeQuery";
+    let mut source = generate_types(vec![
+        class(
+            "URadialForceComponent",
+            "/Script/Engine.RadialForceComponent",
+            Vec::new(),
+            vec![
+                ordinary_function(
+                    "AddObjectTypeToAffect",
+                    vec![param("ObjectType", scalar("UInt8"), "in")],
+                    None,
+                ),
+                ordinary_function(
+                    "EchoEnum",
+                    vec![param("Value", enum_type(object_type_query, "Int32", false), "in")],
+                    Some(enum_type(object_type_query, "Int32", false)),
+                ),
+                ordinary_function(
+                    "EnumArray",
+                    vec![param(
+                        "Values",
+                        array_type(enum_type(object_type_query, "Int32", false)),
+                        "in",
+                    )],
+                    None,
+                ),
+            ],
+        ),
+        enumeration(
+            "EObjectTypeQuery",
+            object_type_query,
+            "Int32",
+            false,
+            vec![variant("ObjectTypeQuery1", 0)],
+        ),
+    ]);
     source.push_str(
         "\nconst _: fn(&URadialForceComponent, u8) -> Option<()> = URadialForceComponent::add_object_type_to_affect;\n\
          const _: fn(&URadialForceComponent, EObjectTypeQuery) -> Option<EObjectTypeQuery> = URadialForceComponent::echo_enum;\n",
     );
-    let (_, body) = source.split_once("pub fn add_object_type_to_affect(").expect("byte wrapper");
+    let (_, body) =
+        source.split_once("pub fn try_add_object_type_to_affect(").expect("byte wrapper");
     let (body, _) = body.split_once("\n    }\n").expect("byte wrapper body");
-    assert!(body.contains("call.write_u8(") && !body.contains("call.write_i32("));
+    assert!(body.contains("frame.write_arg(0, &object_type)?;"));
+    assert!(!body.contains("write_i32"));
+    assert!(source.contains("ScriptShape::Scalar(rureal_core::script::types::ScalarKind::Uint8)"));
     assert!(source.contains("pub struct EObjectTypeQuery(pub i32);"));
-    assert!(source.contains("call.write_i32(") && source.contains("call.read_i32("));
+    assert!(source.contains(
+        "ScriptShape::enumeration(\"/Script/Engine.EObjectTypeQuery\", rureal_core::script::types::ScalarKind::Int32, false)"
+    ));
+    assert!(source.contains("rureal_core::script::types::write_enum_host_slot("));
     assert!(!source.contains("\"EnumArray\""));
     compile_module(&source).expect("byte-backed enum call fixture compiles");
 }
@@ -341,28 +406,29 @@ fn byte_backed_enum_call_slot_uses_byte_codec() {
 /// Existing method names must not collide with allocator suffixes or helpers.
 #[test]
 fn colliding_names_generated_module_compiles() {
-    let mut source = generate_basic(
-        r#"[{
-            "name": "UTest_Sub",
-            "path": "/Script/RurealFixture.Test_Sub",
-            "interfaces": [], "properties": [
-                {"name": "Items", "type": {"kind": "array", "inner": {"kind": "int32"}}},
-                {"name": "TrySetItems", "type": {"kind": "int32"}}
-            ],
-            "functions": [
-                {"name": "Get", "params": [
-                    {"name": "Layout", "type": {"kind": "int32"}},
-                    {"name": "Call", "type": {"kind": "int32"}},
-                    {"name": "Ok", "type": {"kind": "array", "inner": {"kind": "int32"}}}
-                ]},
-                {"name": "Raw", "params": []},
-                {"name": "FromObject", "params": []},
-                {"name": "Sub_Get", "params": []},
-                {"name": "Try_Set_Items", "params": []}
-            ]
-        }]"#,
-        "[]",
-    );
+    let mut source = generate_types(vec![class(
+        "UTest_Sub",
+        "/Script/RurealFixture.Test_Sub",
+        vec![
+            property("Items", array_type(scalar("Int32"))),
+            property("TrySetItems", scalar("Int32")),
+        ],
+        vec![
+            ordinary_function(
+                "Get",
+                vec![
+                    param("Layout", scalar("Int32"), "in"),
+                    param("Call", scalar("Int32"), "in"),
+                    param("Ok", array_type(scalar("Int32")), "in"),
+                ],
+                None,
+            ),
+            ordinary_function("Raw", Vec::new(), None),
+            ordinary_function("FromObject", Vec::new(), None),
+            ordinary_function("Sub_Get", Vec::new(), None),
+            ordinary_function("Try_Set_Items", Vec::new(), None),
+        ],
+    )]);
     source.push_str(
         "\nconst _: fn(&UTest_Sub) -> i32 = UTest_Sub::try_set_items;\n\
          const _: fn(&UTest_Sub) -> Option<()> = UTest_Sub::try_set_items_2;\n\
@@ -376,28 +442,22 @@ fn colliding_names_generated_module_compiles() {
 /// Type-check the full single-cast Map wrapper, including writes and staged reads.
 #[test]
 fn single_cast_map_delegate_generated_module_compiles() {
-    let mut source = generate_basic(
-        r#"[{
-            "name": "UMapDelegateFixture",
-            "path": "/Script/RurealFixture.MapDelegateFixture",
-            "interfaces": [],
-            "properties": [{
-                "name": "OnMap",
-                "type": {"kind": "delegate", "delegateKind": "single"},
-                "delegateSignature": {
-                    "params": [
-                        {"name": "Input", "direction": "const_ref", "type": {"kind": "map", "key": {"kind": "int32"}, "value": {"kind": "string"}}},
-                        {"name": "InOut", "direction": "inout", "type": {"kind": "map", "key": {"kind": "int32"}, "value": {"kind": "string"}}},
-                        {"name": "Output", "direction": "out", "type": {"kind": "map", "key": {"kind": "int32"}, "value": {"kind": "string"}}}
-                    ],
-                    "return": {"kind": "map", "key": {"kind": "int32"}, "value": {"kind": "string"}}
-                }
-            }],
-            "functions": []
-        }]"#,
-        "[]",
-    );
-    // A typed reference makes an omitted wrapper fail compilation too.
+    let map = || map_type(scalar("Int32"), string("FString"));
+    let mut source = generate_types(vec![class(
+        "UMapDelegateFixture",
+        "/Script/RurealFixture.MapDelegateFixture",
+        vec![delegate_property(
+            "OnMap",
+            "Single",
+            vec![
+                param("Input", map(), "const_ref"),
+                param("InOut", map(), "inout"),
+                param("Output", map(), "out"),
+            ],
+            Some(map()),
+        )],
+        Vec::new(),
+    )]);
     source.push_str(
         "\ntype FixtureMap = rureal_core::RsMap<i32, String>;\n\
          const _: fn(&UMapDelegateFixture, &FixtureMap, &mut FixtureMap, &mut FixtureMap)\n\
@@ -409,71 +469,84 @@ fn single_cast_map_delegate_generated_module_compiles() {
 /// Type-check admitted Array and Set delegate directions and isolate rejected signatures.
 #[test]
 fn array_and_set_delegate_generated_module_compiles() {
-    use serde_json::json;
-
-    let array = json!({"kind": "array", "inner": {"kind": "string"}});
-    let set = json!({"kind": "set", "inner": {"kind": "int32"}});
-    let optional = json!({"kind": "optional", "inner": {"kind": "int32"}});
-    let delegate = |name, kind, signature| {
-        json!({
-            "name": name,
-            "type": {"kind": "delegate", "delegateKind": kind},
-            "delegateSignature": signature
-        })
-    };
-    let single_cast = |name, ty| {
-        delegate(
+    let array = || array_type(string("FString"));
+    let set = || set_type(scalar("Int32"));
+    let optional = || optional_type(scalar("Int32"));
+    let single_cast = |name: &str, ty: Value| {
+        delegate_property(
             name,
-            "single",
-            json!({
-                "params": [
-                    {"name": "Value", "direction": "in", "type": ty},
-                    {"name": "Borrowed", "direction": "const_ref", "type": ty},
-                    {"name": "Output", "direction": "out", "type": ty},
-                    {"name": "Updated", "direction": "inout", "type": ty}
-                ],
-                "return": ty
-            }),
+            "Single",
+            vec![
+                param("Value", ty.clone(), "in"),
+                param("Borrowed", ty.clone(), "const_ref"),
+                param("Output", ty.clone(), "out"),
+                param("Updated", ty.clone(), "inout"),
+            ],
+            Some(ty.clone()),
         )
     };
-    let classes = json!([{
-        "name": "USequenceDelegateFixture",
-        "path": "/Script/RurealFixture.SequenceDelegateFixture",
-        "interfaces": [],
-        "properties": [
-            single_cast("OnArray", &array),
-            single_cast("OnSet", &set),
-            delegate("OnListened", "multicast", json!({"params": [
-                {"name": "Values", "direction": "const_ref", "type": array},
-                {"name": "Tags", "direction": "in", "type": set}
-            ]})),
-            delegate("OnSparse", "sparse", json!({"params": [
-                {"name": "Values", "direction": "in", "type": array},
-                {"name": "Tags", "direction": "const_ref", "type": set}
-            ]})),
-            delegate("OptionalInput", "single", json!({"params": [
-                {"name": "Value", "direction": "in", "type": optional}
-            ]})),
-            delegate("OptionalReturn", "single", json!({
-                "params": [{"name": "Value", "direction": "in", "type": array}],
-                "return": {"kind": "optional", "inner": array}
-            })),
-            delegate("OptionalSetElement", "single", json!({"params": [
-                {"name": "Value", "direction": "inout",
-                 "type": {"kind": "set", "inner": optional}}
-            ]})),
-            delegate("StringSetReturn", "single", json!({
-                "params": [],
-                "return": {"kind": "set", "inner": {"kind": "string"}}
-            })),
-            delegate("MulticastSetOut", "multicast", json!({"params": [
-                {"name": "Value", "direction": "out", "type": set}
-            ]})),
-            delegate("SparseSetReturn", "sparse", json!({"params": [], "return": set}))
-        ],
-        "functions": []
-    }]);
-    let mut source = generate_basic(&classes.to_string(), "[]");
+
+    let mut source = generate_types(vec![
+        class(
+            "USequenceDelegateFixture",
+            "/Script/RurealFixture.SequenceDelegateFixture",
+            vec![
+                single_cast("OnArray", array()),
+                single_cast("OnSet", set()),
+                delegate_property(
+                    "OnListened",
+                    "Multicast",
+                    vec![param("Values", array(), "const_ref"), param("Tags", set(), "in")],
+                    None,
+                ),
+                delegate_property(
+                    "OnSparse",
+                    "Sparse",
+                    vec![param("Values", array(), "in"), param("Tags", set(), "const_ref")],
+                    None,
+                ),
+                delegate_property(
+                    "OptionalInput",
+                    "Single",
+                    vec![param("Value", optional(), "in")],
+                    None,
+                ),
+                delegate_property(
+                    "OptionalReturn",
+                    "Single",
+                    vec![param("Value", array(), "in")],
+                    Some(optional_type(array())),
+                ),
+                delegate_property(
+                    "OptionalSetElement",
+                    "Single",
+                    vec![param("Value", optional_type(set()), "inout")],
+                    None,
+                ),
+                delegate_property(
+                    "StringSetReturn",
+                    "Single",
+                    Vec::new(),
+                    Some(set_type(string("FString"))),
+                ),
+                delegate_property(
+                    "MulticastSetOut",
+                    "Multicast",
+                    vec![param("Value", set(), "out")],
+                    None,
+                ),
+                delegate_property("SparseSetReturn", "Sparse", Vec::new(), Some(set())),
+            ],
+            Vec::new(),
+        ),
+        enumeration(
+            "EUnused",
+            "/Script/RurealFixture.Unused",
+            "UInt8",
+            false,
+            vec![variant("Zero", 0)],
+        ),
+    ]);
 
     for (name, verb) in [
         ("optional_input", "execute"),
@@ -511,84 +584,71 @@ fn array_and_set_delegate_generated_module_compiles() {
 /// reference positions without admitting reference returns or reference containers.
 #[test]
 fn reference_delegate_generated_module_compiles() {
-    use serde_json::json;
+    let target = "/Script/RurealFixture.RefTarget";
+    let interface_path = "/Script/RurealFixture.RefInterface";
+    let object_ty = object_type_path(Some(target));
+    let class_ty = class_type(target);
+    let interface_ty = interface_type(interface_path);
 
-    let object_ty = json!({"kind": "object", "path": "/Script/RurealFixture.RefTarget"});
-    let class_ty = json!({"kind": "class", "path": "/Script/RurealFixture.RefTarget"});
-    let interface_ty = json!({"kind": "interface", "path": "/Script/RurealFixture.RefInterface"});
-    let delegate = |name, kind, signature| {
-        json!({
-            "name": name,
-            "type": {"kind": "delegate", "delegateKind": kind},
-            "delegateSignature": signature
-        })
-    };
-
-    // Single-cast publishes In, ConstRef, InOut and pure Out for each reference kind.
     let mut single_params = Vec::new();
     for (prefix, ty) in [("Object", &object_ty), ("Class", &class_ty), ("Interface", &interface_ty)]
     {
         for (suffix, direction) in
             [("In", "in"), ("Const", "const_ref"), ("InOut", "inout"), ("Out", "out")]
         {
-            single_params.push(json!({
-                "name": format!("{prefix}{suffix}"),
-                "direction": direction,
-                "type": ty,
-            }));
+            single_params.push(param(&format!("{prefix}{suffix}"), ty.clone(), direction));
         }
     }
 
-    // Multicast and sparse admit reference inputs only.
     let input_params = || {
-        json!([
-            {"name": "ObjectIn", "direction": "in", "type": object_ty.clone()},
-            {"name": "ObjectConst", "direction": "const_ref", "type": object_ty.clone()},
-            {"name": "ClassIn", "direction": "in", "type": class_ty.clone()},
-            {"name": "ClassConst", "direction": "const_ref", "type": class_ty.clone()},
-            {"name": "InterfaceIn", "direction": "in", "type": interface_ty.clone()},
-            {"name": "InterfaceConst", "direction": "const_ref", "type": interface_ty.clone()}
-        ])
+        vec![
+            param("ObjectIn", object_ty.clone(), "in"),
+            param("ObjectConst", object_ty.clone(), "const_ref"),
+            param("ClassIn", class_ty.clone(), "in"),
+            param("ClassConst", class_ty.clone(), "const_ref"),
+            param("InterfaceIn", interface_ty.clone(), "in"),
+            param("InterfaceConst", interface_ty.clone(), "const_ref"),
+        ]
     };
 
-    let classes = json!([
-        {
-            "name": "URefTarget",
-            "path": "/Script/RurealFixture.RefTarget",
-            "interfaces": [], "functions": [], "properties": []
-        },
-        {
-            "name": "URefInterface",
-            "path": "/Script/RurealFixture.RefInterface",
-            "isInterface": true,
-            "interfaces": [], "functions": [], "properties": []
-        },
-        {
-            "name": "UReferenceDelegateFixture",
-            "path": "/Script/RurealFixture.ReferenceDelegateFixture",
-            "interfaces": [], "functions": [],
-            "properties": [
-                delegate("OnSingle", "single", json!({"params": single_params})),
-                delegate("OnListened", "multicast", json!({"params": input_params()})),
-                delegate("OnSparse", "sparse", json!({"params": input_params()})),
-                delegate("OnMulticastOut", "multicast", json!({"params": [
-                    {"name": "Result", "direction": "out", "type": object_ty.clone()}
-                ]})),
-                delegate("OnSparseInOut", "sparse", json!({"params": [
-                    {"name": "Result", "direction": "inout", "type": interface_ty.clone()}
-                ]})),
-                delegate("OnReferenceReturn", "single", json!({
-                    "params": [{"name": "Value", "direction": "in", "type": object_ty.clone()}],
-                    "return": object_ty.clone()
-                })),
-                delegate("OnReferenceArray", "single", json!({"params": [
-                    {"name": "Values", "direction": "in",
-                     "type": {"kind": "array", "inner": object_ty.clone()}}
-                ]}))
-            ]
-        }
+    let mut source = generate_types(vec![
+        class("URefTarget", target, Vec::new(), Vec::new()),
+        interface("URefInterface", interface_path, Vec::new()),
+        class(
+            "UReferenceDelegateFixture",
+            "/Script/RurealFixture.ReferenceDelegateFixture",
+            vec![
+                delegate_property("OnSingle", "Single", single_params, None),
+                delegate_property("OnListened", "Multicast", input_params(), None),
+                delegate_property("OnSparse", "Sparse", input_params(), None),
+                delegate_property(
+                    "OnMulticastOut",
+                    "Multicast",
+                    vec![param("Result", object_ty.clone(), "out")],
+                    None,
+                ),
+                delegate_property(
+                    "OnSparseInOut",
+                    "Sparse",
+                    vec![param("Result", interface_ty.clone(), "inout")],
+                    None,
+                ),
+                delegate_property(
+                    "OnReferenceReturn",
+                    "Single",
+                    vec![param("Value", object_ty.clone(), "in")],
+                    Some(object_ty.clone()),
+                ),
+                delegate_property(
+                    "OnReferenceArray",
+                    "Single",
+                    vec![param("Values", array_type(object_ty.clone()), "in")],
+                    None,
+                ),
+            ],
+            Vec::new(),
+        ),
     ]);
-    let mut source = generate_basic(&classes.to_string(), "[]");
     let flat_source = source
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -656,11 +716,11 @@ fn reference_delegate_generated_module_compiles() {
     }
     for index in [2, 3, 6, 7, 10, 11] {
         assert!(
-            flat_source.contains(&format!("out_reference({index}")),
+            flat_source.contains(&format!("try_out_reference({index}")),
             "missing out reference {index}"
         );
     }
-    let out_reference_count = source.matches(".out_reference(").count();
+    let out_reference_count = source.matches(".try_out_reference(").count();
     assert_eq!(out_reference_count, 6, "one read per InOut and Out; got {out_reference_count}");
 
     // Unsupported positions keep their binding operations but never dispatch.
@@ -698,46 +758,32 @@ fn reference_delegate_generated_module_compiles() {
 /// input/return path, and isolate out/inout/return positions those kinds cannot publish.
 #[test]
 fn map_delegate_inputs_in_multicast_and_sparse_compile() {
-    use serde_json::json;
+    let map = || map_type(scalar("Int32"), string("FString"));
+    let input_params = || vec![param("Input", map(), "in"), param("Borrowed", map(), "const_ref")];
 
-    let map_ty = json!({"kind": "map", "key": {"kind": "int32"}, "value": {"kind": "string"}});
-    let delegate = |name, kind, signature| {
-        json!({
-            "name": name,
-            "type": {"kind": "delegate", "delegateKind": kind},
-            "delegateSignature": signature
-        })
-    };
-    let input_params = || {
-        json!([
-            {"name": "Input", "direction": "in", "type": map_ty.clone()},
-            {"name": "Borrowed", "direction": "const_ref", "type": map_ty.clone()}
-        ])
-    };
-
-    let classes = json!([{
-        "name": "UMapListenerFixture",
-        "path": "/Script/RurealFixture.MapListenerFixture",
-        "interfaces": [], "functions": [],
-        "properties": [
-            delegate("OnListened", "multicast", json!({"params": input_params()})),
-            delegate("OnSparse", "sparse", json!({"params": input_params()})),
-            delegate("OnSingle", "single", json!({
-                "params": [{"name": "Input", "direction": "in", "type": map_ty.clone()}],
-                "return": map_ty.clone()
-            })),
-            delegate("OnMulticastOut", "multicast", json!({"params": [
-                {"name": "Output", "direction": "out", "type": map_ty.clone()}
-            ]})),
-            delegate("OnSparseInOut", "sparse", json!({"params": [
-                {"name": "Updated", "direction": "inout", "type": map_ty.clone()}
-            ]})),
-            delegate("OnMulticastReturn", "multicast", json!({
-                "params": [], "return": map_ty.clone()
-            }))
-        ]
-    }]);
-    let mut source = generate_basic(&classes.to_string(), "[]");
+    let mut source = generate_types(vec![class(
+        "UMapListenerFixture",
+        "/Script/RurealFixture.MapListenerFixture",
+        vec![
+            delegate_property("OnListened", "Multicast", input_params(), None),
+            delegate_property("OnSparse", "Sparse", input_params(), None),
+            delegate_property("OnSingle", "Single", vec![param("Input", map(), "in")], Some(map())),
+            delegate_property(
+                "OnMulticastOut",
+                "Multicast",
+                vec![param("Output", map(), "out")],
+                None,
+            ),
+            delegate_property(
+                "OnSparseInOut",
+                "Sparse",
+                vec![param("Updated", map(), "inout")],
+                None,
+            ),
+            delegate_property("OnMulticastReturn", "Multicast", Vec::new(), Some(map())),
+        ],
+        Vec::new(),
+    )]);
 
     assert!(source.contains(concat!(
         "pub fn broadcast_on_listened(\n",
@@ -783,345 +829,300 @@ fn map_delegate_inputs_in_multicast_and_sparse_compile() {
     compile_module(&source).expect("Map multicast and sparse delegate generated module compiles");
 }
 
-/// v2 enums, flags, properties, nested containers, delegates, defaults, typed
+/// v3 enums, flags, properties, nested containers, delegates, defaults, typed
 /// references and same-name types all render into a compiling module.
 #[test]
 fn extended_schema_generated_module_compiles() {
-    let mut source = generate_extended(
-        r#"[
-            {
-                "name": "AActor",
-                "path": "/Script/Engine.Actor",
-                "interfaces": [],
-                "properties": [],
-                "functions": []
-            },
-            {
-                "name": "UFixInterface",
-                "path": "/Script/RurealFixture.FixInterface",
-                "isInterface": true,
-                "interfaces": [],
-                "properties": [],
-                "functions": []
-            },
-            {
-                "name": "UFixtureBase",
-                "path": "/Script/RurealFixture.FixtureBase",
-                "interfaces": [],
-                "properties": [
-                    {
-                        "name": "bIsActive",
-                        "type": {"kind": "bool"},
-                        "metadata": {"ScriptName": "IsActive"}
-                    },
-                    {
-                        "name": "Score",
-                        "type": {"kind": "double"},
-                        "default": 1.5
-                    }
-                ],
-                "functions": [
-                    {
-                        "name": "BaseProbe",
-                        "kind": "blueprint_event",
-                        "params": [
-                            {"name": "Value", "type": {"kind": "int32"}, "direction": "const_ref"}
-                        ]
-                    }
-                ]
-            },
-            {
-                "name": "UFixture",
-                "path": "/Script/RurealFixture.Fixture",
-                "super": "/Script/RurealFixture.FixtureBase",
-                "interfaces": ["/Script/RurealFixture.FixInterface"],
-                "properties": [
-                    {
-                        "name": "Health",
-                        "type": {"kind": "double"},
-                        "default": 100.0
-                    },
-                    {
-                        "name": "Id",
-                        "type": {"kind": "int32"},
-                        "readOnly": true
-                    },
-                    {
-                        "name": "Kind",
-                        "type": {"kind": "enum", "name": "EKind"}
-                    },
-                    {
-                        "name": "Flags",
-                        "type": {"kind": "enum", "path": "/Script/RurealFixture.EFlag"}
-                    },
-                    {
-                        "name": "Owner",
-                        "type": {"kind": "object", "path": "/Script/Engine.Actor"}
-                    },
-                    {
-                        "name": "WeakOwner",
-                        "type": {"kind": "weak_object", "path": "/Script/Engine.Actor"}
-                    },
-                    {
-                        "name": "LazyOwner",
-                        "type": {"kind": "lazy_object", "path": "/Script/Engine.Actor"}
-                    },
-                    {
-                        "name": "SoftOwner",
-                        "type": {"kind": "soft_object", "path": "/Script/Engine.Actor"},
-                        "readOnly": true
-                    },
-                    {
-                        "name": "Face",
-                        "type": {"kind": "interface", "path": "/Script/RurealFixture.FixInterface"}
-                    },
-                    {
-                        "name": "Point",
-                        "type": {"kind": "struct", "path": "/Script/RurealFixture.Point"}
-                    },
-                    {
-                        "name": "Grid",
-                        "type": {"kind": "array", "inner": {"kind": "array", "inner": {"kind": "int32"}}}
-                    },
-                    {
-                        "name": "ByFlag",
-                        "type": {"kind": "map", "key": {"kind": "string"}, "value": {"kind": "enum", "name": "EFlag"}}
-                    },
-                    {
-                        "name": "Tags",
-                        "type": {"kind": "set", "inner": {"kind": "name"}}
-                    },
-                    {
-                        "name": "Alias",
-                        "type": {"kind": "optional", "inner": {"kind": "name"}}
-                    },
-                    {
-                        "name": "Points",
-                        "type": {"kind": "map", "key": {"kind": "enum", "name": "EKind"}, "value": {"kind": "struct", "name": "FPoint"}}
-                    },
-                    {
-                        "name": "Actors",
-                        "type": {"kind": "set", "inner": {"kind": "object", "path": "/Script/Engine.Actor"}}
-                    },
-                    {
-                        "name": "Faces",
-                        "type": {"kind": "array", "inner": {"kind": "optional", "inner": {"kind": "interface", "path": "/Script/RurealFixture.FixInterface"}}}
-                    },
-                    {
-                        "name": "Selected",
-                        "type": {"kind": "field_path"}
-                    },
-                    {
-                        "name": "OnPing",
-                        "type": {"kind": "delegate", "delegateKind": "multicast"},
-                        "delegateSignature": {
-                            "params": [{"name": "Value", "type": {"kind": "int32"}, "direction": "in"}]
-                        }
-                    },
-                    {
-                        "name": "OnSingle",
-                        "type": {"kind": "delegate", "delegateKind": "single"},
-                        "delegateSignature": {
-                            "params": [
-                                {"name": "Label", "type": {"kind": "string"}, "direction": "in"},
-                                {"name": "Result", "type": {"kind": "int32"}, "direction": "out"}
+    let kind_path = "/Script/RurealFixture.EKind";
+    let flag_path = "/Script/RurealFixture.EFlag";
+    let point_path = "/Script/RurealFixture.Point";
+    let actor_path = "/Script/Engine.Actor";
+    let base_path = "/Script/RurealFixture.FixtureBase";
+    let fixture_path = "/Script/RurealFixture.Fixture";
+    let interface_path = "/Script/RurealFixture.FixInterface";
+    let shadow_path = "/Script/RurealFixture.UFixtureShadow";
+    let other_shadow_path = "/Script/RurealFixtureOther.UFixtureShadow";
+
+    let kind_ty = || enum_type(kind_path, "Int32", false);
+    let flag_ty = || enum_type(flag_path, "UInt8", true);
+    let point_ty = || struct_type(point_path);
+    let actor_ty = || object_type_path(Some(actor_path));
+
+    let mut source = generate_types(vec![
+        class("AActor", actor_path, Vec::new(), Vec::new()),
+        interface("UFixInterface", interface_path, Vec::new()),
+        class(
+            "UFixtureBase",
+            base_path,
+            vec![
+                property_with_metadata(
+                    property("bIsActive", scalar("Bool")),
+                    json!({"ScriptName": "IsActive"}),
+                ),
+                property_with_default(
+                    property("Score", scalar("Double")),
+                    json!({"kind": "Float", "value": 1.5}),
+                ),
+            ],
+            vec![function_with(
+                "BaseProbe",
+                FUNC_EVENT,
+                capabilities(true, true, false, "Regular"),
+                vec![param("Value", scalar("Int32"), "const_ref")],
+                None,
+                json!({}),
+            )],
+        ),
+        class_with_interfaces(
+            class_with_super(
+                class(
+                    "UFixture",
+                    fixture_path,
+                    vec![
+                        property_with_default(
+                            property("Health", scalar("Double")),
+                            json!({"kind": "Float", "value": 100.0}),
+                        ),
+                        read_only_property("Id", scalar("Int32")),
+                        property("Kind", kind_ty()),
+                        property("Flags", flag_ty()),
+                        property("Owner", actor_ty()),
+                        property("WeakOwner", weak_object_type(actor_path)),
+                        property("LazyOwner", lazy_object_type(actor_path)),
+                        read_only_property("SoftOwner", soft_object_type(actor_path)),
+                        property("Face", interface_type(interface_path)),
+                        property("Point", point_ty()),
+                        property("Grid", array_type(array_type(scalar("Int32")))),
+                        property("ByFlag", map_type(string("FString"), flag_ty())),
+                        property("Tags", set_type(string("Name"))),
+                        property("Alias", optional_type(string("Name"))),
+                        property("Points", map_type(kind_ty(), point_ty())),
+                        property("Actors", set_type(actor_ty())),
+                        property(
+                            "Faces",
+                            array_type(optional_type(interface_type(interface_path))),
+                        ),
+                        property("Selected", field_path_type()),
+                        delegate_property(
+                            "OnPing",
+                            "Multicast",
+                            vec![param("Value", scalar("Int32"), "in")],
+                            None,
+                        ),
+                        delegate_property(
+                            "OnSingle",
+                            "Single",
+                            vec![
+                                param("Label", string("FString"), "in"),
+                                param("Result", scalar("Int32"), "out"),
                             ],
-                            "return": {"kind": "int32"}
-                        }
-                    },
-                    {
-                        "name": "OnSparse",
-                        "type": {"kind": "delegate", "delegateKind": "sparse"},
-                        "delegateSignature": {
-                            "params": [{"name": "Value", "type": {"kind": "int32"}, "direction": "in"}]
-                        }
-                    },
-                    {
-                        "name": "FloatKeys",
-                        "type": {"kind": "map", "key": {"kind": "float"}, "value": {"kind": "int32"}}
-                    }
-                ],
-                "functions": [
-                    {
-                        "name": "Probe",
-                        "kind": "normal",
-                        "metadata": {"ScriptName": "DoProbe"},
-                        "params": [
-                            {"name": "Kind", "type": {"kind": "enum", "path": "/Script/RurealFixture.EKind"}},
-                            {"name": "Flags", "type": {"kind": "array", "inner": {"kind": "int32"}}, "direction": "inout"},
-                            {"name": "Lookup", "type": {"kind": "map", "key": {"kind": "string"}, "value": {"kind": "name"}}, "direction": "out"},
-                            {"name": "Unique", "type": {"kind": "set", "inner": {"kind": "string"}}}
-                        ],
-                        "return": {"kind": "array", "inner": {"kind": "string"}}
-                    },
-                    {
-                        "name": "Directions",
-                        "kind": "normal",
-                        "params": [
-                            {"name": "Input", "type": {"kind": "int32"}, "direction": "const_ref", "out": true, "const": true},
-                            {"name": "InOut", "type": {"kind": "int32"}, "direction": "inout", "out": true, "ref": true},
-                            {"name": "Output", "type": {"kind": "double"}, "direction": "out", "out": true}
-                        ],
-                        "return": {"kind": "bool"}
-                    },
-                    {
-                        "name": "WithDefaults",
-                        "kind": "normal",
-                        "params": [
-                            {"name": "Count", "type": {"kind": "int32"}},
-                            {"name": "Scale", "type": {"kind": "float"}, "default": 2.5},
-                            {"name": "Label", "type": {"kind": "string"}, "default": "hello"}
-                        ],
-                        "return": {"kind": "bool"}
-                    },
-                    {
-                        "name": "StaticProbe",
-                        "kind": "static",
-                        "params": [],
-                        "return": {"kind": "int64"}
-                    },
-                    {
-                        "name": "CdoProbe",
-                        "kind": "cdo",
-                        "static": true,
-                        "params": [
-                            {"name": "Opaque", "type": {"kind": "string"}},
-                            {"name": "TooWide", "type": {"kind": "int16"}, "default": 32768},
-                            {"name": "Wide", "type": {"kind": "uint64"}, "direction": "const_ref", "default": 18446744073709551615}
-                        ],
-                        "metadata": {"CPP_Default_Opaque": "TEXT(\"hi\")"}
-                    },
-                    {
-                        "name": "NativeOnly",
-                        "kind": "native",
-                        "params": []
-                    },
-                    {
-                        "name": "ServerRpc",
-                        "kind": "rpc",
-                        "callspace": "server",
-                        "params": []
-                    },
-                    {
-                        "name": "LocalRpc",
-                        "kind": "rpc",
-                        "callspace": "local",
-                        "params": []
-                    },
-                    {
-                        "name": "NativeRpc",
-                        "kind": "rpc",
-                        "callspace": "server",
-                        "flags": 2098240,
-                        "params": [{"name": "Value", "type": {"kind": "int32"}, "direction": "in"}]
-                    },
-                    {
-                        "name": "FlaggedRpc",
-                        "kind": "normal",
-                        "flags": 2097216,
-                        "params": []
-                    },
-                    {
-                        "name": "MarkedThunk",
-                        "customThunk": true,
-                        "params": [{"name": "Fake", "type": {"kind": "int32"}}]
-                    },
-                    {
-                        "name": "WildcardPin",
-                        "metadata": {"CustomStructureParam": "Fake"},
-                        "params": [{"name": "Fake", "type": {"kind": "int32"}}]
-                    },
-                    {
-                        "name": "TakePoint",
-                        "kind": "normal",
-                        "params": [
-                            {"name": "Point", "type": {"kind": "struct", "path": "/Script/RurealFixture.Point"}},
-                            {"name": "Scale", "type": {"kind": "int32"}, "default": 2}
-                        ],
-                        "return": {"kind": "struct", "path": "/Script/RurealFixture.Point"}
-                    },
-                    {
-                        "name": "UpdatePoint",
-                        "params": [
-                            {"name": "Point", "type": {"kind": "struct", "path": "/Script/RurealFixture.Point"}, "direction": "inout"},
-                            {"name": "Output", "type": {"kind": "struct", "path": "/Script/RurealFixture.Point"}, "direction": "out"}
-                        ]
-                    },
-                    {
-                        "name": "ReadPoint",
-                        "static": true,
-                        "params": [{"name": "Index", "type": {"kind": "int32"}, "default": 0}],
-                        "return": {"kind": "struct", "path": "/Script/RurealFixture.Point"}
-                    }
-                ]
-            },
-            {
-                "name": "UFixtureShadow",
-                "path": "/Script/RurealFixture.UFixtureShadow",
-                "interfaces": [],
-                "properties": [
-                    {"name": "Probe", "type": {"kind": "double"}}
-                ],
-                "functions": [
-                    {"name": "Probe", "kind": "normal", "params": []}
-                ]
-            },
-            {
-                "name": "UFixtureShadow",
-                "path": "/Script/RurealFixtureOther.UFixtureShadow",
-                "interfaces": [],
-                "properties": [],
-                "functions": []
-            },
-            {
-                "name": "UShadowUser",
-                "path": "/Script/RurealFixture.ShadowUser",
-                "interfaces": [],
-                "properties": [],
-                "functions": [
-                    {
-                        "name": "UseShadow",
-                        "kind": "normal",
-                        "params": [
-                            {"name": "Value", "type": {"kind": "object", "path": "/Script/RurealFixtureOther.UFixtureShadow"}}
-                        ]
-                    }
-                ]
-            }
-        ]"#,
-        r#"[{
-            "name": "FPoint",
-            "path": "/Script/RurealFixture.Point",
-            "fields": [
-                {"name": "X", "type": {"kind": "double"}},
-                {"name": "Y", "type": {"kind": "double"}},
-                {"name": "Kind", "type": {"kind": "enum", "path": "/Script/RurealFixture.EKind"}}
-            ]
-        }]"#,
-        r#"[
-            {
-                "name": "EKind",
-                "path": "/Script/RurealFixture.EKind",
-                "underlying": "int32",
-                "values": [
-                    {"name": "First", "value": 0},
-                    {"name": "Second", "value": 2}
-                ]
-            },
-            {
-                "name": "EFlag",
-                "path": "/Script/RurealFixture.EFlag",
-                "underlying": "uint8",
-                "flags": true,
-                "values": [
-                    {"name": "None", "value": 0},
-                    {"name": "One", "value": 1},
-                    {"name": "Two", "value": 2},
-                    {"name": "High", "value": 128}
-                ]
-            }
-        ]"#,
-    );
+                            Some(scalar("Int32")),
+                        ),
+                        delegate_property(
+                            "OnSparse",
+                            "Sparse",
+                            vec![param("Value", scalar("Int32"), "in")],
+                            None,
+                        ),
+                        property("FloatKeys", map_type(scalar("Float"), scalar("Int32"))),
+                    ],
+                    vec![
+                        ordinary_function_with_metadata(
+                            "Probe",
+                            vec![
+                                param("Kind", kind_ty(), "in"),
+                                param("Flags", array_type(scalar("Int32")), "inout"),
+                                param("Lookup", map_type(string("FString"), string("Name")), "out"),
+                                param("Unique", set_type(string("FString")), "in"),
+                            ],
+                            Some(array_type(string("FString"))),
+                            json!({"ScriptName": "DoProbe"}),
+                        ),
+                        ordinary_function(
+                            "Directions",
+                            vec![
+                                param("Input", scalar("Int32"), "const_ref"),
+                                param("InOut", scalar("Int32"), "inout"),
+                                param("Output", scalar("Double"), "out"),
+                            ],
+                            Some(scalar("Bool")),
+                        ),
+                        ordinary_function(
+                            "WithDefaults",
+                            vec![
+                                param("Count", scalar("Int32"), "in"),
+                                param_with_default(
+                                    "Scale",
+                                    scalar("Float"),
+                                    "in",
+                                    json!({"kind": "Float", "value": 2.5}),
+                                ),
+                                param_with_default(
+                                    "Label",
+                                    string("FString"),
+                                    "in",
+                                    json!({"kind": "String", "value": "hello"}),
+                                ),
+                            ],
+                            Some(scalar("Bool")),
+                        ),
+                        static_function("StaticProbe", Vec::new(), Some(scalar("Int64"))),
+                        function_with(
+                            "CdoProbe",
+                            FUNC_NATIVE | common::FUNC_STATIC,
+                            capabilities(true, false, false, "Regular"),
+                            vec![
+                                param("Opaque", string("FString"), "in"),
+                                param_with_default(
+                                    "TooWide",
+                                    scalar("Int16"),
+                                    "in",
+                                    json!({"kind": "Integer", "value": 32768}),
+                                ),
+                                param_with_default(
+                                    "Wide",
+                                    scalar("UInt64"),
+                                    "const_ref",
+                                    json!({"kind": "Unsigned", "value": 18446744073709551615u64}),
+                                ),
+                            ],
+                            None,
+                            json!({"CPP_Default_Opaque": "TEXT(\"hi\")"}),
+                        ),
+                        function_with(
+                            "NativeOnly",
+                            0,
+                            capabilities(false, false, false, "Regular"),
+                            Vec::new(),
+                            None,
+                            json!({}),
+                        ),
+                        function_with(
+                            "ServerRpc",
+                            0,
+                            capabilities(true, false, true, "Regular"),
+                            Vec::new(),
+                            None,
+                            json!({}),
+                        ),
+                        function_with(
+                            "LocalRpc",
+                            0,
+                            capabilities(true, false, true, "Regular"),
+                            Vec::new(),
+                            None,
+                            json!({}),
+                        ),
+                        function_with(
+                            "NativeRpc",
+                            FUNC_NATIVE | FUNC_NET | FUNC_NET_SERVER,
+                            capabilities(true, false, true, "Regular"),
+                            vec![param("Value", scalar("Int32"), "in")],
+                            None,
+                            json!({}),
+                        ),
+                        function_with(
+                            "FlaggedRpc",
+                            FUNC_NET,
+                            capabilities(true, false, false, "Regular"),
+                            Vec::new(),
+                            None,
+                            json!({}),
+                        ),
+                        function_with(
+                            "MarkedThunk",
+                            0,
+                            capabilities(false, false, false, "CustomThunk"),
+                            vec![param("Fake", scalar("Int32"), "in")],
+                            None,
+                            json!({}),
+                        ),
+                        function_with(
+                            "WildcardPin",
+                            0,
+                            capabilities(true, false, false, "Regular"),
+                            vec![param("Fake", scalar("Int32"), "in")],
+                            None,
+                            json!({"CustomStructureParam": "Fake"}),
+                        ),
+                        ordinary_function(
+                            "TakePoint",
+                            vec![
+                                param("Point", point_ty(), "in"),
+                                param_with_default(
+                                    "Scale",
+                                    scalar("Int32"),
+                                    "in",
+                                    json!({"kind": "Integer", "value": 2}),
+                                ),
+                            ],
+                            Some(point_ty()),
+                        ),
+                        ordinary_function(
+                            "UpdatePoint",
+                            vec![
+                                param("Point", point_ty(), "inout"),
+                                param("Output", point_ty(), "out"),
+                            ],
+                            None,
+                        ),
+                        static_function(
+                            "ReadPoint",
+                            vec![param_with_default(
+                                "Index",
+                                scalar("Int32"),
+                                "in",
+                                json!({"kind": "Integer", "value": 0}),
+                            )],
+                            Some(point_ty()),
+                        ),
+                    ],
+                ),
+                base_path,
+            ),
+            &[interface_path],
+        ),
+        class(
+            "UFixtureShadow",
+            shadow_path,
+            vec![property("Probe", scalar("Double"))],
+            vec![ordinary_function("Probe", Vec::new(), None)],
+        ),
+        class("UFixtureShadow", other_shadow_path, Vec::new(), Vec::new()),
+        class(
+            "UShadowUser",
+            "/Script/RurealFixture.ShadowUser",
+            Vec::new(),
+            vec![ordinary_function(
+                "UseShadow",
+                vec![param("Value", object_type_path(Some(other_shadow_path)), "in")],
+                None,
+            )],
+        ),
+        structure(
+            "FPoint",
+            point_path,
+            vec![
+                field("X", scalar("Double")),
+                field("Y", scalar("Double")),
+                field("Kind", kind_ty()),
+            ],
+        ),
+        enumeration(
+            "EKind",
+            kind_path,
+            "Int32",
+            false,
+            vec![variant("First", 0), variant("Second", 2)],
+        ),
+        enumeration(
+            "EFlag",
+            flag_path,
+            "UInt8",
+            true,
+            vec![variant("None", 0), variant("One", 1), variant("Two", 2), variant("High", 128)],
+        ),
+    ]);
     source.push_str(
         "\nconst _: fn(&UFixture, FPoint) -> bool = UFixture::try_set_point;\n\
          const _: fn(&UFixture, rureal_core::RsMap<EKind, FPoint>) -> bool = UFixture::try_set_points;\n\
@@ -1141,7 +1142,10 @@ fn extended_schema_generated_module_compiles() {
             .split_once(&header)
             .and_then(|(_, rest)| rest.split_once("\n}"))
             .expect("generated RurealValue impl");
-        assert!(value_impl.contains("encoder.leaf("), "missing leaf encoder for {wrapper}");
+        assert!(
+            value_impl.contains("rureal_core::handle::encode_leaf_value(encoder, self)"),
+            "missing leaf encoder for {wrapper}"
+        );
     }
     assert!(source.contains("pub struct EFlag(pub u8);"));
     assert!(source.contains("pub fn health(&self) -> f64"));
@@ -1157,29 +1161,35 @@ fn extended_schema_generated_module_compiles() {
         )
     );
     let output_read = source
-        .find("let delegate_out = frame.out_i32(1 as i32)?;")
+        .find("let delegate_out = frame.try_out_i32(1 as i32)?;")
         .expect("delegate out value is decoded into a local");
     let return_read = source
-        .find("let delegate_result = frame.return_i32()?;")
+        .find("let delegate_result = frame.try_return_i32()?;")
         .expect("delegate return value is decoded into a local");
     let output_commit =
         source.find("*result = delegate_out;").expect("decoded delegate out value is committed");
     assert!(output_read < return_read && return_read < output_commit);
     assert!(source.contains("pub fn bind_on_sparse("));
     assert!(source.contains("pub fn broadcast_on_sparse("));
-    assert!(source.contains("call.invoke_event(self.raw(), layout)"));
+    assert!(source.contains("frame.invoke_event(self.raw())?;"));
     assert!(source.contains("pub fn native_rpc(&self, value: i32)"));
-    assert!(source.contains("call.invoke_rpc(self.raw(), layout)"));
+    assert!(source.contains("frame.invoke_rpc(self.raw())?;"));
     assert!(source.contains("pub fn with_defaults_with_defaults(&self, count: i32)"));
     assert!(source.contains("pub fn cdo_probe_with_defaults(opaque: &str, too_wide: i16)"));
-    assert!(source.contains("Self::cdo_probe(opaque, too_wide, &18446744073709551615_u64)"));
-    assert!(source.contains("call.write_i32(layout.offset(0), *input)"));
-    assert!(source.contains("call.write_i32(layout.offset(1), *in_out)"));
-    assert!(!source.contains("call.write_f64(layout.offset(2),"));
-    assert!(!source.contains("*input = call.read_i32"));
-    assert!(source.contains("*in_out = call.read_i32(layout.offset(1))?;"));
-    assert!(source.contains("*output = call.read_f64(layout.offset(2))?;"));
-    assert!(source.contains("call.read_bool(layout.return_offset())"));
+    assert!(source.contains("Self::try_cdo_probe(opaque, too_wide, &18446744073709551615_u64)"));
+    let (_, directions_rest) =
+        source.split_once("pub fn try_directions(").expect("typed directions method");
+    let (directions_body, _) =
+        directions_rest.split_once("\n    }\n").expect("typed directions body");
+    assert!(directions_body.contains("frame.write_arg(0, input)?;"));
+    assert!(directions_body.contains("frame.write_arg(1, &*in_out)?;"));
+    assert!(!directions_body.contains("frame.write_arg(2,"));
+    assert!(!directions_body.contains("*input = "));
+    assert!(directions_body.contains("let in_out_out: i32 = frame.read_out(1)?;"));
+    assert!(directions_body.contains("let output_out: f64 = frame.read_out(2)?;"));
+    assert!(directions_body.contains("*in_out = in_out_out;"));
+    assert!(directions_body.contains("*output = output_out;"));
+    assert!(directions_body.contains("let call_result: bool = frame.read_return()?;"));
     assert!(source.contains("CPP_Default \"TEXT"));
     for skipped in
         ["NativeOnly", "ServerRpc", "LocalRpc", "FlaggedRpc", "MarkedThunk", "WildcardPin"]
@@ -1188,10 +1198,14 @@ fn extended_schema_generated_module_compiles() {
     }
     assert!(source.contains("pub struct UFixtureShadow_2"));
     assert!(source.contains("\"UseShadow\""));
-    assert!(source.contains("call.write_object_checked("));
-    assert!(source.contains("call.param_map_key_string(2, entry)?"));
-    assert!(source.contains("call.param_map_value_string(2, entry)?"));
-    assert!(source.contains("call.return_array_string(layout, entry)?"));
+    assert!(source.contains(
+        "rureal_core::script::types::write_object_host_slot(call, offset, ffi.raw(), shape)"
+    ));
+    assert!(!source.contains("call.param_map_key_string("));
+    assert!(!source.contains("call.param_map_value_string("));
+    assert!(!source.contains("call.return_array_string("));
+    assert!(source.contains("rureal_core::script::types::ScriptShape::map("));
+    assert!(source.contains("rureal_core::script::types::ScriptShape::array("));
     for method in [
         "take_point",
         "take_point_with_defaults",
@@ -1207,22 +1221,20 @@ fn extended_schema_generated_module_compiles() {
     }
     let compact: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
     assert!(compact.contains(concat!(
-        "unsafe{call.write_struct_verified(layout.offset(0),",
-        "\"/Script/RurealFixture.Point\","
+        "unsafe{rureal_core::script::types::write_struct_host_slot(call,offset,shape,&ffi)}"
     )));
-    assert!(!compact.contains("call.write_struct_verified(layout.offset(1),"));
-    for offset in ["layout.offset(1)", "layout.return_offset()"] {
-        let read = format!(
-            "unsafe{{call.read_struct_verified::<FPoint>({offset},\"/Script/RurealFixture.Point\""
-        );
-        assert!(compact.contains(&read), "missing checked read at {offset}");
-    }
-    assert!(source.contains("unsafe { self.take_point(point, 2_i32) }"));
-    assert!(source.contains("unsafe { Self::read_point(0_i32) }"));
+    assert!(
+        compact.contains(
+            "rureal_core::script::types::read_struct_host_slot::<Self>(call,offset,shape)"
+        )
+    );
+    assert!(!compact.contains("call.write_struct_verified"));
+    assert!(source.contains("frame.write_arg(0, &point)?;"));
+    assert!(source.contains("frame.ensure_return_readable()?;"));
+    assert!(source.contains("unsafe { self.try_take_point(point, 2_i32) }"));
+    assert!(source.contains("unsafe { Self::try_read_point(0_i32) }"));
     assert!(source.contains("assert_struct_field_offset("));
     assert!(source.contains("core::mem::offset_of!(FPoint, x)"));
     assert!(source.contains("assert_struct_alignment(\"/Script/RurealFixture.Point\""));
-    // A stale frame must fail before container reads can look like an empty result.
-    assert!(source.contains("if !call.return_readable(layout) {"));
     assert!(source.contains("pub fn lazy_owner"));
 }

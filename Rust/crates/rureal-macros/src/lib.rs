@@ -40,6 +40,9 @@ pub fn umodule(attributes: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// 将 Rust trait 导出为 Blueprint 多播委派签名。
+///
+/// Rust trait 本身不是值类型，因此该宏不生成 `ScriptTypeMeta`；委派属性或参数
+/// 需要显式类型路径，或使用 `rureal-codegen` 生成的具名反射类型。
 #[proc_macro_attribute]
 pub fn udelegate(attributes: TokenStream, item: TokenStream) -> TokenStream {
     macros::ty::expand_udelegate(attributes, item)
@@ -48,12 +51,15 @@ pub fn udelegate(attributes: TokenStream, item: TokenStream) -> TokenStream {
 /// 将 Rust trait 导出为 Blueprint 接口。
 ///
 /// 标注 `#[uapi]` 的实现会成为实现该接口的脚本类上的接口函数。
+///
+/// Rust trait 本身不是值类型，因此该宏不生成 `ScriptTypeMeta`；`UInterface<T>`
+/// 属性应提供显式 `object` 路径，或使用 `rureal-codegen` 生成的接口包装类型。
 #[proc_macro_attribute]
 pub fn uinterface(attributes: TokenStream, item: TokenStream) -> TokenStream {
     macros::ty::expand_uinterface(attributes, item)
 }
 
-/// 将无字段的 Rust 枚举导出为 UEnum。
+/// 将无字段的 Rust 枚举导出为 UEnum，并生成 `ScriptTypeMeta`。
 #[proc_macro_attribute]
 pub fn uenum(attributes: TokenStream, item: TokenStream) -> TokenStream {
     macros::ty::expand_uenum(attributes, item)
@@ -63,7 +69,8 @@ pub fn uenum(attributes: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// 标注 `#[uproperty]` 的字段成为结构体属性；其 Rust 字节偏移会被记录，
 /// 以便在注册时对比引擎与 Rust 的内存布局。
-/// 此宏不实现 `ScriptStructBlittable`；需要原始字节拷贝时，须审查其安全契约并显式实现。
+/// 此宏同时生成 `ScriptTypeMeta`，但不实现 `ScriptStructBlittable`；需要原始字节拷贝时，
+/// 须审查其安全契约并显式实现。
 #[proc_macro_attribute]
 pub fn ustruct(attributes: TokenStream, item: TokenStream) -> TokenStream {
     macros::ty::expand_ustruct(attributes, item)

@@ -3,7 +3,7 @@
 use crate::metadata::{Metadata, emit_metadata};
 use crate::prelude::*;
 use crate::types::{
-    TypeInfo, ValueKind, kind_const, return_type_info, type_info, validate_optional_slot,
+    TypeInfo, TypeRef, ValueKind, kind_const, return_type_info, type_info, validate_optional_slot,
 };
 use crate::util::{c_lit, is_self_type, pascal_case, pascal_case_from_type};
 
@@ -19,29 +19,23 @@ pub(crate) fn emit_type_tree(
     let ident = format_ident!("__RUREAL_TYPE_TREE_{}", *counter);
     *counter += 1;
 
-    let kind = kind_const(info.kind);
+    let kind = kind_const(&info.kind);
     let type_path = match &info.type_path {
-        Some(path) => c_lit(path),
+        Some(path) => path.ptr_tokens(),
         None => quote! { ::core::ptr::null() },
     };
-    let inner = match inner {
-        Some(inner) => quote! { &#inner },
-        None => quote! { ::core::ptr::null() },
-    };
-    let key = match key {
-        Some(key) => quote! { &#key },
-        None => quote! { ::core::ptr::null() },
-    };
+    let inner = inner.map(|inner| {
+        quote! { .with_inner(::core::option::Option::Some(&#inner)) }
+    });
+    let key = key.map(|key| {
+        quote! { .with_key(::core::option::Option::Some(&#key)) }
+    });
 
     declarations.push(quote! {
-        static #ident: ::rureal::sys::RsScriptTypeDescriptor =
-            ::rureal::sys::RsScriptTypeDescriptor {
-                kind: #kind,
-                pad: 0,
-                type_path: #type_path,
-                inner: #inner,
-                key: #key,
-            };
+        static #ident: ::rureal::core::script::descriptor::TypeDescriptor =
+            ::rureal::core::script::descriptor::TypeDescriptor::new(#kind, #type_path)
+                #inner
+                #key;
     });
 
     ident
@@ -51,24 +45,14 @@ pub(crate) struct SignatureDescriptor {
     pub(crate) declarations: TokenStream2,
     pub(crate) initializer: TokenStream2,
     pub(crate) params: Ident,
-    pub(crate) param_count: usize,
 }
 
 /// 扁平参数描述符使用的类型路径 token。
 ///
-/// 结构体参数从 `#[ustruct]` 元数据获取其路径，因此描述符始终指向已注册的
-/// 脚本结构体，而非推测出的引擎模块。
+/// 命名类型的路径来自 `ScriptTypeMeta`，显式属性路径保持字面量。
 fn descriptor_type_path(info: &TypeInfo) -> TokenStream2 {
-    if info.kind == ValueKind::Struct
-        && let Some(rust_type) = &info.rust_type
-    {
-        return quote! {
-            <#rust_type as ::rureal::core::script::structure::ScriptStructInfo>::ENGINE_PATH_PTR
-        };
-    }
-
     match &info.type_path {
-        Some(path) => c_lit(path),
+        Some(path) => path.ptr_tokens(),
         None => quote! { ::core::ptr::null() },
     }
 }
@@ -93,26 +77,23 @@ pub(crate) fn signature_descriptor(
             ));
         }
         let descriptor_name = c_lit(&pascal_case_from_type(&pat_type.pat));
-        let kind = kind_const(info.kind);
+        let kind = kind_const(&info.kind);
         let type_path = descriptor_type_path(&info);
-        let param_flags = if info.is_mutable_reference {
-            quote! { ::rureal::sys::SCRIPT_PARAM_OUT | ::rureal::sys::SCRIPT_PARAM_REFERENCE }
+        let direction = if info.is_mutable_reference {
+            quote! { ::rureal::core::script::descriptor::ParamDirection::InOut }
         } else if info.is_reference {
-            quote! { ::rureal::sys::SCRIPT_PARAM_CONST }
+            quote! { ::rureal::core::script::descriptor::ParamDirection::ConstRef }
         } else {
-            quote! { 0 }
+            quote! { ::rureal::core::script::descriptor::ParamDirection::In }
         };
 
         param_descriptors.push(quote! {
-            ::rureal::sys::RsScriptParamDescriptor {
-                name: #descriptor_name,
-                kind: #kind,
-                flags: #param_flags,
-                type_path: #type_path,
-                type_tree: ::core::ptr::null(),
-                metadata: ::core::ptr::null(),
-                metadata_count: 0,
-            }
+            ::rureal::core::script::descriptor::ParamDescriptor::new(
+                #descriptor_name,
+                #kind,
+                #direction,
+            )
+            .with_type_path(#type_path)
         });
     }
 
@@ -124,18 +105,15 @@ pub(crate) fn signature_descriptor(
             ));
         }
         let descriptor_name = c_lit("ReturnValue");
-        let kind = kind_const(info.kind);
+        let kind = kind_const(&info.kind);
         let type_path = descriptor_type_path(&info);
         param_descriptors.push(quote! {
-            ::rureal::sys::RsScriptParamDescriptor {
-                name: #descriptor_name,
-                kind: #kind,
-                flags: 2,
-                type_path: #type_path,
-                type_tree: ::core::ptr::null(),
-                metadata: ::core::ptr::null(),
-                metadata_count: 0,
-            }
+            ::rureal::core::script::descriptor::ParamDescriptor::new(
+                #descriptor_name,
+                #kind,
+                ::rureal::core::script::descriptor::ParamDirection::Return,
+            )
+            .with_type_path(#type_path)
         });
     }
 
@@ -145,29 +123,23 @@ pub(crate) fn signature_descriptor(
     let name = c_lit(ue_name);
 
     let declarations = quote! {
-        static #params_ident: [::rureal::sys::RsScriptParamDescriptor; #param_count] = [
+        static #params_ident: [::rureal::core::script::descriptor::ParamDescriptor; #param_count] = [
             #(#param_descriptors),*
         ];
     };
 
     let initializer = quote! {
-        ::rureal::sys::RsScriptFunctionDescriptor {
-            name: #name,
-            flags: #flags,
-            params: #params_ident.as_ptr(),
-            param_count: #param_count as i32,
-            invoke: None,
-            validate: None,
-            metadata: ::core::ptr::null(),
-            metadata_count: 0,
-        }
+        ::rureal::core::script::descriptor::FunctionDescriptor::new(
+            #name,
+            ::rureal::core::script::descriptor::FunctionFlags::from_bits(#flags),
+        )
+        .with_params(&#params_ident)
     };
 
     Ok(SignatureDescriptor {
         declarations,
         initializer,
         params: params_ident,
-        param_count,
     })
 }
 
@@ -193,10 +165,20 @@ struct RpcWrapper {
 impl RpcWrapper {
     fn input(&mut self, name: &str, ty: &Type, info: &TypeInfo) -> syn::Result<()> {
         let unsupported = || syn::Error::new(ty.span(), rureal_sys::syntax::RPC_INPUT_ERROR);
-        let inner_kind = info.inner.as_ref().map(|inner| inner.kind);
+        let supported = match &info.kind {
+            TypeRef::Meta(_) => true,
+            TypeRef::Known(kind) => {
+                let inner_kind = match info.inner.as_ref().map(|inner| &inner.kind) {
+                    Some(TypeRef::Known(inner)) => Some(*inner),
+                    Some(TypeRef::Meta(_)) => return Err(unsupported()),
+                    None => None,
+                };
+                rureal_sys::syntax::rpc_input_supported(*kind, inner_kind)
+            }
+        };
         if info.is_mutable_reference
             || info.inner.as_ref().is_some_and(|inner| inner.is_reference)
-            || !rureal_sys::syntax::rpc_input_supported(info.kind, inner_kind)
+            || !supported
         {
             return Err(unsupported());
         }
@@ -217,67 +199,82 @@ impl RpcWrapper {
             quote! { &#input }
         };
         let offset = quote! { __layout.offset(#index) };
-        let write = match info.kind {
-            ValueKind::Int8 => quote! { __call.write_i8(#offset, #by_value) },
-            ValueKind::Int16 => quote! { __call.write_i16(#offset, #by_value) },
-            ValueKind::Int32 => quote! { __call.write_i32(#offset, #by_value) },
-            ValueKind::Int64 => quote! { __call.write_i64(#offset, #by_value) },
-            ValueKind::UInt8 => quote! { __call.write_u8(#offset, #by_value) },
-            ValueKind::UInt16 => quote! { __call.write_u16(#offset, #by_value) },
-            ValueKind::UInt32 => quote! { __call.write_u32(#offset, #by_value) },
-            ValueKind::UInt64 => quote! { __call.write_u64(#offset, #by_value) },
-            ValueKind::Bool => quote! { __call.write_bool(#offset, #by_value) },
-            ValueKind::Float => quote! { __call.write_f32(#offset, #by_value) },
-            ValueKind::Double => quote! { __call.write_f64(#offset, #by_value) },
-            ValueKind::String => quote! { __call.set_string(#offset, #borrowed) },
-            ValueKind::Name => quote! { __call.set_name(#offset, #input.as_str()) },
-            ValueKind::Utf8String => quote! { __call.set_utf8_string(#offset, #input.as_str()) },
-            ValueKind::Enum => quote! {
+        let write = if matches!(&info.kind, TypeRef::Meta(_)) {
+            quote! {
                 __call.write_enum(
                     #offset,
                     ::rureal::core::value::ScriptEnum::as_i64(#borrowed),
                 )
-            },
-            ValueKind::Object | ValueKind::Class | ValueKind::Interface => {
-                let path = info.type_path.as_deref().ok_or_else(unsupported)?;
-                let is_class = info.kind == ValueKind::Class;
-                let checked = if info.kind == ValueKind::Interface {
-                    quote! { __call.write_interface_checked(#offset, object, #path) }
-                } else {
-                    quote! { __call.write_object_checked(#offset, object, #path, #is_class) }
-                };
-                quote! {{
-                    let id = #input.id();
-                    let object = ::rureal::core::ObjectPtr::from_id(id);
-                    (id == 0 || (!object.is_null() && object.is_valid())) && #checked
-                }}
             }
-            ValueKind::Array => {
-                let inner = inner_kind.ok_or_else(unsupported)?;
-                let kind = kind_const(inner);
-                let slot = index as i32;
-                self.containers.push(quote! {
-                    (#slot, (::rureal::sys::SCRIPT_TYPE_ARRAY, #kind, 0))
-                });
-                let element = match inner {
-                    ValueKind::String | ValueKind::Name | ValueKind::Utf8String => quote! {
-                        __call.set_param_array_string(#index, entry as i32, item.as_str())
-                    },
-                    ValueKind::Float | ValueKind::Double => quote! {
-                        __call.set_param_array_number(#index, entry as i32, #kind, *item as f64)
-                    },
-                    _ => quote! {
-                        __call.set_param_array_bits(#index, entry as i32, #kind, *item as u64)
-                    },
-                };
-                quote! {{
-                    let ::core::result::Result::Ok(count) = <i32 as ::core::convert::TryFrom<usize>>::try_from(#input.len())
-                    else { return false; };
-                    __call.resize_param_array(#index, count)
-                        && #input.iter().enumerate().all(|(entry, item)| #element)
-                }}
+        } else {
+            let kind = info.kind.known().expect("known RPC input kind");
+            match kind {
+                ValueKind::Int8 => quote! { __call.write_i8(#offset, #by_value) },
+                ValueKind::Int16 => quote! { __call.write_i16(#offset, #by_value) },
+                ValueKind::Int32 => quote! { __call.write_i32(#offset, #by_value) },
+                ValueKind::Int64 => quote! { __call.write_i64(#offset, #by_value) },
+                ValueKind::UInt8 => quote! { __call.write_u8(#offset, #by_value) },
+                ValueKind::UInt16 => quote! { __call.write_u16(#offset, #by_value) },
+                ValueKind::UInt32 => quote! { __call.write_u32(#offset, #by_value) },
+                ValueKind::UInt64 => quote! { __call.write_u64(#offset, #by_value) },
+                ValueKind::Bool => quote! { __call.write_bool(#offset, #by_value) },
+                ValueKind::Float => quote! { __call.write_f32(#offset, #by_value) },
+                ValueKind::Double => quote! { __call.write_f64(#offset, #by_value) },
+                ValueKind::String => quote! { __call.set_string(#offset, #borrowed) },
+                ValueKind::Name => quote! { __call.set_name(#offset, #input.as_str()) },
+                ValueKind::Utf8String => {
+                    quote! { __call.set_utf8_string(#offset, #input.as_str()) }
+                }
+                ValueKind::Enum => quote! {
+                    __call.write_enum(
+                        #offset,
+                        ::rureal::core::value::ScriptEnum::as_i64(#borrowed),
+                    )
+                },
+                ValueKind::Object | ValueKind::Class | ValueKind::Interface => {
+                    let path = info.type_path.as_ref().ok_or_else(unsupported)?.str_tokens();
+                    let is_class = kind == ValueKind::Class;
+                    let checked = if kind == ValueKind::Interface {
+                        quote! { __call.write_interface_checked(#offset, object, #path) }
+                    } else {
+                        quote! { __call.write_object_checked(#offset, object, #path, #is_class) }
+                    };
+                    quote! {{
+                        let id = #input.id();
+                        let object = ::rureal::core::ObjectPtr::from_id(id);
+                        (id == 0 || (!object.is_null() && object.is_valid())) && #checked
+                    }}
+                }
+                ValueKind::Array => {
+                    let inner =
+                        info.inner.as_ref().map(|inner| &inner.kind).ok_or_else(unsupported)?;
+                    let kind = kind_const(inner);
+                    let slot = index as i32;
+                    self.containers.push(quote! {
+                        (#slot, (::rureal::sys::SCRIPT_TYPE_ARRAY, #kind, 0))
+                    });
+                    let element = match inner.known() {
+                        Some(ValueKind::String | ValueKind::Name | ValueKind::Utf8String) => {
+                            quote! {
+                                __call.set_param_array_string(#index, entry as i32, item.as_str())
+                            }
+                        }
+                        Some(ValueKind::Float | ValueKind::Double) => quote! {
+                            __call.set_param_array_number(#index, entry as i32, #kind, *item as f64)
+                        },
+                        _ => quote! {
+                            __call.set_param_array_bits(#index, entry as i32, #kind, *item as u64)
+                        },
+                    };
+                    quote! {{
+                        let ::core::result::Result::Ok(count) = <i32 as ::core::convert::TryFrom<usize>>::try_from(#input.len())
+                        else { return false; };
+                        __call.resize_param_array(#index, count)
+                            && #input.iter().enumerate().all(|(entry, item)| #element)
+                    }}
+                }
+                _ => return Err(unsupported()),
             }
-            _ => return Err(unsupported()),
         };
         self.writes.push(write);
         Ok(())
@@ -376,34 +373,32 @@ pub(crate) fn build_function(
             wrapper.input(&param_name, &pat_type.ty, &info)?;
         }
         let descriptor_name = c_lit(&param_name);
-        let kind = kind_const(info.kind);
+        let kind = kind_const(&info.kind);
         let type_path = descriptor_type_path(&info);
         let type_tree = if info.kind.needs_type_tree() {
             let root = emit_type_tree(&info, &mut type_counter, &mut type_declarations);
-            quote! { &#root }
+            quote! { ::core::option::Option::Some(&#root) }
         } else {
-            quote! { ::core::ptr::null() }
+            quote! { ::core::option::Option::None }
         };
-        let param_flags = if is_explicit_out {
-            quote! { ::rureal::sys::SCRIPT_PARAM_OUT }
+        let direction = if is_explicit_out {
+            quote! { ::rureal::core::script::descriptor::ParamDirection::Out }
         } else if info.is_mutable_reference {
-            quote! { ::rureal::sys::SCRIPT_PARAM_OUT | ::rureal::sys::SCRIPT_PARAM_REFERENCE }
+            quote! { ::rureal::core::script::descriptor::ParamDirection::InOut }
         } else if info.is_reference {
-            quote! { ::rureal::sys::SCRIPT_PARAM_CONST }
+            quote! { ::rureal::core::script::descriptor::ParamDirection::ConstRef }
         } else {
-            quote! { 0 }
+            quote! { ::rureal::core::script::descriptor::ParamDirection::In }
         };
 
         param_descriptors.push(quote! {
-                    ::rureal::sys::RsScriptParamDescriptor {
-                        name: #descriptor_name,
-                        kind: #kind,
-                        flags: #param_flags,
-                        type_path: #type_path,
-                        type_tree: #type_tree,
-                metadata: ::core::ptr::null(),
-                metadata_count: 0,
-            }
+            ::rureal::core::script::descriptor::ParamDescriptor::new(
+                #descriptor_name,
+                #kind,
+                #direction,
+            )
+            .with_type_path(#type_path)
+            .with_type_tree(#type_tree)
         });
 
         let local = format_ident!("__rureal_arg_{}", param_index);
@@ -430,12 +425,14 @@ pub(crate) fn build_function(
     if options.return_class.is_some()
         && !return_info.as_ref().is_some_and(|info| {
             matches!(
-                info.kind,
-                ValueKind::Object
-                    | ValueKind::Class
-                    | ValueKind::Interface
-                    | ValueKind::SoftObject
-                    | ValueKind::SoftClass
+                info.kind.known(),
+                Some(
+                    ValueKind::Object
+                        | ValueKind::Class
+                        | ValueKind::Interface
+                        | ValueKind::SoftObject
+                        | ValueKind::SoftClass
+                )
             )
         })
     {
@@ -454,27 +451,25 @@ pub(crate) fn build_function(
     }
     if let Some(info) = &return_info {
         let descriptor_name = c_lit("ReturnValue");
-        let kind = kind_const(info.kind);
+        let kind = kind_const(&info.kind);
         let type_path = match options.return_class {
             Some(path) => c_lit(path),
             None => descriptor_type_path(info),
         };
         let type_tree = if info.kind.needs_type_tree() {
             let root = emit_type_tree(info, &mut type_counter, &mut type_declarations);
-            quote! { &#root }
+            quote! { ::core::option::Option::Some(&#root) }
         } else {
-            quote! { ::core::ptr::null() }
+            quote! { ::core::option::Option::None }
         };
         param_descriptors.push(quote! {
-            ::rureal::sys::RsScriptParamDescriptor {
-                name: #descriptor_name,
-                kind: #kind,
-                flags: 2,
-                type_path: #type_path,
-                type_tree: #type_tree,
-                metadata: ::core::ptr::null(),
-                metadata_count: 0,
-            }
+            ::rureal::core::script::descriptor::ParamDescriptor::new(
+                #descriptor_name,
+                #kind,
+                ::rureal::core::script::descriptor::ParamDirection::Return,
+            )
+            .with_type_path(#type_path)
+            .with_type_tree(#type_tree)
         });
     }
 
@@ -527,8 +522,7 @@ pub(crate) fn build_function(
     metadata.apply_docs(&method.attrs);
     let mut metadata_declarations = Vec::new();
     let mut metadata_counter = 0usize;
-    let (metadata_ptr, metadata_count) =
-        emit_metadata(&metadata, &mut metadata_counter, &mut metadata_declarations);
+    let metadata = emit_metadata(&metadata, &mut metadata_counter, &mut metadata_declarations);
 
     let (validate_tokens, validate_binding) = match options.validate_method {
         Some(validate) => {
@@ -561,7 +555,7 @@ pub(crate) fn build_function(
                     }
                 }
             };
-            (tokens, quote! { Some(#validate_invoke) })
+            (tokens, quote! { ::core::option::Option::Some(#validate_invoke) })
         }
         None => (quote! {}, quote! { ::core::option::Option::None }),
     };
@@ -591,7 +585,7 @@ pub(crate) fn build_function(
                 #validate_tokens
                 #(#metadata_declarations)*
 
-                static #descriptor_params: [::rureal::sys::RsScriptParamDescriptor; #param_count] = [
+                static #descriptor_params: [::rureal::core::script::descriptor::ParamDescriptor; #param_count] = [
                 #(#param_descriptors),*
             ];
 
@@ -616,16 +610,17 @@ pub(crate) fn build_function(
             }
 
             static #descriptor_function: ::rureal::sys::RsScriptFunctionDescriptor =
-                ::rureal::sys::RsScriptFunctionDescriptor {
-                    name: #ue_name_lit,
-                    flags: #flags_value,
-                    params: #descriptor_params.as_ptr(),
-                    param_count: #param_count as i32,
-                    invoke: Some(#invoke_function),
-                    validate: #validate_binding,
-                    metadata: #metadata_ptr,
-                    metadata_count: #metadata_count as i32,
-                };
+                ::rureal::core::script::descriptor::FunctionDescriptor::new(
+                    #ue_name_lit,
+                    ::rureal::core::script::descriptor::FunctionFlags::from_bits(#flags_value),
+                )
+                .with_params(&#descriptor_params)
+                .with_callbacks(
+                    ::core::option::Option::Some(#invoke_function),
+                    #validate_binding,
+                )
+                .with_metadata(#metadata)
+                .into_raw();
 
             ::rureal::script_function_shard!(
                 <#self_ty as ::rureal::core::script::ScriptClass>::NAME,
@@ -636,14 +631,36 @@ pub(crate) fn build_function(
 }
 
 pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenStream2 {
-    let kind = kind_const(info.kind);
     let mutability = if info.is_mutable_reference {
         quote! { mut }
     } else {
         quote! {}
     };
 
-    match info.kind {
+    if let TypeRef::Meta(rust_type) = &info.kind {
+        return quote! {
+            let #mutability #local: #rust_type = {
+                use ::rureal::core::script::types::{
+                    ScriptEnumParamCodec as _, ScriptStructParamCodec as _,
+                };
+                match unsafe {
+                    (&::rureal::core::script::types::ScriptParamMarker::<#rust_type>::new())
+                        .__rureal_read_param(context, #index)
+                } {
+                    ::core::option::Option::Some(value) => value,
+                    ::core::option::Option::None => {
+                        return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+                    }
+                }
+            };
+        };
+    }
+    let kind = kind_const(&info.kind);
+    let Some(kind_value) = info.kind.known() else {
+        unreachable!("metadata kinds returned above")
+    };
+
+    match kind_value {
         ValueKind::Int32 => quote! {
             let #mutability #local: i32 = unsafe { ::rureal::core::script::param::read_i32(context, #index) };
         },
@@ -864,16 +881,16 @@ pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenS
                 .map(ToTokens::to_token_stream)
                 .unwrap_or_else(|| quote! { () });
             if let Some(inner) = info.inner.as_deref() {
-                let wrapper = match inner.kind {
-                    ValueKind::Object => Some(quote! { UObj }),
-                    ValueKind::Class => Some(quote! { SubclassOf }),
-                    ValueKind::Interface => Some(quote! { UInterface }),
-                    ValueKind::WeakObject => Some(quote! { WeakObjectPtr }),
-                    ValueKind::LazyObject => Some(quote! { LazyObjectPtr }),
+                let wrapper = match inner.kind.known() {
+                    Some(ValueKind::Object) => Some(quote! { UObj }),
+                    Some(ValueKind::Class) => Some(quote! { SubclassOf }),
+                    Some(ValueKind::Interface) => Some(quote! { UInterface }),
+                    Some(ValueKind::WeakObject) => Some(quote! { WeakObjectPtr }),
+                    Some(ValueKind::LazyObject) => Some(quote! { LazyObjectPtr }),
                     _ => None,
                 };
                 if let Some(wrapper) = wrapper {
-                    let kind = kind_const(inner.kind);
+                    let kind = kind_const(&inner.kind);
                     let target = inner
                         .object_inner
                         .as_ref()
@@ -889,7 +906,24 @@ pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenS
                     };
                 }
             }
-            let checked_read = match info.inner.as_deref().map(|inner| inner.kind) {
+            if let Some(inner) = info.inner.as_deref()
+                && inner.kind.is_meta()
+            {
+                return quote! {
+                    let ::core::result::Result::Ok(#mutability #local) = (unsafe {
+                        {
+                            use ::rureal::core::script::types::{
+                                ScriptEnumParamCodec as _, ScriptStructParamCodec as _,
+                            };
+                            (&::rureal::core::script::types::ScriptParamMarker::<#rust_type>::new())
+                                .__rureal_read_optional(context, #index)
+                        }
+                    }) else {
+                        return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+                    };
+                };
+            }
+            let checked_read = match info.inner.as_deref().and_then(|inner| inner.kind.known()) {
                 Some(ValueKind::Enum) => Some(quote! { read_optional_enum::<#rust_type> }),
                 Some(ValueKind::Int8) => Some(quote! { read_optional_i8_checked }),
                 Some(ValueKind::UInt8) => Some(quote! { read_optional_u8_checked }),
@@ -950,7 +984,10 @@ pub(crate) fn param_read(local: &Ident, info: &TypeInfo, index: usize) -> TokenS
 }
 
 fn optional_inner_expression(info: &TypeInfo, index: usize) -> TokenStream2 {
-    match info.kind {
+    let Some(kind) = info.kind.known() else {
+        unreachable!("metadata Optionals use the named codec")
+    };
+    match kind {
         ValueKind::String
         | ValueKind::Name
         | ValueKind::Text
@@ -999,8 +1036,26 @@ pub(crate) fn arg_expression_for_validation(local: &Ident, info: &TypeInfo) -> T
 }
 
 pub(crate) fn param_write(local: &Ident, info: &TypeInfo, index: usize) -> TokenStream2 {
-    let kind = kind_const(info.kind);
-    let write = match info.kind {
+    if let TypeRef::Meta(rust_type) = &info.kind {
+        return quote! {
+            if !unsafe {
+                {
+                    use ::rureal::core::script::types::{
+                        ScriptEnumParamCodec as _, ScriptStructParamCodec as _,
+                    };
+                    (&::rureal::core::script::types::ScriptParamMarker::<#rust_type>::new())
+                        .__rureal_write_param(context, #index, &#local)
+                }
+            } {
+                return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+            }
+        };
+    }
+    let kind = kind_const(&info.kind);
+    let Some(kind_value) = info.kind.known() else {
+        unreachable!("metadata kinds returned above")
+    };
+    let write = match kind_value {
         ValueKind::Int32 => {
             quote! { ::rureal::core::script::param::write_param_i32(context, #index, #local) }
         }
@@ -1148,8 +1203,38 @@ pub(crate) fn param_write(local: &Ident, info: &TypeInfo, index: usize) -> Token
 
 fn write_optional(info: &TypeInfo, option: TokenStream2, index: Option<usize>) -> TokenStream2 {
     let inner = info.inner.as_deref().expect("validated Optional payload");
-    let kind = kind_const(inner.kind);
-    let (codec, args) = match inner.kind {
+    if inner.kind.is_meta() {
+        let rust_type = info.rust_type.as_ref().expect("optional metadata payload type");
+        let call = if let Some(index) = index {
+            quote! {
+                (&::rureal::core::script::types::ScriptParamMarker::<#rust_type>::new())
+                    .__rureal_write_optional_param(context, #index, #option)
+            }
+        } else {
+            quote! {
+                (&::rureal::core::script::types::ScriptParamMarker::<#rust_type>::new())
+                    .__rureal_write_optional_return(context, #option)
+            }
+        };
+        return quote! {
+            let written = unsafe {
+                {
+                    use ::rureal::core::script::types::{
+                        ScriptEnumParamCodec as _, ScriptStructParamCodec as _,
+                    };
+                    #call
+                }
+            };
+            if !written {
+                return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+            }
+        };
+    }
+    let kind = kind_const(&inner.kind);
+    let Some(inner_kind) = inner.kind.known() else {
+        unreachable!("metadata payloads returned above")
+    };
+    let (codec, args) = match inner_kind {
         ValueKind::Int64 | ValueKind::UInt64 => ("bits", quote! { #kind, *value as u64 }),
         ValueKind::Bool => ("number", quote! { #kind, if *value { 1.0 } else { 0.0 } }),
         ValueKind::Int32
@@ -1207,8 +1292,26 @@ fn write_optional(info: &TypeInfo, option: TokenStream2, index: Option<usize>) -
 }
 
 pub(crate) fn write_return_value(info: &TypeInfo) -> TokenStream2 {
-    let kind = kind_const(info.kind);
-    let write = match info.kind {
+    if let TypeRef::Meta(rust_type) = &info.kind {
+        return quote! {
+            if !unsafe {
+                {
+                    use ::rureal::core::script::types::{
+                        ScriptEnumParamCodec as _, ScriptStructParamCodec as _,
+                    };
+                    (&::rureal::core::script::types::ScriptParamMarker::<#rust_type>::new())
+                        .__rureal_write_return(context, result)
+                }
+            } {
+                return ::rureal::sys::RESULT_INVALID_ARGUMENT;
+            }
+        };
+    }
+    let kind = kind_const(&info.kind);
+    let Some(kind_value) = info.kind.known() else {
+        unreachable!("metadata kinds returned above")
+    };
+    let write = match kind_value {
         ValueKind::Int32 => {
             quote! { ::rureal::core::script::param::write_return_i32(context, result as i32) }
         }
@@ -1558,8 +1661,9 @@ mod tests {
             assert!(!tokens.contains(&format!("read_optional_{ty} (")));
         }
         assert!(tokens.contains("Result :: Ok (mut __rureal_arg_8)"));
-        assert!(tokens.contains("read_optional_enum :: < EFixtureMode > (context , 9usize)"));
-        let (_, after_enum_read) = tokens.split_once("read_optional_enum").unwrap();
+        assert!(tokens.contains("ScriptParamMarker :: < EFixtureMode >"));
+        assert!(tokens.contains("__rureal_read_optional (context , 9usize)"));
+        let (_, after_enum_read) = tokens.split_once("__rureal_read_optional").unwrap();
         assert!(
             after_enum_read
                 .contains("else { return :: rureal :: sys :: RESULT_INVALID_ARGUMENT ; }")

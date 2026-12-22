@@ -52,7 +52,8 @@ pub trait ScriptClass: Default + 'static {
     fn sync_to_host(&self, _object_id: u64) {}
 
     /// 在发布出参和返回值前回写属性；任一受检属性写入失败时返回 `false`。
-    /// 这不会回滚已经成功写入的其他属性。手写实现默认沿用无返回值的同步方法。
+    /// 这不会回滚已经成功写入的其他属性。未覆写的自定义实现默认沿用无返回值的
+    /// [`Self::sync_to_host`]，并报告成功。
     fn try_sync_to_host(&self, object_id: u64) -> bool {
         self.sync_to_host(object_id);
         true
@@ -261,9 +262,16 @@ pub(crate) fn build_class_descriptors() -> Vec<ClassDescriptor> {
 /// 以 UScriptStruct 形式导出的 Rust 结构体的类型擦除同步契约。
 pub trait StructSync {
     /// 将引擎结构体字段拷贝到 Rust 值。
+    ///
+    /// 读取失败时按字段类型保留默认值；需要区分合法零值与读取失败时应使用
+    /// [`Self::try_sync_from_host`]。
     fn sync_from_host(&mut self, object_id: u64, property_name: &str);
 
-    /// 传播生成的结构体中枚举容器字段的读取失败。
+    /// 将引擎结构体字段拷贝到 Rust 值；任一字段无法从宿主读取时返回 `false`。
+    ///
+    /// 合法的零值、空字符串、空容器与未设置的可选值都是成功读取。失败时不保证
+    /// 部分字段保持不变，但实现应尽量在全部读取成功后提交。内建与生成实现会
+    /// 执行受检读取；未覆写的自定义实现默认沿用 [`Self::sync_from_host`] 并报告成功。
     #[doc(hidden)]
     fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
         self.sync_from_host(object_id, property_name);
@@ -271,10 +279,14 @@ pub trait StructSync {
     }
 
     /// 将 Rust 字段回写到引擎结构体值。
+    ///
+    /// 写入失败被忽略；需要获知宿主拒绝时应使用 [`Self::try_sync_to_host`]。
     fn sync_to_host(&self, object_id: u64, property_name: &str);
 
-    /// 递归回写结构体字段；生成的实现会传播容器字段的写入失败。
-    /// 原生结构体等手写实现默认保留原有的同步行为。
+    /// 将 Rust 字段回写到引擎结构体值；任一字段写入被宿主拒绝时返回 `false`。
+    ///
+    /// 这不会回滚已经成功写入的其他字段。内建与生成实现会传播受检写入失败；
+    /// 未覆写的自定义实现默认沿用 [`Self::sync_to_host`] 并报告成功。
     fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
         self.sync_to_host(object_id, property_name);
         true
@@ -304,7 +316,7 @@ mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use super::{BuiltClass, ScriptClass, c_void, ptr, sys};
+    use super::{BuiltClass, ScriptClass, StructSync, c_void, ptr, sys};
 
     type Release = unsafe extern "C" fn(*mut c_void);
     type Pending = (*const sys::RsScriptClassDescriptor, *mut c_void, Release);
@@ -419,6 +431,27 @@ mod tests {
         // SAFETY: The rejecting mock neither retains nor releases the owner.
         assert!(!unsafe { class.register(reject) });
         assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn checked_struct_sync_preserves_handwritten_hook() {
+        #[derive(Default)]
+        struct LegacyStruct(i32);
+
+        impl StructSync for LegacyStruct {
+            fn sync_from_host(&mut self, object_id: u64, _: &str) {
+                self.0 = object_id as i32;
+            }
+
+            fn sync_to_host(&self, object_id: u64, _: &str) {
+                assert_eq!(self.0, object_id as i32);
+            }
+        }
+
+        let mut value = LegacyStruct::default();
+        assert!(value.try_sync_from_host(7, "Value"));
+        assert_eq!(value.0, 7);
+        assert!(value.try_sync_to_host(7, "Value"));
     }
 
     #[test]

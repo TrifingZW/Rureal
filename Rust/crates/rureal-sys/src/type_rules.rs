@@ -9,6 +9,7 @@ struct TypeRule {
     traits: u16,
 }
 
+include!(concat!(env!("OUT_DIR"), "/type_capabilities.rs"));
 include!(concat!(env!("OUT_DIR"), "/script_types.rs"));
 
 impl TypeKind {
@@ -35,69 +36,69 @@ impl TypeKind {
     }
 
     pub fn has_generated_element_tag(self) -> bool {
-        self.row().traits & 32 != 0
+        self.has_capability(TYPE_CAPABILITY_GENERATED_ELEMENT_TAG)
     }
 
     pub fn needs_type_tree(self) -> bool {
-        self.row().traits & 2 != 0
+        self.has_capability(TYPE_CAPABILITY_TYPE_TREE)
     }
 
     pub fn is_script_call_slot(self) -> bool {
-        self.row().traits & 4 != 0
+        self.has_capability(TYPE_CAPABILITY_SCRIPT_CALL)
     }
 
     pub fn is_flat_signature_slot(self) -> bool {
-        self.row().traits & 8 != 0
+        self.has_capability(TYPE_CAPABILITY_FLAT_SIGNATURE)
     }
 
     pub fn is_optional_payload(self) -> bool {
-        self.row().traits & 16 != 0
+        self.has_capability(TYPE_CAPABILITY_OPTIONAL_PAYLOAD)
     }
 
     /// Whether the whole-property protocol can represent this semantic class.
     pub fn supports_property_replacement(self) -> bool {
-        self.row().traits & 256 != 0
+        self.has_capability(TYPE_CAPABILITY_PROPERTY_REPLACEMENT)
     }
 
     /// Whether this class can be a Map key or Set element during replacement.
     /// The concrete UE property must still provide compatible equality and hashing.
     pub fn supports_property_replacement_hash(self) -> bool {
-        self.row().traits & 512 != 0
+        self.has_capability(TYPE_CAPABILITY_PROPERTY_REPLACEMENT_HASH)
     }
 
     /// Whether the owned forward frame can detach this class as a top-level scalar leaf.
     pub fn is_detachable_frame_leaf(self) -> bool {
-        self.row().traits & 1024 != 0
+        self.has_capability(TYPE_CAPABILITY_DETACHABLE_FRAME_LEAF)
     }
 
     /// Whether a top-level owned forward frame slot may hold this struct.
     /// The host must still verify that the reflected struct is present.
     pub fn is_forward_frame_struct(self) -> bool {
-        self.row().traits & 2048 != 0
+        self.has_capability(TYPE_CAPABILITY_FORWARD_FRAME_STRUCT)
     }
 
     /// Whether a top-level owned forward frame slot may hold this object/class/interface
     /// reference. Containers and nested slots never admit references.
     pub fn is_forward_frame_reference(self) -> bool {
-        self.row().traits & 4096 != 0
+        self.has_capability(TYPE_CAPABILITY_FORWARD_FRAME_REFERENCE)
     }
 
     /// Whether a top-level owned forward frame slot may hold this enum.
     /// The host must still verify the integer underlying storage.
     pub fn is_forward_frame_enum(self) -> bool {
-        self.row().traits & 8192 != 0
+        self.has_capability(TYPE_CAPABILITY_FORWARD_FRAME_ENUM)
     }
 
     /// Whether this class names a container that the owned forward frame supports.
     pub fn is_forward_frame_container(self) -> bool {
-        self.row().traits & 16384 != 0
+        self.has_capability(TYPE_CAPABILITY_FORWARD_FRAME_CONTAINER)
     }
 
     /// Whether a generated forward container codec can marshal this class as a leaf.
     /// This is narrower than [`Self::is_detachable_frame_leaf`]; for example uint32
     /// has a top-level slot codec but no generated container element codec.
     pub fn is_forward_frame_container_element(self) -> bool {
-        self.row().traits & 32768 != 0
+        self.has_capability(TYPE_CAPABILITY_FORWARD_FRAME_CONTAINER_ELEMENT)
     }
 
     pub fn is_map_key(self) -> bool {

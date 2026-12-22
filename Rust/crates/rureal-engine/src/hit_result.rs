@@ -6,18 +6,24 @@
 use core::ffi::c_char;
 
 use rureal_core::script::StructSync;
+use rureal_core::script::dynamic;
 use rureal_core::script::name::FName;
 use rureal_core::script::structure::ScriptStructInfo;
 use rureal_core::script::value::{Path, RurealValue};
-use rureal_core::{UObj, api::marker};
+use rureal_core::{WeakObjectPtr, api::marker};
 use rureal_sys as sys;
 
 use crate::FVector;
 
-/// 引擎物理材质的对象句柄。
-pub type UPhysicalMaterial = UObj<marker::UObject>;
+/// 引擎物理材质的非拥有对象引用。
+///
+/// 该类型仅保存对象 id，不拥有对象，也不参与宿主引用计数；复制或丢弃不会
+/// 保活或释放对象。
+pub type UPhysicalMaterial = WeakObjectPtr<marker::UObject>;
 
 /// 反射的 Unreal `FHitResult`。
+///
+/// 对象字段均为非拥有引用，反映宿主结构体的引用语义，不改变 UE GC 行为。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FHitResult {
     pub blocking_hit: bool,
@@ -32,8 +38,11 @@ pub struct FHitResult {
     pub item: i32,
     pub element_index: i32,
     pub face_index: i32,
-    pub actor: UObj<marker::AActor>,
-    pub component: UObj<marker::USceneComponent>,
+    /// 命中的 Actor；非拥有引用，不保活也不释放对象。
+    pub actor: WeakObjectPtr<marker::AActor>,
+    /// 命中的组件；非拥有引用，不保活也不释放对象。
+    pub component: WeakObjectPtr<marker::USceneComponent>,
+    /// 命中的物理材质；非拥有引用，不保活也不释放对象。
     pub physical_material: UPhysicalMaterial,
 }
 
@@ -73,13 +82,111 @@ fn write_vector(object_id: u64, path: &Path, value: FVector) {
     value.z.write_property(object_id, &path.with_field("Z"));
 }
 
+fn try_read_vector(object_id: u64, property_name: &str, prefix: &str) -> Option<FVector> {
+    Some(FVector::new(
+        dynamic::try_read_field::<f64>(object_id, property_name, &format!("{prefix}.X"))?,
+        dynamic::try_read_field::<f64>(object_id, property_name, &format!("{prefix}.Y"))?,
+        dynamic::try_read_field::<f64>(object_id, property_name, &format!("{prefix}.Z"))?,
+    ))
+}
+
+fn try_write_vector(object_id: u64, property_name: &str, prefix: &str, value: FVector) -> bool {
+    dynamic::try_write_field(object_id, property_name, &format!("{prefix}.X"), &value.x)
+        && dynamic::try_write_field(object_id, property_name, &format!("{prefix}.Y"), &value.y)
+        && dynamic::try_write_field(object_id, property_name, &format!("{prefix}.Z"), &value.z)
+}
+
 impl StructSync for FHitResult {
     fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
-        *self = <Self as RurealValue>::read_property(object_id, &Path::new(property_name));
+        *self = dynamic::read_property::<Self>(object_id, property_name);
+    }
+
+    fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+        let next = (|| -> Option<Self> {
+            Some(Self {
+                blocking_hit: dynamic::try_read_field::<bool>(
+                    object_id,
+                    property_name,
+                    "bBlockingHit",
+                )?,
+                start_penetrating: dynamic::try_read_field::<bool>(
+                    object_id,
+                    property_name,
+                    "bStartPenetrating",
+                )?,
+                time: dynamic::try_read_field::<f32>(object_id, property_name, "Time")?,
+                distance: dynamic::try_read_field::<f32>(object_id, property_name, "Distance")?,
+                location: try_read_vector(object_id, property_name, "Location")?,
+                impact_point: try_read_vector(object_id, property_name, "ImpactPoint")?,
+                normal: try_read_vector(object_id, property_name, "Normal")?,
+                impact_normal: try_read_vector(object_id, property_name, "ImpactNormal")?,
+                bone_name: dynamic::try_read_field::<FName>(object_id, property_name, "BoneName")?,
+                item: dynamic::try_read_field::<i32>(object_id, property_name, "Item")?,
+                element_index: dynamic::try_read_field::<i32>(
+                    object_id,
+                    property_name,
+                    "ElementIndex",
+                )?,
+                face_index: dynamic::try_read_field::<i32>(object_id, property_name, "FaceIndex")?,
+                actor: dynamic::try_read_field::<WeakObjectPtr<marker::AActor>>(
+                    object_id,
+                    property_name,
+                    "Actor",
+                )?,
+                component: dynamic::try_read_field::<WeakObjectPtr<marker::USceneComponent>>(
+                    object_id,
+                    property_name,
+                    "Component",
+                )?,
+                physical_material: dynamic::try_read_field::<UPhysicalMaterial>(
+                    object_id,
+                    property_name,
+                    "PhysMaterial",
+                )?,
+            })
+        })();
+        let Some(next) = next else {
+            return false;
+        };
+        *self = next;
+        true
     }
 
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
-        <Self as RurealValue>::write_property(self, object_id, &Path::new(property_name));
+        dynamic::write_property::<Self>(object_id, property_name, self);
+    }
+
+    fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        dynamic::try_write_field(object_id, property_name, "bBlockingHit", &self.blocking_hit)
+            && dynamic::try_write_field(
+                object_id,
+                property_name,
+                "bStartPenetrating",
+                &self.start_penetrating,
+            )
+            && dynamic::try_write_field(object_id, property_name, "Time", &self.time)
+            && dynamic::try_write_field(object_id, property_name, "Distance", &self.distance)
+            && try_write_vector(object_id, property_name, "Location", self.location)
+            && try_write_vector(object_id, property_name, "ImpactPoint", self.impact_point)
+            && try_write_vector(object_id, property_name, "Normal", self.normal)
+            && try_write_vector(object_id, property_name, "ImpactNormal", self.impact_normal)
+            && dynamic::try_write_field(object_id, property_name, "BoneName", &self.bone_name)
+            && dynamic::try_write_field(object_id, property_name, "Item", &self.item)
+            && dynamic::try_write_field(
+                object_id,
+                property_name,
+                "ElementIndex",
+                &self.element_index,
+            )
+            && dynamic::try_write_field(object_id, property_name, "FaceIndex", &self.face_index)
+            && dynamic::try_write_field(object_id, property_name, "Actor", &self.actor)
+            && dynamic::try_write_field(object_id, property_name, "Component", &self.component)
+            && dynamic::try_write_field(
+                object_id,
+                property_name,
+                "PhysMaterial",
+                &self.physical_material,
+            )
     }
 }
 
@@ -103,12 +210,15 @@ impl RurealValue for FHitResult {
             item: i32::read_property(object_id, &path.with_field("Item")),
             element_index: i32::read_property(object_id, &path.with_field("ElementIndex")),
             face_index: i32::read_property(object_id, &path.with_field("FaceIndex")),
-            actor: UObj::<marker::AActor>::read_property(object_id, &path.with_field("Actor")),
-            component: UObj::<marker::USceneComponent>::read_property(
+            actor: WeakObjectPtr::<marker::AActor>::read_property(
+                object_id,
+                &path.with_field("Actor"),
+            ),
+            component: WeakObjectPtr::<marker::USceneComponent>::read_property(
                 object_id,
                 &path.with_field("Component"),
             ),
-            physical_material: UObj::<marker::UObject>::read_property(
+            physical_material: WeakObjectPtr::<marker::UObject>::read_property(
                 object_id,
                 &path.with_field("PhysMaterial"),
             ),
@@ -140,22 +250,72 @@ impl ScriptStructInfo for FHitResult {
     const ENGINE_PATH_PTR: *const c_char = c"/Script/Engine.HitResult".as_ptr();
 }
 
+impl rureal_core::script::types::ScriptTypeMeta for FHitResult {
+    const KIND: u32 = sys::SCRIPT_TYPE_STRUCT;
+    const PATH: &'static str = "/Script/Engine.HitResult";
+    const PATH_PTR: *const c_char = c"/Script/Engine.HitResult".as_ptr();
+}
+
 /// 反射的 Unreal `FLatentActionInfo`。
+///
+/// 对象字段为非拥有引用，不改变 UE GC 行为。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FLatentActionInfo {
     pub linkage: i32,
     pub uuid: i32,
     pub execution_function: FName,
-    pub callback_target: UObj<marker::UObject>,
+    /// 回调目标对象；非拥有引用，不保活也不释放对象。
+    pub callback_target: WeakObjectPtr<marker::UObject>,
 }
 
 impl StructSync for FLatentActionInfo {
     fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
-        *self = <Self as RurealValue>::read_property(object_id, &Path::new(property_name));
+        *self = dynamic::read_property::<Self>(object_id, property_name);
+    }
+
+    fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+        let next = (|| -> Option<Self> {
+            Some(Self {
+                linkage: dynamic::try_read_field::<i32>(object_id, property_name, "Linkage")?,
+                uuid: dynamic::try_read_field::<i32>(object_id, property_name, "UUID")?,
+                execution_function: dynamic::try_read_field::<FName>(
+                    object_id,
+                    property_name,
+                    "ExecutionFunction",
+                )?,
+                callback_target: dynamic::try_read_field::<WeakObjectPtr<marker::UObject>>(
+                    object_id,
+                    property_name,
+                    "CallbackTarget",
+                )?,
+            })
+        })();
+        let Some(next) = next else {
+            return false;
+        };
+        *self = next;
+        true
     }
 
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
-        <Self as RurealValue>::write_property(self, object_id, &Path::new(property_name));
+        dynamic::write_property::<Self>(object_id, property_name, self);
+    }
+
+    fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        dynamic::try_write_field(object_id, property_name, "Linkage", &self.linkage)
+            && dynamic::try_write_field(object_id, property_name, "UUID", &self.uuid)
+            && dynamic::try_write_field(
+                object_id,
+                property_name,
+                "ExecutionFunction",
+                &self.execution_function,
+            )
+            && dynamic::try_write_field(
+                object_id,
+                property_name,
+                "CallbackTarget",
+                &self.callback_target,
+            )
     }
 }
 
@@ -170,7 +330,7 @@ impl RurealValue for FLatentActionInfo {
                 object_id,
                 &path.with_field("ExecutionFunction"),
             ),
-            callback_target: UObj::<marker::UObject>::read_property(
+            callback_target: WeakObjectPtr::<marker::UObject>::read_property(
                 object_id,
                 &path.with_field("CallbackTarget"),
             ),
@@ -191,9 +351,21 @@ impl ScriptStructInfo for FLatentActionInfo {
     const ENGINE_PATH_PTR: *const c_char = c"/Script/Engine.LatentActionInfo".as_ptr();
 }
 
+impl rureal_core::script::types::ScriptTypeMeta for FLatentActionInfo {
+    const KIND: u32 = sys::SCRIPT_TYPE_STRUCT;
+    const PATH: &'static str = "/Script/Engine.LatentActionInfo";
+    const PATH_PTR: *const c_char = c"/Script/Engine.LatentActionInfo".as_ptr();
+}
+
 /// 引擎追踪通道类型。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ETraceTypeQuery(pub i32);
+
+impl rureal_core::script::types::ScriptTypeMeta for ETraceTypeQuery {
+    const KIND: u32 = sys::SCRIPT_TYPE_ENUM;
+    const PATH: &'static str = "/Script/Engine.ETraceTypeQuery";
+    const PATH_PTR: *const c_char = c"/Script/Engine.ETraceTypeQuery".as_ptr();
+}
 
 impl ETraceTypeQuery {
     /// 可见性通道。
@@ -217,6 +389,129 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checked_hit_result_sync_accepts_zero_and_propagates_failures() {
+        crate::test_support::ensure_mock_host();
+        let _ = crate::test_support::take_writes();
+        let mut hit = FHitResult {
+            blocking_hit: true,
+            start_penetrating: true,
+            time: 9.0,
+            distance: 9.0,
+            location: FVector::ONE,
+            bone_name: FName::new("Old"),
+            item: 9,
+            actor: WeakObjectPtr::from_id(9),
+            ..FHitResult::default()
+        };
+
+        assert!(hit.try_sync_from_host(1, "Hit"));
+        assert_eq!(hit, FHitResult::default());
+
+        assert!(hit.try_sync_from_host(2, "Hit"));
+        assert!(hit.blocking_hit);
+        assert!(hit.start_penetrating);
+        assert_eq!(hit.time, 1.5);
+        assert_eq!(hit.distance, 2.5);
+        assert_eq!(hit.location, FVector::new(1.0, 2.0, 3.0));
+        assert_eq!(hit.impact_point, FVector::new(1.0, 2.0, 3.0));
+        assert_eq!(hit.normal, FVector::new(1.0, 2.0, 3.0));
+        assert_eq!(hit.impact_normal, FVector::new(1.0, 2.0, 3.0));
+        assert_eq!(hit.bone_name, FName::new("Bone"));
+        assert_eq!(hit.item, 11);
+        assert_eq!(hit.element_index, 12);
+        assert_eq!(hit.face_index, 13);
+        assert_eq!(hit.actor.id(), 101);
+        assert_eq!(hit.component.id(), 202);
+        assert_eq!(hit.physical_material.id(), 303);
+
+        let before = hit.clone();
+        assert!(!hit.try_sync_from_host(3, "Hit"));
+        assert_eq!(hit, before);
+
+        assert!(!hit.try_sync_from_host(4, "Hit"));
+        assert_eq!(hit, before, "partial read failure must not commit defaults");
+    }
+
+    #[test]
+    fn checked_hit_result_write_propagates_host_rejection() {
+        crate::test_support::ensure_mock_host();
+        let _ = crate::test_support::take_writes();
+        let mut hit = FHitResult::default();
+        assert!(hit.try_sync_from_host(2, "Hit"));
+        let _ = crate::test_support::take_writes();
+
+        assert!(hit.try_sync_to_host(2, "Hit"));
+        let writes = crate::test_support::take_writes();
+        assert_eq!(writes.len(), 23);
+        assert!(writes.iter().any(|write| write.field == "Location.X" && write.number == 1.0));
+        assert!(
+            writes
+                .iter()
+                .any(|write| write.field == "BoneName" && write.kind == sys::SCRIPT_TYPE_NAME)
+        );
+        assert!(writes.iter().any(|write| write.field == "Actor" && write.object == 101));
+
+        let _ = crate::test_support::take_writes();
+        assert!(!hit.try_sync_to_host(3, "Hit"));
+        let rejected = crate::test_support::take_writes();
+        assert_eq!(rejected.len(), 1, "write failure must stop further fields");
+        assert_eq!(rejected[0].field, "bBlockingHit");
+
+        let _ = crate::test_support::take_writes();
+        assert!(!hit.try_sync_to_host(4, "Hit"));
+        let partial = crate::test_support::take_writes();
+        assert_eq!(partial.len(), 23);
+        let last = partial.last().expect("last write attempt");
+        assert_eq!(last.field, "PhysMaterial");
+        assert_eq!(last.object, 303, "rejected write must carry the real value");
+    }
+
+    #[test]
+    fn checked_latent_action_info_sync_accepts_zero_and_propagates_failures() {
+        crate::test_support::ensure_mock_host();
+        let _ = crate::test_support::take_writes();
+        let mut info = FLatentActionInfo {
+            linkage: 9,
+            uuid: 9,
+            execution_function: FName::new("Old"),
+            callback_target: WeakObjectPtr::from_id(9),
+        };
+
+        assert!(info.try_sync_from_host(1, "Info"));
+        assert_eq!(info, FLatentActionInfo::default());
+        assert!(info.try_sync_from_host(2, "Info"));
+        assert_eq!(info.linkage, 21);
+        assert_eq!(info.uuid, 22);
+        assert_eq!(info.execution_function, FName::new("Exec"));
+        assert_eq!(info.callback_target.id(), 404);
+
+        let before = info.clone();
+        assert!(!info.try_sync_from_host(3, "Info"));
+        assert_eq!(info, before);
+        assert!(!info.try_sync_from_host(4, "Info"));
+        assert_eq!(info, before, "partial read failure must not commit defaults");
+
+        let _ = crate::test_support::take_writes();
+        assert!(info.try_sync_to_host(2, "Info"));
+        let writes = crate::test_support::take_writes();
+        assert_eq!(writes.len(), 4);
+        assert!(writes.iter().any(|write| write.field == "Linkage" && write.bits == 21));
+        assert!(writes.iter().any(|write| write.field == "CallbackTarget" && write.object == 404));
+
+        let _ = crate::test_support::take_writes();
+        assert!(!info.try_sync_to_host(3, "Info"));
+        assert_eq!(crate::test_support::take_writes().len(), 1);
+
+        let _ = crate::test_support::take_writes();
+        assert!(!info.try_sync_to_host(4, "Info"));
+        let partial = crate::test_support::take_writes();
+        assert_eq!(partial.len(), 4);
+        let last = partial.last().expect("last write attempt");
+        assert_eq!(last.field, "CallbackTarget");
+        assert_eq!(last.object, 404, "rejected write must carry the real value");
+    }
+
+    #[test]
     fn hit_result_accessors() {
         let hit = FHitResult {
             blocking_hit: true,
@@ -234,5 +529,72 @@ mod tests {
         assert_eq!(ETraceTypeQuery::VISIBILITY.index(), 0);
         assert_eq!(ETraceTypeQuery::CAMERA.index(), 1);
         assert_eq!(ETraceTypeQuery::new(5).index(), 5);
+    }
+
+    #[test]
+    fn hit_result_object_fields_default_to_non_owning_empty_references() {
+        let hit = FHitResult::default();
+        assert_eq!(hit.actor, WeakObjectPtr::<marker::AActor>::none());
+        assert_eq!(hit.component, WeakObjectPtr::<marker::USceneComponent>::none());
+        assert_eq!(hit.physical_material, WeakObjectPtr::<marker::UObject>::none());
+        assert_eq!(hit.actor.id(), 0);
+        assert_eq!(hit.component.id(), 0);
+        assert_eq!(hit.physical_material.id(), 0);
+        assert!(!hit.has_actor());
+        assert!(!hit.actor.is_valid());
+        assert!(!hit.component.is_valid());
+        assert!(!hit.physical_material.is_valid());
+
+        let copied = hit.clone();
+        assert_eq!(copied, hit);
+        drop(copied);
+    }
+
+    #[test]
+    fn non_owning_object_fields_survive_copy_and_drop_without_a_host() {
+        let hit = FHitResult {
+            actor: WeakObjectPtr::from_id(17),
+            component: WeakObjectPtr::from_id(23),
+            physical_material: WeakObjectPtr::from_id(31),
+            ..FHitResult::default()
+        };
+        let copied = hit.clone();
+        assert_eq!(copied.actor.id(), 17);
+        assert_eq!(copied.component.id(), 23);
+        assert_eq!(copied.physical_material.id(), 31);
+        assert!(!copied.has_actor());
+
+        let field = hit.actor;
+        drop(hit);
+        assert_eq!(field.id(), 17);
+        assert_eq!(copied.actor.id(), 17);
+
+        let info = FLatentActionInfo {
+            callback_target: WeakObjectPtr::from_id(41),
+            ..FLatentActionInfo::default()
+        };
+        let info_copy = info.clone();
+        assert_eq!(info_copy.callback_target.id(), 41);
+        assert_eq!(FLatentActionInfo::default().callback_target.id(), 0);
+        assert!(!info_copy.callback_target.is_valid());
+    }
+
+    #[test]
+    fn value_sync_keeps_object_fields_non_owning_without_bindings() {
+        let read = <FHitResult as RurealValue>::read_property(0, &Path::new("Hit"));
+        assert_eq!(read.actor.id(), 0);
+        assert_eq!(read.component.id(), 0);
+        assert_eq!(read.physical_material.id(), 0);
+
+        let hit = FHitResult {
+            actor: WeakObjectPtr::from_id(17),
+            ..FHitResult::default()
+        };
+        <FHitResult as RurealValue>::write_property(&hit, 0, &Path::new("Hit"));
+        assert_eq!(hit.actor.id(), 17);
+
+        let info = <FLatentActionInfo as RurealValue>::read_property(0, &Path::new("Info"));
+        assert_eq!(info.callback_target.id(), 0);
+        <FLatentActionInfo as RurealValue>::write_property(&info, 0, &Path::new("Info"));
     }
 }

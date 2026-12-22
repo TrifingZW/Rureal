@@ -233,7 +233,7 @@ mod tests {
         assert!(!NetworkProbe::rpc_owner_message(&target, 101, "owner-only"));
         assert!(!NetworkProbe::rpc_everyone(&target, 101));
         assert!(!NetworkProbe::rpc_receipt(&target, 101, "unbound"));
-        assert!(!NetworkProbe::rpc_everyone(&UObj::default(), 0));
+        assert!(!NetworkProbe::rpc_everyone(&UObj::from_id(0), 0));
         let counts = rureal::instance::with::<NetworkProbe, _>(target.id(), |actor| {
             (actor.client_count, actor.multicast_count, actor.receipt_count)
         });

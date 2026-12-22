@@ -26,7 +26,7 @@ namespace Rureal::Internal
 	void HostLogCallback(const ANSICHAR* CrateName, const ANSICHAR* Message, uint8 Level);
 
 	/** 将库的 UTF-8 错误转发到 Rureal 日志通道。 */
-	void HostErrorCallback(const ANSICHAR* CrateName, const ANSICHAR* Message, int32 Code);
+	RUREAL_API void HostErrorCallback(const ANSICHAR* CrateName, const ANSICHAR* Message, int32 Code);
 
 	/** 将宿主返回码转换为诊断字符串。 */
 	const TCHAR* ResultToString(int32 Code);

@@ -7,12 +7,18 @@
 //! out-of-range numbers and leading-zero spellings must stay explicit, while a
 //! qualified name, a unique bare name and an in-range number may be interpreted.
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rureal_codegen::{IR_VERSION, SCHEMA_VERSION, generate};
+use rureal_codegen::generate;
 use serde_json::json;
+
+use common::{
+    class, enum_type, enumeration, ordinary_function_with_metadata, param, snapshot, variant,
+};
 
 struct ScratchDirectory(PathBuf);
 
@@ -20,6 +26,22 @@ impl Drop for ScratchDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn defaulted_enum_function(
+    name: &str,
+    param_name: &str,
+    path: &str,
+    underlying: &str,
+    flags: bool,
+    default: &str,
+) -> serde_json::Value {
+    ordinary_function_with_metadata(
+        name,
+        vec![param(param_name, enum_type(path, underlying, flags), "in")],
+        None,
+        json!({ format!("CPP_Default_{param_name}"): default }),
+    )
 }
 
 #[test]
@@ -30,136 +52,71 @@ fn enum_defaults_only_generate_unambiguous_convenience_entries() {
     fs::create_dir(&directory).expect("create isolated enum default fixture directory");
     let directory = ScratchDirectory(directory);
 
-    let shard = json!({
-        "schemaVersion": SCHEMA_VERSION,
-        "irVersion": IR_VERSION,
-        "classes": [{
-            "name": "UDefaultEnumFixture",
-            "path": "/Script/RurealFixture.DefaultEnumFixture",
-            "interfaces": [],
-            "properties": [],
-            "functions": [
+    let edge = "/Script/RurealFixture.EEdge";
+    let byte = "/Script/RurealFixture.EByte";
+    let flags = "/Script/RurealFixture.EFlags";
+    let shard = snapshot(vec![
+        class(
+            "UDefaultEnumFixture",
+            "/Script/RurealFixture.DefaultEnumFixture",
+            Vec::new(),
+            vec![
                 // A qualified identity selects one variant even though a bare
                 // short name would be ambiguous.
-                {
-                    "name": "Qualified",
-                    "params": [{
-                        "name": "Kind",
-                        "type": {"kind": "enum", "path": "/Script/RurealFixture.EEdge"}
-                    }],
-                    "metadata": {"CPP_Default_Kind": "EEdge::Value"}
-                },
+                defaulted_enum_function("Qualified", "Kind", edge, "Int32", false, "EEdge::Value"),
                 // `Value` matches both the unqualified variant and the short
                 // name of `EEdge::Value`, so it must stay explicit.
-                {
-                    "name": "BareAmbiguous",
-                    "params": [{
-                        "name": "Kind",
-                        "type": {"kind": "enum", "path": "/Script/RurealFixture.EEdge"}
-                    }],
-                    "metadata": {"CPP_Default_Kind": "Value"}
-                },
+                defaulted_enum_function("BareAmbiguous", "Kind", edge, "Int32", false, "Value"),
                 // `TEXT(...)` is import/localization text, not an enum value.
-                {
-                    "name": "TextOpaque",
-                    "params": [{
-                        "name": "Kind",
-                        "type": {"kind": "enum", "path": "/Script/RurealFixture.EEdge"}
-                    }],
-                    "metadata": {"CPP_Default_Kind": "TEXT(\"Value\")"}
-                },
+                defaulted_enum_function(
+                    "TextOpaque",
+                    "Kind",
+                    edge,
+                    "Int32",
+                    false,
+                    "TEXT(\"Value\")",
+                ),
                 // 300 is outside the uint8 underlying range.
-                {
-                    "name": "OutOfRange",
-                    "params": [{
-                        "name": "Kind",
-                        "type": {"kind": "enum", "path": "/Script/RurealFixture.EByte"}
-                    }],
-                    "metadata": {"CPP_Default_Kind": "300"}
-                },
+                defaulted_enum_function("OutOfRange", "Kind", byte, "UInt8", false, "300"),
                 // An in-range number is unambiguous even without a declared
                 // variant; engine enums preserve unknown numeric values.
-                {
-                    "name": "UndeclaredNumber",
-                    "params": [{
-                        "name": "Kind",
-                        "type": {"kind": "enum", "path": "/Script/RurealFixture.EByte"}
-                    }],
-                    "metadata": {"CPP_Default_Kind": "200"}
-                },
-                {
-                    "name": "DeclaredNumber",
-                    "params": [{
-                        "name": "Kind",
-                        "type": {"kind": "enum", "path": "/Script/RurealFixture.EByte"}
-                    }],
-                    "metadata": {"CPP_Default_Kind": "3"}
-                },
+                defaulted_enum_function("UndeclaredNumber", "Kind", byte, "UInt8", false, "200"),
+                defaulted_enum_function("DeclaredNumber", "Kind", byte, "UInt8", false, "3"),
                 // Leading-zero digits can be octal C++ or padded import text.
-                {
-                    "name": "LeadingZero",
-                    "params": [{
-                        "name": "Kind",
-                        "type": {"kind": "enum", "path": "/Script/RurealFixture.EByte"}
-                    }],
-                    "metadata": {"CPP_Default_Kind": "03"}
-                },
+                defaulted_enum_function("LeadingZero", "Kind", byte, "UInt8", false, "03"),
                 // Flags enums use the same unambiguous bare-name rule.
-                {
-                    "name": "FlagsName",
-                    "params": [{
-                        "name": "Mode",
-                        "type": {"kind": "enum", "path": "/Script/RurealFixture.EFlags"}
-                    }],
-                    "metadata": {"CPP_Default_Mode": "M1"}
-                },
-                {
-                    "name": "BareUnique",
-                    "params": [{
-                        "name": "Kind",
-                        "type": {"kind": "enum", "path": "/Script/RurealFixture.EByte"}
-                    }],
-                    "metadata": {"CPP_Default_Kind": "Low"}
-                }
-            ]
-        }],
-        "structs": [],
-        "enums": [
-            {
-                "name": "EEdge",
-                "path": "/Script/RurealFixture.EEdge",
-                "underlying": "int32",
-                "flags": false,
-                "values": [
-                    // Synthetic collision: the unqualified name and the short
-                    // name of the qualified value both read as `Value`.
-                    {"name": "Value", "value": 0},
-                    {"name": "EEdge::Value", "value": 1},
-                    {"name": "EEdge::Other", "value": 2}
-                ]
-            },
-            {
-                "name": "EByte",
-                "path": "/Script/RurealFixture.EByte",
-                "underlying": "uint8",
-                "flags": false,
-                "values": [
-                    {"name": "EByte::Low", "value": 1},
-                    {"name": "EByte::High", "value": 3}
-                ]
-            },
-            {
-                "name": "EFlags",
-                "path": "/Script/RurealFixture.EFlags",
-                "underlying": "uint8",
-                "flags": true,
-                "values": [
-                    {"name": "EFlags::M1", "value": 1},
-                    {"name": "EFlags::M2", "value": 2}
-                ]
-            }
-        ]
-    });
+                defaulted_enum_function("FlagsName", "Mode", flags, "UInt8", true, "M1"),
+                defaulted_enum_function("BareUnique", "Kind", byte, "UInt8", false, "Low"),
+            ],
+        ),
+        enumeration(
+            "EEdge",
+            edge,
+            "Int32",
+            false,
+            vec![
+                // Synthetic collision: the unqualified name and the short
+                // name of the qualified value both read as `Value`.
+                variant("Value", 0),
+                variant("EEdge::Value", 1),
+                variant("EEdge::Other", 2),
+            ],
+        ),
+        enumeration(
+            "EByte",
+            byte,
+            "UInt8",
+            false,
+            vec![variant("EByte::Low", 1), variant("EByte::High", 3)],
+        ),
+        enumeration(
+            "EFlags",
+            flags,
+            "UInt8",
+            true,
+            vec![variant("EFlags::M1", 1), variant("EFlags::M2", 2)],
+        ),
+    ]);
     fs::write(directory.0.join("EnumDefaults.rureal.json"), shard.to_string())
         .expect("write enum default shard");
     let output = directory.0.join("generated.rs");
@@ -183,18 +140,18 @@ fn enum_defaults_only_generate_unambiguous_convenience_entries() {
 
     // A qualified name and a unique bare name resolve to the declared constant.
     assert!(source.contains("pub fn qualified_with_defaults(&self) -> Option<()>"));
-    assert!(source.contains("self.qualified(EEdge::EEdge__Value)"));
+    assert!(source.contains("self.try_qualified(EEdge::EEdge__Value)"));
     assert!(source.contains("pub fn bare_unique_with_defaults(&self) -> Option<()>"));
-    assert!(source.contains("self.bare_unique(EByte::EByte__Low)"));
+    assert!(source.contains("self.try_bare_unique(EByte::EByte__Low)"));
     assert!(source.contains("pub fn flags_name_with_defaults(&self) -> Option<()>"));
-    assert!(source.contains("self.flags_name(EFlags::EFlags__M1)"));
+    assert!(source.contains("self.try_flags_name(EFlags::EFlags__M1)"));
 
     // An in-range number is interpreted as the raw underlying value, including
     // a value with no declared variant.
     assert!(source.contains("pub fn undeclared_number_with_defaults(&self) -> Option<()>"));
-    assert!(source.contains("self.undeclared_number(EByte::from_raw(200_u8))"));
+    assert!(source.contains("self.try_undeclared_number(EByte::from_raw(200_u8))"));
     assert!(source.contains("pub fn declared_number_with_defaults(&self) -> Option<()>"));
-    assert!(source.contains("self.declared_number(EByte::from_raw(3_u8))"));
+    assert!(source.contains("self.try_declared_number(EByte::from_raw(3_u8))"));
 
     // Ambiguous, opaque, out-of-range and leading-zero defaults stay explicit
     // and produce no convenience entry.

@@ -196,6 +196,7 @@ namespace
 			Descriptor.Size = sizeof(Descriptor);
 			Descriptor.ClassName = ClassName.Get();
 			Descriptor.BaseClassPath = BasePath.Get();
+			Descriptor.ModuleName = "RsDerivationTestModule";
 			Descriptor.FeatureFlags = ScriptClassFeatures::DeclaredInstanceState;
 			Descriptor.CreateInstance = bParent ? &CreateRsParent : &CreateRsChild;
 			Descriptor.DestroyInstance = bParent ? &DestroyRsParent : &DestroyRsChild;

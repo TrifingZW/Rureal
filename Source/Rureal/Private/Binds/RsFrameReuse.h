@@ -26,10 +26,10 @@ namespace Bind_UReflection::FrameReuse
 		bool bEnabled = false;
 	};
 
-	[[nodiscard]] FSnapshot Snapshot();
+	[[nodiscard]] RUREAL_API FSnapshot Snapshot();
 
 #if WITH_DEV_AUTOMATION_TESTS
 	/** Only between calls on an idle host. Drops cold storage, never resets frame IDs. */
-	[[nodiscard]] bool SetModeForTest(bool bEnabled);
+	[[nodiscard]] RUREAL_API bool SetModeForTest(bool bEnabled);
 #endif
 }

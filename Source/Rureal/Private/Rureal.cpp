@@ -15,7 +15,7 @@ namespace
 	FRurealRuntimeHost* GRuntimeHost = nullptr;
 }
 
-FRurealRuntimeHost* RsGetRuntimeHost()
+RUREAL_API FRurealRuntimeHost* RsGetRuntimeHost()
 {
 	return GRuntimeHost;
 }
@@ -132,15 +132,6 @@ void FRurealModule::RegisterConsoleCommands()
 		TEXT("Verifies the reflection call channel against representative engine functions."),
 		FConsoleCommandDelegate::CreateStatic(&FRurealModule::ConsoleTestEngineCalls)));
 
-	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
-		TEXT("rureal.TestScriptTypes"),
-		TEXT("Verifies user-defined enum/struct state and by-value struct function signatures."),
-		FConsoleCommandDelegate::CreateStatic(&FRurealModule::ConsoleTestScriptTypes)));
-
-	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
-		TEXT("rureal.SpawnScriptActor"),
-		TEXT("Spawns the test Rust actor, logs dispatch counts, destroys it and exits."),
-		FConsoleCommandDelegate::CreateStatic(&FRurealModule::ConsoleSpawnScriptActor)));
 
 	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
 		TEXT("rureal.Reload"),
@@ -233,15 +224,6 @@ void FRurealModule::ConsoleTestEngineCalls()
 	FRurealModule::Get().GetRuntimeHost().RunEngineCallSelfTest();
 }
 
-void FRurealModule::ConsoleTestScriptTypes()
-{
-	FRurealModule::Get().GetRuntimeHost().RunScriptTypeSmokeTest();
-}
-
-void FRurealModule::ConsoleSpawnScriptActor()
-{
-	FRurealModule::Get().GetRuntimeHost().RunScriptActorSmokeTest();
-}
 
 void FRurealModule::ConsoleReload()
 {

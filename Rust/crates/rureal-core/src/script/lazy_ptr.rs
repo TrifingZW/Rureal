@@ -2,8 +2,8 @@
 
 use core::marker::PhantomData;
 
-use crate::binding::engine::ObjectPtr;
-use crate::object::UObj;
+use crate::error::ScriptResult;
+use crate::object::{UObj, UObjView};
 
 /// 按需解析的懒对象引用。
 pub struct LazyObjectPtr<T: ?Sized = ()> {
@@ -35,17 +35,17 @@ impl<T: ?Sized> LazyObjectPtr<T> {
 
     /// 对象是否非空且存活。
     pub fn is_valid(&self) -> bool {
-        self.id != 0 && ObjectPtr::from_id(self.id).is_valid()
+        self.object().is_valid()
     }
 
-    /// 解析为对象视图。
-    pub fn object(&self) -> UObj<T> {
-        UObj::from_id(self.id)
+    /// 借用当前懒引用的非拥有对象视图；生命周期绑定到 `&self`。
+    pub fn object(&self) -> UObjView<'_, T> {
+        UObjView::new(self.id)
     }
 
-    /// 升级为强引用。
-    pub fn upgrade(&self) -> Option<UObj<T>> {
-        self.is_valid().then(|| UObj::acquire(self.id)).flatten()
+    /// 升级为强引用；空 id、绑定缺失或对象失效时返回带上下文的错误。
+    pub fn upgrade(&self) -> ScriptResult<UObj<T>> {
+        UObjView::<T>::new(self.id).upgrade()
     }
 }
 
@@ -74,5 +74,30 @@ impl<T: ?Sized> Eq for LazyObjectPtr<T> {}
 impl<T: ?Sized> core::fmt::Debug for LazyObjectPtr<T> {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(formatter, "LazyObjectPtr({})", self.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ScriptErrorCode;
+
+    #[test]
+    fn invalid_and_unbound_upgrades_report_errors() {
+        let zero_ptr = LazyObjectPtr::<()>::none();
+        let zero_view = zero_ptr.object();
+        assert_eq!(zero_view.id(), 0);
+        assert!(zero_view.is_null());
+        assert!(zero_view.upgrade().is_err());
+
+        let zero = LazyObjectPtr::<()>::none().upgrade().unwrap_err();
+        assert_eq!(zero.code(), ScriptErrorCode::InvalidArgument);
+        assert_eq!(zero.context().expect("context").member.as_deref(), Some("upgrade"));
+
+        let unavailable = LazyObjectPtr::<()>::from_id(17).upgrade().unwrap_err();
+        assert_eq!(unavailable.code(), ScriptErrorCode::BindingsUnavailable);
+        let context = unavailable.context().expect("context");
+        assert_eq!(context.target.as_deref(), Some("object 17"));
+        assert_eq!(context.member.as_deref(), Some("upgrade"));
     }
 }

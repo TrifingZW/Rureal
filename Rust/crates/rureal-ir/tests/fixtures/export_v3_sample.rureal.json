@@ -1,0 +1,180 @@
+{
+  "schemaVersion": 3,
+  "irVersion": 2,
+  "exporterVersion": "RurealGlue/0.1.0",
+  "engine": {
+    "version": "5.8.4",
+    "target": "RurealExampleEditor",
+    "configuration": "Development",
+    "platform": "Win64",
+    "architecture": "x64",
+    "module": "Fixture"
+  },
+  "capabilities": {
+    "protocol": ["rureal-ir-v2"],
+    "maxContainerDepth": 4,
+    "types": {
+      "/Script/Fixture.ActorFixture": {
+        "hashable": true,
+        "valueParam": true,
+        "outParam": true,
+        "constRefParam": true,
+        "returnValue": true
+      },
+      "/Script/Fixture.IFixture": {
+        "hashable": false,
+        "valueParam": true,
+        "outParam": true,
+        "constRefParam": true,
+        "returnValue": true
+      },
+      "/Script/Fixture.FStats": {
+        "hashable": true,
+        "valueParam": true,
+        "outParam": true,
+        "constRefParam": true,
+        "returnValue": true
+      },
+      "/Script/Fixture.EKind": {
+        "hashable": true,
+        "valueParam": true,
+        "outParam": true,
+        "constRefParam": true,
+        "returnValue": true
+      }
+    }
+  },
+  "types": [
+    {
+      "kind": "Interface",
+      "key": { "path": "/Script/Fixture.IFixture", "shortName": "IFixture" },
+      "sourceName": "IFixture",
+      "functions": []
+    },
+    {
+      "kind": "Struct",
+      "key": { "path": "/Script/Fixture.FStats", "shortName": "FStats" },
+      "sourceName": "FStats",
+      "alignment": 8,
+      "fields": [
+        { "name": "Count", "type": { "shape": { "kind": "Scalar", "scalar": "Int32" } } },
+        { "name": "Scale", "type": { "shape": { "kind": "Scalar", "scalar": "Float" } }, "readOnly": true }
+      ],
+      "layout": {
+        "size": 8,
+        "align": 8,
+        "mirrorable": true,
+        "fieldOffsets": [
+          { "name": "Count", "offset": 0, "size": 4 },
+          { "name": "Scale", "offset": 4, "size": 4 }
+        ]
+      }
+    },
+    {
+      "kind": "Enum",
+      "key": { "path": "/Script/Fixture.EKind", "shortName": "EKind" },
+      "sourceName": "EKind",
+      "underlying": "UInt8",
+      "flags": false,
+      "variants": [
+        { "name": "EKind::First", "value": 0 },
+        { "name": "EKind::Second", "value": 1 }
+      ]
+    },
+    {
+      "kind": "Class",
+      "key": { "path": "/Script/Fixture.ActorFixture", "shortName": "ActorFixture" },
+      "sourceName": "UActorFixture",
+      "super": { "path": "/Script/Engine.Actor", "shortName": "Actor" },
+      "interfaces": [{ "path": "/Script/Fixture.IFixture", "shortName": "IFixture" }],
+      "properties": [
+        {
+          "name": "Health",
+          "flags": 1,
+          "readOnly": false,
+          "type": { "shape": { "kind": "Scalar", "scalar": "Double" } },
+          "capabilities": {
+            "readable": true,
+            "writable": true,
+            "replaceable": true,
+            "hashable": true,
+            "frameSlot": true,
+            "containerElement": true
+          },
+          "metadata": { "Category": "Fixture" }
+        },
+        {
+          "name": "OnEvent",
+          "flags": 16,
+          "type": { "shape": { "kind": "Delegate", "delegateKind": "Multicast" } },
+          "capabilities": {
+            "readable": true,
+            "writable": true,
+            "replaceable": false,
+            "hashable": false,
+            "frameSlot": true,
+            "containerElement": true
+          },
+          "delegateSignature": {
+            "params": [
+              {
+                "name": "Value",
+                "type": { "shape": { "kind": "Scalar", "scalar": "Int32" } },
+                "direction": "in"
+              }
+            ],
+            "return": { "shape": { "kind": "Scalar", "scalar": "Bool" } }
+          }
+        }
+      ],
+      "functions": [
+        {
+          "name": "Update",
+          "flags": 0,
+          "capabilities": {
+            "callable": true,
+            "event": false,
+            "rpc": false,
+            "frameLayoutVerified": true,
+            "thunkKind": "Regular"
+          },
+          "return": {
+            "name": "ReturnValue",
+            "type": { "shape": { "kind": "Scalar", "scalar": "Bool" } },
+            "direction": "out"
+          },
+          "params": [
+            {
+              "name": "Delta",
+              "type": { "shape": { "kind": "Scalar", "scalar": "Double" } },
+              "direction": "in"
+            },
+            {
+              "name": "Result",
+              "type": { "shape": { "kind": "Scalar", "scalar": "Int32" } },
+              "direction": "out"
+            }
+          ],
+          "metadata": { "Category": "Fixture" }
+        }
+      ],
+      "metadata": { "DisplayName": "Fixture Actor" }
+    }
+  ],
+  "externalTypes": [
+    {
+      "key": { "path": "/Script/Engine.Actor", "shortName": "Actor" },
+      "kind": "Class",
+      "origin": "EngineNotExported",
+      "reason": "referenced by this module but exported by another shard or not mirrored",
+      "capabilities": {
+        "hashable": true,
+        "valueParam": true,
+        "outParam": true,
+        "constRefParam": true,
+        "returnValue": true
+      }
+    }
+  ],
+  "diagnostics": []
+}

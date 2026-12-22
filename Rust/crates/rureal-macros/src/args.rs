@@ -7,6 +7,7 @@ pub(crate) use rureal_sys::syntax::DelegateSpec;
 
 pub(crate) struct UClassArgs {
     pub(crate) name: Option<syn::LitStr>,
+    pub(crate) path: Option<String>,
     pub(crate) base: Option<syn::LitStr>,
     pub(crate) config_name: Option<syn::LitStr>,
     pub(crate) class_flags: u32,
@@ -18,15 +19,58 @@ pub(crate) struct UClassArgs {
     pub(crate) metadata: Metadata,
 }
 
+/// Extracts `path = "..."` from `#[uclass(...)]` before delegating the rest to `ClassOptions`.
+fn extract_class_path(tokens: TokenStream2) -> syn::Result<(Option<String>, TokenStream2)> {
+    let mut segments: Vec<Vec<proc_macro2::TokenTree>> = vec![Vec::new()];
+    for token in tokens {
+        match &token {
+            proc_macro2::TokenTree::Punct(punct) if punct.as_char() == ',' => {
+                segments.push(Vec::new());
+            }
+            _ => segments.last_mut().expect("non-empty segment list").push(token),
+        }
+    }
+
+    let mut path = None;
+    let mut kept = Vec::new();
+    for segment in segments {
+        if segment.is_empty() {
+            continue;
+        }
+        let is_path = segment.len() == 3
+            && matches!(&segment[0], proc_macro2::TokenTree::Ident(ident) if ident == "path")
+            && matches!(&segment[1], proc_macro2::TokenTree::Punct(punct) if punct.as_char() == '=');
+        if is_path {
+            let literal = &segment[2];
+            let value = syn::parse2::<syn::LitStr>(quote! { #literal })?;
+            path = Some(value.value());
+        } else {
+            kept.push(segment);
+        }
+    }
+
+    let mut remaining = TokenStream2::new();
+    for (index, segment) in kept.into_iter().enumerate() {
+        if index > 0 {
+            remaining.extend(quote! { , });
+        }
+        remaining.extend(segment);
+    }
+    Ok((path, remaining))
+}
+
 impl Parse for UClassArgs {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let options = input.parse::<ClassOptions>()?;
+        let tokens = input.parse::<TokenStream2>()?;
+        let (path, remaining) = extract_class_path(tokens)?;
+        let options = syn::parse2::<ClassOptions>(remaining)?;
         let mut metadata = Metadata::default();
         for (key, value) in options.metadata {
             metadata.push(&key, value);
         }
         Ok(Self {
             name: options.name,
+            path,
             base: options.base,
             config_name: options.config_name,
             class_flags: options.class_flags,
@@ -205,6 +249,18 @@ mod tests {
             let error = syn::parse_str::<UClassArgs>(source).err().expect("invalid entries");
             assert!(error.to_string().contains(expected), "{source}: {error}");
         }
+    }
+
+    #[test]
+    fn class_options_accept_an_explicit_type_path() {
+        let args: UClassArgs = syn::parse_quote! {
+            path = "/Script/Test.UExplicit_C", name = "UExplicit",
+            components = { root: "Root" }, meta(Category = "Test")
+        };
+        assert_eq!(args.path.as_deref(), Some("/Script/Test.UExplicit_C"));
+        assert_eq!(args.name.unwrap().value(), "UExplicit");
+        assert_eq!(args.components[0].class_path, "Root");
+        assert_eq!(args.metadata.entries()[0].0, "Category");
     }
 
     #[test]

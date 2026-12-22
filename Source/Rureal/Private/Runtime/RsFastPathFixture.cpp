@@ -10,6 +10,7 @@
 #include "GameFramework/Actor.h"
 #include "GameFramework/DefaultPawn.h"
 #include "GameFramework/PawnMovementComponent.h"
+#include "Misc/EngineVersion.h"
 #include "Misc/ScopeExit.h"
 #include "UObject/GarbageCollection.h"
 #include "UObject/UObjectGlobals.h"
@@ -103,24 +104,37 @@ namespace Rureal::FastPathFixture
 			{TEXT("Scale3D"), Api.GetActorScale3D, Api.ReflectActorScale3D, Api.V1Scale, Scale},
 			{TEXT("Velocity"), Api.GetVelocity, Api.ReflectVelocity, Api.V1Velocity, Velocity},
 		};
+		// 独立固定普通 AActor 的版本预期，避免将意外的直绑未命中当成正常回退。
+		const FEngineVersion& Version = FEngineVersion::Current();
+		const bool bExpectDirectHit = Version.GetMajor() == 5 && Version.GetMinor() == 8;
 		for (const FCase& Case : Cases)
 		{
-			if (!CheckAbi6(Case.Legacy, Actor, &Case.Expected))
+			// v1 在不适用时必须尝试直绑一次，再通过反射返回正确值。
+			const uint64 BeforeLegacyHits = Interop::GetFastPathHits();
+			const uint64 BeforeLegacyAttempts = Interop::GetFastPathAttempts();
+			if (!CheckAbi6(Case.Legacy, Actor, &Case.Expected)
+				|| Interop::GetFastPathHits() - BeforeLegacyHits != (bExpectDirectHit ? 1 : 0)
+				|| Interop::GetFastPathAttempts() - BeforeLegacyAttempts != 1)
 			{
-				UE_LOG(LogRureal, Error, TEXT("Fast path fixture: ABI 6 v1 %s missing or incorrect."), Case.Name);
+				UE_LOG(LogRureal, Error, TEXT("Fast path fixture: ABI 6 v1 %s value or route mismatch."), Case.Name);
 				return false;
 			}
 			for (bool bDirect : {false, true})
 			{
 				const uint64 BeforeHits = Interop::GetFastPathHits();
 				const uint64 BeforeAttempts = Interop::GetFastPathAttempts();
-				const uint64 Delta = bDirect ? 1 : 0;
-				if (!Check(bDirect ? Case.Direct : Case.Reflected, Id, Generation, 1, Case.Expected)
-					|| Interop::GetFastPathHits() - BeforeHits != Delta
-					|| Interop::GetFastPathAttempts() - BeforeAttempts != Delta)
+				const int32 ExpectedStatus = bDirect && !bExpectDirectHit ? 0 : 1;
+				const uint64 ExpectedHits = bDirect && bExpectDirectHit ? 1 : 0;
+				const uint64 ExpectedAttempts = bDirect ? 1 : 0;
+				const bool bReadMatches = Check(bDirect ? Case.Direct : Case.Reflected, Id, Generation, ExpectedStatus, Case.Expected);
+				const uint64 Hits = Interop::GetFastPathHits() - BeforeHits;
+				const uint64 Attempts = Interop::GetFastPathAttempts() - BeforeAttempts;
+				if (!bReadMatches || Hits != ExpectedHits || Attempts != ExpectedAttempts)
 				{
-					UE_LOG(LogRureal, Error, TEXT("Fast path fixture: %s.%s (%s) value or route mismatch."),
-						*Actor->GetName(), Case.Name, bDirect ? TEXT("direct") : TEXT("reflected"));
+					UE_LOG(LogRureal, Error, TEXT("Fast path fixture: %s.%s (%s) expected status %d, read matched=%d, hits=%llu/%llu, attempts=%llu/%llu (actual/expected)."),
+						*Actor->GetName(), Case.Name, bDirect ? TEXT("direct") : TEXT("reflected"), ExpectedStatus, bReadMatches ? 1 : 0,
+						static_cast<unsigned long long>(Hits), static_cast<unsigned long long>(ExpectedHits),
+						static_cast<unsigned long long>(Attempts), static_cast<unsigned long long>(ExpectedAttempts));
 					return false;
 				}
 			}

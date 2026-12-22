@@ -39,13 +39,16 @@ pub use runtime::timer;
 
 pub use script::asset_path::FTopLevelAssetPath;
 pub use script::class_ref::SubclassOf;
+pub use script::codec;
 pub use script::container;
 pub use script::delegate;
+pub use script::descriptor;
 pub use script::field_path::FFieldPath;
 pub use script::gameplay_tag::GameplayTag;
 pub use script::gameplay_tag_container::GameplayTagContainer;
 pub use script::gameplay_tag_query::GameplayTagQuery;
 pub use script::guid::FGuid;
+pub use script::handle;
 pub use script::input_event::{FInputEvent, FKeyEvent, FMargin};
 pub use script::instanced_struct::FInstancedStruct;
 pub use script::int_vector::{FIntPoint, FIntVector};
@@ -60,6 +63,7 @@ pub use script::registry;
 pub use script::soft_object_path::FSoftObjectPath;
 pub use script::soft_ptr::{SoftClassPtr, SoftObjectPtr};
 pub use script::text::FText;
+pub use script::types;
 pub use script::utf8_string::FUtf8String;
 pub use script::value;
 pub use script::vector4::{FVector2f, FVector3f, FVector4, FVector4f};
@@ -76,7 +80,9 @@ pub use async_load::{
 pub use async_task::{run_on_background, run_on_game_thread};
 pub use container::{RsArray, RsMap, RsSet, RurealKey};
 pub use engine::{CallBuffer, FunctionLayout, ObjectPtr};
-pub use error::{RurealError, RurealResult};
+pub use error::{
+    RurealError, RurealResult, ScriptError, ScriptErrorCode, ScriptErrorContext, ScriptResult,
+};
 pub use executor::{JoinHandle, spawn, spawn_detached, yield_now};
 pub use extensions::{
     AssetManager, DataTable, EInputEvent, ETriggerEvent, StringTable, actor_bounds,
@@ -96,7 +102,7 @@ pub use extensions::{
     widget_owning_local_player, world_game_instance, world_map_name, world_real_time_seconds,
     world_settings, world_subsystem, world_time_seconds, world_type,
 };
-pub use object::{Base, UObj};
+pub use object::{Base, UObj, UObjView};
 pub use registry::{ClassShard, FunctionShard, ModuleShard};
 pub use script::ScriptClass;
 pub use static_vars::{GameStaticVar, WorldStaticVar, clear_world as clear_world_static_vars};
@@ -579,6 +585,9 @@ pub unsafe fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata
 }
 
 /// 关闭导出实现。静态量在库卸载前保持有效。
+///
+/// 可重复调用。调用前提：宿主在游戏线程执行关闭导出；实例、生命周期与自检
+/// 状态是线程局部量，本地清理路径只覆盖该游戏线程。
 pub fn shutdown_impl() {
     // 先注销宿主持有的本模块回调，再运行用户 shutdown；否则卸载后宿主仍会
     // 跳入已释放代码。
@@ -602,8 +611,22 @@ pub fn shutdown_impl() {
         }
     }
 
+    cleanup_local_state();
+
     with_host(|host| host.log(sys::LOG_INFO, "runtime offline"));
     SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+/// 清理本模块保留在 Rust 侧的全部本地状态。
+///
+/// 各步骤均幂等：先关闭执行器并释放未完成 Future，再释放实例值与自检强引用句柄，
+/// 最后仅清空本模块的 codec 元数据缓存。共享 codec arena 由宿主生命周期管理，
+/// 此处不调用 `reset_registry`。
+fn cleanup_local_state() {
+    executor::cleanup();
+    instance::cleanup();
+    selftest::cleanup();
+    codec::cleanup();
 }
 
 /// 是否观测到关闭导出被调用。

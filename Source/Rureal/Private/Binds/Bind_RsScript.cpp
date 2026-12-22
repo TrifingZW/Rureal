@@ -1,6 +1,8 @@
 #include "Binds/RsScriptAccess.h"
 #include "Runtime/RsObjectId.h"
 #include "RsKeyedBinding.h"
+#include "Types/RsValueCodecBuilder.h"
+#include "Binds/RsBindTestSupport.h"
 
 #include "Internal/RsRuntimeAccess.h"
 #include "Rureal.h"
@@ -30,7 +32,6 @@
 #include "Interfaces/Interface_AssetUserData.h"
 #include "Kismet/KismetStringLibrary.h"
 #include "Misc/AutomationTest.h"
-#include "Types/RsDelegateTest.h"
 #include "Types/RsEnum.h"
 #include "UObject/StructOnScope.h"
 #endif
@@ -38,6 +39,9 @@
 DECLARE_RUREAL_BINDER(Bind_RsScript)
 {
 using namespace Rureal::Script;
+namespace ValueCodecNs = Rureal::Interop::ValueCodec;
+using EScalarKind = Rureal::Interop::EScriptTypeKind;
+// Legacy per-kind exports keep their symbols/signatures and delegate to generic value codec primitives.
 
 	bool ResolveParamMapEntry(
 		uint8* Params,
@@ -183,632 +187,49 @@ using namespace Rureal::Script;
 		}
 	}
 
-	bool IsParamOptionalSet(uint8* Params, UFunction* Function, int32 Index)
-	{
-		FProperty* Property = FindParamProperty(Function, Index);
-		FOptionalProperty* Optional = CastField<FOptionalProperty>(Property);
-		if (Optional == nullptr || Params == nullptr)
-		{
-			return false;
-		}
 
-		return Optional->IsSet(Property->ContainerPtrToValuePtr<uint8>(Params));
-	}
-
-	bool ClearParamOptional(uint8* Params, UFunction* Function, int32 Index)
-	{
-		FProperty* Property = FindParamProperty(Function, Index);
-		FOptionalProperty* Optional = CastField<FOptionalProperty>(Property);
-		if (Optional == nullptr || Params == nullptr)
-		{
-			return false;
-		}
-
-		Optional->MarkUnset(Property->ContainerPtrToValuePtr<uint8>(Params));
-		return true;
-	}
 
 	// -1: invalid slot, 0: unset, 1: exact value written to OutBits.
-	int32 GetParamOptionalBits(uint8* Params, UFunction* Function, int32 Index, uint32 Kind, uint64* OutBits)
-	{
-		FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(Function, Index));
-		if (Params == nullptr || OutBits == nullptr || !IsWideOptionalValue(Optional, Kind))
-		{
-			return -1;
-		}
-
-		uint8* Data = Optional->ContainerPtrToValuePtr<uint8>(Params);
-		if (!Optional->IsSet(Data))
-		{
-			return 0;
-		}
-		*OutBits = GetValueBits(Optional, Data, Kind);
-		return 1;
-	}
-
-	bool SetParamOptionalBits(uint8* Params, UFunction* Function, int32 Index, uint32 Kind, uint64 Value)
-	{
-		FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(Function, Index));
-		return Params != nullptr && IsWideOptionalValue(Optional, Kind)
-			&& SetValueBits(Optional, Optional->ContainerPtrToValuePtr<uint8>(Params), Kind, Value);
-	}
-
-	double GetParamOptionalNumber(uint8* Params, UFunction* Function, int32 Index, uint32 Kind)
-	{
-		FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(Function, Index));
-		const uint8* Data = Optional != nullptr && Params != nullptr
-			? Optional->ContainerPtrToValuePtr<uint8>(Params) : nullptr;
-		return GetValueNumber(Optional, Data, Kind);
-	}
-
-	bool SetParamOptionalNumber(uint8* Params, UFunction* Function, int32 Index, uint32 Kind, double Value)
-	{
-		FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(Function, Index));
-		return Optional != nullptr && Params != nullptr
-			&& SetValueNumber(Optional, Optional->ContainerPtrToValuePtr<uint8>(Params), Kind, Value);
-	}
-
-	int32 GetParamOptionalString(uint8* Params, UFunction* Function, int32 Index, ANSICHAR* Out, int32 Capacity)
-	{
-		uint8* Data = nullptr;
-		FProperty* Property = OptionalParamValueProperty(Function, Index, Params, false, Data);
-		return GetValueString(Property, Data, Out, Capacity);
-	}
-
-	bool SetParamOptionalString(uint8* Params, UFunction* Function, int32 Index, const ANSICHAR* Value)
-	{
-		FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(Function, Index));
-		return Optional != nullptr && Params != nullptr
-			&& SetValueString(Optional, Optional->ContainerPtrToValuePtr<uint8>(Params), Value);
-	}
-
-	uint64 GetParamOptionalObject(uint8* Params, UFunction* Function, int32 Index)
-	{
-		uint8* Data = nullptr;
-		FProperty* Property = OptionalParamValueProperty(Function, Index, Params, false, Data);
-		UObject* Object = GetObjectFromValue(Property, Data);
-		return Object != nullptr ? Rureal::Interop::MakeObjectId(Object) : 0;
-	}
-
-	bool SetParamOptionalObject(uint8* Params, UFunction* Function, int32 Index, uint64 ObjectId)
-	{
-		FRurealRuntimeHost* Host = RsGetRuntimeHost();
-		UObject* Object = Host != nullptr && ObjectId != 0 ? Host->ResolveObjectId(ObjectId) : nullptr;
-		FProperty* Property = FindParamProperty(Function, Index);
-		if (Params == nullptr || (ObjectId != 0 && Object == nullptr)
-			|| CastField<FOptionalProperty>(Property) == nullptr)
-		{
-			return false;
-		}
-		return SetObjectOnValue(Property, Property->ContainerPtrToValuePtr<uint8>(Params), Object);
-	}
-
-	bool ClearReturnOptional(uint8* ReturnAddress, UFunction* Function)
-	{
-		FProperty* Property = FindReturnProperty(Function);
-		FOptionalProperty* Optional = CastField<FOptionalProperty>(Property);
-		if (Optional == nullptr || ReturnAddress == nullptr)
-		{
-			return false;
-		}
-
-		Optional->MarkUnset(ReturnAddress);
-		return true;
-	}
-
-	bool SetReturnOptionalBits(uint8* ReturnAddress, UFunction* Function, uint32 Kind, uint64 Value)
-	{
-		FOptionalProperty* Optional = CastField<FOptionalProperty>(FindReturnProperty(Function));
-		return ReturnAddress != nullptr && IsWideOptionalValue(Optional, Kind)
-			&& SetValueBits(Optional, ReturnAddress, Kind, Value);
-	}
-
-	bool SetReturnOptionalNumber(uint8* ReturnAddress, UFunction* Function, uint32 Kind, double Value)
-	{
-		FOptionalProperty* Optional = CastField<FOptionalProperty>(FindReturnProperty(Function));
-		return Optional != nullptr && SetValueNumber(Optional, ReturnAddress, Kind, Value);
-	}
-
-	bool SetReturnOptionalString(uint8* ReturnAddress, UFunction* Function, const ANSICHAR* Value)
-	{
-		FOptionalProperty* Optional = CastField<FOptionalProperty>(FindReturnProperty(Function));
-		return Optional != nullptr && SetValueString(Optional, ReturnAddress, Value);
-	}
-
-	bool SetReturnOptionalObject(uint8* ReturnAddress, UFunction* Function, uint64 ObjectId)
-	{
-		FRurealRuntimeHost* Host = RsGetRuntimeHost();
-		UObject* Object = Host != nullptr && ObjectId != 0 ? Host->ResolveObjectId(ObjectId) : nullptr;
-		FProperty* Property = FindReturnProperty(Function);
-		if (ReturnAddress == nullptr || (ObjectId != 0 && Object == nullptr)
-			|| CastField<FOptionalProperty>(Property) == nullptr)
-		{
-			return false;
-		}
-		return SetObjectOnValue(Property, ReturnAddress, Object);
-	}
-
-	bool ResizeReturnArray(uint8* ReturnAddress, UFunction* Function, int32 Length)
-	{
-		FArrayProperty* Array = CastField<FArrayProperty>(FindReturnProperty(Function));
-		if (Array == nullptr || ReturnAddress == nullptr || Array->Inner == nullptr || Length < 0)
-		{
-			return false;
-		}
-
-		FScriptArrayHelper Helper(Array, ReturnAddress);
-		Helper.Resize(Length);
-		return true;
-	}
-
-	bool SetReturnArrayNumber(uint8* ReturnAddress, UFunction* Function, int32 EntryIndex, uint32 Kind, double Value)
-	{
-		FArrayProperty* Array = CastField<FArrayProperty>(FindReturnProperty(Function));
-		if (Array == nullptr || ReturnAddress == nullptr || Array->Inner == nullptr)
-		{
-			return false;
-		}
-
-		FScriptArrayHelper Helper(Array, ReturnAddress);
-		return Helper.IsValidIndex(EntryIndex)
-			&& SetValueNumber(Array->Inner, Helper.GetRawPtr(EntryIndex), Kind, Value);
-	}
-
-	bool SetReturnArrayBits(uint8* ReturnAddress, UFunction* Function, int32 EntryIndex, uint32 Kind, uint64 Value)
-	{
-		FArrayProperty* Array = CastField<FArrayProperty>(FindReturnProperty(Function));
-		if (Array == nullptr || ReturnAddress == nullptr || Array->Inner == nullptr)
-		{
-			return false;
-		}
-
-		FScriptArrayHelper Helper(Array, ReturnAddress);
-		return Helper.IsValidIndex(EntryIndex)
-			&& SetValueBits(Array->Inner, Helper.GetRawPtr(EntryIndex), Kind, Value);
-	}
-
-	bool SetReturnArrayString(uint8* ReturnAddress, UFunction* Function, int32 EntryIndex, const ANSICHAR* Value)
-	{
-		FArrayProperty* Array = CastField<FArrayProperty>(FindReturnProperty(Function));
-		if (Array == nullptr || ReturnAddress == nullptr || Array->Inner == nullptr || Value == nullptr)
-		{
-			return false;
-		}
-
-		FScriptArrayHelper Helper(Array, ReturnAddress);
-		return Helper.IsValidIndex(EntryIndex)
-			&& SetValueString(Array->Inner, Helper.GetRawPtr(EntryIndex), Value);
-	}
-
-	bool SetReturnArrayObject(uint8* ReturnAddress, UFunction* Function, int32 EntryIndex, uint64 ObjectId)
-	{
-		FArrayProperty* Array = CastField<FArrayProperty>(FindReturnProperty(Function));
-		if (Array == nullptr || ReturnAddress == nullptr || Array->Inner == nullptr)
-		{
-			return false;
-		}
-
-		FScriptArrayHelper Helper(Array, ReturnAddress);
-		if (!Helper.IsValidIndex(EntryIndex))
-		{
-			return false;
-		}
-		return SetObjectIdOnValue(Array->Inner, Helper.GetRawPtr(EntryIndex), ObjectId);
-	}
-
-	int32 GetReturnArrayLength(uint8* ReturnAddress, UFunction* Function)
-	{
-		FArrayProperty* Array = CastField<FArrayProperty>(FindReturnProperty(Function));
-		if (Array == nullptr || ReturnAddress == nullptr)
-		{
-			return 0;
-		}
-
-		return FScriptArrayHelper(Array, ReturnAddress).Num();
-	}
-
-	double GetReturnArrayNumber(uint8* ReturnAddress, UFunction* Function, int32 EntryIndex, uint32 Kind)
-	{
-		FArrayProperty* Array = CastField<FArrayProperty>(FindReturnProperty(Function));
-		FProperty* Inner = Array != nullptr ? Array->Inner : nullptr;
-		if (ReturnAddress == nullptr || Inner == nullptr)
-		{
-			return GetValueNumber(Inner, nullptr, Kind);
-		}
-
-		FScriptArrayHelper Helper(Array, ReturnAddress);
-		return GetValueNumber(Inner, Helper.IsValidIndex(EntryIndex) ? Helper.GetRawPtr(EntryIndex) : nullptr, Kind);
-	}
-
-	uint64 GetReturnArrayBits(uint8* ReturnAddress, UFunction* Function, int32 EntryIndex, uint32 Kind)
-	{
-		FArrayProperty* Array = CastField<FArrayProperty>(FindReturnProperty(Function));
-		if (Array == nullptr || ReturnAddress == nullptr || Array->Inner == nullptr)
-		{
-			return 0;
-		}
-
-		FScriptArrayHelper Helper(Array, ReturnAddress);
-		return Helper.IsValidIndex(EntryIndex)
-			? GetValueBits(Array->Inner, Helper.GetRawPtr(EntryIndex), Kind)
-			: 0;
-	}
-
-	int32 GetReturnArrayString(uint8* ReturnAddress, UFunction* Function, int32 EntryIndex, ANSICHAR* Out, int32 Capacity)
-	{
-		FArrayProperty* Array = CastField<FArrayProperty>(FindReturnProperty(Function));
-		if (Array == nullptr || ReturnAddress == nullptr || Array->Inner == nullptr)
-		{
-			return -1;
-		}
-
-		FScriptArrayHelper Helper(Array, ReturnAddress);
-		return Helper.IsValidIndex(EntryIndex)
-			? GetValueString(Array->Inner, Helper.GetRawPtr(EntryIndex), Out, Capacity)
-			: -1;
-	}
-
-	uint64 GetReturnArrayObject(uint8* ReturnAddress, UFunction* Function, int32 EntryIndex)
-	{
-		FArrayProperty* Array = CastField<FArrayProperty>(FindReturnProperty(Function));
-		if (Array == nullptr || ReturnAddress == nullptr || Array->Inner == nullptr)
-		{
-			return 0;
-		}
-
-		FScriptArrayHelper Helper(Array, ReturnAddress);
-		if (!Helper.IsValidIndex(EntryIndex))
-		{
-			return 0;
-		}
-
-		UObject* Value = GetObjectFromValue(Array->Inner, Helper.GetRawPtr(EntryIndex));
-		return Value != nullptr ? Rureal::Interop::MakeObjectId(Value) : 0;
-	}
-
-	int32 GetReturnMapLength(uint8* ReturnAddress, UFunction* Function)
-	{
-		FMapProperty* Map = CastField<FMapProperty>(FindReturnProperty(Function));
-		if (Map == nullptr || ReturnAddress == nullptr)
-		{
-			return 0;
-		}
-
-		return FScriptMapHelper(Map, ReturnAddress).Num();
-	}
-
-	double GetReturnMapNumber(uint8* ReturnAddress, UFunction* Function, int32 EntryIndex, uint32 Kind, bool bKey)
-	{
-		FMapProperty* Map = CastField<FMapProperty>(FindReturnProperty(Function));
-		FProperty* Property = Map != nullptr ? (bKey ? Map->KeyProp : Map->ValueProp) : nullptr;
-		if (Property == nullptr || ReturnAddress == nullptr)
-		{
-			return GetValueNumber(Property, nullptr, Kind);
-		}
-
-		FScriptMapHelper Helper(Map, ReturnAddress);
-		const int32 Internal = Helper.FindInternalIndex(EntryIndex);
-		const uint8* Data = Internal != INDEX_NONE
-			? (bKey ? Helper.GetKeyPtr(Internal) : Helper.GetValuePtr(Internal)) : nullptr;
-		return GetValueNumber(Property, Data, Kind);
-	}
-
-	uint64 GetReturnMapBits(uint8* ReturnAddress, UFunction* Function, int32 EntryIndex, uint32 Kind, bool bKey)
-	{
-		FMapProperty* Map = CastField<FMapProperty>(FindReturnProperty(Function));
-		if (Map == nullptr || ReturnAddress == nullptr)
-		{
-			return 0;
-		}
-
-		FScriptMapHelper Helper(Map, ReturnAddress);
-		const int32 Internal = Helper.FindInternalIndex(EntryIndex);
-		if (Internal == INDEX_NONE)
-		{
-			return 0;
-		}
-
-		FProperty* Property = bKey ? Helper.GetKeyProperty() : Helper.GetValueProperty();
-		uint8* Data = bKey ? Helper.GetKeyPtr(Internal) : Helper.GetValuePtr(Internal);
-		return GetValueBits(Property, Data, Kind);
-	}
-
-	int32 GetReturnMapString(uint8* ReturnAddress, UFunction* Function, int32 EntryIndex, ANSICHAR* Out, int32 Capacity, bool bKey)
-	{
-		FMapProperty* Map = CastField<FMapProperty>(FindReturnProperty(Function));
-		if (Map == nullptr || ReturnAddress == nullptr)
-		{
-			return -1;
-		}
-
-		FScriptMapHelper Helper(Map, ReturnAddress);
-		const int32 Internal = Helper.FindInternalIndex(EntryIndex);
-		if (Internal == INDEX_NONE)
-		{
-			return -1;
-		}
-
-		FProperty* Property = bKey ? Helper.GetKeyProperty() : Helper.GetValueProperty();
-		uint8* Data = bKey ? Helper.GetKeyPtr(Internal) : Helper.GetValuePtr(Internal);
-		return GetValueString(Property, Data, Out, Capacity);
-	}
-
-	uint64 GetReturnMapObject(uint8* ReturnAddress, UFunction* Function, int32 EntryIndex, bool bKey)
-	{
-		FMapProperty* Map = CastField<FMapProperty>(FindReturnProperty(Function));
-		if (Map == nullptr || ReturnAddress == nullptr)
-		{
-			return 0;
-		}
-
-		FScriptMapHelper Helper(Map, ReturnAddress);
-		const int32 Internal = Helper.FindInternalIndex(EntryIndex);
-		if (Internal == INDEX_NONE)
-		{
-			return 0;
-		}
-
-		FProperty* Property = bKey ? Helper.GetKeyProperty() : Helper.GetValueProperty();
-		uint8* Data = bKey ? Helper.GetKeyPtr(Internal) : Helper.GetValuePtr(Internal);
-		UObject* Value = GetObjectFromValue(Property, Data);
-		return Value != nullptr ? Rureal::Interop::MakeObjectId(Value) : 0;
-	}
-
-	int32 GetReturnSetLength(uint8* ReturnAddress, UFunction* Function)
-	{
-		FSetProperty* Set = CastField<FSetProperty>(FindReturnProperty(Function));
-		if (Set == nullptr || ReturnAddress == nullptr)
-		{
-			return 0;
-		}
-
-		return FScriptSetHelper(Set, ReturnAddress).Num();
-	}
-
-	double GetReturnSetElementNumber(uint8* ReturnAddress, UFunction* Function, int32 EntryIndex, uint32 Kind)
-	{
-		FSetProperty* Set = CastField<FSetProperty>(FindReturnProperty(Function));
-		FProperty* Property = Set != nullptr ? Set->ElementProp : nullptr;
-		if (Property == nullptr || ReturnAddress == nullptr)
-		{
-			return GetValueNumber(Property, nullptr, Kind);
-		}
-
-		FScriptSetHelper Helper(Set, ReturnAddress);
-		const int32 Internal = Helper.FindInternalIndex(EntryIndex);
-		return GetValueNumber(Property, Internal == INDEX_NONE ? nullptr : Helper.GetElementPtr(Internal), Kind);
-	}
-
-	uint64 GetReturnSetElementBits(uint8* ReturnAddress, UFunction* Function, int32 EntryIndex, uint32 Kind)
-	{
-		FSetProperty* Set = CastField<FSetProperty>(FindReturnProperty(Function));
-		if (Set == nullptr || ReturnAddress == nullptr)
-		{
-			return 0;
-		}
-
-		FScriptSetHelper Helper(Set, ReturnAddress);
-		const int32 Internal = Helper.FindInternalIndex(EntryIndex);
-		if (Internal == INDEX_NONE)
-		{
-			return 0;
-		}
-
-		return GetValueBits(Helper.GetElementProperty(), Helper.GetElementPtr(Internal), Kind);
-	}
-
-	int32 GetReturnSetElementString(uint8* ReturnAddress, UFunction* Function, int32 EntryIndex, ANSICHAR* Out, int32 Capacity)
-	{
-		FSetProperty* Set = CastField<FSetProperty>(FindReturnProperty(Function));
-		if (Set == nullptr || ReturnAddress == nullptr)
-		{
-			return -1;
-		}
-
-		FScriptSetHelper Helper(Set, ReturnAddress);
-		const int32 Internal = Helper.FindInternalIndex(EntryIndex);
-		if (Internal == INDEX_NONE)
-		{
-			return -1;
-		}
-
-		return GetValueString(Helper.GetElementProperty(), Helper.GetElementPtr(Internal), Out, Capacity);
-	}
-
-	bool ClearReturnMap(uint8* ReturnAddress, UFunction* Function)
-	{
-		FMapProperty* Map = CastField<FMapProperty>(FindReturnProperty(Function));
-		if (Map == nullptr || ReturnAddress == nullptr)
-		{
-			return false;
-		}
-
-		FScriptMapHelper(Map, ReturnAddress).EmptyValues();
-		return true;
-	}
-
-	bool AddReturnMapValue(uint8* ReturnAddress, UFunction* Function,
-		const Rureal::Interop::FRsScriptValue* Key, const Rureal::Interop::FRsScriptValue* Value)
-	{
-		FMapProperty* Map = CastField<FMapProperty>(FindReturnProperty(Function));
-		if (Map == nullptr || ReturnAddress == nullptr || Key == nullptr || Value == nullptr)
-		{
-			return false;
-		}
-
-		void* KeyData = Map->KeyProp->AllocateAndInitializeValue();
-		void* ValueData = Map->ValueProp->AllocateAndInitializeValue();
-		const bool bApplied = ApplyScriptValue(Map->KeyProp, static_cast<uint8*>(KeyData), Key)
-			&& ApplyScriptValue(Map->ValueProp, static_cast<uint8*>(ValueData), Value);
-		if (bApplied)
-		{
-			FScriptMapHelper(Map, ReturnAddress).AddPair(KeyData, ValueData);
-		}
-
-		Map->KeyProp->DestroyAndFreeValue(KeyData);
-		Map->ValueProp->DestroyAndFreeValue(ValueData);
-		return bApplied;
-	}
-
-	bool ClearReturnSet(uint8* ReturnAddress, UFunction* Function)
-	{
-		FSetProperty* Set = CastField<FSetProperty>(FindReturnProperty(Function));
-		if (Set == nullptr || ReturnAddress == nullptr)
-		{
-			return false;
-		}
-
-		FScriptSetHelper(Set, ReturnAddress).EmptyElements();
-		return true;
-	}
-
-	bool AddReturnSetValue(uint8* ReturnAddress, UFunction* Function,
-		const Rureal::Interop::FRsScriptValue* Value)
-	{
-		FSetProperty* Set = CastField<FSetProperty>(FindReturnProperty(Function));
-		if (Set == nullptr || ReturnAddress == nullptr || Value == nullptr)
-		{
-			return false;
-		}
-
-		void* ElementData = Set->ElementProp->AllocateAndInitializeValue();
-		const bool bApplied = ApplyScriptValue(Set->ElementProp, static_cast<uint8*>(ElementData), Value);
-		if (bApplied)
-		{
-			FScriptSetHelper(Set, ReturnAddress).AddElement(ElementData);
-		}
-
-		Set->ElementProp->DestroyAndFreeValue(ElementData);
-		return bApplied;
-	}
-
-	uint64 GetReturnSetElementObject(uint8* ReturnAddress, UFunction* Function, int32 EntryIndex)
-	{
-		FSetProperty* Set = CastField<FSetProperty>(FindReturnProperty(Function));
-		if (Set == nullptr || ReturnAddress == nullptr)
-		{
-			return 0;
-		}
-
-		FScriptSetHelper Helper(Set, ReturnAddress);
-		const int32 Internal = Helper.FindInternalIndex(EntryIndex);
-		if (Internal == INDEX_NONE)
-		{
-			return 0;
-		}
-
-		UObject* Value = GetObjectFromValue(Helper.GetElementProperty(), Helper.GetElementPtr(Internal));
-		return Value != nullptr ? Rureal::Interop::MakeObjectId(Value) : 0;
-	}
-
-
-	bool IsParamArrayOptionalSet(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 ElementIndex)
-	{
-		uint8* Data = nullptr;
-		FArrayProperty* Array = FindArrayParam(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, Data);
-		if (Array == nullptr)
-		{
-			return false;
-		}
-
-		FOptionalProperty* Optional = CastField<FOptionalProperty>(Array->Inner);
-		if (Optional == nullptr)
-		{
-			return false;
-		}
-
-		FScriptArrayHelper Helper(Array, Data);
-		return Helper.IsValidIndex(ElementIndex) && Optional->IsSet(Helper.GetRawPtr(ElementIndex));
-	}
-
-	bool ClearParamArrayOptional(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 ElementIndex)
-	{
-		uint8* Data = nullptr;
-		FArrayProperty* Array = FindArrayParam(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, Data);
-		if (Array == nullptr)
-		{
-			return false;
-		}
-
-		FOptionalProperty* Optional = CastField<FOptionalProperty>(Array->Inner);
-		if (Optional == nullptr)
-		{
-			return false;
-		}
-
-		FScriptArrayHelper Helper(Array, Data);
-		if (!Helper.IsValidIndex(ElementIndex))
-		{
-			return false;
-		}
-
-		Optional->MarkUnset(Helper.GetRawPtr(ElementIndex));
-		return true;
-	}
-
-	bool IsParamMapValueOptionalSet(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex)
-	{
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (!ResolveParamMapEntry(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, EntryIndex, false, Property, Data))
-		{
-			return false;
-		}
-
-		FOptionalProperty* Optional = CastField<FOptionalProperty>(Property);
-		return Optional != nullptr && Optional->IsSet(Data);
-	}
-
-	bool ClearParamMapValueOptional(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex)
-	{
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (!ResolveParamMapEntry(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, EntryIndex, false, Property, Data))
-		{
-			return false;
-		}
-
-		FOptionalProperty* Optional = CastField<FOptionalProperty>(Property);
-		if (Optional == nullptr)
-		{
-			return false;
-		}
-
-		Optional->MarkUnset(Data);
-		return true;
-	}
-
-	bool IsParamSetElementOptionalSet(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex)
-	{
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (!ResolveParamSetElement(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, EntryIndex, Property, Data))
-		{
-			return false;
-		}
-
-		FOptionalProperty* Optional = CastField<FOptionalProperty>(Property);
-		return Optional != nullptr && Optional->IsSet(Data);
-	}
-
-	bool ClearParamSetElementOptional(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex)
-	{
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (!ResolveParamSetElement(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, EntryIndex, Property, Data))
-		{
-			return false;
-		}
-
-		FOptionalProperty* Optional = CastField<FOptionalProperty>(Property);
-		if (Optional == nullptr)
-		{
-			return false;
-		}
-
-		Optional->MarkUnset(Data);
-		return true;
-	}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 	bool RegisterScriptClass(const Rureal::Interop::FRsScriptClassDescriptor* Descriptor)
 	{
@@ -867,44 +288,7 @@ using namespace Rureal::Script;
 		return Host != nullptr && Host->RegisterScriptDelegateImpl(ClassName, PropertyName);
 	}
 
-	UFunction* FindDelegate(uint64 ObjectId, const ANSICHAR* PropertyName)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = FindScriptProperty(Object, PropertyName);
-		if (FMulticastDelegateProperty* Multicast = CastField<FMulticastDelegateProperty>(Property))
-		{
-			return Multicast->SignatureFunction;
-		}
-		if (FDelegateProperty* Single = CastField<FDelegateProperty>(Property))
-		{
-			return Single->SignatureFunction;
-		}
-		return nullptr;
-	}
 
-	int32 GetParamOffsetByIndex(UFunction* Function, int32 Index)
-	{
-		if (Function == nullptr || Index < 0)
-		{
-			return -1;
-		}
-
-		int32 Current = 0;
-		for (TFieldIterator<FProperty> It(Function); It && (It->PropertyFlags & CPF_Parm); ++It)
-		{
-			if ((It->PropertyFlags & CPF_ReturnParm) != 0)
-			{
-				continue;
-			}
-			if (Current == Index)
-			{
-				return It->GetOffset_ForInternal();
-			}
-			++Current;
-		}
-
-		return -1;
-	}
 
 	/** Find a parameter property by its reflective offset; independent of iteration order. */
 	FProperty* FindParamPropertyByOffset(UFunction* Function, int32 Offset)
@@ -961,42 +345,8 @@ using namespace Rureal::Script;
 					|| Actual == static_cast<uint32>(EScriptTypeKind::LazyObject)));
 	}
 
-	uint64 GetParamObjectByOffset(UFunction* Function, uint8* Params, int32 Offset, uint32 Kind)
-	{
-		FProperty* Property = FindParamPropertyByOffset(Function, Offset);
-		if (Params == nullptr || Property == nullptr
-			|| !IsCompatibleObjectKind(Kind, ClassifyObjectProperty(Property)))
-		{
-			return 0;
-		}
 
-		UObject* Object = GetObjectFromValue(Property, Property->ContainerPtrToValuePtr<uint8>(Params));
-		return Object != nullptr ? Rureal::Interop::MakeObjectId(Object) : 0;
-	}
 
-	bool SetParamObjectByOffset(UFunction* Function, uint8* Params, int32 Offset, uint32 Kind, uint64 Value)
-	{
-		FProperty* Property = FindParamPropertyByOffset(Function, Offset);
-		if (Params == nullptr || Property == nullptr
-			|| !IsCompatibleObjectKind(Kind, ClassifyObjectProperty(Property)))
-		{
-			return false;
-		}
-
-		return SetObjectIdOnValue(Property, Property->ContainerPtrToValuePtr<uint8>(Params), Value);
-	}
-
-	bool SetReturnObject(UFunction* Function, uint8* Address, uint32 Kind, uint64 Value)
-	{
-		FProperty* Property = Function != nullptr ? Function->GetReturnProperty() : nullptr;
-		if (Address == nullptr || Property == nullptr
-			|| !IsCompatibleObjectKind(Kind, ClassifyObjectProperty(Property)))
-		{
-			return false;
-		}
-
-		return SetObjectIdOnValue(Property, Address, Value);
-	}
 
 	template <typename TDelegate>
 	static bool ProcessBoundDelegate(UObject* Owner, UFunction* SignatureFunction, const TDelegate* Delegate, uint8* Params)
@@ -1021,7 +371,7 @@ using namespace Rureal::Script;
 		});
 	}
 
-	bool BroadcastDelegate(uint64 ObjectId, const ANSICHAR* PropertyName, uint8* Params)
+	bool BroadcastDelegateCore(uint64 ObjectId, const ANSICHAR* PropertyName, uint8* Params)
 	{
 		if (!IsInGameThread())
 		{
@@ -1102,47 +452,6 @@ using namespace Rureal::Script;
 		return Delegate;
 	}
 
-	bool AddDelegate(uint64 ObjectId, const ANSICHAR* PropertyName, uint64 TargetId, const ANSICHAR* FunctionName)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = FindScriptProperty(Object, PropertyName);
-		if (Object == nullptr || !CanAccessPropertyStorage(Property, true))
-		{
-			return false;
-		}
-
-		if (!CanBindDelegateTarget(Property, TargetId, FunctionName))
-		{
-			return false;
-		}
-
-		const FScriptDelegate Delegate = MakeScriptDelegate(TargetId, FunctionName);
-		if (!Delegate.IsBound())
-		{
-			return false;
-		}
-
-		uint8* Data = Property->ContainerPtrToValuePtr<uint8>(Object);
-		if (FMulticastSparseDelegateProperty* Sparse = CastField<FMulticastSparseDelegateProperty>(Property))
-		{
-			return FSparseDelegateStorage::AddUnique(Object, Sparse->GetFName(), Delegate);
-		}
-		if (FMulticastDelegateProperty* Multicast = CastField<FMulticastDelegateProperty>(Property))
-		{
-			if (const FMulticastScriptDelegate* ConstValue = Multicast->GetMulticastDelegate(Data))
-			{
-				const_cast<FMulticastScriptDelegate*>(ConstValue)->AddUnique(Delegate);
-				return true;
-			}
-		}
-		else if (FDelegateProperty* Single = CastField<FDelegateProperty>(Property))
-		{
-			*Single->GetPropertyValuePtr(Data) = Delegate;
-			return true;
-		}
-
-		return false;
-	}
 
 	bool RemoveDelegateFromMulticast(FMulticastDelegateProperty* Multicast, uint8* Data, const FScriptDelegate& Delegate)
 	{
@@ -1172,559 +481,23 @@ using namespace Rureal::Script;
 		return true;
 	}
 
-	bool RemoveDelegate(uint64 ObjectId, const ANSICHAR* PropertyName, uint64 TargetId, const ANSICHAR* FunctionName)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = FindScriptProperty(Object, PropertyName);
-		if (Object == nullptr || !CanAccessPropertyStorage(Property, true))
-		{
-			return false;
-		}
 
-		const FScriptDelegate Delegate = MakeScriptDelegate(TargetId, FunctionName);
-		// 目标或函数无法解析时 IsBound 为 false，不能作为移除请求。
-		if (!Delegate.IsBound())
-		{
-			return false;
-		}
-		uint8* Data = Property->ContainerPtrToValuePtr<uint8>(Object);
-		if (FMulticastSparseDelegateProperty* Sparse = CastField<FMulticastSparseDelegateProperty>(Property))
-		{
-			if (!FSparseDelegateStorage::Contains(Object, Sparse->GetFName(), Delegate))
-			{
-				return false;
-			}
-			FSparseDelegateStorage::Remove(Object, Sparse->GetFName(), Delegate);
-			return true;
-		}
-		if (FMulticastDelegateProperty* Multicast = CastField<FMulticastDelegateProperty>(Property))
-		{
-			return RemoveDelegateFromMulticast(Multicast, Data, Delegate);
-		}
-		else if (FDelegateProperty* Single = CastField<FDelegateProperty>(Property))
-		{
-			return RemoveDelegateFromSingle(Single, Data, Delegate);
-		}
 
-		return false;
-	}
-
-	bool ContainsDelegate(uint64 ObjectId, const ANSICHAR* PropertyName, uint64 TargetId, const ANSICHAR* FunctionName)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = FindScriptProperty(Object, PropertyName);
-		if (Object == nullptr || !CanAccessPropertyStorage(Property, false))
-		{
-			return false;
-		}
-
-		const FScriptDelegate Delegate = MakeScriptDelegate(TargetId, FunctionName);
-		if (!Delegate.IsBound())
-		{
-			return false;
-		}
-		uint8* Data = Property->ContainerPtrToValuePtr<uint8>(Object);
-		if (FMulticastSparseDelegateProperty* Sparse = CastField<FMulticastSparseDelegateProperty>(Property))
-		{
-			return FSparseDelegateStorage::Contains(Object, Sparse->GetFName(), Delegate);
-		}
-		if (FMulticastDelegateProperty* Multicast = CastField<FMulticastDelegateProperty>(Property))
-		{
-			if (const FMulticastScriptDelegate* Value = Multicast->GetMulticastDelegate(Data))
-			{
-				return Value->Contains(Delegate);
-			}
-		}
-		else if (FDelegateProperty* Single = CastField<FDelegateProperty>(Property))
-		{
-			return *Single->GetPropertyValuePtr(Data) == Delegate;
-		}
-
-		return false;
-	}
-
-#if WITH_DEV_AUTOMATION_TESTS
-	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsDelegateBindingSignatureTest, "Rureal.Interop.DelegateBindingSignature",
-		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-	bool FRsDelegateBindingSignatureTest::RunTest(const FString& Parameters)
-	{
-		UClass* const Library = AActor::StaticClass();
-		UObject* const Target = Library->GetDefaultObject();
-		UFunction* const SignatureFunction = Library->FindFunctionByName(TEXT("K2_GetActorLocation"));
-		if (!TestNotNull(TEXT("Delegate signature fixture"), SignatureFunction)
-			|| !TestNotNull(TEXT("Binding target fixture"), Target))
-		{
-			return false;
-		}
-
-		TUniquePtr<FMulticastDelegateProperty> Signature(
-			new FMulticastDelegateProperty(Library, TEXT("DelegateSignatureFixture")));
-		Signature->SignatureFunction = SignatureFunction;
-		const uint64 TargetId = Rureal::Interop::MakeObjectId(Target);
-
-		TestTrue(TEXT("An identical signature can bind"),
-			CanBindDelegateTarget(Signature.Get(), TargetId, "K2_GetActorLocation"));
-		TestFalse(TEXT("A different return type cannot bind"),
-			CanBindDelegateTarget(Signature.Get(), TargetId, "K2_GetActorRotation"));
-		TestFalse(TEXT("An unknown target function cannot bind"),
-			CanBindDelegateTarget(Signature.Get(), TargetId, "RurealMissingFixture"));
-		TestFalse(TEXT("A null target cannot bind"),
-			CanBindDelegateTarget(Signature.Get(), 0, "Concat_StrStr"));
-		TestFalse(TEXT("A non-delegate property has no bindable signature"),
-			CanBindDelegateTarget(nullptr, TargetId, "Concat_StrStr"));
-		TestFalse(TEXT("A null function name cannot bind"),
-			CanBindDelegateTarget(Signature.Get(), TargetId, nullptr));
-		TestFalse(TEXT("An empty function name cannot bind"),
-			CanBindDelegateTarget(Signature.Get(), TargetId, ""));
-
-		// 参数方向与类型以 UE 反射声明为准，不能只看目标函数是否存在。
-		const FDelegateProperty* const ReferenceProperty = FindFProperty<FDelegateProperty>(
-			URsReferenceDelegateTestOwner::StaticClass(), TEXT("ReferenceQuery"));
-		const FMulticastDelegateProperty* const ContainerProperty = FindFProperty<FMulticastDelegateProperty>(
-			URsDelegateTestListener::StaticClass(), TEXT("ContainerNotify"));
-		TStrongObjectPtr<URsDelegateTestListener> Listener(NewObject<URsDelegateTestListener>());
-		if (!TestNotNull(TEXT("Reference signature fixture"), ReferenceProperty)
-			|| !TestNotNull(TEXT("Reference signature function"), ReferenceProperty->SignatureFunction.Get())
-			|| !TestNotNull(TEXT("Container signature fixture"), ContainerProperty)
-			|| !TestNotNull(TEXT("Container signature function"), ContainerProperty->SignatureFunction.Get())
-			|| !TestNotNull(TEXT("Listener binding target"), Listener.Get()))
-		{
-			return false;
-		}
-		const uint64 ListenerId = Rureal::Interop::MakeObjectId(Listener.Get());
-		TestTrue(TEXT("An identical reference signature can bind"),
-			CanBindDelegateTarget(ReferenceProperty, ListenerId, "OnReferences"));
-		TestFalse(TEXT("A const-ref direction mismatch cannot bind"),
-			CanBindDelegateTarget(ReferenceProperty, ListenerId, "OnReferencesConstRef"));
-		TestFalse(TEXT("An inout direction mismatch cannot bind"),
-			CanBindDelegateTarget(ReferenceProperty, ListenerId, "OnReferencesInOut"));
-		TestTrue(TEXT("An identical container signature can bind"),
-			CanBindDelegateTarget(ContainerProperty, ListenerId, "OnLabels"));
-		TestFalse(TEXT("A different parameter type cannot bind"),
-			CanBindDelegateTarget(ContainerProperty, ListenerId, "OnTest"));
-
-		// 静态函数即使反射参数完全一致也不能作为实例目标。
-		UClass* const StringClass = UKismetStringLibrary::StaticClass();
-		UObject* const StringTarget = StringClass->GetDefaultObject();
-		UFunction* const Concat = StringClass->FindFunctionByName(
-			GET_FUNCTION_NAME_CHECKED(UKismetStringLibrary, Concat_StrStr));
-		if (!TestNotNull(TEXT("Static target fixture"), Concat)
-			|| !TestNotNull(TEXT("Static target object"), StringTarget))
-		{
-			return false;
-		}
-		TUniquePtr<FMulticastDelegateProperty> StaticSignature(
-			new FMulticastDelegateProperty(StringClass, TEXT("StaticSignatureFixture")));
-		StaticSignature->SignatureFunction = Concat;
-		TestFalse(TEXT("A static target function cannot bind"),
-			CanBindDelegateTarget(StaticSignature.Get(),
-				Rureal::Interop::MakeObjectId(StringTarget), "Concat_StrStr"));
-		return true;
-	}
-
-	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsDelegateRemovalTest, "Rureal.Interop.DelegateRemoval",
-		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-	bool FRsDelegateRemovalTest::RunTest(const FString& Parameters)
-	{
-		UClass* const Library = UKismetStringLibrary::StaticClass();
-		UObject* const Target = Library->GetDefaultObject();
-		UFunction* const Concat = Library->FindFunctionByName(
-			GET_FUNCTION_NAME_CHECKED(UKismetStringLibrary, Concat_StrStr));
-		UFunction* const Equal = Library->FindFunctionByName(
-			GET_FUNCTION_NAME_CHECKED(UKismetStringLibrary, EqualEqual_StrStr));
-		if (!TestNotNull(TEXT("Removal fixtures resolve"), Concat)
-			|| !TestNotNull(TEXT("Comparison function resolves"), Equal))
-		{
-			return false;
-		}
-
-		FScriptDelegate Bound;
-		Bound.BindUFunction(Target, Concat->GetFName());
-		FScriptDelegate Other;
-		Other.BindUFunction(Target, Equal->GetFName());
-		// 未解析的对象/函数对不能与空单播槽比较相等。
-		FScriptDelegate Unresolved;
-
-		TUniquePtr<FDelegateProperty> Single(
-			new FDelegateProperty(UObject::StaticClass(), TEXT("SingleDelegateFixture")));
-		Single->SetPropertyFlags(CPF_ZeroConstructor | CPF_NoDestructor);
-		uint8* Data = static_cast<uint8*>(Single->AllocateAndInitializeValue());
-		FScriptDelegate* Value = Single->GetPropertyValuePtr(Data);
-		TestFalse(TEXT("An unresolved pair does not match the empty singlecast slot"),
-			RemoveDelegateFromSingle(Single.Get(), Data, Unresolved));
-		*Value = Bound;
-		TestFalse(TEXT("Removing another function does not clear a singlecast delegate"),
-			RemoveDelegateFromSingle(Single.Get(), Data, Other));
-		TestFalse(TEXT("An unresolved pair does not clear a bound singlecast delegate"),
-			RemoveDelegateFromSingle(Single.Get(), Data, Unresolved));
-		TestTrue(TEXT("The original singlecast binding remains"),
-			Value->IsBound() && Value->GetFunctionName() == Concat->GetFName());
-		TestTrue(TEXT("Removing the exact binding succeeds"),
-			RemoveDelegateFromSingle(Single.Get(), Data, Bound));
-		TestFalse(TEXT("The singlecast delegate is cleared"), Value->IsBound());
-		TestFalse(TEXT("An unresolved pair does not match the cleared singlecast slot"),
-			RemoveDelegateFromSingle(Single.Get(), Data, Unresolved));
-		Single->DestroyAndFreeValue(Data);
-
-		TUniquePtr<FMulticastInlineDelegateProperty> Multi(
-			new FMulticastInlineDelegateProperty(UObject::StaticClass(), TEXT("MultiDelegateFixture")));
-		Multi->SetPropertyFlags(CPF_ZeroConstructor | CPF_NoDestructor);
-		Data = static_cast<uint8*>(Multi->AllocateAndInitializeValue());
-		FMulticastScriptDelegate* MulticastValue =
-			const_cast<FMulticastScriptDelegate*>(Multi->GetMulticastDelegate(Data));
-		if (!TestNotNull(TEXT("Multicast storage resolves"), MulticastValue))
-		{
-			Multi->DestroyAndFreeValue(Data);
-			return false;
-		}
-		MulticastValue->AddUnique(Bound);
-		TestTrue(TEXT("The multicast binding exists"), MulticastValue->Contains(Bound));
-		TestFalse(TEXT("An unresolved pair is not a multicast member"),
-			RemoveDelegateFromMulticast(Multi.Get(), Data, Unresolved));
-		TestFalse(TEXT("Removing an absent binding reports failure"),
-			RemoveDelegateFromMulticast(Multi.Get(), Data, Other));
-		TestTrue(TEXT("The existing multicast binding survives"), MulticastValue->Contains(Bound));
-		TestTrue(TEXT("Removing the bound delegate succeeds"),
-			RemoveDelegateFromMulticast(Multi.Get(), Data, Bound));
-		TestFalse(TEXT("The multicast list no longer contains it"), MulticastValue->Contains(Bound));
-		Multi->DestroyAndFreeValue(Data);
-		return true;
-	}
-#endif
-
-	double GetPropertyNumber(uint64 ObjectId, const ANSICHAR* PropertyName, uint32 Kind)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = FindScriptProperty(Object, PropertyName);
-		const uint8* Data = Object != nullptr && CanAccessPropertyStorage(Property, false)
-			? Property->ContainerPtrToValuePtr<uint8>(Object) : nullptr;
-		return GetValueNumber(Property, Data, Kind);
-	}
-
-	bool SetPropertyNumber(uint64 ObjectId, const ANSICHAR* PropertyName, uint32 Kind, double Value)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = FindScriptProperty(Object, PropertyName);
-		if (Object == nullptr || !CanAccessPropertyStorage(Property, true))
-		{
-			return false;
-		}
-
-		uint8* Data = Property->ContainerPtrToValuePtr<uint8>(Object);
-		return SetValueNumber(Property, Data, Kind, Value);
-	}
-
-	uint64 GetPropertyBits(uint64 ObjectId, const ANSICHAR* PropertyName, uint32 Kind)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = FindScriptProperty(Object, PropertyName);
-		if (Object == nullptr || !CanAccessPropertyStorage(Property, false))
-		{
-			return 0;
-		}
-
-		uint8* Data = Property->ContainerPtrToValuePtr<uint8>(Object);
-		FProperty* ValueProperty = ResolveOptionalValueProperty(Property, Data);
-		if (ValueProperty == nullptr)
-		{
-			return 0;
-		}
-
-		return GetValueBits(ValueProperty, Data, Kind);
-	}
-
-	bool SetPropertyBits(uint64 ObjectId, const ANSICHAR* PropertyName, uint32 Kind, uint64 Value)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = FindScriptProperty(Object, PropertyName);
-		if (Object == nullptr || !CanAccessPropertyStorage(Property, true))
-		{
-			return false;
-		}
-
-		uint8* Data = Property->ContainerPtrToValuePtr<uint8>(Object);
-		return SetValueBits(Property, Data, Kind, Value);
-	}
 
 	uint64 GetReflectionGeneration()
 	{
 		return Rureal::Script::GetReflectionGeneration();
 	}
 
-	int32 GetPropertyString(uint64 ObjectId, const ANSICHAR* PropertyName, ANSICHAR* Out, int32 Capacity)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = FindScriptProperty(Object, PropertyName);
-		if (Object == nullptr || !CanAccessPropertyStorage(Property, false))
-		{
-			return -1;
-		}
 
-		uint8* Data = Property->ContainerPtrToValuePtr<uint8>(Object);
-		FProperty* ValueProperty = ResolveOptionalValueProperty(Property, Data);
-		if (ValueProperty == nullptr)
-		{
-			return 0;
-		}
 
-		return GetValueString(ValueProperty, Data, Out, Capacity);
-	}
 
-	bool SetPropertyString(uint64 ObjectId, const ANSICHAR* PropertyName, const ANSICHAR* Value)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = FindScriptProperty(Object, PropertyName);
-		if (Object == nullptr || !CanAccessPropertyStorage(Property, true) || Value == nullptr)
-		{
-			return false;
-		}
 
-		uint8* Data = Property->ContainerPtrToValuePtr<uint8>(Object);
-		return SetValueString(Property, Data, Value);
-	}
 
-	uint64 GetPropertyObject(uint64 ObjectId, const ANSICHAR* PropertyName)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = FindScriptProperty(Object, PropertyName);
-		if (Object == nullptr || !CanAccessPropertyStorage(Property, false))
-		{
-			return 0;
-		}
 
-		uint8* Data = Property->ContainerPtrToValuePtr<uint8>(Object);
-		FProperty* ValueProperty = ResolveOptionalValueProperty(Property, Data);
-		if (ValueProperty == nullptr)
-		{
-			return 0;
-		}
 
-		UObject* Value = GetObjectFromValue(ValueProperty, Data);
-		return Value != nullptr ? Rureal::Interop::MakeObjectId(Value) : 0;
-	}
 
-	bool SetPropertyObject(uint64 ObjectId, const ANSICHAR* PropertyName, uint64 Value)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = FindScriptProperty(Object, PropertyName);
-		if (Object == nullptr || !CanAccessPropertyStorage(Property, true))
-		{
-			return false;
-		}
 
-		uint8* Data = Property->ContainerPtrToValuePtr<uint8>(Object);
-		return SetObjectIdOnValue(Property, Data, Value);
-	}
-
-	bool IsPropertyOptionalSet(uint64 ObjectId, const ANSICHAR* PropertyName)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = FindScriptProperty(Object, PropertyName);
-		if (Object == nullptr || !CanAccessPropertyStorage(Property, false))
-		{
-			return false;
-		}
-
-		if (FOptionalProperty* Optional = CastField<FOptionalProperty>(Property))
-		{
-			return Optional->IsSet(Property->ContainerPtrToValuePtr<uint8>(Object));
-		}
-
-		return true;
-	}
-
-	bool ClearPropertyOptional(uint64 ObjectId, const ANSICHAR* PropertyName)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = FindScriptProperty(Object, PropertyName);
-		if (Object == nullptr || !CanAccessPropertyStorage(Property, true))
-		{
-			return false;
-		}
-
-		if (FOptionalProperty* Optional = CastField<FOptionalProperty>(Property))
-		{
-			Optional->MarkUnset(Property->ContainerPtrToValuePtr<uint8>(Object));
-			return true;
-		}
-
-		return false;
-	}
-
-	int32 GetParamArrayLength(uint8* Params, void* FunctionPtr, int32 ParamIndex)
-	{
-		uint8* Data = nullptr;
-		FArrayProperty* ArrayProperty = FindArrayParam(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, Data);
-		if (ArrayProperty == nullptr)
-		{
-			return 0;
-		}
-
-		FScriptArrayHelper Helper(ArrayProperty, Data);
-		return Helper.Num();
-	}
-
-	bool ResizeParamArray(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 NewLength)
-	{
-		uint8* Data = nullptr;
-		FArrayProperty* ArrayProperty = FindArrayParam(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, Data);
-		if (ArrayProperty == nullptr)
-		{
-			return false;
-		}
-
-		FScriptArrayHelper Helper(ArrayProperty, Data);
-		Helper.Resize(FMath::Max(0, NewLength));
-		return true;
-	}
-
-	double GetParamArrayNumber(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 ElementIndex, uint32 Kind)
-	{
-		uint8* Data = nullptr;
-		FArrayProperty* ArrayProperty = FindArrayParam(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, Data);
-		if (ArrayProperty == nullptr)
-		{
-			return GetValueNumber(nullptr, nullptr, Kind);
-		}
-
-		FScriptArrayHelper Helper(ArrayProperty, Data);
-		return GetValueNumber(ArrayProperty->Inner, Helper.IsValidIndex(ElementIndex) ? Helper.GetRawPtr(ElementIndex) : nullptr, Kind);
-	}
-
-	bool SetParamArrayNumber(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 ElementIndex, uint32 Kind, double Value)
-	{
-		uint8* Data = nullptr;
-		FArrayProperty* ArrayProperty = FindArrayParam(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, Data);
-		if (ArrayProperty == nullptr)
-		{
-			return false;
-		}
-
-		FScriptArrayHelper Helper(ArrayProperty, Data);
-		if (!Helper.IsValidIndex(ElementIndex))
-		{
-			return false;
-		}
-
-		FProperty* Inner = ArrayProperty->Inner;
-		uint8* Element = Helper.GetRawPtr(ElementIndex);
-		return SetValueNumber(Inner, Element, Kind, Value);
-	}
-
-	uint64 GetParamArrayBits(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 ElementIndex, uint32 Kind)
-	{
-		uint8* Data = nullptr;
-		FArrayProperty* ArrayProperty = FindArrayParam(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, Data);
-		if (ArrayProperty == nullptr)
-		{
-			return 0;
-		}
-
-		FScriptArrayHelper Helper(ArrayProperty, Data);
-		if (!Helper.IsValidIndex(ElementIndex))
-		{
-			return 0;
-		}
-
-		return GetValueBits(ArrayProperty->Inner, Helper.GetRawPtr(ElementIndex), Kind);
-	}
-
-	bool SetParamArrayBits(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 ElementIndex, uint32 Kind, uint64 Value)
-	{
-		uint8* Data = nullptr;
-		FArrayProperty* ArrayProperty = FindArrayParam(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, Data);
-		if (ArrayProperty == nullptr)
-		{
-			return false;
-		}
-
-		FScriptArrayHelper Helper(ArrayProperty, Data);
-		if (!Helper.IsValidIndex(ElementIndex))
-		{
-			return false;
-		}
-
-		return SetValueBits(ArrayProperty->Inner, Helper.GetRawPtr(ElementIndex), Kind, Value);
-	}
-
-	int32 GetParamArrayString(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 ElementIndex, ANSICHAR* Out, int32 Capacity)
-	{
-		uint8* Data = nullptr;
-		FArrayProperty* ArrayProperty = FindArrayParam(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, Data);
-		if (ArrayProperty == nullptr)
-		{
-			return -1;
-		}
-
-		FScriptArrayHelper Helper(ArrayProperty, Data);
-		if (!Helper.IsValidIndex(ElementIndex))
-		{
-			return -1;
-		}
-
-		FProperty* Inner = ArrayProperty->Inner;
-		uint8* Element = Helper.GetRawPtr(ElementIndex);
-		return GetValueString(Inner, Element, Out, Capacity);
-	}
-
-	bool SetParamArrayString(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 ElementIndex, const ANSICHAR* Value)
-	{
-		uint8* Data = nullptr;
-		FArrayProperty* ArrayProperty = FindArrayParam(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, Data);
-		if (ArrayProperty == nullptr || Value == nullptr)
-		{
-			return false;
-		}
-
-		FScriptArrayHelper Helper(ArrayProperty, Data);
-		if (!Helper.IsValidIndex(ElementIndex))
-		{
-			return false;
-		}
-
-		FProperty* Inner = ArrayProperty->Inner;
-		uint8* Element = Helper.GetRawPtr(ElementIndex);
-		return SetValueString(Inner, Element, Value);
-	}
-
-	uint64 GetParamArrayObject(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 ElementIndex)
-	{
-		uint8* Data = nullptr;
-		FArrayProperty* ArrayProperty = FindArrayParam(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, Data);
-		if (ArrayProperty == nullptr)
-		{
-			return 0;
-		}
-
-		FScriptArrayHelper Helper(ArrayProperty, Data);
-		if (!Helper.IsValidIndex(ElementIndex))
-		{
-			return 0;
-		}
-
-		UObject* Value = GetObjectFromValue(ArrayProperty->Inner, Helper.GetRawPtr(ElementIndex));
-		return Value != nullptr ? Rureal::Interop::MakeObjectId(Value) : 0;
-	}
-
-	bool SetParamArrayObject(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 ElementIndex, uint64 Value)
-	{
-		uint8* Data = nullptr;
-		FArrayProperty* ArrayProperty = FindArrayParam(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, Data);
-		if (ArrayProperty == nullptr)
-		{
-			return false;
-		}
-
-		FScriptArrayHelper Helper(ArrayProperty, Data);
-		if (!Helper.IsValidIndex(ElementIndex))
-		{
-			return false;
-		}
-
-		return SetObjectIdOnValue(ArrayProperty->Inner, Helper.GetRawPtr(ElementIndex), Value);
-	}
 
 	bool ResolveParamMapEntry(
 		uint8* Params,
@@ -1783,393 +556,39 @@ using namespace Rureal::Script;
 		return OutData != nullptr;
 	}
 
-	int32 GetParamOptionalStateChecked(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, uint32 Access)
-	{
-		if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0
-			|| (Access == 4 ? EntryIndex != INDEX_NONE : EntryIndex < 0))
-		{
-			return -1;
-		}
-
-		UFunction* Function = static_cast<UFunction*>(FunctionPtr);
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		switch (Access)
-		{
-		case 0: // Array
-		{
-			uint8* ArrayData = nullptr;
-			FArrayProperty* Array = FindArrayParam(Params, Function, ParamIndex, ArrayData);
-			if (Array == nullptr)
-			{
-				return -1;
-			}
-
-			FScriptArrayHelper Helper(Array, ArrayData);
-			if (!Helper.IsValidIndex(EntryIndex))
-			{
-				return -1;
-			}
-
-			Property = Array->Inner;
-			Data = Helper.GetRawPtr(EntryIndex);
-			break;
-		}
-		case 2: // MapValue
-			if (!ResolveParamMapEntry(Params, Function, ParamIndex, EntryIndex, false, Property, Data))
-			{
-				return -1;
-			}
-			break;
-		case 3: // Set
-			if (!ResolveParamSetElement(Params, Function, ParamIndex, EntryIndex, Property, Data))
-			{
-				return -1;
-			}
-			break;
-		case 4: // Top-level parameter
-			Property = FindParamProperty(Function, ParamIndex);
-			if (Property != nullptr)
-			{
-				Data = Property->ContainerPtrToValuePtr<uint8>(Params);
-			}
-			break;
-		default: // MapKey and unknown access selectors are not supported.
-			return -1;
-		}
-
-		const FOptionalProperty* Optional = CastField<FOptionalProperty>(Property);
-		if (Optional == nullptr || Optional->ArrayDim != 1 || Data == nullptr)
-		{
-			return -1;
-		}
-
-		return Optional->IsSet(Data) ? 1 : 0;
-	}
-
-	template <typename PropertyType>
-	void ReadExactScalarBits(const PropertyType* Property, const void* Value, uint64& OutBits)
-	{
-		if constexpr (std::is_same_v<PropertyType, FFloatProperty>)
-		{
-			uint32 Bits;
-			static_assert(sizeof(Bits) == sizeof(float));
-			FMemory::Memcpy(&Bits, Value, sizeof(Bits));
-			OutBits = Bits;
-		}
-		else if constexpr (std::is_same_v<PropertyType, FDoubleProperty>)
-		{
-			uint64 Bits;
-			static_assert(sizeof(Bits) == sizeof(double));
-			FMemory::Memcpy(&Bits, Value, sizeof(Bits));
-			OutBits = Bits;
-		}
-		else
-		{
-			// FBoolProperty applies its own byte offset and mask. Signed integers are sign-extended.
-			OutBits = static_cast<uint64>(Property->GetPropertyValue(Value));
-		}
-	}
-
-	using EScalarKind = Rureal::Interop::EScriptTypeKind;
-
-	// Match the exact reflected type before reading storage (even for an unset top-level Optional).
-	template <typename Read>
-	int32 WithExactScalarProperty(const FProperty* Property, EScalarKind Kind, Read ReadValue)
-	{
-		if (Property == nullptr || Property->ArrayDim != 1)
-		{
-			return -1;
-		}
-		const auto Match = [&](const auto* Typed) { return Typed != nullptr ? ReadValue(Typed) : -1; };
-		switch (Kind)
-		{
-		case EScalarKind::Int8: return Match(CastField<FInt8Property>(Property));
-		case EScalarKind::UInt8:
-		{
-			const FByteProperty* Byte = CastField<FByteProperty>(Property);
-			return Byte != nullptr && Byte->Enum == nullptr ? ReadValue(Byte) : -1;
-		}
-		case EScalarKind::Int16: return Match(CastField<FInt16Property>(Property));
-		case EScalarKind::UInt16: return Match(CastField<FUInt16Property>(Property));
-		case EScalarKind::Int32: return Match(CastField<FIntProperty>(Property));
-		case EScalarKind::UInt32: return Match(CastField<FUInt32Property>(Property));
-		case EScalarKind::Int64: return Match(CastField<FInt64Property>(Property));
-		case EScalarKind::UInt64: return Match(CastField<FUInt64Property>(Property));
-		case EScalarKind::Bool: return Match(CastField<FBoolProperty>(Property));
-		case EScalarKind::Float: return Match(CastField<FFloatProperty>(Property));
-		case EScalarKind::Double: return Match(CastField<FDoubleProperty>(Property));
-		default: return -1;
-		}
-	}
 
 	// -1: invalid slot or type, 0: valid but unset, 1: exact payload written to OutBits.
-	int32 GetParamOptionalScalarChecked(uint8* Params, void* FunctionPtr, int32 ParamIndex, uint32 Kind, uint64* OutBits)
-	{
-		if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0 || OutBits == nullptr)
-		{
-			return -1;
-		}
-
-		const FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(static_cast<UFunction*>(FunctionPtr), ParamIndex));
-		if (Optional == nullptr || Optional->ArrayDim != 1)
-		{
-			return -1;
-		}
-
-		const EScalarKind ScalarKind = static_cast<EScalarKind>(Kind);
-		// The published top-level binding leaves the wide integers to GetParamOptionalBits.
-		if (ScalarKind == EScalarKind::Int64 || ScalarKind == EScalarKind::UInt64)
-		{
-			return -1;
-		}
-		return WithExactScalarProperty(Optional->GetValueProperty(), ScalarKind, [&](const auto* Inner)
-		{
-			const uint8* Data = Optional->ContainerPtrToValuePtr<uint8>(Params);
-			if (!Optional->IsSet(Data))
-			{
-				return 0;
-			}
-			ReadExactScalarBits(Inner, Optional->GetValuePointerForRead(Data), *OutBits);
-			return 1;
-		});
-	}
 
 	// Validate the reflected enum type even for None. Only Some writes a payload.
-	int32 GetParamOptionalEnumChecked(uint8* Params, void* FunctionPtr, int32 ParamIndex, uint64* OutBits)
-	{
-		if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0 || OutBits == nullptr)
-		{
-			return -1;
-		}
-
-		const FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(static_cast<UFunction*>(FunctionPtr), ParamIndex));
-		if (Optional == nullptr || Optional->ArrayDim != 1)
-		{
-			return -1;
-		}
-
-		const FEnumProperty* Enum = CastField<FEnumProperty>(Optional->GetValueProperty());
-		if (Enum == nullptr || Enum->ArrayDim != 1 || Enum->GetEnum() == nullptr)
-		{
-			return -1;
-		}
-
-		const FNumericProperty* Storage = Enum->GetUnderlyingProperty();
-		if (Storage == nullptr || Storage->ArrayDim != 1
-			|| (!CastField<FByteProperty>(Storage) && !CastField<FIntProperty>(Storage)))
-		{
-			return -1;
-		}
-
-		const uint8* Data = Optional->ContainerPtrToValuePtr<uint8>(Params);
-		if (!Optional->IsSet(Data))
-		{
-			return 0;
-		}
-
-		const void* Value = Optional->GetValuePointerForRead(Data);
-		const int64 Raw = CastField<FByteProperty>(Storage) != nullptr
-			? static_cast<int64>(Storage->GetUnsignedIntPropertyValue(Value))
-			: Storage->GetSignedIntPropertyValue(Value);
-		*OutBits = static_cast<uint64>(Raw);
-		return 1;
-	}
 
 	static bool IsExactObjectProperty(const FProperty* Property, Rureal::Interop::EScriptTypeKind Kind)
 	{
-		if (Property == nullptr || Property->ArrayDim != 1)
-		{
-			return false;
-		}
-
-		using EKind = Rureal::Interop::EScriptTypeKind;
-		switch (Kind)
-		{
-		case EKind::Object: return Property->GetClass() == FObjectProperty::StaticClass();
-		case EKind::Class: return Property->GetClass() == FClassProperty::StaticClass();
-		case EKind::Interface: return Property->GetClass() == FInterfaceProperty::StaticClass();
-		case EKind::WeakObject: return Property->GetClass() == FWeakObjectProperty::StaticClass();
-		case EKind::LazyObject: return Property->GetClass() == FLazyObjectProperty::StaticClass();
-		default: return false;
-		}
+		return ValueCodecNs::PropertyMatchesObjectKind(Property, Kind);
 	}
 
 	// The caller has already verified the exact property class and value storage.
 	static int32 ReadExactObjectId(const FProperty* Property, const void* Value,
 		Rureal::Interop::EScriptTypeKind ObjectKind, uint64& OutId)
 	{
-		using EKind = Rureal::Interop::EScriptTypeKind;
-		UObject* Object = nullptr;
-		if (ObjectKind == EKind::WeakObject || ObjectKind == EKind::LazyObject)
-		{
-			// Match the existing reverse object readers: UE's Get() may return null for
-			// stale or unresolved references. Do not expose their old identity.
-			Object = static_cast<const FObjectPropertyBase*>(Property)->GetObjectPropertyValue(Value);
-		}
-		else
-		{
-			TObjectPtr<UObject> Reference;
-			if (ObjectKind == EKind::Interface)
-			{
-				// The object half is authoritative. GC can clear it independently, and
-				// Blueprint-only implementations need not have a native interface pointer.
-				FScriptInterface Interface = static_cast<const FInterfaceProperty*>(Property)->GetPropertyValue(Value);
-				Reference = Interface.GetObjectRef();
-			}
-			else
-			{
-				Reference = static_cast<const FObjectProperty*>(Property)->GetObjectPtrPropertyValue(Value);
-			}
-			const bool bExplicitNull = IsObjectHandleNull(Reference.GetHandle());
-			Object = Reference.Get();
-			if (Object == nullptr && (!bExplicitNull || Property->HasAnyPropertyFlags(CPF_NonNullable)))
-			{
-				return -1;
-			}
-		}
-
-		if (Object == nullptr)
-		{
-			OutId = 0;
-			return 1;
-		}
-		if (!IsValid(Object))
-		{
-			return -1;
-		}
-		const uint64 Id = Rureal::Interop::MakeObjectId(Object);
-		if (Id == 0)
-		{
-			return -1;
-		}
-		OutId = Id;
-		return 1;
+		return ValueCodecNs::LegacyBridge::ReadExactObject(Property, Value, ObjectKind, OutId);
 	}
 
 	// -1: invalid slot or unreadable value, 0: unset, 1: set (including a null object).
 	// Only status 1 writes OutId. The result is an identity, not a GC reference.
-	int32 GetParamOptionalObjectChecked(uint8* Params, void* FunctionPtr, int32 ParamIndex, uint32 Kind, uint64* OutId)
-	{
-		if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0 || OutId == nullptr)
-		{
-			return -1;
-		}
-
-		const FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(static_cast<UFunction*>(FunctionPtr), ParamIndex));
-		const auto ObjectKind = static_cast<Rureal::Interop::EScriptTypeKind>(Kind);
-		if (Optional == nullptr || Optional->ArrayDim != 1 || !IsExactObjectProperty(Optional->GetValueProperty(), ObjectKind))
-		{
-			return -1;
-		}
-
-		const uint8* Data = Optional->ContainerPtrToValuePtr<uint8>(Params);
-		const void* Value = Optional->GetValuePointerForReadIfSet(Data);
-		return Value == nullptr ? 0 : ReadExactObjectId(Optional->GetValueProperty(), Value, ObjectKind, *OutId);
-	}
-
-	static int32 CopyOptionalTextBytes(const void* Bytes, int32 Length, ANSICHAR* Out, int32 Capacity)
-	{
-		if (Out != nullptr && Capacity > Length)
-		{
-			if (Length > 0)
-			{
-				FMemory::Memcpy(Out, Bytes, Length);
-			}
-			Out[Length] = '\0';
-		}
-		return Length;
-	}
-
-	static int32 CopyOptionalTextString(const FString& Value, ANSICHAR* Out, int32 Capacity)
-	{
-		const FTCHARToUTF8 Utf8(*Value, Value.Len());
-		return CopyOptionalTextBytes(Utf8.Get(), Utf8.Length(), Out, Capacity);
-	}
 
 	static bool IsExactTextProperty(const FProperty* Property, Rureal::Interop::EScriptTypeKind TextKind)
 	{
-		using EKind = Rureal::Interop::EScriptTypeKind;
-		// FSoftClassProperty derives from FSoftObjectProperty, but the slots are not interchangeable.
-		const FFieldClass* Expected = nullptr;
-		switch (TextKind)
-		{
-		case EKind::String: Expected = FStrProperty::StaticClass(); break;
-		case EKind::Name: Expected = FNameProperty::StaticClass(); break;
-		case EKind::Text: Expected = FTextProperty::StaticClass(); break;
-		case EKind::Utf8String: Expected = FUtf8StrProperty::StaticClass(); break;
-		case EKind::SoftObject: Expected = FSoftObjectProperty::StaticClass(); break;
-		case EKind::SoftClass: Expected = FSoftClassProperty::StaticClass(); break;
-		default: return false;
-		}
-		return Property != nullptr && Property->ArrayDim == 1 && Property->GetClass() == Expected;
+		return ValueCodecNs::PropertyMatchesTextKind(Property, TextKind);
 	}
 
 	// Both callers check the exact property class before passing its initialized value here.
 	static int32 CopyExactTextValue(const FProperty* Inner, const void* Value, Rureal::Interop::EScriptTypeKind TextKind,
 		ANSICHAR* Out, int32 Capacity)
 	{
-		using EKind = Rureal::Interop::EScriptTypeKind;
-		int32 Length = -1;
-		switch (TextKind)
-		{
-		case EKind::String:
-			Length = CopyOptionalTextString(static_cast<const FStrProperty*>(Inner)->GetPropertyValue(Value), Out, Capacity);
-			break;
-		case EKind::Name:
-			Length = CopyOptionalTextString(static_cast<const FNameProperty*>(Inner)->GetPropertyValue(Value).ToString(), Out, Capacity);
-			break;
-		case EKind::Text:
-			Length = CopyTextWire(static_cast<const FTextProperty*>(Inner)->GetPropertyValue(Value), Out, Capacity);
-			break;
-		case EKind::Utf8String:
-		{
-			// Preserve raw bytes so Rust can reject invalid UTF-8.
-			const FUtf8String Utf8 = static_cast<const FUtf8StrProperty*>(Inner)->GetPropertyValue(Value);
-			Length = CopyOptionalTextBytes(Utf8.GetCharArray().GetData(), Utf8.Len(), Out, Capacity);
-			break;
-		}
-		case EKind::SoftObject:
-		case EKind::SoftClass:
-			Length = CopyOptionalTextString(static_cast<const FSoftObjectProperty*>(Inner)->GetPropertyValue(Value).ToString(), Out, Capacity);
-			break;
-		default:
-			return -1;
-		}
-		if (Length < 0 || Length == MAX_int32 || (Out != nullptr && Capacity <= Length))
-		{
-			return -1;
-		}
-		return Length;
+		return ValueCodecNs::LegacyBridge::ReadExactText(Inner, Value, TextKind, Out, Capacity);
 	}
 
 	// -1 = invalid slot or copy failure, 0 = unset, 1 = set (including zero bytes).
-	int32 GetParamOptionalTextChecked(uint8* Params, void* FunctionPtr, int32 ParamIndex, uint32 Kind,
-		ANSICHAR* Out, int32 Capacity, int32* OutLength)
-	{
-		if (Params == nullptr || OutLength == nullptr || (Out == nullptr ? Capacity != 0 : Capacity <= 0))
-		{
-			return -1;
-		}
-		const auto TextKind = static_cast<Rureal::Interop::EScriptTypeKind>(Kind);
-		const FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(static_cast<UFunction*>(FunctionPtr), ParamIndex));
-		if (Optional == nullptr || Optional->ArrayDim != 1 || !IsExactTextProperty(Optional->GetValueProperty(), TextKind))
-		{
-			return -1;
-		}
-		const void* Value = Optional->GetValuePointerForReadIfSet(Optional->ContainerPtrToValuePtr<uint8>(Params));
-		if (Value == nullptr)
-		{
-			return 0;
-		}
-		const int32 Length = CopyExactTextValue(Optional->GetValueProperty(), Value, TextKind, Out, Capacity);
-		if (Length < 0)
-		{
-			return -1;
-		}
-		*OutLength = Length;
-		return 1;
-	}
 
 #if WITH_DEV_AUTOMATION_TESTS
 	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsWideNumberWriteTest, "Rureal.Interop.WideNumberWrite",
@@ -2201,23 +620,23 @@ using namespace Rureal::Script;
 		for (const double Value : {0.0, 7.0, static_cast<double>(Boundary - 1), static_cast<double>(Boundary)})
 		{
 			TestFalse(TEXT("Number rejects an Optional signed wide integer"),
-				SetParamOptionalNumber(Params, Function, 0, SignedKind, Value));
+				RurealBindTestSupport::TestSetParamOptionalNumber(Params, Function, 0, SignedKind, Value));
 			TestFalse(TEXT("Number rejects an Optional unsigned wide integer"),
-				SetReturnOptionalNumber(ReturnData, Function, UnsignedKind, Value));
+				RurealBindTestSupport::TestSetReturnOptionalNumber(ReturnData, Function, UnsignedKind, Value));
 		}
 		TestFalse(TEXT("Rejected Number leaves the parameter unset"), Param->IsSet(ParamData));
 		TestFalse(TEXT("Rejected Number leaves the return unset"), Return->IsSet(ReturnData));
 		TestTrue(TEXT("Number rejects the wide selector even for an unset Optional"),
-			FMath::IsNaN(GetParamOptionalNumber(Params, Function, 0, SignedKind)));
+			FMath::IsNaN(RurealBindTestSupport::TestGetParamOptionalNumber(Params, Function, 0, SignedKind)));
 
 		constexpr uint32 IntKind = static_cast<uint32>(EKind::Int32);
 		TestTrue(TEXT("Number rejects the actual wide leaf even with a narrow selector and no payload"),
-			FMath::IsNaN(GetParamOptionalNumber(Params, Function, 0, IntKind)));
+			FMath::IsNaN(RurealBindTestSupport::TestGetParamOptionalNumber(Params, Function, 0, IntKind)));
 		TestFalse(TEXT("Number rejects the wrong kind for an Optional parameter"),
-			SetParamOptionalNumber(Params, Function, 0, IntKind, 7.0));
+			RurealBindTestSupport::TestSetParamOptionalNumber(Params, Function, 0, IntKind, 7.0));
 		TestFalse(TEXT("Wrong-kind Number leaves the parameter unset"), Param->IsSet(ParamData));
 		TestFalse(TEXT("Shared Bits setter rejects the wrong kind for an Optional"),
-			SetValueBits(Param, ParamData, IntKind, 7));
+			ValueCodecNs::LegacyBridge::WriteBits(Param, ParamData, IntKind, 7));
 		TestFalse(TEXT("Wrong-kind Bits leaves the parameter unset"), Param->IsSet(ParamData));
 
 		Rureal::Interop::FRsScriptValue TypedValue{};
@@ -2232,18 +651,18 @@ using namespace Rureal::Script;
 
 		uint64 Bits = UnsignedBits;
 		TestEqual(TEXT("Exact Optional read distinguishes None from Some(0)"),
-			GetParamOptionalBits(Params, Function, 0, SignedKind, &Bits), 0);
+			RurealBindTestSupport::TestGetParamOptionalBits(Params, Function, 0, SignedKind, &Bits), 0);
 		TestEqual(TEXT("Unset Optional read leaves the output alone"), Bits, UnsignedBits);
 		const int64 SignedValues[] = {MIN_int64, -Boundary - 1, -Boundary + 1, 0, Boundary - 1, Boundary, Boundary + 1, MAX_int64};
 		for (const int64 Value : SignedValues)
 		{
 			TestTrue(TEXT("Signed Bits accepts the exact value"),
-				SetParamOptionalBits(Params, Function, 0, SignedKind, static_cast<uint64>(Value)));
+				RurealBindTestSupport::TestSetParamOptionalBits(Params, Function, 0, SignedKind, static_cast<uint64>(Value)));
 			TestTrue(TEXT("Number refuses even an exactly representable signed payload"),
-				FMath::IsNaN(GetParamOptionalNumber(Params, Function, 0, SignedKind)));
+				FMath::IsNaN(RurealBindTestSupport::TestGetParamOptionalNumber(Params, Function, 0, SignedKind)));
 			TestFalse(TEXT("Number cannot overwrite a set signed Optional"),
-				SetParamOptionalNumber(Params, Function, 0, SignedKind, 7.0));
-			TestEqual(TEXT("Exact read reports Some"), GetParamOptionalBits(Params, Function, 0, SignedKind, &Bits), 1);
+				RurealBindTestSupport::TestSetParamOptionalNumber(Params, Function, 0, SignedKind, 7.0));
+			TestEqual(TEXT("Exact read reports Some"), RurealBindTestSupport::TestGetParamOptionalBits(Params, Function, 0, SignedKind, &Bits), 1);
 			TestEqual(TEXT("Rejected Number preserves signed Bits"), Bits, static_cast<uint64>(Value));
 		}
 
@@ -2251,12 +670,12 @@ using namespace Rureal::Script;
 		const uint64 UnsignedValues[] = {0, UnsignedBoundary - 1, UnsignedBoundary, UnsignedBoundary + 1, UnsignedBits - 1, UnsignedBits};
 		for (const uint64 Value : UnsignedValues)
 		{
-			TestTrue(TEXT("Unsigned Bits accepts the exact value"), SetReturnOptionalBits(ReturnData, Function, UnsignedKind, Value));
+			TestTrue(TEXT("Unsigned Bits accepts the exact value"), RurealBindTestSupport::TestSetReturnOptionalBits(ReturnData, Function, UnsignedKind, Value));
 			TestTrue(TEXT("Number refuses even an exactly representable unsigned payload"),
-				FMath::IsNaN(GetValueNumber(Return, ReturnData, UnsignedKind)));
+				FMath::IsNaN(ValueCodecNs::LegacyBridge::ReadNumber(Return, ReturnData, UnsignedKind)));
 			TestFalse(TEXT("Number cannot overwrite a set unsigned Optional"),
-				SetReturnOptionalNumber(ReturnData, Function, UnsignedKind, 7.0));
-			TestTrue(TEXT("Exact read reports the set return payload"), TryGetValueBits(Return, ReturnData, UnsignedKind, Bits));
+				RurealBindTestSupport::TestSetReturnOptionalNumber(ReturnData, Function, UnsignedKind, 7.0));
+			TestTrue(TEXT("Exact read reports the set return payload"), ValueCodecNs::LegacyBridge::TryReadBits(Return, ReturnData, UnsignedKind, Bits));
 			TestEqual(TEXT("Rejected Number preserves unsigned Bits"), Bits, Value);
 		}
 
@@ -2264,10 +683,10 @@ using namespace Rureal::Script;
 		TypedValue.Bits = UnsignedBits;
 		Return->MarkUnset(ReturnData);
 		TestTrue(TEXT("Typed call writer sets an unset Optional"), ApplyScriptValue(Return, ReturnData, &TypedValue));
-		TestEqual(TEXT("Typed call write preserves exact Bits"), GetValueBits(Return, ReturnData, UnsignedKind), UnsignedBits);
+		TestEqual(TEXT("Typed call write preserves exact Bits"), ValueCodecNs::LegacyBridge::ReadBits(Return, ReturnData, UnsignedKind), UnsignedBits);
 		Return->MarkUnset(ReturnData);
 		TestTrue(TEXT("Typed container writer sets an unset Optional"), ApplyScriptValue(Return, ReturnData, TypedValue));
-		TestEqual(TEXT("Typed container write preserves exact Bits"), GetValueBits(Return, ReturnData, UnsignedKind), UnsignedBits);
+		TestEqual(TEXT("Typed container write preserves exact Bits"), ValueCodecNs::LegacyBridge::ReadBits(Return, ReturnData, UnsignedKind), UnsignedBits);
 		return true;
 	}
 
@@ -2296,22 +715,22 @@ using namespace Rureal::Script;
 		FStructOnScope Frame(Function);
 		uint8* Params = Frame.GetStructMemory();
 		uint8* ReturnData = Return->ContainerPtrToValuePtr<uint8>(Params);
-		if (!TestTrue(TEXT("Initialize the wide array"), ResizeParamArray(Params, Function, 0, 2))
-			|| !TestTrue(TEXT("Initialize the double array"), ResizeReturnArray(ReturnData, Function, 2)))
+		if (!TestTrue(TEXT("Initialize the wide array"), RurealBindTestSupport::TestResizeParamArray(Params, Function, 0, 2))
+			|| !TestTrue(TEXT("Initialize the double array"), RurealBindTestSupport::TestResizeReturnArray(ReturnData, Function, 2)))
 		{
 			return false;
 		}
 		TestTrue(TEXT("A missing entry does not hide the actual wide array leaf"),
-			FMath::IsNaN(GetParamArrayNumber(Params, Function, 0, 2, DoubleKind)));
+			FMath::IsNaN(RurealBindTestSupport::TestGetParamArrayNumber(Params, Function, 0, 2, DoubleKind)));
 		FScriptArrayHelper ParamElements(Param, Param->ContainerPtrToValuePtr<uint8>(Params));
 		for (int32 Index = 0; Index < 2; ++Index)
 		{
 			const uint64 Value = Boundary + static_cast<uint64>(Index);
-			TestTrue(TEXT("Array Bits writes adjacent wide integers exactly"), SetParamArrayBits(Params, Function, 0, Index, WideKind, Value));
+			TestTrue(TEXT("Array Bits writes adjacent wide integers exactly"), RurealBindTestSupport::TestSetParamArrayBits(Params, Function, 0, Index, WideKind, Value));
 			TestTrue(TEXT("Number cannot read a wide array element as double"),
-				FMath::IsNaN(GetParamArrayNumber(Params, Function, 0, Index, DoubleKind)));
-			TestFalse(TEXT("Number cannot overwrite a wide array element"), SetParamArrayNumber(Params, Function, 0, Index, WideKind, 7.0));
-			TestEqual(TEXT("Rejected Number preserves the element"), GetParamArrayBits(Params, Function, 0, Index, WideKind), Value);
+				FMath::IsNaN(RurealBindTestSupport::TestGetParamArrayNumber(Params, Function, 0, Index, DoubleKind)));
+			TestFalse(TEXT("Number cannot overwrite a wide array element"), RurealBindTestSupport::TestSetParamArrayNumber(Params, Function, 0, Index, WideKind, 7.0));
+			TestEqual(TEXT("Rejected Number preserves the element"), RurealBindTestSupport::TestGetParamArrayBits(Params, Function, 0, Index, WideKind), Value);
 			Rureal::Interop::FRsScriptValue Erased{};
 			TestTrue(TEXT("Erased read supports the wide leaf"), FillScriptValue(Param->Inner, ParamElements.GetRawPtr(Index), &Erased));
 			TestEqual(TEXT("Erased read carries the exact payload"), Erased.Bits, Value);
@@ -2319,18 +738,18 @@ using namespace Rureal::Script;
 		}
 
 		const double LargeDouble = static_cast<double>(Boundary) * 2.0;
-		TestTrue(TEXT("Number still writes a native double above the integer boundary"), SetReturnArrayNumber(ReturnData, Function, 0, DoubleKind, LargeDouble));
-		TestFalse(TEXT("A wide selector cannot overwrite a native double"), SetReturnArrayNumber(ReturnData, Function, 0, WideKind, 7.0));
-		TestTrue(TEXT("A wide selector cannot read a native double"), FMath::IsNaN(GetReturnArrayNumber(ReturnData, Function, 0, WideKind)));
-		TestEqual(TEXT("Native double Number roundtrip"), GetReturnArrayNumber(ReturnData, Function, 0, DoubleKind), LargeDouble);
-		TestEqual(TEXT("Native zero remains a valid Number"), GetReturnArrayNumber(ReturnData, Function, 1, DoubleKind), 0.0);
-		TestTrue(TEXT("Native double accepts NaN"), SetReturnArrayNumber(ReturnData, Function, 0, DoubleKind, std::numeric_limits<double>::quiet_NaN()));
-		TestTrue(TEXT("Native double preserves NaN"), FMath::IsNaN(GetReturnArrayNumber(ReturnData, Function, 0, DoubleKind)));
+		TestTrue(TEXT("Number still writes a native double above the integer boundary"), RurealBindTestSupport::TestSetReturnArrayNumber(ReturnData, Function, 0, DoubleKind, LargeDouble));
+		TestFalse(TEXT("A wide selector cannot overwrite a native double"), RurealBindTestSupport::TestSetReturnArrayNumber(ReturnData, Function, 0, WideKind, 7.0));
+		TestTrue(TEXT("A wide selector cannot read a native double"), FMath::IsNaN(RurealBindTestSupport::TestGetReturnArrayNumber(ReturnData, Function, 0, WideKind)));
+		TestEqual(TEXT("Native double Number roundtrip"), RurealBindTestSupport::TestGetReturnArrayNumber(ReturnData, Function, 0, DoubleKind), LargeDouble);
+		TestEqual(TEXT("Native zero remains a valid Number"), RurealBindTestSupport::TestGetReturnArrayNumber(ReturnData, Function, 1, DoubleKind), 0.0);
+		TestTrue(TEXT("Native double accepts NaN"), RurealBindTestSupport::TestSetReturnArrayNumber(ReturnData, Function, 0, DoubleKind, std::numeric_limits<double>::quiet_NaN()));
+		TestTrue(TEXT("Native double preserves NaN"), FMath::IsNaN(RurealBindTestSupport::TestGetReturnArrayNumber(ReturnData, Function, 0, DoubleKind)));
 
 		TUniquePtr<FFloatProperty> Float(new FFloatProperty(Function, TEXT("FloatValue")));
 		uint8* FloatData = static_cast<uint8*>(Float->AllocateAndInitializeValue());
-		TestTrue(TEXT("Number still writes a native float"), SetValueNumber(Float.Get(), FloatData, FloatKind, 1.25));
-		TestEqual(TEXT("Native float Number roundtrip"), GetValueNumber(Float.Get(), FloatData, FloatKind), 1.25);
+		TestTrue(TEXT("Number still writes a native float"), ValueCodecNs::LegacyBridge::WriteNumber(Float.Get(), FloatData, FloatKind, 1.25));
+		TestEqual(TEXT("Native float Number roundtrip"), ValueCodecNs::LegacyBridge::ReadNumber(Float.Get(), FloatData, FloatKind), 1.25);
 		Float->DestroyAndFreeValue(FloatData);
 		return true;
 	}
@@ -2386,13 +805,13 @@ using namespace Rureal::Script;
 		uint8* ParamData = Param->ContainerPtrToValuePtr<uint8>(Params);
 		uint8* ReturnData = Return->ContainerPtrToValuePtr<uint8>(Params);
 		TestFalse(TEXT("Legacy Int32 cannot write an unknown script variant"),
-			SetParamOptionalNumber(Params, Function, 0, IntKind, Unknown));
+			RurealBindTestSupport::TestSetParamOptionalNumber(Params, Function, 0, IntKind, Unknown));
 		for (const uint32 Kind : {EnumKind, IntKind, ByteKind})
 		{
 			TestFalse(TEXT("Number cannot write a wide-backed enum via any enum selector"),
-				SetReturnOptionalNumber(ReturnData, Function, Kind, Unknown));
+				RurealBindTestSupport::TestSetReturnOptionalNumber(ReturnData, Function, Kind, Unknown));
 			TestTrue(TEXT("Number sees wide enum storage even when unset or using a narrow selector"),
-				FMath::IsNaN(GetValueNumber(Return, ReturnData, Kind)));
+				FMath::IsNaN(ValueCodecNs::LegacyBridge::ReadNumber(Return, ReturnData, Kind)));
 		}
 		TestFalse(TEXT("Invalid engine writes leave the return unset"), Return->IsSet(ReturnData));
 
@@ -2405,19 +824,19 @@ using namespace Rureal::Script;
 		Value.Bits = static_cast<uint64>(Declared);
 		TestTrue(TEXT("Erased container writer accepts a declared signed variant"), ApplyScriptValue(Param, ParamData, Value));
 		TestFalse(TEXT("Reject overflow that would narrow to the declared value"),
-			SetValueBits(Param, ParamData, EnumKind, static_cast<uint32>(Declared)));
+			ValueCodecNs::LegacyBridge::WriteBits(Param, ParamData, EnumKind, static_cast<uint32>(Declared)));
 		TestTrue(TEXT("Fixture includes UE's generated MAX"), ScriptEnum->GetMaxEnumValue() > 0);
 		TestFalse(TEXT("Reject UE's generated MAX, which is not a script variant"),
-			SetValueBits(Param, ParamData, EnumKind, static_cast<uint64>(ScriptEnum->GetMaxEnumValue())));
-		TestEqual(TEXT("Rejected writes preserve the declared value"), GetValueBits(Param, ParamData, EnumKind), Value.Bits);
+			ValueCodecNs::LegacyBridge::WriteBits(Param, ParamData, EnumKind, static_cast<uint64>(ScriptEnum->GetMaxEnumValue())));
+		TestEqual(TEXT("Rejected writes preserve the declared value"), ValueCodecNs::LegacyBridge::ReadBits(Param, ParamData, EnumKind), Value.Bits);
 
 		constexpr uint64 WideUnknown = 0xfedcba9876543210ull;
 		Value.Bits = WideUnknown;
 		TestTrue(TEXT("Native enum accepts a full-width unknown payload"), ApplyScriptValue(Return, ReturnData, &Value));
-		TestEqual(TEXT("Native enum preserves the unknown payload"), GetValueBits(Return, ReturnData, EnumKind), WideUnknown);
+		TestEqual(TEXT("Native enum preserves the unknown payload"), ValueCodecNs::LegacyBridge::ReadBits(Return, ReturnData, EnumKind), WideUnknown);
 		TestFalse(TEXT("Number cannot replace a set wide native enum with a safe integer"),
-			SetReturnOptionalNumber(ReturnData, Function, IntKind, Unknown));
-		TestEqual(TEXT("Rejected Number preserves the wide native enum"), GetValueBits(Return, ReturnData, EnumKind), WideUnknown);
+			RurealBindTestSupport::TestSetReturnOptionalNumber(ReturnData, Function, IntKind, Unknown));
+		TestEqual(TEXT("Rejected Number preserves the wide native enum"), ValueCodecNs::LegacyBridge::ReadBits(Return, ReturnData, EnumKind), WideUnknown);
 
 		UFunction* ByteFunction = NewObject<UFunction>(GetTransientPackage());
 		auto* ByteEnum = new FByteProperty(ByteFunction, TEXT("ByteEnum"));
@@ -2427,16 +846,16 @@ using namespace Rureal::Script;
 		ByteFunction->StaticLink(true);
 		FStructOnScope ByteFrame(ByteFunction);
 		uint8* ByteData = ByteEnum->ContainerPtrToValuePtr<uint8>(ByteFrame.GetStructMemory());
-		TestTrue(TEXT("Legacy byte selector preserves unknown engine bytes"), SetValueNumber(ByteEnum, ByteData, ByteKind, Unknown));
-		TestEqual(TEXT("Number can read an unknown narrow native enum"), GetValueNumber(ByteEnum, ByteData, EnumKind), static_cast<double>(Unknown));
-		TestFalse(TEXT("Narrow native enum rejects fractional Number"), SetValueNumber(ByteEnum, ByteData, EnumKind, 1.25));
+		TestTrue(TEXT("Legacy byte selector preserves unknown engine bytes"), ValueCodecNs::LegacyBridge::WriteNumber(ByteEnum, ByteData, ByteKind, Unknown));
+		TestEqual(TEXT("Number can read an unknown narrow native enum"), ValueCodecNs::LegacyBridge::ReadNumber(ByteEnum, ByteData, EnumKind), static_cast<double>(Unknown));
+		TestFalse(TEXT("Narrow native enum rejects fractional Number"), ValueCodecNs::LegacyBridge::WriteNumber(ByteEnum, ByteData, EnumKind, 1.25));
 		TestFalse(TEXT("Narrow native enum rejects nonfinite Number"),
-			SetValueNumber(ByteEnum, ByteData, EnumKind, std::numeric_limits<double>::infinity()));
-		TestFalse(TEXT("Byte enum rejects overflowing Bits"), SetValueBits(ByteEnum, ByteData, EnumKind, 256));
-		TestFalse(TEXT("Byte enum rejects negative Number"), SetValueNumber(ByteEnum, ByteData, EnumKind, -1.0));
+			ValueCodecNs::LegacyBridge::WriteNumber(ByteEnum, ByteData, EnumKind, std::numeric_limits<double>::infinity()));
+		TestFalse(TEXT("Byte enum rejects overflowing Bits"), ValueCodecNs::LegacyBridge::WriteBits(ByteEnum, ByteData, EnumKind, 256));
+		TestFalse(TEXT("Byte enum rejects negative Number"), ValueCodecNs::LegacyBridge::WriteNumber(ByteEnum, ByteData, EnumKind, -1.0));
 		TestEqual(TEXT("Rejected byte writes preserve the unknown value"), ByteEnum->GetPropertyValue(ByteData), static_cast<uint8>(Unknown));
 		ByteEnum->Enum = nullptr;
-		TestFalse(TEXT("Enum selector cannot write a plain byte"), SetValueBits(ByteEnum, ByteData, EnumKind, 0));
+		TestFalse(TEXT("Enum selector cannot write a plain byte"), ValueCodecNs::LegacyBridge::WriteBits(ByteEnum, ByteData, EnumKind, 0));
 		return true;
 	}
 
@@ -2517,7 +936,7 @@ using namespace Rureal::Script;
 		const auto CheckRead = [&](const FString& Label, const FProperty* Slot, EKind Kind, int32 Status, uint64 Id = MAX_uint64)
 		{
 			uint64 OutId = Unchanged;
-			TestEqual(Label, GetParamOptionalObjectChecked(Params, Function, Indices.FindChecked(Slot), static_cast<uint32>(Kind), &OutId), Status);
+			TestEqual(Label, RurealBindTestSupport::TestGetParamOptionalObjectChecked(Params, Function, Indices.FindChecked(Slot), static_cast<uint32>(Kind), &OutId), Status);
 			TestEqual(Label + TEXT(": output"), OutId, Id);
 		};
 		const auto MarkSet = [Params](const FOptionalProperty* Slot)
@@ -2598,14 +1017,14 @@ using namespace Rureal::Script;
 		const int32 ObjectIndex = Indices.FindChecked(ObjectSlot);
 		const uint32 ObjectKind = static_cast<uint32>(EKind::Object);
 		uint64 OutId = Unchanged;
-		TestEqual(TEXT("Null frame"), GetParamOptionalObjectChecked(nullptr, Function, ObjectIndex, ObjectKind, &OutId), -1);
-		TestEqual(TEXT("Null function"), GetParamOptionalObjectChecked(Params, nullptr, ObjectIndex, ObjectKind, &OutId), -1);
-		TestEqual(TEXT("Negative index"), GetParamOptionalObjectChecked(Params, Function, INDEX_NONE, ObjectKind, &OutId), -1);
-		TestEqual(TEXT("Missing parameter"), GetParamOptionalObjectChecked(Params, Function, Indices.Num(), ObjectKind, &OutId), -1);
-		TestEqual(TEXT("Null output"), GetParamOptionalObjectChecked(Params, Function, ObjectIndex, ObjectKind, nullptr), -1);
+		TestEqual(TEXT("Null frame"), RurealBindTestSupport::TestGetParamOptionalObjectChecked(nullptr, Function, ObjectIndex, ObjectKind, &OutId), -1);
+		TestEqual(TEXT("Null function"), RurealBindTestSupport::TestGetParamOptionalObjectChecked(Params, nullptr, ObjectIndex, ObjectKind, &OutId), -1);
+		TestEqual(TEXT("Negative index"), RurealBindTestSupport::TestGetParamOptionalObjectChecked(Params, Function, INDEX_NONE, ObjectKind, &OutId), -1);
+		TestEqual(TEXT("Missing parameter"), RurealBindTestSupport::TestGetParamOptionalObjectChecked(Params, Function, Indices.Num(), ObjectKind, &OutId), -1);
+		TestEqual(TEXT("Null output"), RurealBindTestSupport::TestGetParamOptionalObjectChecked(Params, Function, ObjectIndex, ObjectKind, nullptr), -1);
 		TestEqual(TEXT("Off game thread"), Async(EAsyncExecution::Thread, [&]()
 		{
-			return GetParamOptionalObjectChecked(Params, Function, ObjectIndex, ObjectKind, &OutId);
+			return RurealBindTestSupport::TestGetParamOptionalObjectChecked(Params, Function, ObjectIndex, ObjectKind, &OutId);
 		}).Get(), -1);
 		TestEqual(TEXT("Invalid calls leave output untouched"), OutId, Unchanged);
 		return true;
@@ -2661,7 +1080,7 @@ using namespace Rureal::Script;
 		using EKind = Rureal::Interop::EScriptTypeKind;
 		const auto Read = [&](const FProperty* Slot, EKind Kind, ANSICHAR* Out, int32 Capacity, int32* Length)
 		{
-			return GetParamOptionalTextChecked(Params, Function, Indices.FindChecked(Slot), static_cast<uint32>(Kind), Out, Capacity, Length);
+			return RurealBindTestSupport::TestGetParamOptionalTextChecked(Params, Function, Indices.FindChecked(Slot), static_cast<uint32>(Kind), Out, Capacity, Length);
 		};
 		const auto CheckProbe = [&](const TCHAR* Label, const FProperty* Slot, EKind Kind, int32 Status, int32 ExpectedLength)
 		{
@@ -2688,9 +1107,9 @@ using namespace Rureal::Script;
 		int32 InvalidLength = -42;
 		const uint32 StringKind = static_cast<uint32>(EKind::String);
 		const int32 StringIndex = Indices.FindChecked(String);
-		TestEqual(TEXT("Null frame"), GetParamOptionalTextChecked(nullptr, Function, StringIndex, StringKind, nullptr, 0, &InvalidLength), -1);
-		TestEqual(TEXT("Null function"), GetParamOptionalTextChecked(Params, nullptr, StringIndex, StringKind, nullptr, 0, &InvalidLength), -1);
-		TestEqual(TEXT("Invalid index"), GetParamOptionalTextChecked(Params, Function, INDEX_NONE, StringKind, nullptr, 0, &InvalidLength), -1);
+		TestEqual(TEXT("Null frame"), RurealBindTestSupport::TestGetParamOptionalTextChecked(nullptr, Function, StringIndex, StringKind, nullptr, 0, &InvalidLength), -1);
+		TestEqual(TEXT("Null function"), RurealBindTestSupport::TestGetParamOptionalTextChecked(Params, nullptr, StringIndex, StringKind, nullptr, 0, &InvalidLength), -1);
+		TestEqual(TEXT("Invalid index"), RurealBindTestSupport::TestGetParamOptionalTextChecked(Params, Function, INDEX_NONE, StringKind, nullptr, 0, &InvalidLength), -1);
 		TestEqual(TEXT("Null length pointer"), Read(String, EKind::String, nullptr, 0, nullptr), -1);
 		TestEqual(TEXT("Nonzero probe capacity"), Read(String, EKind::String, nullptr, 1, &InvalidLength), -1);
 		TestEqual(TEXT("Invalid reads leave length unchanged"), InvalidLength, -42);
@@ -2708,7 +1127,7 @@ using namespace Rureal::Script;
 		StringValue->SetPropertyValue(Set(String), LegacyText);
 		ANSICHAR LegacyBuffer[128] = {};
 		TestEqual(TEXT("Legacy Optional string read length"),
-			GetParamOptionalString(Params, Function, StringIndex, LegacyBuffer, UE_ARRAY_COUNT(LegacyBuffer)),
+			RurealBindTestSupport::TestGetParamOptionalString(Params, Function, StringIndex, LegacyBuffer, UE_ARRAY_COUNT(LegacyBuffer)),
 			LegacyText.Len());
 		TestEqual(TEXT("Legacy Optional string read value"),
 			FString(UTF8_TO_TCHAR(LegacyBuffer)), LegacyText);
@@ -2807,7 +1226,7 @@ using namespace Rureal::Script;
 		const auto Check = [&](const TCHAR* Label, const FOptionalProperty* Slot, EKind Kind, int32 Status, uint64 Expected)
 		{
 			uint64 Bits = Sentinel;
-			TestEqual(Label, GetParamOptionalScalarChecked(Params, Function, Indices.FindChecked(Slot), static_cast<uint32>(Kind), &Bits), Status);
+			TestEqual(Label, RurealBindTestSupport::TestGetParamOptionalScalarChecked(Params, Function, Indices.FindChecked(Slot), static_cast<uint32>(Kind), &Bits), Status);
 			TestEqual(TEXT("Payload (unchanged unless Some)"), Bits, Expected);
 		};
 		const auto Set = [Params](FOptionalProperty* Slot)
@@ -2912,7 +1331,7 @@ using namespace Rureal::Script;
 		const int32 Index = Indices.FindChecked(Signed);
 		constexpr uint64 Sentinel = 0x123456789abcdef0ull;
 		uint64 Bits = Sentinel;
-		TestEqual(TEXT("Valid unset enum"), GetParamOptionalEnumChecked(Params, Function, Index, &Bits), 0);
+		TestEqual(TEXT("Valid unset enum"), RurealBindTestSupport::TestGetParamOptionalEnumChecked(Params, Function, Index, &Bits), 0);
 		TestEqual(TEXT("Unset leaves Out untouched"), Bits, Sentinel);
 		TestFalse(TEXT("Unset read leaves the Optional unset"), Signed->IsSet(Data));
 
@@ -2920,7 +1339,7 @@ using namespace Rureal::Script;
 		{
 			SignedStorage->SetPropertyValue(Signed->MarkSetAndGetInitializedValuePointerToReplace(Data), Raw);
 			Bits = Sentinel;
-			TestEqual(TEXT("Set enum"), GetParamOptionalEnumChecked(Params, Function, Index, &Bits), 1);
+			TestEqual(TEXT("Set enum"), RurealBindTestSupport::TestGetParamOptionalEnumChecked(Params, Function, Index, &Bits), 1);
 			TestEqual(TEXT("Read transports the exact signed payload even if not a known discriminant"),
 				Bits, static_cast<uint64>(static_cast<int64>(Raw)));
 		}
@@ -2928,20 +1347,20 @@ using namespace Rureal::Script;
 		uint8* ByteData = Byte->ContainerPtrToValuePtr<uint8>(Params);
 		const int32 ByteIndex = Indices.FindChecked(Byte);
 		Bits = Sentinel;
-		TestEqual(TEXT("Valid unset byte enum"), GetParamOptionalEnumChecked(Params, Function, ByteIndex, &Bits), 0);
+		TestEqual(TEXT("Valid unset byte enum"), RurealBindTestSupport::TestGetParamOptionalEnumChecked(Params, Function, ByteIndex, &Bits), 0);
 		TestEqual(TEXT("Unset byte leaves Out untouched"), Bits, Sentinel);
 		for (uint8 Raw : {uint8{0}, uint8{7}, uint8{MAX_uint8}})
 		{
 			ByteStorage->SetPropertyValue(Byte->MarkSetAndGetInitializedValuePointerToReplace(ByteData), Raw);
 			Bits = Sentinel;
-			TestEqual(TEXT("Set byte enum"), GetParamOptionalEnumChecked(Params, Function, ByteIndex, &Bits), 1);
+			TestEqual(TEXT("Set byte enum"), RurealBindTestSupport::TestGetParamOptionalEnumChecked(Params, Function, ByteIndex, &Bits), 1);
 			TestEqual(TEXT("Read transports the exact byte payload"), Bits, static_cast<uint64>(Raw));
 		}
 
 		const auto Reject = [&](const TCHAR* Label, int32 BadIndex)
 		{
 			Bits = Sentinel;
-			TestEqual(Label, GetParamOptionalEnumChecked(Params, Function, BadIndex, &Bits), -1);
+			TestEqual(Label, RurealBindTestSupport::TestGetParamOptionalEnumChecked(Params, Function, BadIndex, &Bits), -1);
 			TestEqual(TEXT("Failure leaves Out untouched"), Bits, Sentinel);
 		};
 		Reject(TEXT("Unset Optional<int32> is not an enum"), Indices.FindChecked(OptionalInt));
@@ -2953,22 +1372,17 @@ using namespace Rureal::Script;
 		Reject(TEXT("Non-optional parameter"), Indices.FindChecked(Plain));
 		Reject(TEXT("Negative index"), -1);
 		Reject(TEXT("Missing index"), Indices.Num());
-		TestEqual(TEXT("Null frame"), GetParamOptionalEnumChecked(nullptr, Function, Index, &Bits), -1);
-		TestEqual(TEXT("Null function"), GetParamOptionalEnumChecked(Params, nullptr, Index, &Bits), -1);
-		TestEqual(TEXT("Null output"), GetParamOptionalEnumChecked(Params, Function, Index, nullptr), -1);
+		TestEqual(TEXT("Null frame"), RurealBindTestSupport::TestGetParamOptionalEnumChecked(nullptr, Function, Index, &Bits), -1);
+		TestEqual(TEXT("Null function"), RurealBindTestSupport::TestGetParamOptionalEnumChecked(Params, nullptr, Index, &Bits), -1);
+		TestEqual(TEXT("Null output"), RurealBindTestSupport::TestGetParamOptionalEnumChecked(Params, Function, Index, nullptr), -1);
 		TestEqual(TEXT("Valid slot rejected off the game thread"), Async(EAsyncExecution::Thread, [&]()
 		{
-			return GetParamOptionalEnumChecked(Params, Function, Index, &Bits);
+			return RurealBindTestSupport::TestGetParamOptionalEnumChecked(Params, Function, Index, &Bits);
 		}).Get(), -1);
 		TestEqual(TEXT("Invalid calls leave Out untouched"), Bits, Sentinel);
 		return true;
 	}
 
-	bool GetParamElementBitsChecked(
-		uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, uint32 Kind, uint32 Access, uint64* OutBits);
-	bool GetParamElementBitsCheckedV2(
-		uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, uint32 Kind, uint32 Access, uint64* OutBits);
-	bool CheckParamElementScalarSchema(void* FunctionPtr, int32 ParamIndex, uint32 Kind, uint32 Access, bool bOptional);
 
 	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsParamOptionalStateCheckedTest, "Rureal.Interop.ParamOptionalStateChecked",
 		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -3055,7 +1469,7 @@ using namespace Rureal::Script;
 		using EKind = Rureal::Interop::EScriptTypeKind;
 		const auto CheckSchema = [&](int32 Index, uint32 Access, EKind Kind, bool bOptional)
 		{
-			return CheckParamElementScalarSchema(Function, Index, static_cast<uint32>(Kind), Access, bOptional);
+			return RurealBindTestSupport::TestCheckParamElementScalarSchema(Function, Index, static_cast<uint32>(Kind), Access, bOptional);
 		};
 		TestTrue(TEXT("Empty float array matches Float"), CheckSchema(ParamIndices.FindChecked(Floats), 0, EKind::Float, false));
 		TestFalse(TEXT("Empty float array does not match Double"), CheckSchema(ParamIndices.FindChecked(Floats), 0, EKind::Double, false));
@@ -3077,7 +1491,7 @@ using namespace Rureal::Script;
 		const auto CheckSlot = [&](const TCHAR* Label, int32 Index, int32 Entry, uint32 Access,
 			FOptionalProperty* Optional, uint8* Data, int32 Payload)
 		{
-			TestEqual(FString(Label) + TEXT(": unset"), GetParamOptionalStateChecked(Params, Function, Index, Entry, Access), 0);
+			TestEqual(FString(Label) + TEXT(": unset"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, Index, Entry, Access), 0);
 			if (Access != 4)
 			{
 				TestTrue(FString(Label) + TEXT(": unset Optional matches Int32"), CheckSchema(Index, Access, EKind::Int32, true));
@@ -3086,7 +1500,7 @@ using namespace Rureal::Script;
 			TestFalse(FString(Label) + TEXT(": unset read did not mark the slot"), Optional->IsSet(Data));
 			auto* Inner = CastFieldChecked<FIntProperty>(Optional->GetValueProperty());
 			Inner->SetPropertyValue(Optional->MarkSetAndGetInitializedValuePointerToReplace(Data), Payload);
-			TestEqual(FString(Label) + TEXT(": set"), GetParamOptionalStateChecked(Params, Function, Index, Entry, Access), 1);
+			TestEqual(FString(Label) + TEXT(": set"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, Index, Entry, Access), 1);
 			if (TestTrue(FString(Label) + TEXT(": set read did not clear the slot"), Optional->IsSet(Data)))
 			{
 				TestEqual(FString(Label) + TEXT(": payload unchanged"), Inner->GetPropertyValue(Optional->GetValuePointerForRead(Data)), Payload);
@@ -3096,7 +1510,7 @@ using namespace Rureal::Script;
 		{
 			constexpr uint64 Sentinel = 0x1122334455667788ull;
 			uint64 Bits = Sentinel;
-			TestEqual(Label, GetParamElementBitsCheckedV2(Params, Function, Index, 0, static_cast<uint32>(Kind), Access, &Bits), bSuccess);
+			TestEqual(Label, RurealBindTestSupport::TestGetParamElementBitsCheckedV2(Params, Function, Index, 0, static_cast<uint32>(Kind), Access, &Bits), bSuccess);
 			TestEqual(FString(Label) + TEXT(": bits"), Bits, bSuccess ? Expected : Sentinel);
 		};
 		CheckBits(TEXT("Unset array Optional has no payload"), ArrayIndex, 0, EKind::Int32, false);
@@ -3118,7 +1532,7 @@ using namespace Rureal::Script;
 		const int32 ByteEnumIndex = ParamIndices.FindChecked(ByteEnums);
 		CheckBits(TEXT("Byte enum is not uint8"), ByteEnumIndex, 0, EKind::UInt8, false);
 		uint64 LegacyBits = 42;
-		TestTrue(TEXT("The v1 key still reads a byte enum as uint8"), GetParamElementBitsChecked(
+		TestTrue(TEXT("The v1 key still reads a byte enum as uint8"), RurealBindTestSupport::TestGetParamElementBitsChecked(
 			Params, Function, ByteEnumIndex, 0, static_cast<uint32>(EKind::UInt8), 0, &LegacyBits));
 		TestEqual(TEXT("v1 byte-enum payload"), LegacyBits, uint64{0});
 
@@ -3144,27 +1558,27 @@ using namespace Rureal::Script;
 		CheckBits(TEXT("Reflected bool bit is true"), BoolIndex, 0, EKind::Bool, true, 1);
 		CheckBits(TEXT("Bool is not uint8"), BoolIndex, 0, EKind::UInt8, false);
 
-		TestEqual(TEXT("Null frame"), GetParamOptionalStateChecked(nullptr, Function, TopIndex, INDEX_NONE, 4), -1);
-		TestEqual(TEXT("Null function"), GetParamOptionalStateChecked(Params, nullptr, TopIndex, INDEX_NONE, 4), -1);
-		TestEqual(TEXT("Negative parameter index"), GetParamOptionalStateChecked(Params, Function, -1, INDEX_NONE, 4), -1);
-		TestEqual(TEXT("Missing parameter"), GetParamOptionalStateChecked(Params, Function, ParamIndices.Num(), INDEX_NONE, 4), -1);
-		TestEqual(TEXT("Top-level access requires the sentinel"), GetParamOptionalStateChecked(Params, Function, TopIndex, 0, 4), -1);
-		TestEqual(TEXT("Array access rejects a negative index"), GetParamOptionalStateChecked(Params, Function, ArrayIndex, -1, 0), -1);
-		TestEqual(TEXT("Map access rejects a negative index"), GetParamOptionalStateChecked(Params, Function, MapIndex, -1, 2), -1);
-		TestEqual(TEXT("Set access rejects a negative index"), GetParamOptionalStateChecked(Params, Function, SetIndex, -1, 3), -1);
-		TestEqual(TEXT("Map keys are not supported"), GetParamOptionalStateChecked(Params, Function, MapIndex, 0, 1), -1);
-		TestEqual(TEXT("Unknown selector"), GetParamOptionalStateChecked(Params, Function, TopIndex, 0, 5), -1);
-		TestEqual(TEXT("Wrong container type"), GetParamOptionalStateChecked(Params, Function, SetIndex, 0, 2), -1);
-		TestEqual(TEXT("Non-optional top-level slot"), GetParamOptionalStateChecked(Params, Function, ArrayIndex, INDEX_NONE, 4), -1);
-		TestEqual(TEXT("Non-optional array element"), GetParamOptionalStateChecked(Params, Function, PlainIndex, 0, 0), -1);
-		TestEqual(TEXT("Array index out of range"), GetParamOptionalStateChecked(Params, Function, ArrayIndex, 1, 0), -1);
+		TestEqual(TEXT("Null frame"), RurealBindTestSupport::TestGetParamOptionalStateChecked(nullptr, Function, TopIndex, INDEX_NONE, 4), -1);
+		TestEqual(TEXT("Null function"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, nullptr, TopIndex, INDEX_NONE, 4), -1);
+		TestEqual(TEXT("Negative parameter index"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, -1, INDEX_NONE, 4), -1);
+		TestEqual(TEXT("Missing parameter"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, ParamIndices.Num(), INDEX_NONE, 4), -1);
+		TestEqual(TEXT("Top-level access requires the sentinel"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, TopIndex, 0, 4), -1);
+		TestEqual(TEXT("Array access rejects a negative index"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, ArrayIndex, -1, 0), -1);
+		TestEqual(TEXT("Map access rejects a negative index"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, MapIndex, -1, 2), -1);
+		TestEqual(TEXT("Set access rejects a negative index"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, SetIndex, -1, 3), -1);
+		TestEqual(TEXT("Map keys are not supported"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, MapIndex, 0, 1), -1);
+		TestEqual(TEXT("Unknown selector"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, TopIndex, 0, 5), -1);
+		TestEqual(TEXT("Wrong container type"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, SetIndex, 0, 2), -1);
+		TestEqual(TEXT("Non-optional top-level slot"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, ArrayIndex, INDEX_NONE, 4), -1);
+		TestEqual(TEXT("Non-optional array element"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, PlainIndex, 0, 0), -1);
+		TestEqual(TEXT("Array index out of range"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, ArrayIndex, 1, 0), -1);
 		MapHelper.EmptyValues();
 		SetHelper.EmptyElements();
-		TestEqual(TEXT("Removed map entry"), GetParamOptionalStateChecked(Params, Function, MapIndex, 0, 2), -1);
-		TestEqual(TEXT("Removed set entry"), GetParamOptionalStateChecked(Params, Function, SetIndex, 0, 3), -1);
+		TestEqual(TEXT("Removed map entry"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, MapIndex, 0, 2), -1);
+		TestEqual(TEXT("Removed set entry"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, SetIndex, 0, 3), -1);
 		TestEqual(TEXT("Valid slot rejected off the game thread"), Async(EAsyncExecution::Thread, [=]()
 		{
-			return GetParamOptionalStateChecked(Params, Function, TopIndex, INDEX_NONE, 4);
+			return RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, TopIndex, INDEX_NONE, 4);
 		}).Get(), -1);
 		return true;
 	}
@@ -3281,57 +1695,6 @@ using namespace Rureal::Script;
 	// EntryIndex == INDEX_NONE checks the schema (including empty containers) without reading a value.
 	// Otherwise: -1 is failure, 0 is an unset Optional, 1 is a value (including a null reference).
 	// Only status 1 writes OutId.
-	int32 GetParamElementObjectChecked(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex,
-		uint32 Kind, uint32 Access, bool bOptional, uint64* OutId)
-	{
-		using EKind = Rureal::Interop::EScriptTypeKind;
-		const EKind ObjectKind = static_cast<EKind>(Kind);
-		// Interface has a top-level codec, but no reverse ParamElement implementation.
-		if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0
-			|| EntryIndex < INDEX_NONE || OutId == nullptr || (bOptional && Access == 1)
-			|| (ObjectKind != EKind::Object && ObjectKind != EKind::Class
-				&& ObjectKind != EKind::WeakObject && ObjectKind != EKind::LazyObject))
-		{
-			return -1;
-		}
-
-		const FProperty* Container = FindParamProperty(static_cast<UFunction*>(FunctionPtr), ParamIndex);
-		if (Container == nullptr || Container->ArrayDim != 1)
-		{
-			return -1;
-		}
-
-		FProperty* Element = nullptr;
-		uint8* Data = nullptr;
-		if (EntryIndex != INDEX_NONE)
-		{
-			if (!ResolveParamElement(Params, FunctionPtr, ParamIndex, EntryIndex, Access, Element, Data))
-			{
-				return -1;
-			}
-		}
-		else
-		{
-			Element = FindParamElementSchema(Container, Access);
-		}
-
-		const FOptionalProperty* Optional = bOptional ? CastField<FOptionalProperty>(Element) : nullptr;
-		if (bOptional && (Optional == nullptr || Optional->ArrayDim != 1))
-		{
-			return -1;
-		}
-		const FProperty* Leaf = Optional != nullptr ? Optional->GetValueProperty() : Element;
-		if (!IsExactObjectProperty(Leaf, ObjectKind))
-		{
-			return -1;
-		}
-		if (EntryIndex == INDEX_NONE)
-		{
-			return 0;
-		}
-		const void* Value = Optional != nullptr ? Optional->GetValuePointerForReadIfSet(Data) : Data;
-		return Value == nullptr ? 0 : ReadExactObjectId(Leaf, Value, ObjectKind, *OutId);
-	}
 
 #if WITH_DEV_AUTOMATION_TESTS
 	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsParamElementObjectCheckedTest, "Rureal.Interop.ParamElementObjectChecked",
@@ -3387,7 +1750,7 @@ using namespace Rureal::Script;
 			int32 Status, uint64 ExpectedId = MAX_uint64, bool bOptional = false)
 		{
 			uint64 Id = MAX_uint64;
-			TestEqual(Label, GetParamElementObjectChecked(Params, Function, Indices.FindChecked(Container), Entry,
+			TestEqual(Label, RurealBindTestSupport::TestGetParamElementObjectChecked(Params, Function, Indices.FindChecked(Container), Entry,
 				static_cast<uint32>(Kind), Access, bOptional, &Id), Status);
 			TestEqual(FString(Label) + TEXT(": output ID"), Id, ExpectedId);
 		};
@@ -3415,118 +1778,16 @@ using namespace Rureal::Script;
 	}
 #endif
 
-	bool GetParamElementBitsChecked(
-		uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, uint32 Kind, uint32 Access, uint64* OutBits)
-	{
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (OutBits == nullptr || !ResolveParamElement(Params, FunctionPtr, ParamIndex, EntryIndex, Access, Property, Data))
-		{
-			return false;
-		}
-
-		Property = ResolveOptionalValueProperty(Property, Data);
-		if (Property == nullptr)
-		{
-			return false;
-		}
-
-		if (Kind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Enum))
-		{
-			// TryGetValueBits also accepts a plain byte for Enum; this entry requires enum metadata.
-			if (const FEnumProperty* Enum = CastField<FEnumProperty>(Property))
-			{
-				const FNumericProperty* Underlying = Enum->GetUnderlyingProperty();
-				if (Enum->GetEnum() == nullptr || Underlying == nullptr || Underlying->ArrayDim != 1 || !Underlying->IsInteger())
-				{
-					return false;
-				}
-			}
-			else if (const FByteProperty* Byte = CastField<FByteProperty>(Property); Byte == nullptr || Byte->Enum == nullptr)
-			{
-				return false;
-			}
-		}
-
-		uint64 Bits = 0;
-		if (!TryGetValueBits(Property, Data, Kind, Bits))
-		{
-			return false;
-		}
-
-		*OutBits = Bits;
-		return true;
-	}
 
 	// Returns the payload byte length (excluding NUL) or -1 without copying on failure.
 	// Probe with (nullptr, 0); a copy requires room for the terminator even for empty text.
-	int32 GetParamElementTextChecked(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex,
-		uint32 Kind, uint32 Access, ANSICHAR* Out, int32 Capacity)
-	{
-		using EKind = Rureal::Interop::EScriptTypeKind;
-		const EKind TextKind = static_cast<EKind>(Kind);
-		// Utf8String is admitted for top-level Optional, not reverse container elements.
-		if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0
-			|| TextKind == EKind::Utf8String || (Out == nullptr ? Capacity != 0 : Capacity <= 0))
-		{
-			return -1;
-		}
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (!ResolveParamElement(Params, FunctionPtr, ParamIndex, EntryIndex, Access, Property, Data))
-		{
-			return -1;
-		}
-		const void* Value = Data;
-		if (FOptionalProperty* Optional = CastField<FOptionalProperty>(Property))
-		{
-			if (Access == 1 || Optional->ArrayDim != 1) // No Optional map keys.
-			{
-				return -1;
-			}
-			Property = Optional->GetValueProperty();
-			Value = Optional->GetValuePointerForReadIfSet(Data);
-		}
-		return Value != nullptr && IsExactTextProperty(Property, TextKind)
-			? CopyExactTextValue(Property, Value, TextKind, Out, Capacity) : -1;
-	}
 
-	bool CheckParamElementTextSchema(void* FunctionPtr, int32 ParamIndex, uint32 Kind, uint32 Access, bool bOptional)
-	{
-		using EKind = Rureal::Interop::EScriptTypeKind;
-		const EKind TextKind = static_cast<EKind>(Kind);
-		if (TextKind != EKind::String && TextKind != EKind::Name && TextKind != EKind::Text)
-		{
-			return false;
-		}
-		return IsExactTextProperty(FindParamElementSchemaLeaf(FunctionPtr, ParamIndex, Access, bOptional), TextKind);
-	}
 
 	static bool IsExactParamElementEnumProperty(const FProperty* Property)
 	{
-		if (Property == nullptr || Property->ArrayDim != 1)
-		{
-			return false;
-		}
-		if (const FEnumProperty* Enum = CastField<FEnumProperty>(Property))
-		{
-			const FNumericProperty* Underlying = Enum->GetUnderlyingProperty();
-			return Enum->GetEnum() != nullptr && Underlying != nullptr && Underlying->ArrayDim == 1 && Underlying->IsInteger();
-		}
-		const FByteProperty* Byte = CastField<FByteProperty>(Property);
-		return Byte != nullptr && Byte->Enum != nullptr;
+		return ValueCodecNs::PropertyMatchesEnumProperty(Property);
 	}
 
-	bool CheckParamElementScalarSchema(void* FunctionPtr, int32 ParamIndex, uint32 Kind, uint32 Access, bool bOptional)
-	{
-		const FProperty* Leaf = FindParamElementSchemaLeaf(FunctionPtr, ParamIndex, Access, bOptional);
-		const EScalarKind ScalarKind = static_cast<EScalarKind>(Kind);
-		if (ScalarKind == EScalarKind::Enum)
-		{
-			return IsExactParamElementEnumProperty(Leaf);
-		}
-		return WithExactScalarProperty(Leaf, ScalarKind, [](const auto*) { return 1; }) == 1;
-	}
 
 #if WITH_DEV_AUTOMATION_TESTS
 	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsParamElementTextCheckedTest, "Rureal.Interop.ParamElementTextChecked",
@@ -3553,7 +1814,7 @@ using namespace Rureal::Script;
 		FScriptMapHelper Helper(Map, Map->ContainerPtrToValuePtr<uint8>(Params));
 		const auto CheckSchema = [&](uint32 Access, EKind Kind, bool bOptional)
 		{
-			return CheckParamElementTextSchema(Function, 0, static_cast<uint32>(Kind), Access, bOptional);
+			return RurealBindTestSupport::TestCheckParamElementTextSchema(Function, 0, static_cast<uint32>(Kind), Access, bOptional);
 		};
 		TestTrue(TEXT("Empty map has a string key schema"), CheckSchema(1, EKind::String, false));
 		TestTrue(TEXT("Empty map has an Optional string value schema"), CheckSchema(2, EKind::String, true));
@@ -3567,7 +1828,7 @@ using namespace Rureal::Script;
 		Helper.Rehash();
 		const auto Read = [&](uint32 Access, EKind Kind, ANSICHAR* Out, int32 Capacity, int32 Entry = 0)
 		{
-			return GetParamElementTextChecked(Params, Function, 0, Entry, static_cast<uint32>(Kind), Access, Out, Capacity);
+			return RurealBindTestSupport::TestGetParamElementTextChecked(Params, Function, 0, Entry, static_cast<uint32>(Kind), Access, Out, Capacity);
 		};
 		ANSICHAR Buffer[4] = {'!', '!', '!', '!'};
 		TestEqual(TEXT("Key length excludes terminator"), Read(1, EKind::String, nullptr, 0), 3);
@@ -3579,7 +1840,7 @@ using namespace Rureal::Script;
 		TestEqual(TEXT("Key copied"), Read(1, EKind::String, Buffer, 4), 3);
 		TestEqual(TEXT("Terminated key bytes"), FMemory::Memcmp(Buffer, "key", 4), 0);
 		uint8* Slot = Helper.GetValuePtr(Internal);
-		TestEqual(TEXT("Nonempty map value is unset"), GetParamOptionalStateChecked(Params, Function, 0, 0, 2), 0);
+		TestEqual(TEXT("Nonempty map value is unset"), RurealBindTestSupport::TestGetParamOptionalStateChecked(Params, Function, 0, 0, 2), 0);
 		TestTrue(TEXT("Unset Optional string matches its schema"), CheckSchema(2, EKind::String, true));
 		TestFalse(TEXT("Unset Optional string is not Optional name"), CheckSchema(2, EKind::Name, true));
 		TestFalse(TEXT("Unset Optional string is not plain string"), CheckSchema(2, EKind::String, false));
@@ -3594,50 +1855,7 @@ using namespace Rureal::Script;
 #endif
 
 	// v1 keeps its legacy integer/enum behavior. Only v2 promises exact scalar kinds and IEEE bits.
-	bool GetParamElementBitsCheckedV2(
-		uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, uint32 Kind, uint32 Access, uint64* OutBits)
-	{
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (!IsInGameThread() || OutBits == nullptr
-			|| !ResolveParamElement(Params, FunctionPtr, ParamIndex, EntryIndex, Access, Property, Data))
-		{
-			return false;
-		}
 
-		const void* Value = Data;
-		if (FOptionalProperty* Optional = CastField<FOptionalProperty>(Property))
-		{
-			if (Optional->ArrayDim != 1 || Access == 1) // Optional map keys are not supported.
-			{
-				return false;
-			}
-			Value = Optional->GetValuePointerForReadIfSet(Data);
-			if (Value == nullptr)
-			{
-				return false;
-			}
-			Property = Optional->GetValueProperty();
-		}
-
-		return WithExactScalarProperty(Property, static_cast<EScalarKind>(Kind), [&](const auto* Typed)
-		{
-			ReadExactScalarBits(Typed, Value, *OutBits);
-			return 1;
-		}) == 1;
-	}
-
-	int32 GetParamMapLength(uint8* Params, void* FunctionPtr, int32 ParamIndex)
-	{
-		FProperty* Property = FindParamProperty(static_cast<UFunction*>(FunctionPtr), ParamIndex);
-		FMapProperty* Map = CastField<FMapProperty>(Property);
-		if (Map == nullptr || Params == nullptr)
-		{
-			return 0;
-		}
-
-		return FScriptMapHelper(Map, Property->ContainerPtrToValuePtr<uint8>(Params)).Num();
-	}
 
 	double GetParamMapNumber(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, uint32 Kind, bool bKey)
 	{
@@ -3645,21 +1863,13 @@ using namespace Rureal::Script;
 		uint8* Data = nullptr;
 		if (!ResolveParamMapEntry(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, EntryIndex, bKey, Property, Data))
 		{
-			return GetValueNumber(Property, nullptr, Kind);
+			return ValueCodecNs::LegacyBridge::ReadNumber(Property, nullptr, Kind);
 		}
 
-		return GetValueNumber(Property, Data, Kind);
+		return ValueCodecNs::LegacyBridge::ReadNumber(Property, Data, Kind);
 	}
 
-	double GetParamMapKeyNumber(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, uint32 Kind)
-	{
-		return GetParamMapNumber(Params, FunctionPtr, ParamIndex, EntryIndex, Kind, true);
-	}
 
-	double GetParamMapValueNumber(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, uint32 Kind)
-	{
-		return GetParamMapNumber(Params, FunctionPtr, ParamIndex, EntryIndex, Kind, false);
-	}
 
 	uint64 GetParamMapBits(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, uint32 Kind, bool bKey)
 	{
@@ -3670,18 +1880,10 @@ using namespace Rureal::Script;
 			return 0;
 		}
 
-		return GetValueBits(Property, Data, Kind);
+		return ValueCodecNs::LegacyBridge::ReadBits(Property, Data, Kind);
 	}
 
-	uint64 GetParamMapKeyBits(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, uint32 Kind)
-	{
-		return GetParamMapBits(Params, FunctionPtr, ParamIndex, EntryIndex, Kind, true);
-	}
 
-	uint64 GetParamMapValueBits(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, uint32 Kind)
-	{
-		return GetParamMapBits(Params, FunctionPtr, ParamIndex, EntryIndex, Kind, false);
-	}
 
 	int32 GetParamMapString(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, ANSICHAR* Out, int32 Capacity, bool bKey)
 	{
@@ -3692,18 +1894,10 @@ using namespace Rureal::Script;
 			return -1;
 		}
 
-		return GetValueString(Property, Data, Out, Capacity);
+		return ValueCodecNs::LegacyBridge::ReadString(Property, Data, Out, Capacity);
 	}
 
-	int32 GetParamMapKeyString(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, ANSICHAR* Out, int32 Capacity)
-	{
-		return GetParamMapString(Params, FunctionPtr, ParamIndex, EntryIndex, Out, Capacity, true);
-	}
 
-	int32 GetParamMapValueString(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, ANSICHAR* Out, int32 Capacity)
-	{
-		return GetParamMapString(Params, FunctionPtr, ParamIndex, EntryIndex, Out, Capacity, false);
-	}
 
 	uint64 GetParamMapObject(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, bool bKey)
 	{
@@ -3714,216 +1908,23 @@ using namespace Rureal::Script;
 			return 0;
 		}
 
-		UObject* Value = GetObjectFromValue(Property, Data);
-		return Value != nullptr ? Rureal::Interop::MakeObjectId(Value) : 0;
+		return ValueCodecNs::LegacyBridge::ReadObjectId(Property, Data);
 	}
 
-	uint64 GetParamMapKeyObject(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex)
-	{
-		return GetParamMapObject(Params, FunctionPtr, ParamIndex, EntryIndex, true);
-	}
 
-	uint64 GetParamMapValueObject(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex)
-	{
-		return GetParamMapObject(Params, FunctionPtr, ParamIndex, EntryIndex, false);
-	}
 
-	int32 GetParamSetLength(uint8* Params, void* FunctionPtr, int32 ParamIndex)
-	{
-		FProperty* Property = FindParamProperty(static_cast<UFunction*>(FunctionPtr), ParamIndex);
-		FSetProperty* Set = CastField<FSetProperty>(Property);
-		if (Set == nullptr || Params == nullptr)
-		{
-			return 0;
-		}
 
-		return FScriptSetHelper(Set, Property->ContainerPtrToValuePtr<uint8>(Params)).Num();
-	}
 
-	double GetParamSetElementNumber(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, uint32 Kind)
-	{
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (!ResolveParamSetElement(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, EntryIndex, Property, Data))
-		{
-			return GetValueNumber(Property, nullptr, Kind);
-		}
 
-		return GetValueNumber(Property, Data, Kind);
-	}
 
-	uint64 GetParamSetElementBits(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, uint32 Kind)
-	{
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (!ResolveParamSetElement(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, EntryIndex, Property, Data))
-		{
-			return 0;
-		}
 
-		return GetValueBits(Property, Data, Kind);
-	}
 
-	int32 GetParamSetElementString(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, ANSICHAR* Out, int32 Capacity)
-	{
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (!ResolveParamSetElement(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, EntryIndex, Property, Data))
-		{
-			return -1;
-		}
 
-		return GetValueString(Property, Data, Out, Capacity);
-	}
 
-	uint64 GetParamSetElementObject(uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex)
-	{
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (!ResolveParamSetElement(Params, static_cast<UFunction*>(FunctionPtr), ParamIndex, EntryIndex, Property, Data))
-		{
-			return 0;
-		}
 
-		UObject* Value = GetObjectFromValue(Property, Data);
-		return Value != nullptr ? Rureal::Interop::MakeObjectId(Value) : 0;
-	}
 
-	bool ClearParamMap(uint8* Params, void* FunctionPtr, int32 ParamIndex)
-	{
-		FProperty* Property = FindParamProperty(static_cast<UFunction*>(FunctionPtr), ParamIndex);
-		FMapProperty* Map = CastField<FMapProperty>(Property);
-		if (Map == nullptr || Params == nullptr)
-		{
-			return false;
-		}
 
-		FScriptMapHelper(Map, Property->ContainerPtrToValuePtr<uint8>(Params)).EmptyValues();
-		return true;
-	}
 
-	bool ClearParamSet(uint8* Params, void* FunctionPtr, int32 ParamIndex)
-	{
-		FProperty* Property = FindParamProperty(static_cast<UFunction*>(FunctionPtr), ParamIndex);
-		FSetProperty* Set = CastField<FSetProperty>(Property);
-		if (Set == nullptr || Params == nullptr)
-		{
-			return false;
-		}
-
-		FScriptSetHelper(Set, Property->ContainerPtrToValuePtr<uint8>(Params)).EmptyElements();
-		return true;
-	}
-
-	bool AddParamMapValue(uint8* Params, void* FunctionPtr, int32 ParamIndex, const Rureal::Interop::FRsScriptValue* Key, const Rureal::Interop::FRsScriptValue* Value)
-	{
-		FProperty* Property = FindParamProperty(static_cast<UFunction*>(FunctionPtr), ParamIndex);
-		FMapProperty* Map = CastField<FMapProperty>(Property);
-		if (Map == nullptr || Params == nullptr || Key == nullptr || Value == nullptr)
-		{
-			return false;
-		}
-
-		void* KeyData = Map->KeyProp->AllocateAndInitializeValue();
-		void* ValueData = Map->ValueProp->AllocateAndInitializeValue();
-		const bool bApplied = ApplyScriptValue(Map->KeyProp, static_cast<uint8*>(KeyData), Key)
-			&& ApplyScriptValue(Map->ValueProp, static_cast<uint8*>(ValueData), Value);
-		if (bApplied)
-		{
-			FScriptMapHelper(Map, Property->ContainerPtrToValuePtr<uint8>(Params)).AddPair(KeyData, ValueData);
-		}
-
-		Map->KeyProp->DestroyAndFreeValue(KeyData);
-		Map->ValueProp->DestroyAndFreeValue(ValueData);
-		return bApplied;
-	}
-
-	bool AddParamSetValue(uint8* Params, void* FunctionPtr, int32 ParamIndex, const Rureal::Interop::FRsScriptValue* Value)
-	{
-		FProperty* Property = FindParamProperty(static_cast<UFunction*>(FunctionPtr), ParamIndex);
-		FSetProperty* Set = CastField<FSetProperty>(Property);
-		if (Set == nullptr || Params == nullptr || Value == nullptr)
-		{
-			return false;
-		}
-
-		void* ElementData = Set->ElementProp->AllocateAndInitializeValue();
-		const bool bApplied = ApplyScriptValue(Set->ElementProp, static_cast<uint8*>(ElementData), Value);
-		if (bApplied)
-		{
-			FScriptSetHelper(Set, Property->ContainerPtrToValuePtr<uint8>(Params)).AddElement(ElementData);
-		}
-
-		Set->ElementProp->DestroyAndFreeValue(ElementData);
-		return bApplied;
-	}
-
-	bool GetParamEnumChecked(uint8* Params, void* FunctionPtr, int32 ParamIndex, uint64* OutBits)
-	{
-		if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0 || OutBits == nullptr)
-		{
-			return false;
-		}
-		FProperty* Property = FindParamProperty(static_cast<UFunction*>(FunctionPtr), ParamIndex);
-		if (!IsExactParamElementEnumProperty(Property))
-		{
-			return false;
-		}
-		uint64 Bits = 0;
-		if (!TryGetValueBits(Property, Property->ContainerPtrToValuePtr<uint8>(Params),
-			static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Enum), Bits))
-		{
-			return false;
-		}
-		*OutBits = Bits;
-		return true;
-	}
-
-	bool SetParamEnumChecked(uint8* Params, void* FunctionPtr, int32 ParamIndex, uint64 Value)
-	{
-		if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0)
-		{
-			return false;
-		}
-		FProperty* Property = FindParamProperty(static_cast<UFunction*>(FunctionPtr), ParamIndex);
-		if (!IsExactParamElementEnumProperty(Property))
-		{
-			return false;
-		}
-		return SetValueBits(Property, Property->ContainerPtrToValuePtr<uint8>(Params),
-			static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Enum), Value);
-	}
-
-	bool SetReturnEnumChecked(uint8* ReturnAddress, void* FunctionPtr, uint64 Value)
-	{
-		if (!IsInGameThread() || ReturnAddress == nullptr || FunctionPtr == nullptr)
-		{
-			return false;
-		}
-		FProperty* Property = FindReturnProperty(static_cast<UFunction*>(FunctionPtr));
-		if (!IsExactParamElementEnumProperty(Property))
-		{
-			return false;
-		}
-		return SetValueBits(Property, ReturnAddress,
-			static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Enum), Value);
-	}
-
-	bool SetParamEnumByOffset(uint8* Params, void* FunctionPtr, int32 Offset, uint64 Value)
-	{
-		if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr)
-		{
-			return false;
-		}
-		FProperty* Property = FindParamPropertyByOffset(static_cast<UFunction*>(FunctionPtr), Offset);
-		if (Property == nullptr || Property->HasAnyPropertyFlags(CPF_ReturnParm)
-			|| !IsExactParamElementEnumProperty(Property))
-		{
-			return false;
-		}
-		return SetValueBits(Property, Property->ContainerPtrToValuePtr<uint8>(Params),
-			static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Enum), Value);
-	}
 
 #if WITH_DEV_AUTOMATION_TESTS
 	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsEnumParamBindingTest, "Rureal.Interop.EnumParamBindings",
@@ -3987,65 +1988,65 @@ using namespace Rureal::Script;
 		ByteParam->SetPropertyValue(ByteData, static_cast<uint8>(4));
 		uint64 Bits = 0;
 		TestTrue(TEXT("Byte enum reads through its byte slot"),
-			GetParamEnumChecked(FrameData, Function, ByteIndex, &Bits));
+			RurealBindTestSupport::TestGetParamEnumChecked(FrameData, Function, ByteIndex, &Bits));
 		TestEqual(TEXT("Byte enum read payload"), Bits, uint64{4});
 		TestTrue(TEXT("Byte enum writes within byte range"),
-			SetParamEnumChecked(FrameData, Function, ByteIndex, 2));
+			RurealBindTestSupport::TestSetParamEnumChecked(FrameData, Function, ByteIndex, 2));
 		TestEqual(TEXT("Byte enum write payload"), ByteParam->GetPropertyValue(ByteData), uint8{2});
 		TestFalse(TEXT("Byte enum rejects overflow"),
-			SetParamEnumChecked(FrameData, Function, ByteIndex, 256));
+			RurealBindTestSupport::TestSetParamEnumChecked(FrameData, Function, ByteIndex, 256));
 		TestEqual(TEXT("Rejected byte enum write preserves storage"), ByteParam->GetPropertyValue(ByteData), uint8{2});
 
 		EnumParam->GetUnderlyingProperty()->SetIntPropertyValue(EnumData, int64{3});
 		Bits = 0;
 		TestTrue(TEXT("FEnumProperty enum reads through its underlying storage"),
-			GetParamEnumChecked(FrameData, Function, EnumIndex, &Bits));
+			RurealBindTestSupport::TestGetParamEnumChecked(FrameData, Function, EnumIndex, &Bits));
 		TestEqual(TEXT("FEnumProperty enum read payload"), Bits, uint64{3});
 		TestTrue(TEXT("FEnumProperty enum writes through its underlying storage"),
-			SetParamEnumChecked(FrameData, Function, EnumIndex, 1));
+			RurealBindTestSupport::TestSetParamEnumChecked(FrameData, Function, EnumIndex, 1));
 		TestFalse(TEXT("A plain byte is not an enum parameter"),
-			GetParamEnumChecked(FrameData, Function, PlainIndex, &Bits));
+			RurealBindTestSupport::TestGetParamEnumChecked(FrameData, Function, PlainIndex, &Bits));
 		TestFalse(TEXT("A plain byte rejects enum writes"),
-			SetParamEnumChecked(FrameData, Function, PlainIndex, 1));
+			RurealBindTestSupport::TestSetParamEnumChecked(FrameData, Function, PlainIndex, 1));
 		TestFalse(TEXT("A null output is rejected"),
-			GetParamEnumChecked(FrameData, Function, ByteIndex, nullptr));
+			RurealBindTestSupport::TestGetParamEnumChecked(FrameData, Function, ByteIndex, nullptr));
 		TestFalse(TEXT("A negative index is rejected"),
-			GetParamEnumChecked(FrameData, Function, -1, &Bits));
+			RurealBindTestSupport::TestGetParamEnumChecked(FrameData, Function, -1, &Bits));
 		TestFalse(TEXT("An out-of-range index is rejected"),
-			GetParamEnumChecked(FrameData, Function, Params.Num(), &Bits));
+			RurealBindTestSupport::TestGetParamEnumChecked(FrameData, Function, Params.Num(), &Bits));
 		TestFalse(TEXT("A null function is rejected"),
-			GetParamEnumChecked(FrameData, nullptr, ByteIndex, &Bits));
+			RurealBindTestSupport::TestGetParamEnumChecked(FrameData, nullptr, ByteIndex, &Bits));
 		TestFalse(TEXT("A null frame is rejected"),
-			GetParamEnumChecked(nullptr, Function, ByteIndex, &Bits));
+			RurealBindTestSupport::TestGetParamEnumChecked(nullptr, Function, ByteIndex, &Bits));
 		TestFalse(TEXT("An overloaded offset selector rejects the return slot"),
-			SetParamEnumByOffset(FrameData, Function, Return->GetOffset_ForInternal(), 1));
+			RurealBindTestSupport::TestSetParamEnumByOffset(FrameData, Function, Return->GetOffset_ForInternal(), 1));
 		TestTrue(TEXT("An offset selector writes an enum parameter"),
-			SetParamEnumByOffset(FrameData, Function, ByteParam->GetOffset_ForInternal(), 4));
+			RurealBindTestSupport::TestSetParamEnumByOffset(FrameData, Function, ByteParam->GetOffset_ForInternal(), 4));
 		TestEqual(TEXT("Offset write payload"), ByteParam->GetPropertyValue(ByteData), uint8{4});
 
 		TestTrue(TEXT("Enum return writes through its slot"),
-			SetReturnEnumChecked(ReturnData, Function, 4));
+			RurealBindTestSupport::TestSetReturnEnumChecked(ReturnData, Function, 4));
 		TestEqual(TEXT("Enum return payload"), Return->GetPropertyValue(ReturnData), uint8{4});
 		TestFalse(TEXT("Enum return rejects overflow"),
-			SetReturnEnumChecked(ReturnData, Function, 256));
+			RurealBindTestSupport::TestSetReturnEnumChecked(ReturnData, Function, 256));
 		TestEqual(TEXT("Rejected return write preserves storage"), Return->GetPropertyValue(ReturnData), uint8{4});
 		TestFalse(TEXT("Enum return requires a function"),
-			SetReturnEnumChecked(ReturnData, nullptr, 1));
+			RurealBindTestSupport::TestSetReturnEnumChecked(ReturnData, nullptr, 1));
 
 		TestFalse(TEXT("Enum parameter reads reject off-game-thread calls"),
 			Async(EAsyncExecution::Thread, [&]()
 			{
-				return GetParamEnumChecked(FrameData, Function, ByteIndex, &Bits);
+				return RurealBindTestSupport::TestGetParamEnumChecked(FrameData, Function, ByteIndex, &Bits);
 			}).Get());
 		TestFalse(TEXT("Enum parameter writes reject off-game-thread calls"),
 			Async(EAsyncExecution::Thread, [&]()
 			{
-				return SetParamEnumChecked(FrameData, Function, ByteIndex, 1);
+				return RurealBindTestSupport::TestSetParamEnumChecked(FrameData, Function, ByteIndex, 1);
 			}).Get());
 		TestFalse(TEXT("Enum returns reject off-game-thread calls"),
 			Async(EAsyncExecution::Thread, [&]()
 			{
-				return SetReturnEnumChecked(ReturnData, Function, 1);
+				return RurealBindTestSupport::TestSetReturnEnumChecked(ReturnData, Function, 1);
 			}).Get());
 		return true;
 	}
@@ -4056,5 +2057,1879 @@ using namespace Rureal::Script;
 		// Super 必须从当前跳板的声明类向上查找，不能从最派生接收者重新开始。
 		return URsFunction::InvokeParentById(ObjectId, FunctionName);
 	}
+	namespace
+	{
+		enum class EFrameCellTarget : uint32
+		{
+			Param = 0,
+			Return = 1,
+			ParamByOffset = 2,
+		};
+
+		enum class EFrameCellMode : uint32
+		{
+			Number = 1,
+			Bits = 2,
+			Text = 3,
+			Object = 4,
+			Presence = 7,
+			OptionalBits = 16,
+			OptionalScalar = 17,
+			OptionalEnum = 18,
+			OptionalObject = 19,
+			OptionalText = 20,
+			ElementBitsV1 = 21,
+			ExactBits = 22,
+			ElementObjectPlain = 23,
+			ElementObjectOptional = 24,
+			ElementText = 25,
+			TopEnum = 26,
+			ParamOffset = 27,
+			OptionalPresenceUnchecked = 28,
+		};
+
+		enum class EFrameContainerOp : uint32
+		{
+			Length = 0,
+			Resize = 1,
+			Clear = 2,
+			AddMap = 3,
+			AddSet = 4,
+		};
+
+		enum class EFrameSchemaMode : uint32
+		{
+			Scalar = 0,
+			Text = 1,
+		};
+
+		void ClearCellError(ValueCodecNs::FRsValueError* Error)
+		{
+			if (Error != nullptr)
+			{
+				Error->Clear();
+			}
+		}
+
+		void PrepareReadPayload(ValueCodecNs::FRsValuePayload* Out, ANSICHAR*& OutText, int32& Capacity)
+		{
+			OutText = Out->OutText;
+			Capacity = Out->Capacity;
+			Out->Clear();
+			Out->OutText = OutText;
+			Out->Capacity = Capacity;
+		}
+
+		bool ResolveParamOptionalElement(
+			uint8* Params,
+			void* FunctionPtr,
+			int32 ParamIndex,
+			int32 EntryIndex,
+			uint32 Access,
+			FProperty*& OutProperty,
+			uint8*& OutData)
+		{
+			if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0
+				|| (Access == 4 ? EntryIndex != INDEX_NONE : EntryIndex < 0))
+			{
+				return false;
+			}
+			UFunction* Function = static_cast<UFunction*>(FunctionPtr);
+			switch (Access)
+			{
+			case 0:
+			{
+				uint8* ArrayData = nullptr;
+				FArrayProperty* Array = FindArrayParam(Params, Function, ParamIndex, ArrayData);
+				if (Array == nullptr)
+				{
+					return false;
+				}
+				FScriptArrayHelper Helper(Array, ArrayData);
+				if (!Helper.IsValidIndex(EntryIndex))
+				{
+					return false;
+				}
+				OutProperty = Array->Inner;
+				OutData = Helper.GetRawPtr(EntryIndex);
+				break;
+			}
+			case 2:
+				if (!ResolveParamMapEntry(Params, Function, ParamIndex, EntryIndex, false, OutProperty, OutData))
+				{
+					return false;
+				}
+				break;
+			case 3:
+				if (!ResolveParamSetElement(Params, Function, ParamIndex, EntryIndex, OutProperty, OutData))
+				{
+					return false;
+				}
+				break;
+			case 4:
+				OutProperty = FindParamProperty(Function, ParamIndex);
+				OutData = OutProperty != nullptr ? OutProperty->ContainerPtrToValuePtr<uint8>(Params) : nullptr;
+				break;
+			default:
+				return false;
+			}
+			return OutProperty != nullptr && OutData != nullptr;
+		}
+
+		bool ReadFrameParamElementNumber(
+			uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, uint32 Access,
+			uint32 Kind, ValueCodecNs::FRsValuePayload* Out)
+		{
+			UFunction* Function = static_cast<UFunction*>(FunctionPtr);
+			switch (Access)
+			{
+			case 0:
+			{
+				uint8* Data = nullptr;
+				FArrayProperty* Array = FindArrayParam(Params, Function, ParamIndex, Data);
+				if (Array == nullptr)
+				{
+					Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(nullptr, nullptr, Kind);
+					return true;
+				}
+				FScriptArrayHelper Helper(Array, Data);
+				Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(
+					Array->Inner, Helper.IsValidIndex(EntryIndex) ? Helper.GetRawPtr(EntryIndex) : nullptr, Kind);
+				return true;
+			}
+			case 1:
+			case 2:
+			{
+				FProperty* Property = nullptr;
+				uint8* Data = nullptr;
+				if (!ResolveParamMapEntry(Params, Function, ParamIndex, EntryIndex, Access == 1, Property, Data))
+				{
+					Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(Property, nullptr, Kind);
+					return true;
+				}
+				Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(Property, Data, Kind);
+				return true;
+			}
+			case 3:
+			{
+				FProperty* Property = nullptr;
+				uint8* Data = nullptr;
+				if (!ResolveParamSetElement(Params, Function, ParamIndex, EntryIndex, Property, Data))
+				{
+					Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(Property, nullptr, Kind);
+					return true;
+				}
+				Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(Property, Data, Kind);
+				return true;
+			}
+			default:
+				Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(nullptr, nullptr, Kind);
+				return false;
+			}
+		}
+
+		bool ReadFrameParamElementBits(
+			uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, uint32 Access,
+			uint32 Kind, ValueCodecNs::FRsValuePayload* Out)
+		{
+			UFunction* Function = static_cast<UFunction*>(FunctionPtr);
+			switch (Access)
+			{
+			case 0:
+			{
+				uint8* Data = nullptr;
+				FArrayProperty* Array = FindArrayParam(Params, Function, ParamIndex, Data);
+				if (Array == nullptr)
+				{
+					return true;
+				}
+				FScriptArrayHelper Helper(Array, Data);
+				if (!Helper.IsValidIndex(EntryIndex))
+				{
+					return true;
+				}
+				Out->Bits = ValueCodecNs::LegacyBridge::ReadBits(Array->Inner, Helper.GetRawPtr(EntryIndex), Kind);
+				return true;
+			}
+			case 1:
+			case 2:
+			{
+				FProperty* Property = nullptr;
+				uint8* Data = nullptr;
+				if (!ResolveParamMapEntry(Params, Function, ParamIndex, EntryIndex, Access == 1, Property, Data))
+				{
+					return true;
+				}
+				Out->Bits = ValueCodecNs::LegacyBridge::ReadBits(Property, Data, Kind);
+				return true;
+			}
+			case 3:
+			{
+				FProperty* Property = nullptr;
+				uint8* Data = nullptr;
+				if (!ResolveParamSetElement(Params, Function, ParamIndex, EntryIndex, Property, Data))
+				{
+					return true;
+				}
+				Out->Bits = ValueCodecNs::LegacyBridge::ReadBits(Property, Data, Kind);
+				return true;
+			}
+			default:
+				return false;
+			}
+		}
+
+		bool ReadFrameParamElementText(
+			uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, uint32 Access,
+			ValueCodecNs::FRsValuePayload* Out)
+		{
+			UFunction* Function = static_cast<UFunction*>(FunctionPtr);
+			const auto ReadWith = [&](FProperty* Property, const uint8* Data)
+			{
+				if (Property == nullptr || Data == nullptr)
+				{
+					Out->TextLength = -1;
+					return false;
+				}
+				Out->TextLength = ValueCodecNs::LegacyBridge::ReadString(
+					Property, Data, Out->OutText, Out->Capacity);
+				return Out->TextLength >= 0;
+			};
+			switch (Access)
+			{
+			case 0:
+			{
+				uint8* Data = nullptr;
+				FArrayProperty* Array = FindArrayParam(Params, Function, ParamIndex, Data);
+				if (Array == nullptr)
+				{
+					Out->TextLength = -1;
+					return false;
+				}
+				FScriptArrayHelper Helper(Array, Data);
+				if (!Helper.IsValidIndex(EntryIndex))
+				{
+					Out->TextLength = -1;
+					return false;
+				}
+				return ReadWith(Array->Inner, Helper.GetRawPtr(EntryIndex));
+			}
+			case 1:
+			case 2:
+			{
+				FProperty* Property = nullptr;
+				uint8* Data = nullptr;
+				if (!ResolveParamMapEntry(Params, Function, ParamIndex, EntryIndex, Access == 1, Property, Data))
+				{
+					Out->TextLength = -1;
+					return false;
+				}
+				return ReadWith(Property, Data);
+			}
+			case 3:
+			{
+				FProperty* Property = nullptr;
+				uint8* Data = nullptr;
+				if (!ResolveParamSetElement(Params, Function, ParamIndex, EntryIndex, Property, Data))
+				{
+					Out->TextLength = -1;
+					return false;
+				}
+				return ReadWith(Property, Data);
+			}
+			default:
+				Out->TextLength = -1;
+				return false;
+			}
+		}
+
+		bool ReadFrameParamElementObject(
+			uint8* Params, void* FunctionPtr, int32 ParamIndex, int32 EntryIndex, uint32 Access,
+			ValueCodecNs::FRsValuePayload* Out)
+		{
+			UFunction* Function = static_cast<UFunction*>(FunctionPtr);
+			switch (Access)
+			{
+			case 0:
+			{
+				uint8* Data = nullptr;
+				FArrayProperty* Array = FindArrayParam(Params, Function, ParamIndex, Data);
+				if (Array == nullptr)
+				{
+					Out->ObjectId = 0;
+					return false;
+				}
+				FScriptArrayHelper Helper(Array, Data);
+				if (!Helper.IsValidIndex(EntryIndex))
+				{
+					Out->ObjectId = 0;
+					return false;
+				}
+				Out->ObjectId = ValueCodecNs::LegacyBridge::ReadObjectId(Array->Inner, Helper.GetRawPtr(EntryIndex));
+				return true;
+			}
+			case 1:
+			case 2:
+			{
+				FProperty* Property = nullptr;
+				uint8* Data = nullptr;
+				if (!ResolveParamMapEntry(Params, Function, ParamIndex, EntryIndex, Access == 1, Property, Data))
+				{
+					Out->ObjectId = 0;
+					return false;
+				}
+				Out->ObjectId = ValueCodecNs::LegacyBridge::ReadObjectId(Property, Data);
+				return true;
+			}
+			case 3:
+			{
+				FProperty* Property = nullptr;
+				uint8* Data = nullptr;
+				if (!ResolveParamSetElement(Params, Function, ParamIndex, EntryIndex, Property, Data))
+				{
+					Out->ObjectId = 0;
+					return false;
+				}
+				Out->ObjectId = ValueCodecNs::LegacyBridge::ReadObjectId(Property, Data);
+				return true;
+			}
+			default:
+				Out->ObjectId = 0;
+				return false;
+			}
+		}
+
+		bool ReadFrameReturnElementNumber(
+			uint8* ReturnAddress, void* FunctionPtr, int32 EntryIndex, uint32 Access,
+			uint32 Kind, ValueCodecNs::FRsValuePayload* Out)
+		{
+			UFunction* Function = static_cast<UFunction*>(FunctionPtr);
+			FProperty* ReturnProperty = FindReturnProperty(Function);
+			switch (Access)
+			{
+			case 0:
+			{
+				FArrayProperty* Array = CastField<FArrayProperty>(ReturnProperty);
+				FProperty* Inner = Array != nullptr ? Array->Inner : nullptr;
+				if (ReturnAddress == nullptr || Inner == nullptr)
+				{
+					Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(Inner, nullptr, Kind);
+					return true;
+				}
+				FScriptArrayHelper Helper(Array, ReturnAddress);
+				Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(
+					Inner, Helper.IsValidIndex(EntryIndex) ? Helper.GetRawPtr(EntryIndex) : nullptr, Kind);
+				return true;
+			}
+			case 1:
+			case 2:
+			{
+				FMapProperty* Map = CastField<FMapProperty>(ReturnProperty);
+				FProperty* Property = Map != nullptr ? (Access == 1 ? Map->KeyProp : Map->ValueProp) : nullptr;
+				if (Property == nullptr || ReturnAddress == nullptr)
+				{
+					Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(Property, nullptr, Kind);
+					return true;
+				}
+				FScriptMapHelper Helper(Map, ReturnAddress);
+				const int32 Internal = Helper.FindInternalIndex(EntryIndex);
+				const uint8* Data = Internal != INDEX_NONE
+					? (Access == 1 ? Helper.GetKeyPtr(Internal) : Helper.GetValuePtr(Internal)) : nullptr;
+				Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(Property, Data, Kind);
+				return true;
+			}
+			case 3:
+			{
+				FSetProperty* Set = CastField<FSetProperty>(ReturnProperty);
+				FProperty* Property = Set != nullptr ? Set->ElementProp : nullptr;
+				if (Property == nullptr || ReturnAddress == nullptr)
+				{
+					Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(Property, nullptr, Kind);
+					return true;
+				}
+				FScriptSetHelper Helper(Set, ReturnAddress);
+				const int32 Internal = Helper.FindInternalIndex(EntryIndex);
+				Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(
+					Property, Internal == INDEX_NONE ? nullptr : Helper.GetElementPtr(Internal), Kind);
+				return true;
+			}
+			default:
+				Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(nullptr, nullptr, Kind);
+				return false;
+			}
+		}
+
+		bool ReadFrameReturnElementBits(
+			uint8* ReturnAddress, void* FunctionPtr, int32 EntryIndex, uint32 Access,
+			uint32 Kind, ValueCodecNs::FRsValuePayload* Out)
+		{
+			UFunction* Function = static_cast<UFunction*>(FunctionPtr);
+			FProperty* ReturnProperty = FindReturnProperty(Function);
+			switch (Access)
+			{
+			case 0:
+			{
+				FArrayProperty* Array = CastField<FArrayProperty>(ReturnProperty);
+				if (Array == nullptr || ReturnAddress == nullptr || Array->Inner == nullptr)
+				{
+					return true;
+				}
+				FScriptArrayHelper Helper(Array, ReturnAddress);
+				if (Helper.IsValidIndex(EntryIndex))
+				{
+					Out->Bits = ValueCodecNs::LegacyBridge::ReadBits(
+						Array->Inner, Helper.GetRawPtr(EntryIndex), Kind);
+				}
+				return true;
+			}
+			case 1:
+			case 2:
+			{
+				FMapProperty* Map = CastField<FMapProperty>(ReturnProperty);
+				if (Map == nullptr || ReturnAddress == nullptr)
+				{
+					return true;
+				}
+				FScriptMapHelper Helper(Map, ReturnAddress);
+				const int32 Internal = Helper.FindInternalIndex(EntryIndex);
+				if (Internal == INDEX_NONE)
+				{
+					return true;
+				}
+				FProperty* Property = Access == 1 ? Helper.GetKeyProperty() : Helper.GetValueProperty();
+				uint8* Data = Access == 1 ? Helper.GetKeyPtr(Internal) : Helper.GetValuePtr(Internal);
+				Out->Bits = ValueCodecNs::LegacyBridge::ReadBits(Property, Data, Kind);
+				return true;
+			}
+			case 3:
+			{
+				FSetProperty* Set = CastField<FSetProperty>(ReturnProperty);
+				if (Set == nullptr || ReturnAddress == nullptr)
+				{
+					return true;
+				}
+				FScriptSetHelper Helper(Set, ReturnAddress);
+				const int32 Internal = Helper.FindInternalIndex(EntryIndex);
+				if (Internal == INDEX_NONE)
+				{
+					return true;
+				}
+				Out->Bits = ValueCodecNs::LegacyBridge::ReadBits(
+					Helper.GetElementProperty(), Helper.GetElementPtr(Internal), Kind);
+				return true;
+			}
+			default:
+				return false;
+			}
+		}
+
+		bool ReadFrameReturnElementText(
+			uint8* ReturnAddress, void* FunctionPtr, int32 EntryIndex, uint32 Access,
+			ValueCodecNs::FRsValuePayload* Out)
+		{
+			UFunction* Function = static_cast<UFunction*>(FunctionPtr);
+			FProperty* ReturnProperty = FindReturnProperty(Function);
+			switch (Access)
+			{
+			case 0:
+			{
+				FArrayProperty* Array = CastField<FArrayProperty>(ReturnProperty);
+				if (Array == nullptr || ReturnAddress == nullptr || Array->Inner == nullptr)
+				{
+					Out->TextLength = -1;
+					return false;
+				}
+				FScriptArrayHelper Helper(Array, ReturnAddress);
+				if (!Helper.IsValidIndex(EntryIndex))
+				{
+					Out->TextLength = -1;
+					return false;
+				}
+				Out->TextLength = ValueCodecNs::LegacyBridge::ReadString(
+					Array->Inner, Helper.GetRawPtr(EntryIndex), Out->OutText, Out->Capacity);
+				return Out->TextLength >= 0;
+			}
+			case 1:
+			case 2:
+			{
+				FMapProperty* Map = CastField<FMapProperty>(ReturnProperty);
+				if (Map == nullptr || ReturnAddress == nullptr)
+				{
+					Out->TextLength = -1;
+					return false;
+				}
+				FScriptMapHelper Helper(Map, ReturnAddress);
+				const int32 Internal = Helper.FindInternalIndex(EntryIndex);
+				if (Internal == INDEX_NONE)
+				{
+					Out->TextLength = -1;
+					return false;
+				}
+				FProperty* Property = Access == 1 ? Helper.GetKeyProperty() : Helper.GetValueProperty();
+				uint8* Data = Access == 1 ? Helper.GetKeyPtr(Internal) : Helper.GetValuePtr(Internal);
+				Out->TextLength = ValueCodecNs::LegacyBridge::ReadString(
+					Property, Data, Out->OutText, Out->Capacity);
+				return Out->TextLength >= 0;
+			}
+			case 3:
+			{
+				FSetProperty* Set = CastField<FSetProperty>(ReturnProperty);
+				if (Set == nullptr || ReturnAddress == nullptr)
+				{
+					Out->TextLength = -1;
+					return false;
+				}
+				FScriptSetHelper Helper(Set, ReturnAddress);
+				const int32 Internal = Helper.FindInternalIndex(EntryIndex);
+				if (Internal == INDEX_NONE)
+				{
+					Out->TextLength = -1;
+					return false;
+				}
+				Out->TextLength = ValueCodecNs::LegacyBridge::ReadString(
+					Helper.GetElementProperty(), Helper.GetElementPtr(Internal), Out->OutText, Out->Capacity);
+				return Out->TextLength >= 0;
+			}
+			default:
+				Out->TextLength = -1;
+				return false;
+			}
+		}
+
+		bool ReadFrameReturnElementObject(
+			uint8* ReturnAddress, void* FunctionPtr, int32 EntryIndex, uint32 Access,
+			ValueCodecNs::FRsValuePayload* Out)
+		{
+			UFunction* Function = static_cast<UFunction*>(FunctionPtr);
+			FProperty* ReturnProperty = FindReturnProperty(Function);
+			switch (Access)
+			{
+			case 0:
+			{
+				FArrayProperty* Array = CastField<FArrayProperty>(ReturnProperty);
+				if (Array == nullptr || ReturnAddress == nullptr || Array->Inner == nullptr)
+				{
+					Out->ObjectId = 0;
+					return false;
+				}
+				FScriptArrayHelper Helper(Array, ReturnAddress);
+				if (!Helper.IsValidIndex(EntryIndex))
+				{
+					Out->ObjectId = 0;
+					return false;
+				}
+				Out->ObjectId = ValueCodecNs::LegacyBridge::ReadObjectId(Array->Inner, Helper.GetRawPtr(EntryIndex));
+				return true;
+			}
+			case 1:
+			case 2:
+			{
+				FMapProperty* Map = CastField<FMapProperty>(ReturnProperty);
+				if (Map == nullptr || ReturnAddress == nullptr)
+				{
+					Out->ObjectId = 0;
+					return false;
+				}
+				FScriptMapHelper Helper(Map, ReturnAddress);
+				const int32 Internal = Helper.FindInternalIndex(EntryIndex);
+				if (Internal == INDEX_NONE)
+				{
+					Out->ObjectId = 0;
+					return false;
+				}
+				FProperty* Property = Access == 1 ? Helper.GetKeyProperty() : Helper.GetValueProperty();
+				uint8* Data = Access == 1 ? Helper.GetKeyPtr(Internal) : Helper.GetValuePtr(Internal);
+				Out->ObjectId = ValueCodecNs::LegacyBridge::ReadObjectId(Property, Data);
+				return true;
+			}
+			case 3:
+			{
+				FSetProperty* Set = CastField<FSetProperty>(ReturnProperty);
+				if (Set == nullptr || ReturnAddress == nullptr)
+				{
+					Out->ObjectId = 0;
+					return false;
+				}
+				FScriptSetHelper Helper(Set, ReturnAddress);
+				const int32 Internal = Helper.FindInternalIndex(EntryIndex);
+				if (Internal == INDEX_NONE)
+				{
+					Out->ObjectId = 0;
+					return false;
+				}
+				Out->ObjectId = ValueCodecNs::LegacyBridge::ReadObjectId(
+					Helper.GetElementProperty(), Helper.GetElementPtr(Internal));
+				return true;
+			}
+			default:
+				Out->ObjectId = 0;
+				return false;
+			}
+		}
+	}
+
+	RUREAL_API bool ValueCodecFrameCellRead(
+		uint8* Params,
+		void* FunctionPtr,
+		uint8* ReturnAddress,
+		uint32 Target,
+		int32 ParamIndex,
+		int32 EntryIndex,
+		uint32 Access,
+		uint32 Kind,
+		uint32 Mode,
+		ValueCodecNs::FRsValuePayload* Out,
+		ValueCodecNs::FRsValueError* Error)
+	{
+		if (Error == nullptr || Out == nullptr)
+		{
+			return false;
+		}
+		ClearCellError(Error);
+		ANSICHAR* OutText = nullptr;
+		int32 Capacity = 0;
+		PrepareReadPayload(Out, OutText, Capacity);
+
+		UFunction* Function = static_cast<UFunction*>(FunctionPtr);
+		const EFrameCellTarget CellTarget = static_cast<EFrameCellTarget>(Target);
+		const EFrameCellMode CellMode = static_cast<EFrameCellMode>(Mode);
+
+		if (CellTarget == EFrameCellTarget::Param)
+		{
+			switch (CellMode)
+			{
+			case EFrameCellMode::ParamOffset:
+			{
+				if (Function == nullptr || ParamIndex < 0)
+				{
+					Out->Count = -1;
+					return false;
+				}
+				int32 Current = 0;
+				for (TFieldIterator<FProperty> It(Function); It && (It->PropertyFlags & CPF_Parm); ++It)
+				{
+					if ((It->PropertyFlags & CPF_ReturnParm) != 0)
+					{
+						continue;
+					}
+					if (Current == ParamIndex)
+					{
+						Out->Count = It->GetOffset_ForInternal();
+						return true;
+					}
+					++Current;
+				}
+				Out->Count = -1;
+				return false;
+			}
+			case EFrameCellMode::OptionalPresenceUnchecked:
+			{
+				FProperty* Property = FindParamProperty(Function, ParamIndex);
+				FOptionalProperty* Optional = CastField<FOptionalProperty>(Property);
+				if (Optional == nullptr || Params == nullptr)
+				{
+					return false;
+				}
+				Out->bIsSet = Optional->IsSet(Property->ContainerPtrToValuePtr<uint8>(Params));
+				return true;
+			}
+			case EFrameCellMode::Presence:
+			{
+				FProperty* Property = nullptr;
+				uint8* Data = nullptr;
+				if (!ResolveParamOptionalElement(Params, FunctionPtr, ParamIndex, EntryIndex, Access, Property, Data))
+				{
+					return false;
+				}
+				const FOptionalProperty* Optional = CastField<FOptionalProperty>(Property);
+				if (Optional == nullptr || Optional->ArrayDim != 1 || Data == nullptr)
+				{
+					return false;
+				}
+				Out->bIsSet = Optional->IsSet(Data);
+				return true;
+			}
+			case EFrameCellMode::Number:
+			{
+				if (Access == 4)
+				{
+					FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(Function, ParamIndex));
+					const uint8* Data = Optional != nullptr && Params != nullptr
+						? Optional->ContainerPtrToValuePtr<uint8>(Params) : nullptr;
+					Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(Optional, Data, Kind);
+					return true;
+				}
+				return ReadFrameParamElementNumber(Params, FunctionPtr, ParamIndex, EntryIndex, Access, Kind, Out);
+			}
+			case EFrameCellMode::Bits:
+			{
+				return ReadFrameParamElementBits(Params, FunctionPtr, ParamIndex, EntryIndex, Access, Kind, Out);
+			}
+			case EFrameCellMode::Text:
+			{
+				if (Access == 4)
+				{
+					uint8* Data = nullptr;
+					FProperty* Property = OptionalParamValueProperty(Function, ParamIndex, Params, false, Data);
+					Out->TextLength = ValueCodecNs::LegacyBridge::ReadString(
+						Property, Data, Out->OutText, Out->Capacity);
+					return Out->TextLength >= 0;
+				}
+				return ReadFrameParamElementText(Params, FunctionPtr, ParamIndex, EntryIndex, Access, Out);
+			}
+			case EFrameCellMode::Object:
+			{
+				if (Access == 4)
+				{
+					uint8* Data = nullptr;
+					FProperty* Property = OptionalParamValueProperty(Function, ParamIndex, Params, false, Data);
+					Out->ObjectId = ValueCodecNs::LegacyBridge::ReadObjectId(Property, Data);
+					return Out->ObjectId != 0;
+				}
+				return ReadFrameParamElementObject(Params, FunctionPtr, ParamIndex, EntryIndex, Access, Out);
+			}
+			case EFrameCellMode::OptionalBits:
+			{
+				FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(Function, ParamIndex));
+				if (Params == nullptr || !IsWideOptionalValue(Optional, Kind))
+				{
+					return false;
+				}
+				uint8* Data = Optional->ContainerPtrToValuePtr<uint8>(Params);
+				if (!Optional->IsSet(Data))
+				{
+					Out->bIsSet = false;
+					return true;
+				}
+				Out->Bits = ValueCodecNs::LegacyBridge::ReadBits(Optional, Data, Kind);
+				Out->bIsSet = true;
+				return true;
+			}
+			case EFrameCellMode::OptionalScalar:
+			{
+				if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0)
+				{
+					return false;
+				}
+				const FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(Function, ParamIndex));
+				if (Optional == nullptr || Optional->ArrayDim != 1)
+				{
+					return false;
+				}
+				const EScalarKind ScalarKind = static_cast<EScalarKind>(Kind);
+				if (ScalarKind == EScalarKind::Int64 || ScalarKind == EScalarKind::UInt64)
+				{
+					return false;
+				}
+				FProperty* Inner = Optional->GetValueProperty();
+				if (!ValueCodecNs::PropertyMatchesScalarKind(Inner, ScalarKind))
+				{
+					return false;
+				}
+				const uint8* Data = Optional->ContainerPtrToValuePtr<uint8>(Params);
+				if (!Optional->IsSet(Data))
+				{
+					Out->bIsSet = false;
+					return true;
+				}
+				uint64 Bits = 0;
+				if (!ValueCodecNs::LegacyBridge::TryReadExactBits(
+					Inner, ScalarKind, Optional->GetValuePointerForRead(Data), Bits))
+				{
+					return false;
+				}
+				Out->Bits = Bits;
+				Out->bIsSet = true;
+				return true;
+			}
+			case EFrameCellMode::OptionalEnum:
+			{
+				if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0)
+				{
+					return false;
+				}
+				const FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(Function, ParamIndex));
+				if (Optional == nullptr || Optional->ArrayDim != 1)
+				{
+					return false;
+				}
+				const FEnumProperty* Enum = CastField<FEnumProperty>(Optional->GetValueProperty());
+				if (Enum == nullptr || Enum->ArrayDim != 1 || Enum->GetEnum() == nullptr)
+				{
+					return false;
+				}
+				const FNumericProperty* Storage = Enum->GetUnderlyingProperty();
+				if (Storage == nullptr || Storage->ArrayDim != 1
+					|| (!CastField<FByteProperty>(Storage) && !CastField<FIntProperty>(Storage)))
+				{
+					return false;
+				}
+				const uint8* Data = Optional->ContainerPtrToValuePtr<uint8>(Params);
+				if (!Optional->IsSet(Data))
+				{
+					Out->bIsSet = false;
+					return true;
+				}
+				const void* Value = Optional->GetValuePointerForRead(Data);
+				const int64 Raw = CastField<FByteProperty>(Storage) != nullptr
+					? static_cast<int64>(Storage->GetUnsignedIntPropertyValue(Value))
+					: Storage->GetSignedIntPropertyValue(Value);
+				Out->Bits = static_cast<uint64>(Raw);
+				Out->bIsSet = true;
+				return true;
+			}
+			case EFrameCellMode::OptionalObject:
+			{
+				if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0)
+				{
+					return false;
+				}
+				const FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(Function, ParamIndex));
+				const auto ObjectKind = static_cast<EScalarKind>(Kind);
+				if (Optional == nullptr || Optional->ArrayDim != 1
+					|| !IsExactObjectProperty(Optional->GetValueProperty(), ObjectKind))
+				{
+					return false;
+				}
+				const uint8* Data = Optional->ContainerPtrToValuePtr<uint8>(Params);
+				const void* Value = Optional->GetValuePointerForReadIfSet(Data);
+				if (Value == nullptr)
+				{
+					Out->bIsSet = false;
+					return true;
+				}
+				uint64 Id = 0;
+				if (ReadExactObjectId(Optional->GetValueProperty(), Value, ObjectKind, Id) != 1)
+				{
+					return false;
+				}
+				Out->ObjectId = Id;
+				Out->bIsSet = true;
+				return true;
+			}
+			case EFrameCellMode::OptionalText:
+			{
+				if (Params == nullptr || (OutText == nullptr ? Capacity != 0 : Capacity <= 0))
+				{
+					return false;
+				}
+				const auto TextKind = static_cast<EScalarKind>(Kind);
+				const FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(Function, ParamIndex));
+				if (Optional == nullptr || Optional->ArrayDim != 1
+					|| !IsExactTextProperty(Optional->GetValueProperty(), TextKind))
+				{
+					return false;
+				}
+				const void* Value = Optional->GetValuePointerForReadIfSet(Optional->ContainerPtrToValuePtr<uint8>(Params));
+				if (Value == nullptr)
+				{
+					Out->bIsSet = false;
+					return true;
+				}
+				const int32 Length = CopyExactTextValue(
+					Optional->GetValueProperty(), Value, TextKind, OutText, Capacity);
+				if (Length < 0)
+				{
+					return false;
+				}
+				Out->TextLength = Length;
+				Out->bIsSet = true;
+				return true;
+			}
+			case EFrameCellMode::ElementBitsV1:
+			{
+				FProperty* Property = nullptr;
+				uint8* Data = nullptr;
+				if (!ResolveParamElement(Params, FunctionPtr, ParamIndex, EntryIndex, Access, Property, Data))
+				{
+					return false;
+				}
+				Property = ResolveOptionalValueProperty(Property, Data);
+				if (Property == nullptr)
+				{
+					return false;
+				}
+				if (Kind == static_cast<uint32>(EScalarKind::Enum))
+				{
+					if (const FEnumProperty* Enum = CastField<FEnumProperty>(Property))
+					{
+						const FNumericProperty* Underlying = Enum->GetUnderlyingProperty();
+						if (Enum->GetEnum() == nullptr || Underlying == nullptr
+							|| Underlying->ArrayDim != 1 || !Underlying->IsInteger())
+						{
+							return false;
+						}
+					}
+					else if (const FByteProperty* Byte = CastField<FByteProperty>(Property);
+						Byte == nullptr || Byte->Enum == nullptr)
+					{
+						return false;
+					}
+				}
+				uint64 Bits = 0;
+				if (!ValueCodecNs::LegacyBridge::TryReadBits(Property, Data, Kind, Bits))
+				{
+					return false;
+				}
+				Out->Bits = Bits;
+				return true;
+			}
+			case EFrameCellMode::ExactBits:
+			{
+				if (!IsInGameThread())
+				{
+					return false;
+				}
+				FProperty* Property = nullptr;
+				uint8* Data = nullptr;
+				if (!ResolveParamElement(Params, FunctionPtr, ParamIndex, EntryIndex, Access, Property, Data))
+				{
+					return false;
+				}
+				const void* Value = Data;
+				if (FOptionalProperty* Optional = CastField<FOptionalProperty>(Property))
+				{
+					if (Optional->ArrayDim != 1 || Access == 1)
+					{
+						return false;
+					}
+					Value = Optional->GetValuePointerForReadIfSet(Data);
+					if (Value == nullptr)
+					{
+						return false;
+					}
+					Property = Optional->GetValueProperty();
+				}
+				uint64 Bits = 0;
+				if (!ValueCodecNs::LegacyBridge::TryReadExactBits(
+					Property, static_cast<EScalarKind>(Kind), Value, Bits))
+				{
+					return false;
+				}
+				Out->Bits = Bits;
+				return true;
+			}
+			case EFrameCellMode::ElementObjectPlain:
+			case EFrameCellMode::ElementObjectOptional:
+			{
+				const bool bOptional = CellMode == EFrameCellMode::ElementObjectOptional;
+				const auto ObjectKind = static_cast<EScalarKind>(Kind);
+				if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0
+					|| EntryIndex < INDEX_NONE || (bOptional && Access == 1)
+					|| (ObjectKind != EScalarKind::Object && ObjectKind != EScalarKind::Class
+						&& ObjectKind != EScalarKind::WeakObject && ObjectKind != EScalarKind::LazyObject))
+				{
+					return false;
+				}
+				const FProperty* Container = FindParamProperty(Function, ParamIndex);
+				if (Container == nullptr || Container->ArrayDim != 1)
+				{
+					return false;
+				}
+				FProperty* Element = nullptr;
+				uint8* Data = nullptr;
+				if (EntryIndex != INDEX_NONE)
+				{
+					if (!ResolveParamElement(Params, FunctionPtr, ParamIndex, EntryIndex, Access, Element, Data))
+					{
+						return false;
+					}
+				}
+				else
+				{
+					Element = FindParamElementSchema(Container, Access);
+				}
+				const FOptionalProperty* Optional = bOptional ? CastField<FOptionalProperty>(Element) : nullptr;
+				if (bOptional && (Optional == nullptr || Optional->ArrayDim != 1))
+				{
+					return false;
+				}
+				const FProperty* Leaf = Optional != nullptr ? Optional->GetValueProperty() : Element;
+				if (!IsExactObjectProperty(Leaf, ObjectKind))
+				{
+					return false;
+				}
+				if (EntryIndex == INDEX_NONE)
+				{
+					Out->bIsSet = false;
+					return true;
+				}
+				const void* Value = Optional != nullptr ? Optional->GetValuePointerForReadIfSet(Data) : Data;
+				if (Value == nullptr)
+				{
+					Out->bIsSet = false;
+					return true;
+				}
+				uint64 Id = 0;
+				if (ReadExactObjectId(Leaf, Value, ObjectKind, Id) != 1)
+				{
+					return false;
+				}
+				Out->ObjectId = Id;
+				Out->bIsSet = true;
+				return true;
+			}
+			case EFrameCellMode::ElementText:
+			{
+				const auto TextKind = static_cast<EScalarKind>(Kind);
+				if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0
+					|| TextKind == EScalarKind::Utf8String
+					|| (OutText == nullptr ? Capacity != 0 : Capacity <= 0))
+				{
+					return false;
+				}
+				FProperty* Property = nullptr;
+				uint8* Data = nullptr;
+				if (!ResolveParamElement(Params, FunctionPtr, ParamIndex, EntryIndex, Access, Property, Data))
+				{
+					return false;
+				}
+				const void* Value = Data;
+				if (FOptionalProperty* Optional = CastField<FOptionalProperty>(Property))
+				{
+					if (Access == 1 || Optional->ArrayDim != 1)
+					{
+						return false;
+					}
+					Property = Optional->GetValueProperty();
+					Value = Optional->GetValuePointerForReadIfSet(Data);
+				}
+				if (Value == nullptr || !IsExactTextProperty(Property, TextKind))
+				{
+					return false;
+				}
+				const int32 Length = CopyExactTextValue(Property, Value, TextKind, OutText, Capacity);
+				if (Length < 0)
+				{
+					return false;
+				}
+				Out->TextLength = Length;
+				return true;
+			}
+			case EFrameCellMode::TopEnum:
+			{
+				if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0)
+				{
+					return false;
+				}
+				FProperty* Property = FindParamProperty(Function, ParamIndex);
+				if (!IsExactParamElementEnumProperty(Property))
+				{
+					return false;
+				}
+				uint64 Bits = 0;
+				if (!ValueCodecNs::LegacyBridge::TryReadBits(
+					Property, Property->ContainerPtrToValuePtr<uint8>(Params),
+					static_cast<uint32>(EScalarKind::Enum), Bits))
+				{
+					return false;
+				}
+				Out->Bits = Bits;
+				return true;
+			}
+			default:
+				return false;
+			}
+		}
+
+		if (CellTarget == EFrameCellTarget::ParamByOffset)
+		{
+			switch (CellMode)
+			{
+			case EFrameCellMode::Object:
+			{
+				FProperty* Property = FindParamPropertyByOffset(Function, ParamIndex);
+				if (Params == nullptr || Property == nullptr
+					|| !IsCompatibleObjectKind(Kind, ClassifyObjectProperty(Property)))
+				{
+					Out->ObjectId = 0;
+					return false;
+				}
+				Out->ObjectId = ValueCodecNs::LegacyBridge::ReadObjectId(
+					Property, Property->ContainerPtrToValuePtr<uint8>(Params));
+				return true;
+			}
+			default:
+				return false;
+			}
+		}
+
+		if (CellTarget == EFrameCellTarget::Return)
+		{
+			if (CellMode == EFrameCellMode::Number)
+			{
+				if (Access == 4)
+				{
+					return false;
+				}
+				return ReadFrameReturnElementNumber(ReturnAddress, FunctionPtr, EntryIndex, Access, Kind, Out);
+			}
+			if (CellMode == EFrameCellMode::Bits)
+			{
+				return ReadFrameReturnElementBits(ReturnAddress, FunctionPtr, EntryIndex, Access, Kind, Out);
+			}
+			if (CellMode == EFrameCellMode::Text)
+			{
+				if (Access == 4)
+				{
+					return false;
+				}
+				return ReadFrameReturnElementText(ReturnAddress, FunctionPtr, EntryIndex, Access, Out);
+			}
+			if (CellMode == EFrameCellMode::Object)
+			{
+				if (Access == 4)
+				{
+					return false;
+				}
+				return ReadFrameReturnElementObject(ReturnAddress, FunctionPtr, EntryIndex, Access, Out);
+			}
+			return false;
+		}
+
+		return false;
+	}
+
+	RUREAL_API bool ValueCodecFrameCellWrite(
+		uint8* Params,
+		void* FunctionPtr,
+		uint8* ReturnAddress,
+		uint32 Target,
+		int32 ParamIndex,
+		int32 EntryIndex,
+		uint32 Access,
+		uint32 Kind,
+		uint32 Mode,
+		const ValueCodecNs::FRsValuePayload* Value,
+		ValueCodecNs::FRsValueError* Error)
+	{
+		if (Error == nullptr || Value == nullptr)
+		{
+			return false;
+		}
+		ClearCellError(Error);
+
+		UFunction* Function = static_cast<UFunction*>(FunctionPtr);
+		const EFrameCellTarget CellTarget = static_cast<EFrameCellTarget>(Target);
+		const EFrameCellMode CellMode = static_cast<EFrameCellMode>(Mode);
+
+		if (CellTarget == EFrameCellTarget::Param)
+		{
+			switch (CellMode)
+			{
+			case EFrameCellMode::Number:
+			{
+				if (Access == 4)
+				{
+					FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(Function, ParamIndex));
+					return Optional != nullptr && Params != nullptr
+						&& ValueCodecNs::LegacyBridge::WriteNumber(
+							Optional, Optional->ContainerPtrToValuePtr<uint8>(Params), Kind, Value->Number);
+				}
+				if (Access != 0)
+				{
+					return false;
+				}
+				uint8* Data = nullptr;
+				FArrayProperty* Array = FindArrayParam(Params, Function, ParamIndex, Data);
+				if (Array == nullptr)
+				{
+					return false;
+				}
+				FScriptArrayHelper Helper(Array, Data);
+				if (!Helper.IsValidIndex(EntryIndex))
+				{
+					return false;
+				}
+				return ValueCodecNs::LegacyBridge::WriteNumber(
+					Array->Inner, Helper.GetRawPtr(EntryIndex), Kind, Value->Number);
+			}
+			case EFrameCellMode::Bits:
+			{
+				if (Access != 0)
+				{
+					return false;
+				}
+				uint8* Data = nullptr;
+				FArrayProperty* Array = FindArrayParam(Params, Function, ParamIndex, Data);
+				if (Array == nullptr)
+				{
+					return false;
+				}
+				FScriptArrayHelper Helper(Array, Data);
+				if (!Helper.IsValidIndex(EntryIndex))
+				{
+					return false;
+				}
+				return ValueCodecNs::LegacyBridge::WriteBits(
+					Array->Inner, Helper.GetRawPtr(EntryIndex), Kind, Value->Bits);
+			}
+			case EFrameCellMode::Text:
+			{
+				if (Access == 4)
+				{
+					FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(Function, ParamIndex));
+					return Optional != nullptr && Params != nullptr
+						&& ValueCodecNs::LegacyBridge::WriteString(
+							Optional, Optional->ContainerPtrToValuePtr<uint8>(Params), Value->Text);
+				}
+				if (Access != 0)
+				{
+					return false;
+				}
+				uint8* Data = nullptr;
+				FArrayProperty* Array = FindArrayParam(Params, Function, ParamIndex, Data);
+				if (Array == nullptr || Value->Text == nullptr)
+				{
+					return false;
+				}
+				FScriptArrayHelper Helper(Array, Data);
+				if (!Helper.IsValidIndex(EntryIndex))
+				{
+					return false;
+				}
+				return ValueCodecNs::LegacyBridge::WriteString(
+					Array->Inner, Helper.GetRawPtr(EntryIndex), Value->Text);
+			}
+			case EFrameCellMode::Object:
+			{
+				if (Access == 4)
+				{
+					FRurealRuntimeHost* Host = RsGetRuntimeHost();
+					UObject* Object = Host != nullptr && Value->ObjectId != 0
+						? Host->ResolveObjectId(Value->ObjectId) : nullptr;
+					FProperty* Property = FindParamProperty(Function, ParamIndex);
+					if (Params == nullptr || (Value->ObjectId != 0 && Object == nullptr)
+						|| CastField<FOptionalProperty>(Property) == nullptr)
+					{
+						return false;
+					}
+					return SetObjectOnValue(Property, Property->ContainerPtrToValuePtr<uint8>(Params), Object);
+				}
+				if (Access != 0)
+				{
+					return false;
+				}
+				uint8* Data = nullptr;
+				FArrayProperty* Array = FindArrayParam(Params, Function, ParamIndex, Data);
+				if (Array == nullptr)
+				{
+					return false;
+				}
+				FScriptArrayHelper Helper(Array, Data);
+				if (!Helper.IsValidIndex(EntryIndex))
+				{
+					return false;
+				}
+				return ValueCodecNs::LegacyBridge::WriteObjectId(
+					Array->Inner, Helper.GetRawPtr(EntryIndex), Value->ObjectId);
+			}
+			case EFrameCellMode::Presence:
+			{
+				if (Access == 4)
+				{
+					FProperty* Property = FindParamProperty(Function, ParamIndex);
+					FOptionalProperty* Optional = CastField<FOptionalProperty>(Property);
+					if (Optional == nullptr || Params == nullptr)
+					{
+						return false;
+					}
+					Optional->MarkUnset(Property->ContainerPtrToValuePtr<uint8>(Params));
+					return true;
+				}
+				if (Access == 0)
+				{
+					uint8* Data = nullptr;
+					FArrayProperty* Array = FindArrayParam(Params, Function, ParamIndex, Data);
+					if (Array == nullptr)
+					{
+						return false;
+					}
+					FOptionalProperty* Optional = CastField<FOptionalProperty>(Array->Inner);
+					if (Optional == nullptr)
+					{
+						return false;
+					}
+					FScriptArrayHelper Helper(Array, Data);
+					if (!Helper.IsValidIndex(EntryIndex))
+					{
+						return false;
+					}
+					Optional->MarkUnset(Helper.GetRawPtr(EntryIndex));
+					return true;
+				}
+				if (Access == 2)
+				{
+					FProperty* Property = nullptr;
+					uint8* Data = nullptr;
+					if (!ResolveParamMapEntry(Params, Function, ParamIndex, EntryIndex, false, Property, Data))
+					{
+						return false;
+					}
+					FOptionalProperty* Optional = CastField<FOptionalProperty>(Property);
+					if (Optional == nullptr)
+					{
+						return false;
+					}
+					Optional->MarkUnset(Data);
+					return true;
+				}
+				if (Access == 3)
+				{
+					FProperty* Property = nullptr;
+					uint8* Data = nullptr;
+					if (!ResolveParamSetElement(Params, Function, ParamIndex, EntryIndex, Property, Data))
+					{
+						return false;
+					}
+					FOptionalProperty* Optional = CastField<FOptionalProperty>(Property);
+					if (Optional == nullptr)
+					{
+						return false;
+					}
+					Optional->MarkUnset(Data);
+					return true;
+				}
+				return false;
+			}
+			case EFrameCellMode::OptionalBits:
+			{
+				if (Access != 4)
+				{
+					return false;
+				}
+				FOptionalProperty* Optional = CastField<FOptionalProperty>(FindParamProperty(Function, ParamIndex));
+				return Params != nullptr && IsWideOptionalValue(Optional, Kind)
+					&& ValueCodecNs::LegacyBridge::WriteBits(
+						Optional, Optional->ContainerPtrToValuePtr<uint8>(Params), Kind, Value->Bits);
+			}
+			case EFrameCellMode::TopEnum:
+			{
+				if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr || ParamIndex < 0)
+				{
+					return false;
+				}
+				FProperty* Property = FindParamProperty(Function, ParamIndex);
+				if (!IsExactParamElementEnumProperty(Property))
+				{
+					return false;
+				}
+				return ValueCodecNs::LegacyBridge::WriteBits(
+					Property, Property->ContainerPtrToValuePtr<uint8>(Params),
+					static_cast<uint32>(EScalarKind::Enum), Value->Bits);
+			}
+			default:
+				return false;
+			}
+		}
+
+		if (CellTarget == EFrameCellTarget::ParamByOffset)
+		{
+			switch (CellMode)
+			{
+			case EFrameCellMode::Object:
+			{
+				if (!IsInGameThread())
+				{
+					return false;
+				}
+				FProperty* Property = FindParamPropertyByOffset(Function, ParamIndex);
+				if (Params == nullptr || Property == nullptr
+					|| !IsCompatibleObjectKind(Kind, ClassifyObjectProperty(Property)))
+				{
+					return false;
+				}
+				return ValueCodecNs::LegacyBridge::WriteObjectId(
+					Property, Property->ContainerPtrToValuePtr<uint8>(Params), Value->ObjectId);
+			}
+			case EFrameCellMode::TopEnum:
+			{
+				if (!IsInGameThread() || Params == nullptr || FunctionPtr == nullptr)
+				{
+					return false;
+				}
+				FProperty* Property = FindParamPropertyByOffset(Function, ParamIndex);
+				if (Property == nullptr || Property->HasAnyPropertyFlags(CPF_ReturnParm)
+					|| !IsExactParamElementEnumProperty(Property))
+				{
+					return false;
+				}
+				return ValueCodecNs::LegacyBridge::WriteBits(
+					Property, Property->ContainerPtrToValuePtr<uint8>(Params),
+					static_cast<uint32>(EScalarKind::Enum), Value->Bits);
+			}
+			default:
+				return false;
+			}
+		}
+
+		if (CellTarget == EFrameCellTarget::Return)
+		{
+			switch (CellMode)
+			{
+			case EFrameCellMode::Number:
+			{
+				if (Access == 4)
+				{
+					FOptionalProperty* Optional = CastField<FOptionalProperty>(FindReturnProperty(Function));
+					return Optional != nullptr
+						&& ValueCodecNs::LegacyBridge::WriteNumber(
+							Optional, ReturnAddress, Kind, Value->Number);
+				}
+				if (Access != 0)
+				{
+					return false;
+				}
+				FArrayProperty* Array = CastField<FArrayProperty>(FindReturnProperty(Function));
+				if (Array == nullptr || ReturnAddress == nullptr || Array->Inner == nullptr)
+				{
+					return false;
+				}
+				FScriptArrayHelper Helper(Array, ReturnAddress);
+				return Helper.IsValidIndex(EntryIndex)
+					&& ValueCodecNs::LegacyBridge::WriteNumber(
+						Array->Inner, Helper.GetRawPtr(EntryIndex), Kind, Value->Number);
+			}
+			case EFrameCellMode::Bits:
+			{
+				if (Access != 0)
+				{
+					return false;
+				}
+				FArrayProperty* Array = CastField<FArrayProperty>(FindReturnProperty(Function));
+				if (Array == nullptr || ReturnAddress == nullptr || Array->Inner == nullptr)
+				{
+					return false;
+				}
+				FScriptArrayHelper Helper(Array, ReturnAddress);
+				return Helper.IsValidIndex(EntryIndex)
+					&& ValueCodecNs::LegacyBridge::WriteBits(
+						Array->Inner, Helper.GetRawPtr(EntryIndex), Kind, Value->Bits);
+			}
+			case EFrameCellMode::Text:
+			{
+				if (Access == 4)
+				{
+					FOptionalProperty* Optional = CastField<FOptionalProperty>(FindReturnProperty(Function));
+					return Optional != nullptr
+						&& ValueCodecNs::LegacyBridge::WriteString(Optional, ReturnAddress, Value->Text);
+				}
+				if (Access != 0)
+				{
+					return false;
+				}
+				FArrayProperty* Array = CastField<FArrayProperty>(FindReturnProperty(Function));
+				if (Array == nullptr || ReturnAddress == nullptr || Array->Inner == nullptr
+					|| Value->Text == nullptr)
+				{
+					return false;
+				}
+				FScriptArrayHelper Helper(Array, ReturnAddress);
+				return Helper.IsValidIndex(EntryIndex)
+					&& ValueCodecNs::LegacyBridge::WriteString(
+						Array->Inner, Helper.GetRawPtr(EntryIndex), Value->Text);
+			}
+			case EFrameCellMode::Object:
+			{
+				if (Access == 4)
+				{
+					FProperty* Property = FindReturnProperty(Function);
+					if (CastField<FOptionalProperty>(Property) != nullptr)
+					{
+						FRurealRuntimeHost* Host = RsGetRuntimeHost();
+						UObject* Object = Host != nullptr && Value->ObjectId != 0
+							? Host->ResolveObjectId(Value->ObjectId) : nullptr;
+						if (ReturnAddress == nullptr || (Value->ObjectId != 0 && Object == nullptr))
+						{
+							return false;
+						}
+						return SetObjectOnValue(Property, ReturnAddress, Object);
+					}
+					if (ReturnAddress == nullptr || Property == nullptr
+						|| !IsCompatibleObjectKind(Kind, ClassifyObjectProperty(Property)))
+					{
+						return false;
+					}
+					return ValueCodecNs::LegacyBridge::WriteObjectId(Property, ReturnAddress, Value->ObjectId);
+				}
+				if (Access != 0)
+				{
+					return false;
+				}
+				FArrayProperty* Array = CastField<FArrayProperty>(FindReturnProperty(Function));
+				if (Array == nullptr || ReturnAddress == nullptr || Array->Inner == nullptr)
+				{
+					return false;
+				}
+				FScriptArrayHelper Helper(Array, ReturnAddress);
+				if (!Helper.IsValidIndex(EntryIndex))
+				{
+					return false;
+				}
+				return ValueCodecNs::LegacyBridge::WriteObjectId(
+					Array->Inner, Helper.GetRawPtr(EntryIndex), Value->ObjectId);
+			}
+			case EFrameCellMode::Presence:
+			{
+				if (Access != 4)
+				{
+					return false;
+				}
+				FProperty* Property = FindReturnProperty(Function);
+				FOptionalProperty* Optional = CastField<FOptionalProperty>(Property);
+				if (Optional == nullptr || ReturnAddress == nullptr)
+				{
+					return false;
+				}
+				Optional->MarkUnset(ReturnAddress);
+				return true;
+			}
+			case EFrameCellMode::OptionalBits:
+			{
+				if (Access != 4)
+				{
+					return false;
+				}
+				FOptionalProperty* Optional = CastField<FOptionalProperty>(FindReturnProperty(Function));
+				return ReturnAddress != nullptr && IsWideOptionalValue(Optional, Kind)
+					&& ValueCodecNs::LegacyBridge::WriteBits(Optional, ReturnAddress, Kind, Value->Bits);
+			}
+			case EFrameCellMode::TopEnum:
+			{
+				if (!IsInGameThread() || ReturnAddress == nullptr || FunctionPtr == nullptr)
+				{
+					return false;
+				}
+				FProperty* Property = FindReturnProperty(Function);
+				if (!IsExactParamElementEnumProperty(Property))
+				{
+					return false;
+				}
+				return ValueCodecNs::LegacyBridge::WriteBits(
+					Property, ReturnAddress, static_cast<uint32>(EScalarKind::Enum), Value->Bits);
+			}
+			default:
+				return false;
+			}
+		}
+
+		return false;
+	}
+
+	RUREAL_API bool ValueCodecFrameContainerOp(
+		uint8* Params,
+		void* FunctionPtr,
+		uint8* ReturnAddress,
+		uint32 Target,
+		int32 ParamIndex,
+		uint32 Op,
+		uint32 Access,
+		int32 Length,
+		const Rureal::Interop::FRsScriptValue* Key,
+		const Rureal::Interop::FRsScriptValue* Value,
+		int32* OutCount,
+		ValueCodecNs::FRsValueError* Error)
+	{
+		if (Error == nullptr)
+		{
+			return false;
+		}
+		ClearCellError(Error);
+		if (OutCount != nullptr)
+		{
+			*OutCount = Op == static_cast<uint32>(EFrameContainerOp::Length) ? 0 : 0;
+		}
+		UFunction* Function = static_cast<UFunction*>(FunctionPtr);
+		UFunction* ReturnFunction = Function;
+
+		if (Target == 0)
+		{
+			if (Op == static_cast<uint32>(EFrameContainerOp::Length))
+			{
+				if (Access == 0)
+				{
+					uint8* Data = nullptr;
+					FArrayProperty* Array = FindArrayParam(Params, Function, ParamIndex, Data);
+					if (Array == nullptr)
+					{
+						if (OutCount != nullptr) *OutCount = 0;
+						return false;
+					}
+					if (OutCount != nullptr) *OutCount = FScriptArrayHelper(Array, Data).Num();
+					return true;
+				}
+				FProperty* Property = FindParamProperty(Function, ParamIndex);
+				if (Access == 1 || Access == 2)
+				{
+					FMapProperty* Map = CastField<FMapProperty>(Property);
+					if (Map == nullptr || Params == nullptr)
+					{
+						if (OutCount != nullptr) *OutCount = 0;
+						return false;
+					}
+					if (OutCount != nullptr)
+					{
+						*OutCount = FScriptMapHelper(Map, Property->ContainerPtrToValuePtr<uint8>(Params)).Num();
+					}
+					return true;
+				}
+				if (Access == 3)
+				{
+					FSetProperty* Set = CastField<FSetProperty>(Property);
+					if (Set == nullptr || Params == nullptr)
+					{
+						if (OutCount != nullptr) *OutCount = 0;
+						return false;
+					}
+					if (OutCount != nullptr)
+					{
+						*OutCount = FScriptSetHelper(Set, Property->ContainerPtrToValuePtr<uint8>(Params)).Num();
+					}
+					return true;
+				}
+				if (OutCount != nullptr) *OutCount = 0;
+				return false;
+			}
+			if (Op == static_cast<uint32>(EFrameContainerOp::Resize))
+			{
+				if (Access != 0)
+				{
+					return false;
+				}
+				uint8* Data = nullptr;
+				FArrayProperty* Array = FindArrayParam(Params, Function, ParamIndex, Data);
+				if (Array == nullptr)
+				{
+					return false;
+				}
+				FScriptArrayHelper(Array, Data).Resize(FMath::Max(0, Length));
+				return true;
+			}
+			if (Op == static_cast<uint32>(EFrameContainerOp::Clear))
+			{
+				FProperty* Property = FindParamProperty(Function, ParamIndex);
+				if (Access == 1 || Access == 2)
+				{
+					FMapProperty* Map = CastField<FMapProperty>(Property);
+					if (Map == nullptr || Params == nullptr)
+					{
+						return false;
+					}
+					FScriptMapHelper(Map, Property->ContainerPtrToValuePtr<uint8>(Params)).EmptyValues();
+					return true;
+				}
+				if (Access == 3)
+				{
+					FSetProperty* Set = CastField<FSetProperty>(Property);
+					if (Set == nullptr || Params == nullptr)
+					{
+						return false;
+					}
+					FScriptSetHelper(Set, Property->ContainerPtrToValuePtr<uint8>(Params)).EmptyElements();
+					return true;
+				}
+				return false;
+			}
+			if (Op == static_cast<uint32>(EFrameContainerOp::AddMap))
+			{
+				FProperty* Property = FindParamProperty(Function, ParamIndex);
+				FMapProperty* Map = CastField<FMapProperty>(Property);
+				if (Map == nullptr || Params == nullptr || Key == nullptr || Value == nullptr)
+				{
+					return false;
+				}
+				FScriptMapHelper Helper(Map, Property->ContainerPtrToValuePtr<uint8>(Params));
+				if (Map->KeyProp == nullptr || Map->ValueProp == nullptr)
+				{
+					return false;
+				}
+				void* KeyData = Map->KeyProp->AllocateAndInitializeValue();
+				void* ValueData = Map->ValueProp->AllocateAndInitializeValue();
+				const bool bApplied = ApplyScriptValue(Map->KeyProp, static_cast<uint8*>(KeyData), Key)
+					&& ApplyScriptValue(Map->ValueProp, static_cast<uint8*>(ValueData), Value);
+				if (bApplied)
+				{
+					Helper.AddPair(KeyData, ValueData);
+				}
+				Map->KeyProp->DestroyAndFreeValue(KeyData);
+				Map->ValueProp->DestroyAndFreeValue(ValueData);
+				return bApplied;
+			}
+			if (Op == static_cast<uint32>(EFrameContainerOp::AddSet))
+			{
+				FProperty* Property = FindParamProperty(Function, ParamIndex);
+				FSetProperty* Set = CastField<FSetProperty>(Property);
+				if (Set == nullptr || Params == nullptr || Value == nullptr)
+				{
+					return false;
+				}
+				FScriptSetHelper Helper(Set, Property->ContainerPtrToValuePtr<uint8>(Params));
+				if (Set->ElementProp == nullptr)
+				{
+					return false;
+				}
+				void* ElementData = Set->ElementProp->AllocateAndInitializeValue();
+				const bool bApplied = ApplyScriptValue(Set->ElementProp, static_cast<uint8*>(ElementData), Value);
+				if (bApplied)
+				{
+					Helper.AddElement(ElementData);
+				}
+				Set->ElementProp->DestroyAndFreeValue(ElementData);
+				return bApplied;
+			}
+			return false;
+		}
+
+		if (Target == 1)
+		{
+			FProperty* ReturnProperty = FindReturnProperty(ReturnFunction);
+			if (Op == static_cast<uint32>(EFrameContainerOp::Length))
+			{
+				if (Access == 0)
+				{
+					FArrayProperty* Array = CastField<FArrayProperty>(ReturnProperty);
+					if (Array == nullptr || ReturnAddress == nullptr)
+					{
+						if (OutCount != nullptr) *OutCount = 0;
+						return false;
+					}
+					if (OutCount != nullptr) *OutCount = FScriptArrayHelper(Array, ReturnAddress).Num();
+					return true;
+				}
+				if (Access == 1 || Access == 2)
+				{
+					FMapProperty* Map = CastField<FMapProperty>(ReturnProperty);
+					if (Map == nullptr || ReturnAddress == nullptr)
+					{
+						if (OutCount != nullptr) *OutCount = 0;
+						return false;
+					}
+					if (OutCount != nullptr) *OutCount = FScriptMapHelper(Map, ReturnAddress).Num();
+					return true;
+				}
+				if (Access == 3)
+				{
+					FSetProperty* Set = CastField<FSetProperty>(ReturnProperty);
+					if (Set == nullptr || ReturnAddress == nullptr)
+					{
+						if (OutCount != nullptr) *OutCount = 0;
+						return false;
+					}
+					if (OutCount != nullptr) *OutCount = FScriptSetHelper(Set, ReturnAddress).Num();
+					return true;
+				}
+				if (OutCount != nullptr) *OutCount = 0;
+				return false;
+			}
+			if (Op == static_cast<uint32>(EFrameContainerOp::Resize))
+			{
+				if (Access != 0)
+				{
+					return false;
+				}
+				FArrayProperty* Array = CastField<FArrayProperty>(ReturnProperty);
+				if (Array == nullptr || ReturnAddress == nullptr || Array->Inner == nullptr || Length < 0)
+				{
+					return false;
+				}
+				FScriptArrayHelper(Array, ReturnAddress).Resize(Length);
+				return true;
+			}
+			if (Op == static_cast<uint32>(EFrameContainerOp::Clear))
+			{
+				if (Access == 1 || Access == 2)
+				{
+					FMapProperty* Map = CastField<FMapProperty>(ReturnProperty);
+					if (Map == nullptr || ReturnAddress == nullptr)
+					{
+						return false;
+					}
+					FScriptMapHelper(Map, ReturnAddress).EmptyValues();
+					return true;
+				}
+				if (Access == 3)
+				{
+					FSetProperty* Set = CastField<FSetProperty>(ReturnProperty);
+					if (Set == nullptr || ReturnAddress == nullptr)
+					{
+						return false;
+					}
+					FScriptSetHelper(Set, ReturnAddress).EmptyElements();
+					return true;
+				}
+				return false;
+			}
+			if (Op == static_cast<uint32>(EFrameContainerOp::AddMap))
+			{
+				FMapProperty* Map = CastField<FMapProperty>(ReturnProperty);
+				if (Map == nullptr || ReturnAddress == nullptr || Key == nullptr || Value == nullptr)
+				{
+					return false;
+				}
+				void* KeyData = Map->KeyProp->AllocateAndInitializeValue();
+				void* ValueData = Map->ValueProp->AllocateAndInitializeValue();
+				const bool bApplied = ApplyScriptValue(Map->KeyProp, static_cast<uint8*>(KeyData), Key)
+					&& ApplyScriptValue(Map->ValueProp, static_cast<uint8*>(ValueData), Value);
+				if (bApplied)
+				{
+					FScriptMapHelper(Map, ReturnAddress).AddPair(KeyData, ValueData);
+				}
+				Map->KeyProp->DestroyAndFreeValue(KeyData);
+				Map->ValueProp->DestroyAndFreeValue(ValueData);
+				return bApplied;
+			}
+			if (Op == static_cast<uint32>(EFrameContainerOp::AddSet))
+			{
+				FSetProperty* Set = CastField<FSetProperty>(ReturnProperty);
+				if (Set == nullptr || ReturnAddress == nullptr || Value == nullptr)
+				{
+					return false;
+				}
+				void* ElementData = Set->ElementProp->AllocateAndInitializeValue();
+				const bool bApplied = ApplyScriptValue(Set->ElementProp, static_cast<uint8*>(ElementData), Value);
+				if (bApplied)
+				{
+					FScriptSetHelper(Set, ReturnAddress).AddElement(ElementData);
+				}
+				Set->ElementProp->DestroyAndFreeValue(ElementData);
+				return bApplied;
+			}
+			return false;
+		}
+
+		return false;
+	}
+
+	RUREAL_API bool ValueCodecFrameElementSchema(
+		void* FunctionPtr,
+		int32 ParamIndex,
+		uint32 Kind,
+		uint32 Access,
+		bool bOptional,
+		uint32 Mode,
+		ValueCodecNs::FRsValueError* Error)
+	{
+		ClearCellError(Error);
+		const FProperty* Leaf = FindParamElementSchemaLeaf(FunctionPtr, ParamIndex, Access, bOptional);
+		const auto SchemaMode = static_cast<EFrameSchemaMode>(Mode);
+		if (SchemaMode == EFrameSchemaMode::Text)
+		{
+			const auto TextKind = static_cast<EScalarKind>(Kind);
+			if (TextKind != EScalarKind::String && TextKind != EScalarKind::Name
+				&& TextKind != EScalarKind::Text)
+			{
+				return false;
+			}
+			return IsExactTextProperty(Leaf, TextKind);
+		}
+		const auto ScalarKind = static_cast<EScalarKind>(Kind);
+		if (ScalarKind == EScalarKind::Enum)
+		{
+			return IsExactParamElementEnumProperty(Leaf);
+		}
+		return ValueCodecNs::PropertyMatchesScalarKind(Leaf, ScalarKind);
+	}
+
 #include "../../../../Rust/crates/rureal-core/keyed_bindings_rsscript.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_rsscript_framecells.inl"
 }

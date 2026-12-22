@@ -8,6 +8,7 @@ use core::ffi::c_char;
 use rureal_sys as sys;
 
 use crate::script::class::StructSync;
+use crate::script::dynamic;
 use crate::script::structure::{ScriptStructBlittable, ScriptStructInfo};
 use crate::script::value::{Path, PropertyValueEncoder, RurealValue};
 
@@ -71,15 +72,43 @@ impl FRandomStream {
 
 impl StructSync for FRandomStream {
     fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.initial_seed = i32::read_property(object_id, &path.with_field("InitialSeed"));
-        self.seed = i32::read_property(object_id, &path.with_field("Seed"));
+        self.initial_seed = dynamic::read_field(object_id, property_name, "InitialSeed");
+        self.seed = dynamic::read_field(object_id, property_name, "Seed");
+    }
+
+    fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+        let Some(initial_seed) =
+            dynamic::try_read_field::<i32>(object_id, property_name, "InitialSeed")
+        else {
+            return false;
+        };
+        let Some(seed) = dynamic::try_read_field::<i32>(object_id, property_name, "Seed") else {
+            return false;
+        };
+        self.initial_seed = initial_seed;
+        self.seed = seed;
+        true
     }
 
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.initial_seed.write_property(object_id, &path.with_field("InitialSeed"));
-        self.seed.write_property(object_id, &path.with_field("Seed"));
+        dynamic::write_field(object_id, property_name, "InitialSeed", &self.initial_seed);
+        dynamic::write_field(object_id, property_name, "Seed", &self.seed);
+    }
+
+    fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        dynamic::try_write_field_bits(
+            object_id,
+            property_name,
+            "InitialSeed",
+            sys::SCRIPT_TYPE_INT32,
+            self.initial_seed as i64 as u64,
+        ) && dynamic::try_write_field_bits(
+            object_id,
+            property_name,
+            "Seed",
+            sys::SCRIPT_TYPE_INT32,
+            self.seed as i64 as u64,
+        )
     }
 }
 
@@ -91,6 +120,13 @@ impl RurealValue for FRandomStream {
             initial_seed: i32::read_property(object_id, &path.with_field("InitialSeed")),
             seed: i32::read_property(object_id, &path.with_field("Seed")),
         }
+    }
+
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        Some(Self {
+            initial_seed: i32::try_read_property(object_id, &path.with_field("InitialSeed"))?,
+            seed: i32::try_read_property(object_id, &path.with_field("Seed"))?,
+        })
     }
 
     fn write_property(&self, object_id: u64, path: &Path) {
@@ -118,6 +154,117 @@ unsafe impl ScriptStructBlittable for FRandomStream {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CStr;
+    use std::sync::LazyLock;
+
+    use crate::binds::{ReflectionBinds, delegate_test_support::with_reflection};
+
+    unsafe extern "C" fn path_read(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        out: *mut sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if out.is_null()
+            || path.is_null()
+            || kind != sys::SCRIPT_TYPE_INT32
+            || mode != sys::VALUE_MODE_BITS as u32
+        {
+            return false;
+        }
+        // SAFETY: The host lends a live path and writes only into the provided payload.
+        unsafe {
+            let path = &*path;
+            let field = if path.field.is_null() {
+                ""
+            } else {
+                match CStr::from_ptr(path.field).to_str() {
+                    Ok(field) => field,
+                    Err(_) => return false,
+                }
+            };
+            let value = match (object_id, field) {
+                (1, "InitialSeed" | "Seed") => 0,
+                (2, "InitialSeed") => 7,
+                (2, "Seed") => -9,
+                _ => return false,
+            };
+            (*out).bits = value as i64 as u64;
+        }
+        true
+    }
+
+    unsafe extern "C" fn path_write(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        payload: *const sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if object_id != 2
+            || path.is_null()
+            || payload.is_null()
+            || kind != sys::SCRIPT_TYPE_INT32
+            || mode != sys::VALUE_MODE_BITS as u32
+        {
+            return false;
+        }
+        // SAFETY: The host lends a live path and reads only the provided payload.
+        unsafe {
+            let path = &*path;
+            let field = if path.field.is_null() {
+                ""
+            } else {
+                match CStr::from_ptr(path.field).to_str() {
+                    Ok(field) => field,
+                    Err(_) => return false,
+                }
+            };
+            matches!(field, "InitialSeed" | "Seed")
+        }
+    }
+
+    static REFLECTION: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+        let mut reflection = ReflectionBinds::unused_for_test();
+        reflection.value_codec_reflection_path_read = path_read;
+        reflection.value_codec_reflection_path_write = path_write;
+        reflection
+    });
+
+    #[test]
+    fn checked_sync_and_read_accept_zero_and_report_host_failures() {
+        with_reflection(&REFLECTION, || {
+            let mut stream = FRandomStream::new(99);
+            assert!(stream.try_sync_from_host(1, "Stream"));
+            assert_eq!(stream, FRandomStream::default());
+            assert!(stream.try_sync_from_host(2, "Stream"));
+            assert_eq!(stream.initial_seed(), 7);
+            assert_eq!(stream.seed(), -9);
+            assert!(!stream.try_sync_from_host(3, "Stream"));
+            assert_eq!(stream.initial_seed(), 7);
+            assert_eq!(stream.seed(), -9);
+            assert!(stream.try_sync_to_host(2, "Stream"));
+            assert!(!stream.try_sync_to_host(3, "Stream"));
+
+            let path = Path::new("Stream");
+            assert_eq!(FRandomStream::try_read_property(1, &path), Some(FRandomStream::default()));
+            assert_eq!(
+                FRandomStream::try_read_property(2, &path),
+                Some(FRandomStream {
+                    initial_seed: 7,
+                    seed: -9,
+                })
+            );
+            assert_eq!(FRandomStream::try_read_property(3, &path), None);
+        });
+    }
 
     #[test]
     fn new_sets_initial_and_current_seed() {

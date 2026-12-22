@@ -264,7 +264,7 @@ fn direct(object: ObjectPtr, getter: ActorGetter) -> Option<(f64, f64, f64)> {
         return None;
     }
     // SAFETY: 此键只比较地址，不解引用传入值，也不保留该地址。
-    let id = unsafe { identify(object.raw().cast_const(), expected) };
+    let id = unsafe { identify(object.raw_ptr().cast_const(), expected) };
     read_with(id, expected, Mode::DirectOnly, |direct| getter.resolve(direct, expected))
         .ok()
         .map(|read| read.value)

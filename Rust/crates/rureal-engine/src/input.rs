@@ -7,6 +7,7 @@ use core::ffi::c_char;
 use core::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
 use rureal_core::script::StructSync;
+use rureal_core::script::dynamic;
 use rureal_core::script::structure::ScriptStructInfo;
 use rureal_core::script::value::{Path, RurealValue};
 use rureal_sys as sys;
@@ -26,6 +27,12 @@ pub enum EInputActionValueType {
     Axis2D = 2,
     /// 三维轴。
     Axis3D = 3,
+}
+
+impl rureal_core::script::types::ScriptTypeMeta for EInputActionValueType {
+    const KIND: u32 = sys::SCRIPT_TYPE_ENUM;
+    const PATH: &'static str = "/Script/EnhancedInput.EInputActionValueType";
+    const PATH_PTR: *const c_char = c"/Script/EnhancedInput.EInputActionValueType".as_ptr();
 }
 
 impl EInputActionValueType {
@@ -195,25 +202,57 @@ impl SubAssign for FInputActionValue {
 
 impl StructSync for FInputActionValue {
     fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
         self.value = FVector::new(
-            f64::read_property(object_id, &path.with_field("Value.X")),
-            f64::read_property(object_id, &path.with_field("Value.Y")),
-            f64::read_property(object_id, &path.with_field("Value.Z")),
+            dynamic::read_field(object_id, property_name, "Value.X"),
+            dynamic::read_field(object_id, property_name, "Value.Y"),
+            dynamic::read_field(object_id, property_name, "Value.Z"),
         );
-        self.value_type = EInputActionValueType::from_i32(i32::read_property(
+        self.value_type = EInputActionValueType::from_i32(dynamic::read_field::<i32>(
             object_id,
-            &path.with_field("ValueType"),
+            property_name,
+            "ValueType",
         ))
         .unwrap_or_default();
     }
 
+    fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+        let next = (|| -> Option<Self> {
+            let value = FVector::new(
+                dynamic::try_read_field::<f64>(object_id, property_name, "Value.X")?,
+                dynamic::try_read_field::<f64>(object_id, property_name, "Value.Y")?,
+                dynamic::try_read_field::<f64>(object_id, property_name, "Value.Z")?,
+            );
+            let value_type = EInputActionValueType::from_i32(dynamic::try_read_field::<i32>(
+                object_id,
+                property_name,
+                "ValueType",
+            )?)?;
+            Some(Self {
+                value,
+                value_type,
+            })
+        })();
+        let Some(next) = next else {
+            return false;
+        };
+        *self = next;
+        true
+    }
+
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.value.x.write_property(object_id, &path.with_field("Value.X"));
-        self.value.y.write_property(object_id, &path.with_field("Value.Y"));
-        self.value.z.write_property(object_id, &path.with_field("Value.Z"));
-        (self.value_type as i32).write_property(object_id, &path.with_field("ValueType"));
+        dynamic::write_field(object_id, property_name, "Value.X", &self.value.x);
+        dynamic::write_field(object_id, property_name, "Value.Y", &self.value.y);
+        dynamic::write_field(object_id, property_name, "Value.Z", &self.value.z);
+        let value_type = self.value_type as i32;
+        dynamic::write_field(object_id, property_name, "ValueType", &value_type);
+    }
+
+    fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        let value_type = self.value_type as i32;
+        dynamic::try_write_field(object_id, property_name, "Value.X", &self.value.x)
+            && dynamic::try_write_field(object_id, property_name, "Value.Y", &self.value.y)
+            && dynamic::try_write_field(object_id, property_name, "Value.Z", &self.value.z)
+            && dynamic::try_write_field(object_id, property_name, "ValueType", &value_type)
     }
 }
 
@@ -243,6 +282,12 @@ impl RurealValue for FInputActionValue {
     }
 }
 
+impl rureal_core::script::types::ScriptTypeMeta for FInputActionValue {
+    const KIND: u32 = sys::SCRIPT_TYPE_STRUCT;
+    const PATH: &'static str = "/Script/EnhancedInput.InputActionValue";
+    const PATH_PTR: *const c_char = c"/Script/EnhancedInput.InputActionValue".as_ptr();
+}
+
 impl ScriptStructInfo for FInputActionValue {
     const ENGINE_NAME: &'static str = "InputActionValue";
     const ENGINE_PATH: &'static str = "/Script/EnhancedInput.InputActionValue";
@@ -254,6 +299,48 @@ impl ScriptStructInfo for FInputActionValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_input_action_value_sync_accepts_zero_and_propagates_failures() {
+        crate::test_support::ensure_mock_host();
+        let _ = crate::test_support::take_writes();
+        let mut value = FInputActionValue::axis2d(9.0, 9.0);
+
+        assert!(value.try_sync_from_host(1, "Input"));
+        assert_eq!(value, FInputActionValue::boolean(false));
+        assert_eq!(value.value, FVector::ZERO);
+        assert!(value.is_boolean());
+
+        assert!(value.try_sync_from_host(2, "Input"));
+        assert_eq!(value, FInputActionValue::axis3d(1.0, 2.0, 3.0));
+
+        let before = value;
+        assert!(!value.try_sync_from_host(3, "Input"));
+        assert_eq!(value, before);
+        assert!(!value.try_sync_from_host(4, "Input"));
+        assert_eq!(value, before, "partial read failure must not commit defaults");
+        assert!(!value.try_sync_from_host(5, "Input"));
+        assert_eq!(value, before, "invalid enum value must fail without default fallback");
+
+        let _ = crate::test_support::take_writes();
+        assert!(value.try_sync_to_host(2, "Input"));
+        let writes = crate::test_support::take_writes();
+        assert_eq!(writes.len(), 4);
+        assert!(writes.iter().any(|write| write.field == "Value.Y" && write.number == 2.0));
+        assert!(writes.iter().any(|write| write.field == "ValueType" && write.bits == 3));
+
+        let _ = crate::test_support::take_writes();
+        assert!(!value.try_sync_to_host(3, "Input"));
+        assert_eq!(crate::test_support::take_writes().len(), 1);
+
+        let _ = crate::test_support::take_writes();
+        assert!(!value.try_sync_to_host(4, "Input"));
+        let partial = crate::test_support::take_writes();
+        assert_eq!(partial.len(), 4);
+        let last = partial.last().expect("last write attempt");
+        assert_eq!(last.field, "ValueType");
+        assert_eq!(last.bits, 3, "rejected write must carry the real value");
+    }
 
     #[test]
     fn constructors_match_types() {

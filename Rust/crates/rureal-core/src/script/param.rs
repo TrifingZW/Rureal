@@ -14,6 +14,7 @@ use rureal_sys as sys;
 
 use crate::binding::object::UObj;
 use crate::binds;
+use crate::script::cell;
 use crate::script::container::{RsArray, RsMap, RsSet, RurealKey};
 use crate::script::structure::ScriptStructBlittable;
 use crate::script::value::{OwnedScriptValue, ScriptEnum, ToOwnedScriptValue};
@@ -60,39 +61,6 @@ fn function(context: *const sys::RsScriptCallContext) -> Option<*mut c_void> {
     (!function.is_null()).then_some(function.cast_mut())
 }
 
-macro_rules! lazy_reflection_bind {
-    ($name:ident, $binding:ident, $function:ident => $ty:ident) => {
-        fn $name() -> Option<binds::keyed::$binding::$ty> {
-            static BIND: std::sync::OnceLock<Option<binds::keyed::$binding::$ty>> =
-                std::sync::OnceLock::new();
-            binds::cached_optional(&BIND, || binds::keyed::$binding::$function.resolve_optional())
-        }
-    };
-}
-
-lazy_reflection_bind!(param_object_by_offset, Bind_RsScript, GetParamObjectByOffset => GetParamObjectByOffsetFn);
-lazy_reflection_bind!(set_param_object_by_offset, Bind_RsScript, SetParamObjectByOffset => SetParamObjectByOffsetFn);
-lazy_reflection_bind!(set_return_object, Bind_RsScript, SetReturnObject => SetReturnObjectFn);
-
-lazy_reflection_bind!(get_param_optional_state_checked, Bind_RsScript, GetParamOptionalStateChecked => GetParamOptionalStateCheckedFn);
-lazy_reflection_bind!(get_param_optional_enum_checked, Bind_RsScript, GetParamOptionalEnumChecked => GetParamOptionalEnumCheckedFn);
-lazy_reflection_bind!(get_param_enum_checked, Bind_RsScript, GetParamEnumChecked => GetParamEnumCheckedFn);
-lazy_reflection_bind!(set_param_enum_checked, Bind_RsScript, SetParamEnumChecked => SetParamEnumCheckedFn);
-lazy_reflection_bind!(set_return_enum_checked, Bind_RsScript, SetReturnEnumChecked => SetReturnEnumCheckedFn);
-lazy_reflection_bind!(get_param_optional_scalar_checked, Bind_RsScript, GetParamOptionalScalarChecked => GetParamOptionalScalarCheckedFn);
-lazy_reflection_bind!(get_param_optional_object_checked, Bind_RsScript, GetParamOptionalObjectChecked => GetParamOptionalObjectCheckedFn);
-lazy_reflection_bind!(get_param_optional_text_checked, Bind_RsScript, GetParamOptionalTextChecked => GetParamOptionalTextCheckedFn);
-lazy_reflection_bind!(get_param_optional_bits, Bind_RsScript, GetParamOptionalBits => GetParamOptionalBitsFn);
-lazy_reflection_bind!(set_param_optional_bits, Bind_RsScript, SetParamOptionalBits => SetParamOptionalBitsFn);
-lazy_reflection_bind!(set_return_optional_bits, Bind_RsScript, SetReturnOptionalBits => SetReturnOptionalBitsFn);
-
-lazy_reflection_bind!(get_param_element_bits_checked, Bind_RsScript, GetParamElementBitsChecked => GetParamElementBitsCheckedFn);
-lazy_reflection_bind!(get_param_element_bits_checked_v2, Bind_RsScript, GetParamElementBitsCheckedV2 => GetParamElementBitsCheckedV2Fn);
-lazy_reflection_bind!(get_param_element_object_checked, Bind_RsScript, GetParamElementObjectChecked => GetParamElementObjectCheckedFn);
-lazy_reflection_bind!(get_param_element_text_checked, Bind_RsScript, GetParamElementTextChecked => GetParamElementTextCheckedFn);
-lazy_reflection_bind!(check_param_element_text_schema, Bind_RsScript, CheckParamElementTextSchema => CheckParamElementTextSchemaFn);
-lazy_reflection_bind!(check_param_element_scalar_schema, Bind_RsScript, CheckParamElementScalarSchema => CheckParamElementScalarSchemaFn);
-
 macro_rules! read_scalar {
     ($name:ident, $ty:ty) => {
         /// # Safety
@@ -129,18 +97,33 @@ pub unsafe fn read_enum_discriminant(
         return None;
     };
     #[cfg(test)]
-    let read = tests::enum_param_override().unwrap_or_else(get_param_enum_checked);
-    #[cfg(not(test))]
-    let read = get_param_enum_checked();
-    let read = read?;
-
-    let mut bits = 0u64;
-    // SAFETY: The frame is live and the host validates the parameter slot and its enum metadata.
-    if unsafe { read(params, function, index, &mut bits) } {
-        Some(bits as i64)
-    } else {
-        None
+    if let Some(override_binding) = tests::enum_param_override() {
+        let read = override_binding?;
+        let mut bits = 0u64;
+        // SAFETY: The frame is live and the host validates the parameter slot and its enum metadata.
+        return if unsafe { read(params, function, index, &mut bits) } {
+            Some(bits as i64)
+        } else {
+            None
+        };
     }
+
+    let reflection = binds::reflection()?;
+    let (ok, payload) = cell::frame_read(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        0,
+        cell::FRAME_MODE_TOP_ENUM,
+        ptr::null_mut(),
+        0,
+    );
+    ok.then_some(payload.bits as i64)
 }
 
 /// Writes an enum output parameter using the host's reflected slot width.
@@ -160,14 +143,34 @@ pub unsafe fn write_param_enum(
         return false;
     };
     #[cfg(test)]
-    let write = tests::set_param_enum_override().unwrap_or_else(set_param_enum_checked);
-    #[cfg(not(test))]
-    let write = set_param_enum_checked();
-    let Some(write) = write else {
+    if let Some(override_binding) = tests::set_param_enum_override() {
+        let Some(write) = override_binding else {
+            return false;
+        };
+        // SAFETY: The frame is live and the host validates the parameter slot and its enum metadata.
+        return unsafe { write(params, function, index, value as u64) };
+    }
+
+    let Some(reflection) = binds::reflection() else {
         return false;
     };
-    // SAFETY: The frame is live and the host validates the parameter slot and its enum metadata.
-    unsafe { write(params, function, index, value as u64) }
+    let payload = sys::RsValuePayload {
+        bits: value as u64,
+        ..sys::RsValuePayload::default()
+    };
+    cell::frame_write(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        0,
+        cell::FRAME_MODE_TOP_ENUM,
+        &payload,
+    )
 }
 
 /// Writes an enum return value using the host's reflected slot width.
@@ -180,14 +183,34 @@ pub unsafe fn write_return_enum(context: *const sys::RsScriptCallContext, value:
         return false;
     };
     #[cfg(test)]
-    let write = tests::set_return_enum_override().unwrap_or_else(set_return_enum_checked);
-    #[cfg(not(test))]
-    let write = set_return_enum_checked();
-    let Some(write) = write else {
+    if let Some(override_binding) = tests::set_return_enum_override() {
+        let Some(write) = override_binding else {
+            return false;
+        };
+        // SAFETY: The return slot belongs to the live call frame, and the host validates its enum metadata.
+        return unsafe { write(address, function, value as u64) };
+    }
+
+    let Some(reflection) = binds::reflection() else {
         return false;
     };
-    // SAFETY: The return slot belongs to the live call frame, and the host validates its enum metadata.
-    unsafe { write(address, function, value as u64) }
+    let payload = sys::RsValuePayload {
+        bits: value as u64,
+        ..sys::RsValuePayload::default()
+    };
+    cell::frame_write(
+        reflection,
+        ptr::null_mut(),
+        function,
+        address,
+        cell::FRAME_TARGET_RETURN,
+        0,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        0,
+        cell::FRAME_MODE_TOP_ENUM,
+        &payload,
+    )
 }
 
 read_scalar!(read_u32, u32);
@@ -226,9 +249,24 @@ pub unsafe fn read_object(
 
     // The host validates the actual FProperty against the declared kind and performs
     // property-specific object/weak/lazy/interface extraction.
-    if let (Some(read), Some(function)) = (param_object_by_offset(), function(context)) {
-        // SAFETY: 函数和参数帧由宿主在本次调用期间持有。
-        return unsafe { read(function, params, offset, kind) };
+    if let (Some(reflection), Some(function)) = (binds::reflection(), function(context))
+        && reflection.value_codec_frame_cell_read.is_some()
+    {
+        let (_, payload) = cell::frame_read(
+            reflection,
+            params,
+            function,
+            ptr::null_mut(),
+            cell::FRAME_TARGET_PARAM_BY_OFFSET,
+            offset,
+            -1,
+            cell::FRAME_ACCESS_TOP,
+            kind,
+            cell::MODE_OBJECT,
+            ptr::null_mut(),
+            0,
+        );
+        return payload.object_id;
     }
     legacy_object_id(params, offset, kind)
 }
@@ -748,9 +786,26 @@ pub unsafe fn write_param_object(
         return false;
     };
 
-    if let (Some(write), Some(function)) = (set_param_object_by_offset(), function(context)) {
-        // SAFETY: 函数和参数帧由宿主在本次调用期间持有。
-        return unsafe { write(function, params, offset, kind, value) };
+    if let (Some(reflection), Some(function)) = (binds::reflection(), function(context)) {
+        if reflection.value_codec_frame_cell_write.is_some() {
+            let payload = sys::RsValuePayload {
+                object_id: value,
+                ..sys::RsValuePayload::default()
+            };
+            return cell::frame_write(
+                reflection,
+                params,
+                function,
+                ptr::null_mut(),
+                cell::FRAME_TARGET_PARAM_BY_OFFSET,
+                offset,
+                -1,
+                cell::FRAME_ACCESS_TOP,
+                kind,
+                cell::MODE_OBJECT,
+                &payload,
+            );
+        }
     }
 
     let Some(pointer) = legacy_object_pointer(kind, value) else {
@@ -774,9 +829,26 @@ pub unsafe fn write_return_object(
         return false;
     };
 
-    if let (Some(write), Some(function)) = (set_return_object(), function(context)) {
-        // SAFETY: 返回槽与函数由宿主在本次调用期间持有。
-        return unsafe { write(function, address, kind, value) };
+    if let (Some(reflection), Some(function)) = (binds::reflection(), function(context)) {
+        if reflection.value_codec_frame_cell_write.is_some() {
+            let payload = sys::RsValuePayload {
+                object_id: value,
+                ..sys::RsValuePayload::default()
+            };
+            return cell::frame_write(
+                reflection,
+                ptr::null_mut(),
+                function,
+                address,
+                cell::FRAME_TARGET_RETURN,
+                0,
+                -1,
+                cell::FRAME_ACCESS_TOP,
+                kind,
+                cell::MODE_OBJECT,
+                &payload,
+            );
+        }
     }
 
     let Some(pointer) = legacy_object_pointer(kind, value) else {
@@ -936,14 +1008,22 @@ pub unsafe fn param_array_length(context: *const sys::RsScriptCallContext, index
         return 0;
     };
 
-    // SAFETY: 宿主解析该参数属性及其数组辅助函数。
-    unsafe {
-        (reflection.get_param_array_length)(
-            context.params,
-            context.function as *mut core::ffi::c_void,
-            index as i32,
-        )
-    }
+    let mut count = 0;
+    cell::frame_container_op(
+        reflection,
+        context.params,
+        context.function as *mut core::ffi::c_void,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        cell::FRAME_CONTAINER_OP_LENGTH,
+        cell::FRAME_ACCESS_ARRAY,
+        0,
+        ptr::null(),
+        ptr::null(),
+        &mut count,
+    );
+    count
 }
 
 /// 调整数组函数参数的大小。
@@ -965,15 +1045,21 @@ pub unsafe fn resize_param_array(
         return false;
     };
 
-    // SAFETY: 宿主解析该参数属性及其数组辅助函数。
-    unsafe {
-        (reflection.resize_param_array)(
-            context.params,
-            context.function as *mut core::ffi::c_void,
-            index as i32,
-            length,
-        )
-    }
+    let mut count = 0;
+    cell::frame_container_op(
+        reflection,
+        context.params,
+        context.function as *mut core::ffi::c_void,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        cell::FRAME_CONTAINER_OP_RESIZE,
+        cell::FRAME_ACCESS_ARRAY,
+        length,
+        ptr::null(),
+        ptr::null(),
+        &mut count,
+    )
 }
 
 /// 可选参数是否已设置。
@@ -988,8 +1074,21 @@ pub unsafe fn is_param_optional_set(
         return false;
     };
 
-    // SAFETY: 宿主按描述符解析该 optional 参数。
-    unsafe { (reflection.is_param_optional_set)(params, function, index as i32) }
+    let (ok, payload) = cell::frame_read(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        0,
+        cell::FRAME_MODE_OPTIONAL_PRESENCE_UNCHECKED,
+        ptr::null_mut(),
+        0,
+    );
+    ok && payload.is_set
 }
 
 /// Checks whether a top-level Optional is set without conflating an invalid slot with `None`.
@@ -1018,17 +1117,35 @@ fn param_optional_state_checked(
     };
 
     #[cfg(test)]
-    let read = tests::optional_state_override().unwrap_or_else(get_param_optional_state_checked);
-    #[cfg(not(test))]
-    let read = get_param_optional_state_checked();
-    let read = read.ok_or(RurealError::InvalidArgument)?;
-
-    // SAFETY: The caller keeps the frame live; the host validates the Optional slot.
-    match unsafe { read(params, function, index, entry, access) } {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(RurealError::InvalidArgument),
+    if let Some(override_binding) = tests::optional_state_override() {
+        let read = override_binding.ok_or(RurealError::InvalidArgument)?;
+        // SAFETY: The caller keeps the frame live; the host validates the Optional slot.
+        return match unsafe { read(params, function, index, entry, access) } {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(RurealError::InvalidArgument),
+        };
     }
+
+    let reflection = binds::reflection().ok_or(RurealError::InvalidArgument)?;
+    let (ok, payload) = cell::frame_read(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index,
+        entry,
+        access,
+        0,
+        cell::MODE_PRESENCE,
+        ptr::null_mut(),
+        0,
+    );
+    if !ok {
+        return Err(RurealError::InvalidArgument);
+    }
+    Ok(payload.is_set)
 }
 
 /// 清除可选参数，使其变为 `None`。
@@ -1040,8 +1157,20 @@ pub unsafe fn clear_param_optional(context: *const sys::RsScriptCallContext, ind
         return false;
     };
 
-    // SAFETY: 宿主按描述符解析该 optional 参数。
-    unsafe { (reflection.clear_param_optional)(params, function, index as i32) }
+    let payload = sys::RsValuePayload::default();
+    cell::frame_write(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        0,
+        cell::MODE_PRESENCE,
+        &payload,
+    )
 }
 
 fn param_optional_bits(
@@ -1054,12 +1183,29 @@ fn param_optional_bits(
     else {
         return Err(RurealError::InvalidArgument);
     };
-    let read = get_param_optional_bits().ok_or(RurealError::InvalidArgument)?;
-
-    let mut bits = 0;
-    // SAFETY: The host owns the call frame, and `bits` is writable for the call.
-    let status = unsafe { read(params, function, index, kind, &mut bits) };
-    decode_optional_bits(status, bits)
+    let reflection = binds::reflection().ok_or(RurealError::InvalidArgument)?;
+    let (ok, payload) = cell::frame_read(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        kind,
+        cell::FRAME_MODE_OPTIONAL_BITS,
+        ptr::null_mut(),
+        0,
+    );
+    if !ok {
+        return Err(RurealError::InvalidArgument);
+    }
+    if payload.is_set {
+        Ok(Some(payload.bits))
+    } else {
+        Ok(None)
+    }
 }
 
 fn decode_optional_bits(status: i32, bits: u64) -> RurealResult<Option<u64>> {
@@ -1082,15 +1228,40 @@ fn param_optional_scalar_checked(
     };
 
     #[cfg(test)]
-    let read = tests::optional_scalar_override().unwrap_or_else(get_param_optional_scalar_checked);
-    #[cfg(not(test))]
-    let read = get_param_optional_scalar_checked();
-    let read = read.ok_or(RurealError::InvalidArgument)?;
+    if let Some(override_binding) = tests::optional_scalar_override() {
+        let read = override_binding.ok_or(RurealError::InvalidArgument)?;
+        let mut bits = 0;
+        // SAFETY: The frame is live and the host checks the slot type before reading it.
+        let status = unsafe { read(params, function, index, kind, &mut bits) };
+        return decode_optional_bits(status, bits);
+    }
 
-    let mut bits = 0;
-    // SAFETY: The frame is live and the host checks the slot type before reading it.
-    let status = unsafe { read(params, function, index, kind, &mut bits) };
-    decode_optional_bits(status, bits)
+    let reflection = binds::reflection().ok_or(RurealError::InvalidArgument)?;
+    let (ok, payload) = cell::frame_read(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        kind,
+        cell::FRAME_MODE_OPTIONAL_SCALAR,
+        ptr::null_mut(),
+        0,
+    );
+    if !ok {
+        return Err(RurealError::InvalidArgument);
+    }
+    decode_optional_bits(
+        if payload.is_set {
+            1
+        } else {
+            0
+        },
+        payload.bits,
+    )
 }
 
 macro_rules! read_optional_scalar_checked {
@@ -1164,19 +1335,43 @@ pub unsafe fn read_optional_object_checked(
     };
 
     #[cfg(test)]
-    let read = tests::optional_object_override().unwrap_or_else(get_param_optional_object_checked);
-    #[cfg(not(test))]
-    let read = get_param_optional_object_checked();
-    let read = read.ok_or(RurealError::InvalidArgument)?;
-
-    // UE object IDs use positive i32 indices. This cannot be an ID or a null payload.
-    let mut id = u64::MAX;
-    // SAFETY: The frame is live and the host checks the slot type before reading it.
-    let status = unsafe { read(params, function, index, kind, &mut id) };
-    match decode_optional_bits(status, id)? {
-        Some(u64::MAX) => Err(RurealError::InvalidArgument),
-        result => Ok(result),
+    if let Some(override_binding) = tests::optional_object_override() {
+        let read = override_binding.ok_or(RurealError::InvalidArgument)?;
+        // UE object IDs use positive i32 indices. This cannot be an ID or a null payload.
+        let mut id = u64::MAX;
+        // SAFETY: The frame is live and the host checks the slot type before reading it.
+        let status = unsafe { read(params, function, index, kind, &mut id) };
+        return match decode_optional_bits(status, id)? {
+            Some(u64::MAX) => Err(RurealError::InvalidArgument),
+            result => Ok(result),
+        };
     }
+
+    let reflection = binds::reflection().ok_or(RurealError::InvalidArgument)?;
+    let (ok, payload) = cell::frame_read(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        kind,
+        cell::FRAME_MODE_OPTIONAL_OBJECT,
+        ptr::null_mut(),
+        0,
+    );
+    if !ok {
+        return Err(RurealError::InvalidArgument);
+    }
+    if !payload.is_set {
+        return Ok(None);
+    }
+    if payload.object_id == u64::MAX {
+        return Err(RurealError::InvalidArgument);
+    }
+    Ok(Some(payload.object_id))
 }
 
 fn param_optional_text_checked(
@@ -1191,27 +1386,64 @@ fn param_optional_text_checked(
     };
 
     #[cfg(test)]
-    let read = tests::optional_text_override().unwrap_or_else(get_param_optional_text_checked);
-    #[cfg(not(test))]
-    let read = get_param_optional_text_checked();
-    let read = read.ok_or(RurealError::InvalidArgument)?;
-
-    let mut needed = -1i32;
-    // SAFETY: The frame is live; a null buffer and zero capacity request a length probe.
-    match unsafe { read(params, function, index, kind, ptr::null_mut(), 0, &mut needed) } {
-        0 => return Ok(None),
-        1 if needed >= 0 => {}
-        _ => return Err(RurealError::InvalidArgument),
-    }
-    copy_checked_text(needed, |out, capacity| {
-        let mut written = -1;
-        // SAFETY: The frame remains live and the buffer holds capacity writable bytes.
-        match unsafe { read(params, function, index, kind, out, capacity, &mut written) } {
-            1 => written,
-            _ => -1,
+    if let Some(override_binding) = tests::optional_text_override() {
+        let read = override_binding.ok_or(RurealError::InvalidArgument)?;
+        let mut needed = -1i32;
+        // SAFETY: The frame is live; a null buffer and zero capacity request a length probe.
+        match unsafe { read(params, function, index, kind, ptr::null_mut(), 0, &mut needed) } {
+            0 => return Ok(None),
+            1 if needed >= 0 => {}
+            _ => return Err(RurealError::InvalidArgument),
         }
-    })
-    .map(Some)
+        return copy_checked_text(needed, |out, capacity| {
+            let mut written = -1;
+            // SAFETY: The frame remains live and the buffer holds capacity writable bytes.
+            match unsafe { read(params, function, index, kind, out, capacity, &mut written) } {
+                1 => written,
+                _ => -1,
+            }
+        })
+        .map(Some);
+    }
+
+    let reflection = binds::reflection().ok_or(RurealError::InvalidArgument)?;
+    let read = |out: *mut c_char, capacity: i32| -> (i32, i32) {
+        let (ok, payload) = cell::frame_read(
+            reflection,
+            params,
+            function,
+            ptr::null_mut(),
+            cell::FRAME_TARGET_PARAM,
+            index,
+            -1,
+            cell::FRAME_ACCESS_TOP,
+            kind,
+            cell::FRAME_MODE_OPTIONAL_TEXT,
+            out,
+            capacity,
+        );
+        if !ok {
+            (-1, -1)
+        } else if payload.is_set {
+            (1, payload.text_length)
+        } else {
+            (0, 0)
+        }
+    };
+    let (status, needed) = read(ptr::null_mut(), 0);
+    match status {
+        0 => Ok(None),
+        1 if needed >= 0 => copy_checked_text(needed, |out, capacity| {
+            let (status, written) = read(out, capacity);
+            if status == 1 {
+                written
+            } else {
+                -1
+            }
+        })
+        .map(Some),
+        _ => Err(RurealError::InvalidArgument),
+    }
 }
 
 /// Require a complete, terminated copy matching the probed byte length.
@@ -1279,8 +1511,21 @@ fn param_optional_number(context: *const sys::RsScriptCallContext, index: usize,
         return 0.0;
     };
 
-    // SAFETY: 宿主按描述符解析该 optional 参数。
-    unsafe { (reflection.get_param_optional_number)(params, function, index as i32, kind) }
+    let (_, payload) = cell::frame_read(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        kind,
+        cell::MODE_NUMBER,
+        ptr::null_mut(),
+        0,
+    );
+    payload.number
 }
 
 fn param_optional_string(context: *const sys::RsScriptCallContext, index: usize) -> String {
@@ -1288,30 +1533,45 @@ fn param_optional_string(context: *const sys::RsScriptCallContext, index: usize)
         return String::new();
     };
 
-    // SAFETY: 先探测容量，再进行限定范围的拷贝。
-    let needed = unsafe {
-        (reflection.get_param_optional_string)(params, function, index as i32, ptr::null_mut(), 0)
-    };
+    let (_, probe) = cell::frame_read(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        0,
+        cell::MODE_TEXT,
+        ptr::null_mut(),
+        0,
+    );
+    let needed = probe.text_length;
     if needed < 0 {
         return String::new();
     }
 
     let mut buffer = vec![0u8; needed as usize + 1];
-    // SAFETY: 缓冲区容量足够容纳宿主报告的字节数。
-    let written = unsafe {
-        (reflection.get_param_optional_string)(
-            params,
-            function,
-            index as i32,
-            buffer.as_mut_ptr() as *mut c_char,
-            buffer.len() as i32,
-        )
-    };
-    if written < 0 {
+    let (_, written) = cell::frame_read(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        0,
+        cell::MODE_TEXT,
+        buffer.as_mut_ptr() as *mut c_char,
+        buffer.len() as i32,
+    );
+    if written.text_length < 0 {
         return String::new();
     }
 
-    buffer.truncate(written as usize);
+    buffer.truncate(written.text_length as usize);
     String::from_utf8(buffer).unwrap_or_default()
 }
 
@@ -1320,8 +1580,21 @@ fn param_optional_object(context: *const sys::RsScriptCallContext, index: usize)
         return 0;
     };
 
-    // SAFETY: 宿主按描述符解析该 optional 参数。
-    unsafe { (reflection.get_param_optional_object)(params, function, index as i32) }
+    let (_, payload) = cell::frame_read(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        0,
+        cell::MODE_OBJECT,
+        ptr::null_mut(),
+        0,
+    );
+    payload.object_id
 }
 
 fn set_param_optional_number(
@@ -1334,8 +1607,23 @@ fn set_param_optional_number(
         return false;
     };
 
-    // SAFETY: 宿主按描述符解析该 optional 参数。
-    unsafe { (reflection.set_param_optional_number)(params, function, index as i32, kind, value) }
+    let payload = sys::RsValuePayload {
+        number: value,
+        ..sys::RsValuePayload::default()
+    };
+    cell::frame_write(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        kind,
+        cell::MODE_NUMBER,
+        &payload,
+    )
 }
 
 fn set_param_optional_string(
@@ -1350,10 +1638,23 @@ fn set_param_optional_string(
         return false;
     };
 
-    // SAFETY: 宿主会把 UTF-8 值拷贝到 optional 内部。
-    unsafe {
-        (reflection.set_param_optional_string)(params, function, index as i32, value.as_ptr())
-    }
+    let payload = sys::RsValuePayload {
+        text: value.as_ptr(),
+        ..sys::RsValuePayload::default()
+    };
+    cell::frame_write(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        0,
+        cell::MODE_TEXT,
+        &payload,
+    )
 }
 
 fn set_param_optional_object(
@@ -1365,8 +1666,23 @@ fn set_param_optional_object(
         return false;
     };
 
-    // SAFETY: 宿主会把对象 id 解析为内部引用。
-    unsafe { (reflection.set_param_optional_object)(params, function, index as i32, value) }
+    let payload = sys::RsValuePayload {
+        object_id: value,
+        ..sys::RsValuePayload::default()
+    };
+    cell::frame_write(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        0,
+        cell::MODE_OBJECT,
+        &payload,
+    )
 }
 
 fn return_optional_value_address(
@@ -1392,8 +1708,20 @@ pub unsafe fn clear_return_optional(context: *const sys::RsScriptCallContext) ->
         return false;
     };
 
-    // SAFETY: 返回槽位与函数属于同一次调用。
-    unsafe { (reflection.clear_return_optional)(address, function) }
+    let payload = sys::RsValuePayload::default();
+    cell::frame_write(
+        reflection,
+        ptr::null_mut(),
+        function,
+        address,
+        cell::FRAME_TARGET_RETURN,
+        0,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        0,
+        cell::MODE_PRESENCE,
+        &payload,
+    )
 }
 
 /// 写入 optional 数值返回值。
@@ -1412,8 +1740,23 @@ pub unsafe fn write_return_optional_number(
         return false;
     };
 
-    // SAFETY: 返回槽位与函数属于同一次调用。
-    unsafe { (reflection.set_return_optional_number)(address, function, kind, value) }
+    let payload = sys::RsValuePayload {
+        number: value,
+        ..sys::RsValuePayload::default()
+    };
+    cell::frame_write(
+        reflection,
+        ptr::null_mut(),
+        function,
+        address,
+        cell::FRAME_TARGET_RETURN,
+        0,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        kind,
+        cell::MODE_NUMBER,
+        &payload,
+    )
 }
 
 /// Writes an exact `i64` or `u64` Optional return value.
@@ -1426,13 +1769,28 @@ pub unsafe fn write_return_optional_bits(
     kind: u32,
     bits: u64,
 ) -> bool {
-    let (Some(write), Some((address, function))) =
-        (set_return_optional_bits(), return_optional_value_address(context))
+    let (Some(reflection), Some((address, function))) =
+        (binds::reflection(), return_optional_value_address(context))
     else {
         return false;
     };
-    // SAFETY: The address and function come from the same live call.
-    unsafe { write(address, function, kind, bits) }
+    let payload = sys::RsValuePayload {
+        bits,
+        ..sys::RsValuePayload::default()
+    };
+    cell::frame_write(
+        reflection,
+        ptr::null_mut(),
+        function,
+        address,
+        cell::FRAME_TARGET_RETURN,
+        0,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        kind,
+        cell::FRAME_MODE_OPTIONAL_BITS,
+        &payload,
+    )
 }
 
 /// 写入 optional 字符串返回值。
@@ -1453,8 +1811,23 @@ pub unsafe fn write_return_optional_string(
         return false;
     };
 
-    // SAFETY: 返回槽位与函数属于同一次调用。
-    unsafe { (reflection.set_return_optional_string)(address, function, value.as_ptr()) }
+    let payload = sys::RsValuePayload {
+        text: value.as_ptr(),
+        ..sys::RsValuePayload::default()
+    };
+    cell::frame_write(
+        reflection,
+        ptr::null_mut(),
+        function,
+        address,
+        cell::FRAME_TARGET_RETURN,
+        0,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        0,
+        cell::MODE_TEXT,
+        &payload,
+    )
 }
 
 /// 写入 optional 对象返回值。
@@ -1472,8 +1845,23 @@ pub unsafe fn write_return_optional_object(
         return false;
     };
 
-    // SAFETY: 返回槽位与函数属于同一次调用。
-    unsafe { (reflection.set_return_optional_object)(address, function, value) }
+    let payload = sys::RsValuePayload {
+        object_id: value,
+        ..sys::RsValuePayload::default()
+    };
+    cell::frame_write(
+        reflection,
+        ptr::null_mut(),
+        function,
+        address,
+        cell::FRAME_TARGET_RETURN,
+        0,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        0,
+        cell::MODE_OBJECT,
+        &payload,
+    )
 }
 
 /// 读取可选 `i32` 参数。
@@ -1502,23 +1890,46 @@ pub unsafe fn read_optional_enum<T: ScriptEnum>(
     };
 
     #[cfg(test)]
-    let read = tests::optional_enum_override().unwrap_or_else(get_param_optional_enum_checked);
-    #[cfg(not(test))]
-    let read = get_param_optional_enum_checked();
-    let read = read.ok_or(RurealError::InvalidArgument)?;
-
-    // Sign-extended i32 payloads cannot equal this sentinel. Reject a success with no write.
-    let mut bits = 1u64 << 32;
-    // SAFETY: The frame is live, and the host validates the Optional enum slot before reading.
-    match unsafe { read(params, function, index, &mut bits) } {
-        0 => Ok(None),
-        1 => {
-            let raw = bits as i64;
-            i32::try_from(raw).map_err(|_| RurealError::InvalidArgument)?;
-            decode_enum(raw).map(Some)
-        }
-        _ => Err(RurealError::InvalidArgument),
+    if let Some(override_binding) = tests::optional_enum_override() {
+        let read = override_binding.ok_or(RurealError::InvalidArgument)?;
+        // Sign-extended i32 payloads cannot equal this sentinel. Reject a success with no write.
+        let mut bits = 1u64 << 32;
+        // SAFETY: The frame is live, and the host validates the Optional enum slot before reading.
+        return match unsafe { read(params, function, index, &mut bits) } {
+            0 => Ok(None),
+            1 => {
+                let raw = bits as i64;
+                i32::try_from(raw).map_err(|_| RurealError::InvalidArgument)?;
+                decode_enum(raw).map(Some)
+            }
+            _ => Err(RurealError::InvalidArgument),
+        };
     }
+
+    let reflection = binds::reflection().ok_or(RurealError::InvalidArgument)?;
+    let (ok, payload) = cell::frame_read(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        0,
+        cell::FRAME_MODE_OPTIONAL_ENUM,
+        ptr::null_mut(),
+        0,
+    );
+    if !ok {
+        return Err(RurealError::InvalidArgument);
+    }
+    if !payload.is_set {
+        return Ok(None);
+    }
+    let raw = payload.bits as i64;
+    i32::try_from(raw).map_err(|_| RurealError::InvalidArgument)?;
+    decode_enum(raw).map(Some)
 }
 
 fn decode_enum<T: ScriptEnum>(raw: i64) -> RurealResult<T> {
@@ -1675,13 +2086,28 @@ pub unsafe fn write_param_optional_bits(
     kind: u32,
     bits: u64,
 ) -> bool {
-    let (Some(write), Some(params), Some(function), Ok(index)) =
-        (set_param_optional_bits(), params(context), function(context), i32::try_from(index))
+    let (Some(reflection), Some(params), Some(function), Ok(index)) =
+        (binds::reflection(), params(context), function(context), i32::try_from(index))
     else {
         return false;
     };
-    // SAFETY: The host owns the call frame, and the binder checks the slot's kind.
-    unsafe { write(params, function, index, kind, bits) }
+    let payload = sys::RsValuePayload {
+        bits,
+        ..sys::RsValuePayload::default()
+    };
+    cell::frame_write(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index,
+        -1,
+        cell::FRAME_ACCESS_TOP,
+        kind,
+        cell::FRAME_MODE_OPTIONAL_BITS,
+        &payload,
+    )
 }
 
 /// 写入可选字符串参数。
@@ -1748,10 +2174,23 @@ fn set_param_array_number(
         return false;
     };
 
-    // SAFETY: 宿主解析该参数属性及其数组辅助函数。
-    unsafe {
-        (reflection.set_param_array_number)(params, function, index as i32, element, kind, value)
-    }
+    let payload = sys::RsValuePayload {
+        number: value,
+        ..sys::RsValuePayload::default()
+    };
+    cell::frame_write(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        element,
+        cell::FRAME_ACCESS_ARRAY,
+        kind,
+        cell::MODE_NUMBER,
+        &payload,
+    )
 }
 
 fn set_param_array_bits(
@@ -1765,10 +2204,23 @@ fn set_param_array_bits(
         return false;
     };
 
-    // SAFETY: 宿主解析该参数属性及其数组辅助函数。
-    unsafe {
-        (reflection.set_param_array_bits)(params, function, index as i32, element, kind, value)
-    }
+    let payload = sys::RsValuePayload {
+        bits: value,
+        ..sys::RsValuePayload::default()
+    };
+    cell::frame_write(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        element,
+        cell::FRAME_ACCESS_ARRAY,
+        kind,
+        cell::MODE_BITS,
+        &payload,
+    )
 }
 
 fn set_param_array_string(
@@ -1784,10 +2236,23 @@ fn set_param_array_string(
         return false;
     };
 
-    // SAFETY: 宿主解析该参数属性及其数组辅助函数。
-    unsafe {
-        (reflection.set_param_array_string)(params, function, index as i32, element, value.as_ptr())
-    }
+    let payload = sys::RsValuePayload {
+        text: value.as_ptr(),
+        ..sys::RsValuePayload::default()
+    };
+    cell::frame_write(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        element,
+        cell::FRAME_ACCESS_ARRAY,
+        0,
+        cell::MODE_TEXT,
+        &payload,
+    )
 }
 
 fn set_param_array_object(
@@ -1800,8 +2265,23 @@ fn set_param_array_object(
         return false;
     };
 
-    // SAFETY: 宿主解析该参数属性及其数组辅助函数。
-    unsafe { (reflection.set_param_array_object)(params, function, index as i32, element, value) }
+    let payload = sys::RsValuePayload {
+        object_id: value,
+        ..sys::RsValuePayload::default()
+    };
+    cell::frame_write(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        element,
+        cell::FRAME_ACCESS_ARRAY,
+        0,
+        cell::MODE_OBJECT,
+        &payload,
+    )
 }
 
 /// 函数参数容器中元素所在的位置。
@@ -1836,20 +2316,25 @@ fn param_container_length(
     let index = i32::try_from(index).map_err(|_| RurealError::InvalidArgument)?;
     let (reflection, params, function) = param_call(context).ok_or(RurealError::InvalidArgument)?;
 
-    // SAFETY: 宿主按描述符解析该参数属性。
-    let length = unsafe {
-        match access {
-            ParamAccess::Array => (reflection.get_param_array_length)(params, function, index),
-            ParamAccess::MapKey | ParamAccess::MapValue => {
-                (reflection.get_param_map_length)(params, function, index)
-            }
-            ParamAccess::Set => (reflection.get_param_set_length)(params, function, index),
-        }
-    };
-    if length < 0 {
-        return Err(RurealError::InvalidArgument);
+    let mut count = 0;
+    let ok = cell::frame_container_op(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index,
+        cell::FRAME_CONTAINER_OP_LENGTH,
+        param_element_access(access),
+        0,
+        ptr::null(),
+        ptr::null(),
+        &mut count,
+    );
+    if !ok {
+        return Err(RurealError::Rejected);
     }
-    Ok(length)
+    Ok(count)
 }
 
 fn param_scalar_element_bits(
@@ -1863,17 +2348,37 @@ fn param_scalar_element_bits(
     let params = params(context).ok_or(RurealError::InvalidArgument)?;
     let function = function(context).ok_or(RurealError::InvalidArgument)?;
     #[cfg(test)]
-    let read = tests::element_bits_override().unwrap_or_else(get_param_element_bits_checked_v2);
-    #[cfg(not(test))]
-    let read = get_param_element_bits_checked_v2();
-    // The v1 binding does not guarantee exact scalar types. Never fall back to it.
-    let read = read.ok_or(RurealError::InvalidArgument)?;
-    let mut bits = 0;
-    // SAFETY: The caller guarantees a live frame; the host validates the slot and type.
-    if unsafe {
-        read(params, function, index, entry, kind, param_element_access(access), &mut bits)
-    } {
-        Ok(bits)
+    if let Some(override_binding) = tests::element_bits_override() {
+        // The v1 binding does not guarantee exact scalar types. Never fall back to it.
+        let read = override_binding.ok_or(RurealError::InvalidArgument)?;
+        let mut bits = 0;
+        // SAFETY: The caller guarantees a live frame; the host validates the slot and type.
+        return if unsafe {
+            read(params, function, index, entry, kind, param_element_access(access), &mut bits)
+        } {
+            Ok(bits)
+        } else {
+            Err(RurealError::InvalidArgument)
+        };
+    }
+
+    let reflection = binds::reflection().ok_or(RurealError::InvalidArgument)?;
+    let (ok, payload) = cell::frame_read(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index,
+        entry,
+        param_element_access(access),
+        kind,
+        cell::FRAME_MODE_EXACT_BITS,
+        ptr::null_mut(),
+        0,
+    );
+    if ok {
+        Ok(payload.bits)
     } else {
         Err(RurealError::InvalidArgument)
     }
@@ -1891,16 +2396,41 @@ fn param_container_string(
     let function = function(context).ok_or(RurealError::InvalidArgument)?;
     let access = param_element_access(access);
     #[cfg(test)]
-    let read = tests::ELEMENT_TEXT_OVERRIDE.get().unwrap_or_else(get_param_element_text_checked);
-    #[cfg(not(test))]
-    let read = get_param_element_text_checked();
-    let read = read.ok_or(RurealError::InvalidArgument)?;
-    // SAFETY: The frame is live; null with zero capacity probes the exact length.
-    let needed = unsafe { read(params, function, index, entry, kind, access, ptr::null_mut(), 0) };
-    copy_checked_text(needed, |out, capacity| {
-        // SAFETY: The frame remains live and the buffer holds capacity writable bytes.
-        unsafe { read(params, function, index, entry, kind, access, out, capacity) }
-    })
+    if let Some(override_binding) = tests::ELEMENT_TEXT_OVERRIDE.get() {
+        let read = override_binding.ok_or(RurealError::InvalidArgument)?;
+        // SAFETY: The frame is live; null with zero capacity probes the exact length.
+        let needed =
+            unsafe { read(params, function, index, entry, kind, access, ptr::null_mut(), 0) };
+        return copy_checked_text(needed, |out, capacity| {
+            // SAFETY: The frame remains live and the buffer holds capacity writable bytes.
+            unsafe { read(params, function, index, entry, kind, access, out, capacity) }
+        });
+    }
+
+    let reflection = binds::reflection().ok_or(RurealError::InvalidArgument)?;
+    let read = |out: *mut c_char, capacity: i32| -> i32 {
+        let (ok, payload) = cell::frame_read(
+            reflection,
+            params,
+            function,
+            ptr::null_mut(),
+            cell::FRAME_TARGET_PARAM,
+            index,
+            entry,
+            access,
+            kind,
+            cell::FRAME_MODE_ELEMENT_TEXT,
+            out,
+            capacity,
+        );
+        if ok {
+            payload.text_length
+        } else {
+            -1
+        }
+    };
+    let needed = read(ptr::null_mut(), 0);
+    copy_checked_text(needed, read)
 }
 
 // INDEX_NONE is an explicit schema probe, used only when there are no entries to read.
@@ -1918,21 +2448,62 @@ fn param_container_object(
     let params = params(context).ok_or(RurealError::InvalidArgument)?;
     let function = function(context).ok_or(RurealError::InvalidArgument)?;
     #[cfg(test)]
-    let read =
-        tests::ELEMENT_OBJECT_OVERRIDE.get().unwrap_or_else(get_param_element_object_checked);
-    #[cfg(not(test))]
-    let read = get_param_element_object_checked();
-    // The old readers cannot distinguish a missing or mismatched slot from a null reference.
-    let read = read.ok_or(RurealError::InvalidArgument)?;
-    let mut id = u64::MAX;
-    // SAFETY: The caller guarantees a live frame; the host validates the slot and kind.
-    let status = unsafe {
-        read(params, function, index, entry, kind, param_element_access(access), optional, &mut id)
+    if let Some(override_binding) = tests::ELEMENT_OBJECT_OVERRIDE.get() {
+        let read = override_binding.ok_or(RurealError::InvalidArgument)?;
+        let mut id = u64::MAX;
+        // SAFETY: The caller guarantees a live frame; the host validates the slot and kind.
+        let status = unsafe {
+            read(
+                params,
+                function,
+                index,
+                entry,
+                kind,
+                param_element_access(access),
+                optional,
+                &mut id,
+            )
+        };
+        return match status {
+            0 if (optional || entry == PARAM_ELEMENT_SCHEMA_PROBE) && id == u64::MAX => Ok(None),
+            1 if entry >= 0 && id != u64::MAX => Ok(Some(id)),
+            _ => Err(RurealError::InvalidArgument),
+        };
+    }
+
+    let reflection = binds::reflection().ok_or(RurealError::InvalidArgument)?;
+    let mode = if optional {
+        cell::FRAME_MODE_ELEMENT_OBJECT_OPTIONAL
+    } else {
+        cell::FRAME_MODE_ELEMENT_OBJECT_PLAIN
     };
-    match status {
-        0 if (optional || entry == PARAM_ELEMENT_SCHEMA_PROBE) && id == u64::MAX => Ok(None),
-        1 if entry >= 0 && id != u64::MAX => Ok(Some(id)),
-        _ => Err(RurealError::InvalidArgument),
+    let (ok, payload) = cell::frame_read(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index,
+        entry,
+        param_element_access(access),
+        kind,
+        mode,
+        ptr::null_mut(),
+        0,
+    );
+    if !ok {
+        return Err(RurealError::InvalidArgument);
+    }
+    if payload.is_set {
+        if entry >= 0 && payload.object_id != u64::MAX {
+            Ok(Some(payload.object_id))
+        } else {
+            Err(RurealError::InvalidArgument)
+        }
+    } else if optional || entry == PARAM_ELEMENT_SCHEMA_PROBE {
+        Ok(None)
+    } else {
+        Err(RurealError::InvalidArgument)
     }
 }
 
@@ -1945,16 +2516,24 @@ fn clear_param_container(
         return false;
     };
 
-    // SAFETY: 宿主按描述符解析该参数属性。
-    unsafe {
-        match access {
-            ParamAccess::MapKey | ParamAccess::MapValue => {
-                (reflection.clear_param_map)(params, function, index as i32)
-            }
-            ParamAccess::Set => (reflection.clear_param_set)(params, function, index as i32),
-            ParamAccess::Array => false,
-        }
+    if matches!(access, ParamAccess::Array) {
+        return false;
     }
+    let mut count = 0;
+    cell::frame_container_op(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        cell::FRAME_CONTAINER_OP_CLEAR,
+        param_element_access(access),
+        0,
+        ptr::null(),
+        ptr::null(),
+        &mut count,
+    )
 }
 
 fn add_param_map_value(
@@ -1969,8 +2548,21 @@ fn add_param_map_value(
     let key = key.as_value();
     let value = value.as_value();
 
-    // SAFETY: 两个值在本次宿主调用期间保持有效。
-    unsafe { (reflection.add_param_map_value)(params, function, index as i32, &key, &value) }
+    let mut count = 0;
+    cell::frame_container_op(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        cell::FRAME_CONTAINER_OP_ADD_MAP,
+        cell::FRAME_ACCESS_MAP_KEY,
+        0,
+        &key,
+        &value,
+        &mut count,
+    )
 }
 
 fn add_param_set_value(
@@ -1983,8 +2575,21 @@ fn add_param_set_value(
     };
     let value = value.as_value();
 
-    // SAFETY: 该值在本次宿主调用期间保持有效。
-    unsafe { (reflection.add_param_set_value)(params, function, index as i32, &value) }
+    let mut count = 0;
+    cell::frame_container_op(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        cell::FRAME_CONTAINER_OP_ADD_SET,
+        cell::FRAME_ACCESS_SET,
+        0,
+        ptr::null(),
+        &value,
+        &mut count,
+    )
 }
 
 /// 可以跨函数参数边界传递的单个容器元素类型。
@@ -2082,21 +2687,26 @@ fn clear_param_element_optional(
         return false;
     };
 
-    // SAFETY: 宿主按描述符解析该容器元素。
-    unsafe {
-        match access {
-            ParamAccess::Array => {
-                (reflection.clear_param_array_optional)(params, function, index as i32, entry)
-            }
-            ParamAccess::MapValue => {
-                (reflection.clear_param_map_value_optional)(params, function, index as i32, entry)
-            }
-            ParamAccess::Set => {
-                (reflection.clear_param_set_element_optional)(params, function, index as i32, entry)
-            }
-            ParamAccess::MapKey => false,
-        }
-    }
+    let access = match access {
+        ParamAccess::Array => cell::FRAME_ACCESS_ARRAY,
+        ParamAccess::MapValue => cell::FRAME_ACCESS_MAP_VALUE,
+        ParamAccess::Set => cell::FRAME_ACCESS_SET,
+        ParamAccess::MapKey => return false,
+    };
+    let payload = sys::RsValuePayload::default();
+    cell::frame_write(
+        reflection,
+        params,
+        function,
+        ptr::null_mut(),
+        cell::FRAME_TARGET_PARAM,
+        index as i32,
+        entry,
+        access,
+        0,
+        cell::MODE_PRESENCE,
+        &payload,
+    )
 }
 
 impl<T: ParamElement> ParamElement for Option<T> {
@@ -2141,7 +2751,7 @@ impl<T: ParamElement> ParamElement for Option<T> {
 }
 
 macro_rules! validate_param_element_schema {
-    ($binding:ident, $override:ident) => {
+    ($mode:expr, $override:ident) => {
         unsafe fn validate_empty_param_container(
             context: *const sys::RsScriptCallContext,
             index: usize,
@@ -2151,20 +2761,34 @@ macro_rules! validate_param_element_schema {
             let index = i32::try_from(index).map_err(|_| RurealError::InvalidArgument)?;
             let function = function(context).ok_or(RurealError::InvalidArgument)?;
             #[cfg(test)]
-            let check = tests::$override.get().unwrap_or_else($binding);
-            #[cfg(not(test))]
-            let check = $binding();
-            let check = check.ok_or(RurealError::InvalidArgument)?;
-            // SAFETY: The caller guarantees a live frame; the host only inspects function metadata.
-            if unsafe {
-                check(
-                    function,
-                    index,
-                    <Self as ParamElement>::KIND,
-                    param_element_access(access),
-                    optional,
-                )
-            } {
+            if let Some(override_binding) = tests::$override.get() {
+                let check = override_binding.ok_or(RurealError::InvalidArgument)?;
+                // SAFETY: The caller guarantees a live frame; the host only inspects function metadata.
+                return if unsafe {
+                    check(
+                        function,
+                        index,
+                        <Self as ParamElement>::KIND,
+                        param_element_access(access),
+                        optional,
+                    )
+                } {
+                    Ok(())
+                } else {
+                    Err(RurealError::InvalidArgument)
+                };
+            }
+            let reflection = binds::reflection().ok_or(RurealError::InvalidArgument)?;
+            let ok = cell::frame_element_schema(
+                reflection,
+                function,
+                index,
+                <Self as ParamElement>::KIND,
+                param_element_access(access),
+                optional,
+                $mode,
+            );
+            if ok {
                 Ok(())
             } else {
                 Err(RurealError::InvalidArgument)
@@ -2175,10 +2799,7 @@ macro_rules! validate_param_element_schema {
 
 macro_rules! validate_scalar_param_element_schema {
     () => {
-        validate_param_element_schema!(
-            check_param_element_scalar_schema,
-            ELEMENT_SCALAR_SCHEMA_OVERRIDE
-        );
+        validate_param_element_schema!(cell::FRAME_SCHEMA_SCALAR, ELEMENT_SCALAR_SCHEMA_OVERRIDE);
     };
 }
 
@@ -2359,10 +2980,26 @@ impl<T: ScriptEnum> ParamElement for T {
     ) -> RurealResult<Self> {
         let params = params(context).ok_or(RurealError::InvalidArgument)?;
         let function = function(context).ok_or(RurealError::InvalidArgument)?;
-        let get_bits = get_param_element_bits_checked().ok_or(RurealError::InvalidArgument)?;
+        let reflection = binds::reflection().ok_or(RurealError::InvalidArgument)?;
         read_param_enum_with(index, entry, access, |index, entry, kind, access, bits| {
-            // SAFETY: The caller guarantees the frame is live; the host checks the element slot.
-            unsafe { get_bits(params, function, index, entry, kind, access, bits) }
+            let (ok, payload) = cell::frame_read(
+                reflection,
+                params,
+                function,
+                ptr::null_mut(),
+                cell::FRAME_TARGET_PARAM,
+                index,
+                entry,
+                access,
+                kind,
+                cell::FRAME_MODE_ELEMENT_BITS_V1,
+                ptr::null_mut(),
+                0,
+            );
+            if ok {
+                *bits = payload.bits;
+            }
+            ok
         })
     }
 
@@ -2385,10 +3022,7 @@ impl<T: ScriptEnum> ParamElement for T {
 
 macro_rules! validate_empty_text_param_container {
     () => {
-        validate_param_element_schema!(
-            check_param_element_text_schema,
-            ELEMENT_TEXT_SCHEMA_OVERRIDE
-        );
+        validate_param_element_schema!(cell::FRAME_SCHEMA_TEXT, ELEMENT_TEXT_SCHEMA_OVERRIDE);
     };
 }
 
@@ -2749,7 +3383,21 @@ pub unsafe fn write_return_array<T: ReturnArrayElement>(
     let Ok(length) = i32::try_from(values.len()) else {
         return false;
     };
-    if !unsafe { (reflection.resize_return_array)(address, function, length) } {
+    let mut count = 0;
+    if !cell::frame_container_op(
+        reflection,
+        ptr::null_mut(),
+        function,
+        address,
+        cell::FRAME_TARGET_RETURN,
+        0,
+        cell::FRAME_CONTAINER_OP_RESIZE,
+        cell::FRAME_ACCESS_ARRAY,
+        length,
+        ptr::null(),
+        ptr::null(),
+        &mut count,
+    ) {
         return false;
     }
     for (index, value) in values.iter().enumerate() {
@@ -2785,7 +3433,21 @@ where
         return false;
     };
 
-    if !unsafe { (reflection.clear_return_map)(address, function) } {
+    let mut count = 0;
+    if !cell::frame_container_op(
+        reflection,
+        ptr::null_mut(),
+        function,
+        address,
+        cell::FRAME_TARGET_RETURN,
+        0,
+        cell::FRAME_CONTAINER_OP_CLEAR,
+        cell::FRAME_ACCESS_MAP_VALUE,
+        0,
+        ptr::null(),
+        ptr::null(),
+        &mut count,
+    ) {
         return false;
     }
     for (key, value) in values.iter() {
@@ -2793,9 +3455,20 @@ where
         let owned_value = value.to_owned_script_value();
         let key_value = owned_key.as_value();
         let value_value = owned_value.as_value();
-        if !unsafe {
-            (reflection.add_return_map_value)(address, function, &key_value, &value_value)
-        } {
+        if !cell::frame_container_op(
+            reflection,
+            ptr::null_mut(),
+            function,
+            address,
+            cell::FRAME_TARGET_RETURN,
+            0,
+            cell::FRAME_CONTAINER_OP_ADD_MAP,
+            cell::FRAME_ACCESS_MAP_VALUE,
+            0,
+            &key_value,
+            &value_value,
+            &mut count,
+        ) {
             return false;
         }
     }
@@ -2823,13 +3496,40 @@ where
         return false;
     };
 
-    if !unsafe { (reflection.clear_return_set)(address, function) } {
+    let mut count = 0;
+    if !cell::frame_container_op(
+        reflection,
+        ptr::null_mut(),
+        function,
+        address,
+        cell::FRAME_TARGET_RETURN,
+        0,
+        cell::FRAME_CONTAINER_OP_CLEAR,
+        cell::FRAME_ACCESS_SET,
+        0,
+        ptr::null(),
+        ptr::null(),
+        &mut count,
+    ) {
         return false;
     }
     for value in values.iter() {
         let owned = value.to_owned_script_value();
         let element = owned.as_value();
-        if !unsafe { (reflection.add_return_set_value)(address, function, &element) } {
+        if !cell::frame_container_op(
+            reflection,
+            ptr::null_mut(),
+            function,
+            address,
+            cell::FRAME_TARGET_RETURN,
+            0,
+            cell::FRAME_CONTAINER_OP_ADD_SET,
+            cell::FRAME_ACCESS_SET,
+            0,
+            ptr::null(),
+            &element,
+            &mut count,
+        ) {
             return false;
         }
     }
@@ -2850,15 +3550,23 @@ macro_rules! return_element_number {
                 let Some(reflection) = binds::reflection() else {
                     return false;
                 };
-                unsafe {
-                    (reflection.set_return_array_number)(
-                        address,
-                        function,
-                        entry,
-                        <Self as ReturnArrayElement>::KIND,
-                        $to(*value),
-                    )
-                }
+                let payload = sys::RsValuePayload {
+                    number: $to(*value),
+                    ..sys::RsValuePayload::default()
+                };
+                cell::frame_write(
+                    reflection,
+                    ptr::null_mut(),
+                    function,
+                    address,
+                    cell::FRAME_TARGET_RETURN,
+                    0,
+                    entry,
+                    cell::FRAME_ACCESS_ARRAY,
+                    <Self as ReturnArrayElement>::KIND,
+                    cell::MODE_NUMBER,
+                    &payload,
+                )
             }
         }
     };
@@ -2878,15 +3586,23 @@ macro_rules! return_element_bits {
                 let Some(reflection) = binds::reflection() else {
                     return false;
                 };
-                unsafe {
-                    (reflection.set_return_array_bits)(
-                        address,
-                        function,
-                        entry,
-                        <Self as ReturnArrayElement>::KIND,
-                        $to(*value),
-                    )
-                }
+                let payload = sys::RsValuePayload {
+                    bits: $to(*value),
+                    ..sys::RsValuePayload::default()
+                };
+                cell::frame_write(
+                    reflection,
+                    ptr::null_mut(),
+                    function,
+                    address,
+                    cell::FRAME_TARGET_RETURN,
+                    0,
+                    entry,
+                    cell::FRAME_ACCESS_ARRAY,
+                    <Self as ReturnArrayElement>::KIND,
+                    cell::MODE_BITS,
+                    &payload,
+                )
             }
         }
     };
@@ -2916,15 +3632,23 @@ impl<T: ScriptEnum> ReturnArrayElement for T {
         let Some(reflection) = binds::reflection() else {
             return false;
         };
-        unsafe {
-            (reflection.set_return_array_bits)(
-                address,
-                function,
-                entry,
-                <Self as ReturnArrayElement>::KIND,
-                ScriptEnum::as_i64(value) as u64,
-            )
-        }
+        let payload = sys::RsValuePayload {
+            bits: ScriptEnum::as_i64(value) as u64,
+            ..sys::RsValuePayload::default()
+        };
+        cell::frame_write(
+            reflection,
+            ptr::null_mut(),
+            function,
+            address,
+            cell::FRAME_TARGET_RETURN,
+            0,
+            entry,
+            cell::FRAME_ACCESS_ARRAY,
+            <Self as ReturnArrayElement>::KIND,
+            cell::MODE_BITS,
+            &payload,
+        )
     }
 }
 
@@ -2945,9 +3669,23 @@ macro_rules! return_element_string {
                 let Ok(text) = CString::new(value.as_str()) else {
                     return false;
                 };
-                unsafe {
-                    (reflection.set_return_array_string)(address, function, entry, text.as_ptr())
-                }
+                let payload = sys::RsValuePayload {
+                    text: text.as_ptr(),
+                    ..sys::RsValuePayload::default()
+                };
+                cell::frame_write(
+                    reflection,
+                    ptr::null_mut(),
+                    function,
+                    address,
+                    cell::FRAME_TARGET_RETURN,
+                    0,
+                    entry,
+                    cell::FRAME_ACCESS_ARRAY,
+                    0,
+                    cell::MODE_TEXT,
+                    &payload,
+                )
             }
         }
     };
@@ -2975,7 +3713,23 @@ impl ReturnArrayElement for FText {
         let Ok(text) = CString::new(wire) else {
             return false;
         };
-        unsafe { (reflection.set_return_array_string)(address, function, entry, text.as_ptr()) }
+        let payload = sys::RsValuePayload {
+            text: text.as_ptr(),
+            ..sys::RsValuePayload::default()
+        };
+        cell::frame_write(
+            reflection,
+            ptr::null_mut(),
+            function,
+            address,
+            cell::FRAME_TARGET_RETURN,
+            0,
+            entry,
+            cell::FRAME_ACCESS_ARRAY,
+            0,
+            cell::MODE_TEXT,
+            &payload,
+        )
     }
 }
 
@@ -2993,9 +3747,23 @@ macro_rules! return_element_object {
                 let Some(reflection) = binds::reflection() else {
                     return false;
                 };
-                unsafe {
-                    (reflection.set_return_array_object)(address, function, entry, value.id())
-                }
+                let payload = sys::RsValuePayload {
+                    object_id: value.id(),
+                    ..sys::RsValuePayload::default()
+                };
+                cell::frame_write(
+                    reflection,
+                    ptr::null_mut(),
+                    function,
+                    address,
+                    cell::FRAME_TARGET_RETURN,
+                    0,
+                    entry,
+                    cell::FRAME_ACCESS_ARRAY,
+                    0,
+                    cell::MODE_OBJECT,
+                    &payload,
+                )
             }
         }
     };
@@ -3153,11 +3921,14 @@ mod tests {
     use super::*;
     use std::{cell::Cell, ffi::CStr, sync::OnceLock};
 
-    type OptionalTextBinding = binds::keyed::Bind_RsScript::GetParamOptionalTextCheckedFn;
-    type ElementTextBinding = binds::keyed::Bind_RsScript::GetParamElementTextCheckedFn;
-    type ElementTextSchemaBinding = binds::keyed::Bind_RsScript::CheckParamElementTextSchemaFn;
-    type ElementScalarSchemaBinding = binds::keyed::Bind_RsScript::CheckParamElementScalarSchemaFn;
-    type ElementObjectBinding = binds::keyed::Bind_RsScript::GetParamElementObjectCheckedFn;
+    type OptionalTextBinding =
+        unsafe extern "C" fn(*mut u8, *mut c_void, i32, u32, *mut c_char, i32, *mut i32) -> i32;
+    type ElementTextBinding =
+        unsafe extern "C" fn(*mut u8, *mut c_void, i32, i32, u32, u32, *mut c_char, i32) -> i32;
+    type ElementTextSchemaBinding = unsafe extern "C" fn(*mut c_void, i32, u32, u32, bool) -> bool;
+    type ElementScalarSchemaBinding = ElementTextSchemaBinding;
+    type ElementObjectBinding =
+        unsafe extern "C" fn(*mut u8, *mut c_void, i32, i32, u32, u32, bool, *mut u64) -> i32;
 
     thread_local! {
         pub(super) static ELEMENT_OBJECT_OVERRIDE: Cell<Option<Option<ElementObjectBinding>>> =
@@ -3333,6 +4104,32 @@ mod tests {
         0
     }
 
+    unsafe extern "C" fn empty_container_op(
+        params: *mut u8,
+        function: *mut c_void,
+        _: *mut u8,
+        target: u32,
+        param_index: i32,
+        op: u32,
+        _: u32,
+        _: i32,
+        _: *const crate::script::ScriptValue,
+        _: *const crate::script::ScriptValue,
+        out_count: *mut i32,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        unsafe {
+            if target != cell::FRAME_TARGET_PARAM || op != cell::FRAME_CONTAINER_OP_LENGTH {
+                return false;
+            }
+            let count = empty_container_length(params, function, param_index);
+            if !out_count.is_null() {
+                *out_count = count;
+            }
+            true
+        }
+    }
+
     unsafe extern "C" fn text_schema(
         _: *mut c_void,
         index: i32,
@@ -3359,7 +4156,7 @@ mod tests {
         let _restore = Restore(ELEMENT_TEXT_SCHEMA_OVERRIDE.replace(Some(None)));
         static REFLECTION: OnceLock<binds::ReflectionBinds> = OnceLock::new();
         let reflection = REFLECTION.get_or_init(|| binds::ReflectionBinds {
-            get_param_array_length: empty_container_length,
+            value_codec_frame_container_op: Some(empty_container_op),
             ..binds::ReflectionBinds::unused_for_test()
         });
         let mut frame = OptionalTextFrame::new(sys::SCRIPT_TYPE_STRING, b"");
@@ -3420,9 +4217,7 @@ mod tests {
     fn empty_scalar_containers_require_matching_schemas() {
         static REFLECTION: OnceLock<binds::ReflectionBinds> = OnceLock::new();
         let reflection = REFLECTION.get_or_init(|| binds::ReflectionBinds {
-            get_param_array_length: empty_container_length,
-            get_param_map_length: empty_container_length,
-            get_param_set_length: empty_container_length,
+            value_codec_frame_container_op: Some(empty_container_op),
             ..binds::ReflectionBinds::unused_for_test()
         });
         let mut frame = OptionalTextFrame::new(sys::SCRIPT_TYPE_STRING, b"");
@@ -3545,11 +4340,13 @@ mod tests {
         });
     }
 
-    type OptionalStateBinding = binds::keyed::Bind_RsScript::GetParamOptionalStateCheckedFn;
-    type OptionalEnumBinding = binds::keyed::Bind_RsScript::GetParamOptionalEnumCheckedFn;
-    type OptionalScalarBinding = binds::keyed::Bind_RsScript::GetParamOptionalScalarCheckedFn;
-    type ElementBitsBinding = binds::keyed::Bind_RsScript::GetParamElementBitsCheckedV2Fn;
-    type OptionalObjectBinding = binds::keyed::Bind_RsScript::GetParamOptionalObjectCheckedFn;
+    type OptionalStateBinding = unsafe extern "C" fn(*mut u8, *mut c_void, i32, i32, u32) -> i32;
+    type OptionalEnumBinding = unsafe extern "C" fn(*mut u8, *mut c_void, i32, *mut u64) -> i32;
+    type OptionalScalarBinding =
+        unsafe extern "C" fn(*mut u8, *mut c_void, i32, u32, *mut u64) -> i32;
+    type ElementBitsBinding =
+        unsafe extern "C" fn(*mut u8, *mut c_void, i32, i32, u32, u32, *mut u64) -> bool;
+    type OptionalObjectBinding = OptionalScalarBinding;
 
     thread_local! {
         // Keep the mocks (including missing bindings) out of the production OnceLocks.
@@ -3692,6 +4489,58 @@ mod tests {
         frame.reject_entry != Some(entry)
     }
 
+    unsafe extern "C" fn array_frame_container(
+        params: *mut u8,
+        function: *mut c_void,
+        _: *mut u8,
+        target: u32,
+        param_index: i32,
+        op: u32,
+        access: u32,
+        length: i32,
+        _: *const crate::script::ScriptValue,
+        _: *const crate::script::ScriptValue,
+        _: *mut i32,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        unsafe {
+            if target != cell::FRAME_TARGET_PARAM
+                || op != cell::FRAME_CONTAINER_OP_RESIZE
+                || access != cell::FRAME_ACCESS_ARRAY
+            {
+                return false;
+            }
+            resize_text_array(params, function, param_index, length)
+        }
+    }
+
+    unsafe extern "C" fn array_frame_write(
+        params: *mut u8,
+        function: *mut c_void,
+        _: *mut u8,
+        target: u32,
+        param_index: i32,
+        entry: i32,
+        access: u32,
+        _: u32,
+        mode: u32,
+        payload: *const sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        unsafe {
+            if target != cell::FRAME_TARGET_PARAM
+                || access != cell::FRAME_ACCESS_ARRAY
+                || mode != cell::MODE_TEXT
+                || payload.is_null()
+            {
+                return false;
+            }
+            // SAFETY: The caller supplies a readable payload for the synchronous call.
+            let value = unsafe { (*payload).text };
+            set_text_array_element(params, function, param_index, entry, value)
+        }
+    }
+
     fn write_text_array(
         values: [&str; 3],
         reject_entry: Option<i32>,
@@ -3700,8 +4549,8 @@ mod tests {
         static REFLECTION: OnceLock<binds::ReflectionBinds> = OnceLock::new();
         static FUNCTION_TOKEN: u8 = 0;
         let reflection = REFLECTION.get_or_init(|| binds::ReflectionBinds {
-            resize_param_array: resize_text_array,
-            set_param_array_string: set_text_array_element,
+            value_codec_frame_container_op: Some(array_frame_container),
+            value_codec_frame_cell_write: Some(array_frame_write),
             ..binds::ReflectionBinds::unused_for_test()
         });
         let mut array = RsArray::<String>::new();
@@ -3816,16 +4665,50 @@ mod tests {
         false
     }
 
+    unsafe extern "C" fn assoc_container_op(
+        params: *mut u8,
+        function: *mut c_void,
+        _: *mut u8,
+        target: u32,
+        param_index: i32,
+        op: u32,
+        access: u32,
+        _: i32,
+        key: *const crate::script::ScriptValue,
+        value: *const crate::script::ScriptValue,
+        _: *mut i32,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        unsafe {
+            if target != cell::FRAME_TARGET_PARAM {
+                return false;
+            }
+            match op {
+                cell::FRAME_CONTAINER_OP_CLEAR => {
+                    if access == cell::FRAME_ACCESS_SET {
+                        clear_set(params, function, param_index)
+                    } else {
+                        clear_map(params, function, param_index)
+                    }
+                }
+                cell::FRAME_CONTAINER_OP_ADD_MAP => {
+                    reject_map_entry(params, function, param_index, key, value)
+                }
+                cell::FRAME_CONTAINER_OP_ADD_SET => {
+                    reject_set_element(params, function, param_index, value)
+                }
+                _ => false,
+            }
+        }
+    }
+
     fn write_assoc_container(
         write: impl FnOnce(&sys::RsScriptCallContext) -> bool,
     ) -> (bool, Vec<AssocWrite>) {
         static REFLECTION: OnceLock<binds::ReflectionBinds> = OnceLock::new();
         static FUNCTION_TOKEN: u8 = 0;
         let reflection = REFLECTION.get_or_init(|| binds::ReflectionBinds {
-            clear_param_map: clear_map,
-            add_param_map_value: reject_map_entry,
-            clear_param_set: clear_set,
-            add_param_set_value: reject_set_element,
+            value_codec_frame_container_op: Some(assoc_container_op),
             ..binds::ReflectionBinds::unused_for_test()
         });
         let mut operations = Vec::<AssocWrite>::new();
@@ -3952,6 +4835,70 @@ mod tests {
         !frame.reject_add
     }
 
+    unsafe extern "C" fn return_frame_write(
+        _: *mut u8,
+        function: *mut c_void,
+        _: *mut u8,
+        target: u32,
+        _: i32,
+        entry: i32,
+        access: u32,
+        _: u32,
+        mode: u32,
+        payload: *const sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        unsafe {
+            if target != cell::FRAME_TARGET_RETURN
+                || access != cell::FRAME_ACCESS_ARRAY
+                || mode != cell::MODE_TEXT
+                || payload.is_null()
+            {
+                return false;
+            }
+            // SAFETY: The caller supplies a readable payload for the synchronous call.
+            let value = unsafe { (*payload).text };
+            set_return_array_string_frame(ptr::null_mut(), function, entry, value)
+        }
+    }
+
+    unsafe extern "C" fn return_frame_container(
+        _: *mut u8,
+        function: *mut c_void,
+        _: *mut u8,
+        target: u32,
+        _: i32,
+        op: u32,
+        access: u32,
+        length: i32,
+        key: *const crate::script::ScriptValue,
+        value: *const crate::script::ScriptValue,
+        _: *mut i32,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        unsafe {
+            if target != cell::FRAME_TARGET_RETURN {
+                return false;
+            }
+            match op {
+                cell::FRAME_CONTAINER_OP_RESIZE if access == cell::FRAME_ACCESS_ARRAY => {
+                    resize_return_array_frame(ptr::null_mut(), function, length)
+                }
+                cell::FRAME_CONTAINER_OP_CLEAR if access == cell::FRAME_ACCESS_SET => {
+                    clear_return_set_frame(ptr::null_mut(), function)
+                }
+                cell::FRAME_CONTAINER_OP_CLEAR => clear_return_map_frame(ptr::null_mut(), function),
+                cell::FRAME_CONTAINER_OP_ADD_MAP => {
+                    add_return_map_value_frame(ptr::null_mut(), function, key, value)
+                }
+                cell::FRAME_CONTAINER_OP_ADD_SET => {
+                    add_return_set_value_frame(ptr::null_mut(), function, value)
+                }
+                _ => false,
+            }
+        }
+    }
+
     fn write_return_container<T>(
         with_address: bool,
         reject_resize: bool,
@@ -3961,12 +4908,8 @@ mod tests {
     ) -> (T, Vec<ReturnWrite>) {
         static REFLECTION: OnceLock<binds::ReflectionBinds> = OnceLock::new();
         let reflection = REFLECTION.get_or_init(|| binds::ReflectionBinds {
-            resize_return_array: resize_return_array_frame,
-            set_return_array_string: set_return_array_string_frame,
-            clear_return_map: clear_return_map_frame,
-            add_return_map_value: add_return_map_value_frame,
-            clear_return_set: clear_return_set_frame,
-            add_return_set_value: add_return_set_value_frame,
+            value_codec_frame_cell_write: Some(return_frame_write),
+            value_codec_frame_container_op: Some(return_frame_container),
             ..binds::ReflectionBinds::unused_for_test()
         });
         let mut frame = ReturnWriteFrame {
@@ -4378,6 +5321,40 @@ mod tests {
         0
     }
 
+    unsafe extern "C" fn optional_frame_read(
+        params: *mut u8,
+        function: *mut c_void,
+        _: *mut u8,
+        target: u32,
+        param_index: i32,
+        entry: i32,
+        access: u32,
+        kind: u32,
+        mode: u32,
+        out: *mut sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        unsafe {
+            if target != cell::FRAME_TARGET_PARAM || out.is_null() {
+                return false;
+            }
+            match mode {
+                cell::MODE_NUMBER => {
+                    let value = optional_zero_number(params, function, param_index, kind);
+                    (*out).number = value;
+                    true
+                }
+                cell::MODE_BITS => {
+                    let value = optional_zero_element(params, function, param_index, entry, kind);
+                    (*out).bits = value;
+                    let _ = access;
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
     fn with_optional_read_frame<T>(
         status: i32,
         binding: Option<OptionalStateBinding>,
@@ -4386,10 +5363,7 @@ mod tests {
         static REFLECTION: OnceLock<binds::ReflectionBinds> = OnceLock::new();
         static FUNCTION_TOKEN: u8 = 0;
         let reflection = REFLECTION.get_or_init(|| binds::ReflectionBinds {
-            get_param_optional_number: optional_zero_number,
-            get_param_array_bits: optional_zero_element,
-            get_param_map_value_bits: optional_zero_element,
-            get_param_set_element_bits: optional_zero_element,
+            value_codec_frame_cell_read: Some(optional_frame_read),
             ..binds::ReflectionBinds::unused_for_test()
         });
         let mut frame = OptionalReadFrame {
@@ -4868,9 +5842,9 @@ mod tests {
         }
     }
 
-    type EnumParamBinding = binds::keyed::Bind_RsScript::GetParamEnumCheckedFn;
-    type SetParamEnumBinding = binds::keyed::Bind_RsScript::SetParamEnumCheckedFn;
-    type SetReturnEnumBinding = binds::keyed::Bind_RsScript::SetReturnEnumCheckedFn;
+    type EnumParamBinding = unsafe extern "C" fn(*mut u8, *mut c_void, i32, *mut u64) -> bool;
+    type SetParamEnumBinding = unsafe extern "C" fn(*mut u8, *mut c_void, i32, u64) -> bool;
+    type SetReturnEnumBinding = unsafe extern "C" fn(*mut u8, *mut c_void, u64) -> bool;
 
     thread_local! {
         static ENUM_PARAM_OVERRIDE: Cell<Option<Option<EnumParamBinding>>> = const { Cell::new(None) };

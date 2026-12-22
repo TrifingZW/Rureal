@@ -80,14 +80,16 @@ pub(crate) fn doc_text(attrs: &[Attribute]) -> Option<String> {
     }
 }
 
-/// 生成元数据静态表，并返回描述符使用的指针与计数。
+/// 生成元数据静态表，并返回描述符构建器使用的静态切片引用。
 pub(crate) fn emit_metadata(
     metadata: &Metadata,
     counter: &mut usize,
     declarations: &mut Vec<TokenStream2>,
-) -> (TokenStream2, usize) {
+) -> TokenStream2 {
     if metadata.entries().is_empty() {
-        return (quote! { ::core::ptr::null() }, 0);
+        return quote! {
+            &[] as &'static [::rureal::core::script::descriptor::MetadataEntry]
+        };
     }
 
     let ident = format_ident!("__RUREAL_METADATA_{}", *counter);
@@ -97,20 +99,17 @@ pub(crate) fn emit_metadata(
         let key = c_lit(key);
         let value = c_lit(value);
         quote! {
-            ::rureal::sys::RsScriptMetadataEntry {
-                key: #key,
-                value: #value,
-            }
+            ::rureal::core::script::descriptor::MetadataEntry::new(#key, #value)
         }
     });
 
     declarations.push(quote! {
-        static #ident: [::rureal::sys::RsScriptMetadataEntry; #count] = [
+        static #ident: [::rureal::core::script::descriptor::MetadataEntry; #count] = [
             #(#entries),*
         ];
     });
 
-    (quote! { #ident.as_ptr() }, count)
+    quote! { & #ident }
 }
 
 #[cfg(test)]

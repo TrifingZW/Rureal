@@ -1,0 +1,12 @@
+[package]
+name = "rureal-ir"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "Typed reflection IR model, validation and canonicalization for Rureal."
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"

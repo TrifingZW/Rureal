@@ -7,6 +7,7 @@
 
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
+mod codec;
 mod descriptor;
 mod host;
 mod script;
@@ -18,6 +19,7 @@ extern crate std;
 #[cfg(feature = "syntax")]
 pub mod syntax;
 
+pub use codec::*;
 pub use descriptor::*;
 pub use host::*;
 pub use script::*;

@@ -1,0 +1,100 @@
+{
+  "schemaVersion": 2,
+  "irVersion": 1,
+  "module": "Fixture",
+  "classes": [
+    {
+      "name": "UActorFixture",
+      "path": "/Script/Fixture.ActorFixture",
+      "super": "/Script/Engine.Actor",
+      "isInterface": false,
+      "interfaces": ["/Script/Fixture.IFixture"],
+      "properties": [
+        {
+          "name": "Health",
+          "flags": 1,
+          "type": { "kind": "double" },
+          "metadata": { "Category": "Fixture" }
+        },
+        {
+          "name": "Tags",
+          "flags": 1,
+          "type": { "kind": "array", "inner": { "kind": "name" } }
+        },
+        {
+          "name": "Kind",
+          "flags": 1,
+          "type": { "kind": "enum", "path": "/Script/Fixture.EKind", "name": "EKind" }
+        },
+        {
+          "name": "Stats",
+          "flags": 1,
+          "type": { "kind": "struct", "path": "/Script/Fixture.FStats", "name": "FStats" }
+        },
+        {
+          "name": "OnEvent",
+          "flags": 16,
+          "type": { "kind": "delegate", "delegateKind": "multicast" },
+          "delegateSignature": {
+            "params": [
+              { "name": "Value", "type": { "kind": "int32" }, "direction": "in" }
+            ],
+            "return": { "kind": "bool" }
+          }
+        },
+        {
+          "name": "Target",
+          "flags": 1,
+          "type": { "kind": "object", "path": "/Script/Engine.Actor", "name": "AActor" }
+        }
+      ],
+      "functions": [
+        {
+          "name": "Update",
+          "static": false,
+          "flags": 0,
+          "kind": "normal",
+          "callspace": "local",
+          "params": [
+            { "name": "Delta", "type": { "kind": "double" }, "direction": "in", "out": false, "ref": false, "const": false },
+            { "name": "Result", "type": { "kind": "int32" }, "direction": "out", "out": true, "ref": false, "const": false }
+          ],
+          "return": { "kind": "bool" },
+          "metadata": { "Category": "Fixture", "CPP_Default_Delta": "1.0" }
+        }
+      ],
+      "metadata": { "DisplayName": "Fixture Actor" }
+    },
+    {
+      "name": "IFixture",
+      "path": "/Script/Fixture.IFixture",
+      "isInterface": true,
+      "interfaces": [],
+      "properties": [],
+      "functions": []
+    }
+  ],
+  "structs": [
+    {
+      "name": "FStats",
+      "path": "/Script/Fixture.FStats",
+      "alignment": 8,
+      "fields": [
+        { "name": "Count", "type": { "kind": "int32" } },
+        { "name": "Scale", "type": { "kind": "float" }, "readOnly": true }
+      ]
+    }
+  ],
+  "enums": [
+    {
+      "name": "EKind",
+      "path": "/Script/Fixture.EKind",
+      "underlying": "uint8",
+      "flags": false,
+      "values": [
+        { "name": "EKind::First", "value": 0 },
+        { "name": "EKind::Second", "value": 1 }
+      ]
+    }
+  ]
+}

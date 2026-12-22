@@ -4,8 +4,8 @@
 //! 与 UTF-8 往返。
 
 use core::ffi::{c_char, c_void};
+use std::cell::RefCell;
 use std::ffi::CString;
-use std::sync::Mutex;
 
 use rureal_sys as sys;
 
@@ -13,7 +13,18 @@ use crate::binds;
 use crate::object::UObj;
 use crate::storage;
 
-static TEST_HANDLE: Mutex<Option<UObj>> = Mutex::new(None);
+thread_local! {
+    static TEST_HANDLE: RefCell<Option<UObj>> = const { RefCell::new(None) };
+}
+
+/// 清空并释放自检持有的强引用句柄。
+///
+/// 可重复调用。调用前提：宿主在游戏线程执行模块关闭；`TEST_HANDLE` 是
+/// 线程局部槽位，此路径只释放当前线程上的句柄。
+pub(crate) fn cleanup() {
+    let handle = TEST_HANDLE.with(|slot| slot.borrow_mut().take());
+    drop(handle);
+}
 
 pub(crate) fn dispatch(op: u32, arg: u64) -> i32 {
     match op {
@@ -30,19 +41,24 @@ pub(crate) fn dispatch(op: u32, arg: u64) -> i32 {
 }
 
 fn gc_acquire(object_id: u64) -> i32 {
-    let Some(handle) = UObj::acquire(object_id) else {
-        crate::log_error(&format!("gc self-test: failed to acquire object {object_id}"));
-        return 1;
+    let handle = match UObj::acquire(object_id) {
+        Ok(handle) => handle,
+        Err(error) => {
+            crate::log_error(&format!(
+                "gc self-test: failed to acquire object {object_id}: {error}"
+            ));
+            return 1;
+        }
     };
 
-    *TEST_HANDLE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+    TEST_HANDLE.with(|slot| *slot.borrow_mut() = Some(handle));
     0
 }
 
 fn gc_release() -> i32 {
-    let mut slot = TEST_HANDLE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let handle = TEST_HANDLE.with(|slot| slot.borrow_mut().take());
 
-    match slot.take() {
+    match handle {
         Some(handle) => {
             drop(handle);
             0
@@ -164,4 +180,52 @@ fn round_trip(
     }
 
     &buffer[..written as usize] == sample.as_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binds::reference_pool_test_support::{ReferencePoolOverride, with_reference_pool};
+    use std::cell::Cell;
+
+    thread_local! {
+        static RELEASES: Cell<u32> = const { Cell::new(0) };
+    }
+
+    fn add_strong(_id: u64) -> bool {
+        true
+    }
+
+    fn release_strong(_id: u64) {
+        RELEASES.with(|releases| releases.set(releases.get() + 1));
+    }
+
+    fn is_object_alive(_id: u64) -> bool {
+        true
+    }
+
+    fn test_pool() -> ReferencePoolOverride {
+        ReferencePoolOverride {
+            add_strong,
+            release_strong,
+            is_object_alive,
+        }
+    }
+
+    #[test]
+    fn cleanup_releases_test_handle_and_is_idempotent() {
+        RELEASES.with(|releases| releases.set(0));
+        with_reference_pool(test_pool(), || {
+            assert_eq!(gc_acquire(41), 0);
+            assert!(TEST_HANDLE.with(|slot| slot.borrow().is_some()));
+
+            cleanup();
+            assert!(TEST_HANDLE.with(|slot| slot.borrow().is_none()));
+            assert_eq!(RELEASES.with(Cell::get), 1);
+
+            cleanup();
+            assert!(TEST_HANDLE.with(|slot| slot.borrow().is_none()));
+            assert_eq!(RELEASES.with(Cell::get), 1);
+        });
+    }
 }

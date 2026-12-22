@@ -11,6 +11,7 @@ use rureal_sys as sys;
 
 use crate::script::access;
 use crate::script::class::StructSync;
+use crate::script::dynamic;
 use crate::script::gameplay_tag::GameplayTag;
 use crate::script::value::Path;
 
@@ -167,10 +168,6 @@ impl GameplayTagContainer {
         parents
     }
 
-    fn container_path(property_name: &str, field: &str) -> Path {
-        Path::new(&format!("{property_name}.{field}"))
-    }
-
     fn element_path(root: &Path, index: usize) -> Path {
         root.with_segment(
             sys::SCRIPT_TYPE_ARRAY,
@@ -181,7 +178,11 @@ impl GameplayTagContainer {
     }
 
     fn read_names(object_id: u64, root: &Path) -> Vec<GameplayTag> {
-        let length = access::container_length(object_id, root);
+        let Some(length) =
+            access::try_container_length::<crate::RsArray<crate::FName>>(object_id, root)
+        else {
+            return Vec::new();
+        };
         if length <= 0 {
             return Vec::new();
         }
@@ -189,13 +190,15 @@ impl GameplayTagContainer {
         let mut tags = Vec::with_capacity(length as usize);
         for index in 0..length as usize {
             let path = Self::element_path(root, index);
-            let name = access::get_element_string(
+            let Some(name) = access::try_get_element_string(
                 object_id,
                 &path,
                 0,
                 sys::SCRIPT_TYPE_NAME,
                 sys::SCRIPT_SIDE_VALUE,
-            );
+            ) else {
+                continue;
+            };
             let tag = GameplayTag::new(name);
             if tag.is_valid() && !tags.contains(&tag) {
                 tags.push(tag);
@@ -205,13 +208,13 @@ impl GameplayTagContainer {
     }
 
     fn write_names(object_id: u64, root: &Path, tags: &[GameplayTag]) {
-        if !access::resize_array(object_id, root, tags.len() as i32) {
+        if !access::try_resize_array(object_id, root, tags.len() as i32) {
             return;
         }
 
         for (index, tag) in tags.iter().enumerate() {
             let path = Self::element_path(root, index);
-            let _ = access::set_element_string(
+            let _ = access::try_set_element_string(
                 object_id,
                 &path,
                 0,
@@ -220,6 +223,57 @@ impl GameplayTagContainer {
                 tag.as_str(),
             );
         }
+    }
+
+    fn try_read_names(object_id: u64, root: &Path) -> Option<Vec<GameplayTag>> {
+        let length = access::try_container_length::<crate::RsArray<crate::FName>>(object_id, root)?;
+        if length < 0 {
+            return None;
+        }
+        if length == 0 {
+            return Some(Vec::new());
+        }
+
+        let mut tags = Vec::with_capacity(length as usize);
+        for index in 0..length as usize {
+            let path = Self::element_path(root, index);
+            let name = access::try_get_element_string(
+                object_id,
+                &path,
+                0,
+                sys::SCRIPT_TYPE_NAME,
+                sys::SCRIPT_SIDE_VALUE,
+            )?;
+            let tag = GameplayTag::new(name);
+            if tag.is_valid() && !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+        Some(tags)
+    }
+
+    fn try_write_names(object_id: u64, root: &Path, tags: &[GameplayTag]) -> bool {
+        let Ok(length) = i32::try_from(tags.len()) else {
+            return false;
+        };
+        if !access::try_resize_array(object_id, root, length) {
+            return false;
+        }
+
+        for (index, tag) in tags.iter().enumerate() {
+            let path = Self::element_path(root, index);
+            if !access::try_set_element_string(
+                object_id,
+                &path,
+                0,
+                sys::SCRIPT_TYPE_NAME,
+                sys::SCRIPT_SIDE_VALUE,
+                tag.as_str(),
+            ) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -274,24 +328,210 @@ impl core::fmt::Debug for GameplayTagContainer {
 
 impl StructSync for GameplayTagContainer {
     fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
-        let root = Self::container_path(property_name, GAMEPLAY_TAGS_FIELD);
-        self.tags = Self::read_names(object_id, &root);
+        self.tags = dynamic::with_field_path(property_name, GAMEPLAY_TAGS_FIELD, |root| {
+            Self::read_names(object_id, root)
+        });
+    }
+
+    fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+        let Some(tags) = dynamic::with_field_path(property_name, GAMEPLAY_TAGS_FIELD, |root| {
+            Self::try_read_names(object_id, root)
+        }) else {
+            return false;
+        };
+        self.tags = tags;
+        true
     }
 
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
-        let explicit = Self::container_path(property_name, GAMEPLAY_TAGS_FIELD);
-        Self::write_names(object_id, &explicit, &self.tags);
+        dynamic::with_field_path(property_name, GAMEPLAY_TAGS_FIELD, |root| {
+            Self::write_names(object_id, root, &self.tags);
+        });
 
         // 引擎以 ParentTags 支撑分层匹配；写回前按显式标签重新派生。
         let parents = self.parent_tags();
-        let parent_root = Self::container_path(property_name, PARENT_TAGS_FIELD);
-        Self::write_names(object_id, &parent_root, &parents);
+        dynamic::with_field_path(property_name, PARENT_TAGS_FIELD, |root| {
+            Self::write_names(object_id, root, &parents);
+        });
+    }
+
+    fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        if !dynamic::with_field_path(property_name, GAMEPLAY_TAGS_FIELD, |root| {
+            Self::try_write_names(object_id, root, &self.tags)
+        }) {
+            return false;
+        }
+
+        let parents = self.parent_tags();
+        dynamic::with_field_path(property_name, PARENT_TAGS_FIELD, |root| {
+            Self::try_write_names(object_id, root, &parents)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CStr;
+    use std::sync::LazyLock;
+
+    use crate::binds::{ReflectionBinds, delegate_test_support::with_reflection};
+    use crate::script::cell;
+
+    unsafe extern "C" fn path_container_op(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        op: u32,
+        length: i32,
+        _: *const sys::RsScriptTypeDescriptor,
+        out: *mut sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if path.is_null() {
+            return false;
+        }
+        if op == cell::PATH_CONTAINER_OP_LENGTH {
+            let length = match object_id {
+                1 => 0,
+                2 => 2,
+                4 => 1,
+                _ => return false,
+            };
+            if !out.is_null() {
+                // SAFETY: The host supplies a writable payload for the query result.
+                unsafe { (*out).count = length };
+            }
+            true
+        } else if op == cell::PATH_CONTAINER_OP_RESIZE {
+            if !matches!(object_id, 2 | 5) {
+                return false;
+            }
+            if !out.is_null() {
+                // SAFETY: The host supplies a writable payload for the query result.
+                unsafe { (*out).count = length };
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    unsafe extern "C" fn path_read(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        out: *mut sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if out.is_null()
+            || path.is_null()
+            || kind != sys::SCRIPT_TYPE_NAME
+            || mode != sys::VALUE_MODE_TEXT as u32
+        {
+            return false;
+        }
+        let text: &[u8] = {
+            // SAFETY: The host lends a live path and writes only into the provided payload.
+            unsafe {
+                let path = &*path;
+                let field = if path.field.is_null() {
+                    ""
+                } else {
+                    match CStr::from_ptr(path.field).to_str() {
+                        Ok(field) => field,
+                        Err(_) => return false,
+                    }
+                };
+                if field != "TagName"
+                    || path.segment_count != 1
+                    || path.segments.is_null()
+                    || path.property.is_null()
+                {
+                    return false;
+                }
+                let name = match CStr::from_ptr(path.property).to_str() {
+                    Ok(name) => name,
+                    Err(_) => return false,
+                };
+                if !name.ends_with(".GameplayTags") {
+                    return false;
+                }
+                let index = (*path.segments).index;
+                match (object_id, index) {
+                    (2, 0) => b"A.B",
+                    (2, 1) => b"A.C",
+                    _ => return false,
+                }
+            }
+        };
+        // SAFETY: The host lends a writable payload whose out_text is backed by capacity bytes.
+        unsafe {
+            let out = &mut *out;
+            if !out.out_text.is_null() {
+                if out.capacity <= text.len() as i32 {
+                    return false;
+                }
+                core::ptr::copy_nonoverlapping(
+                    text.as_ptr(),
+                    out.out_text.cast::<u8>(),
+                    text.len(),
+                );
+            }
+            out.text_length = text.len() as i32;
+        }
+        true
+    }
+
+    unsafe extern "C" fn path_write(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        payload: *const sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if object_id != 2
+            || path.is_null()
+            || payload.is_null()
+            || kind != sys::SCRIPT_TYPE_NAME
+            || mode != sys::VALUE_MODE_TEXT as u32
+        {
+            return false;
+        }
+        // SAFETY: The host lends a live path and reads only the provided payload.
+        unsafe {
+            let path = &*path;
+            let field = if path.field.is_null() {
+                ""
+            } else {
+                match CStr::from_ptr(path.field).to_str() {
+                    Ok(field) => field,
+                    Err(_) => return false,
+                }
+            };
+            field == "TagName"
+                && path.segment_count == 1
+                && !path.segments.is_null()
+                && !path.property.is_null()
+                && !(*payload).text.is_null()
+                && CStr::from_ptr(path.property).to_str().is_ok_and(|name| {
+                    name.ends_with(".GameplayTags") || name.ends_with(".ParentTags")
+                })
+        }
+    }
+
+    static REFLECTION: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+        let mut reflection = ReflectionBinds::unused_for_test();
+        reflection.value_codec_reflection_path_container_op = Some(path_container_op);
+        reflection.value_codec_reflection_path_read = path_read;
+        reflection.value_codec_reflection_path_write = path_write;
+        reflection
+    });
 
     fn container(tags: &[&str]) -> GameplayTagContainer {
         GameplayTagContainer::from_tags(tags.iter().map(|tag| GameplayTag::new(*tag)))
@@ -336,6 +576,27 @@ mod tests {
         let tags = container(&["A.B.C", "A.B.D"]);
         let parents = tags.parent_tags();
         assert_eq!(parents, vec![GameplayTag::new("A.B"), GameplayTag::new("A"),]);
+    }
+
+    #[test]
+    fn checked_sync_accepts_empty_and_reports_host_failures() {
+        with_reflection(&REFLECTION, || {
+            let mut value = container(&["Old"]);
+            assert!(value.try_sync_from_host(1, "Container"));
+            assert!(value.is_empty());
+            assert!(value.try_sync_from_host(2, "Container"));
+            assert_eq!(value, container(&["A.B", "A.C"]));
+            let before = value.clone();
+            assert!(!value.try_sync_from_host(3, "Container"));
+            assert_eq!(value, before);
+            assert!(!value.try_sync_from_host(4, "Container"));
+            assert_eq!(value, before);
+
+            assert!(value.try_sync_to_host(2, "Container"));
+            assert!(GameplayTagContainer::new().try_sync_to_host(2, "Container"));
+            assert!(!value.try_sync_to_host(3, "Container"));
+            assert!(!value.try_sync_to_host(5, "Container"));
+        });
     }
 
     #[test]

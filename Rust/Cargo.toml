@@ -5,6 +5,7 @@ members = [
     "crates/rureal-sys",
     "crates/rureal-core",
     "crates/rureal-macros",
+    "crates/rureal-ir",
     "crates/rureal-codegen",
     "crates/rureal-engine",
     "xtask",

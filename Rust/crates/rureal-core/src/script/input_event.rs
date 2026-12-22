@@ -8,6 +8,7 @@ use core::ffi::c_char;
 use rureal_sys as sys;
 
 use crate::script::class::StructSync;
+use crate::script::dynamic;
 use crate::script::key::FKey;
 use crate::script::structure::{ScriptStructBlittable, ScriptStructInfo};
 use crate::script::value::{Path, PropertyValueEncoder, RurealValue};
@@ -69,17 +70,56 @@ impl FKeyEvent {
 
 impl StructSync for FKeyEvent {
     fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.key = FKey::read_property(object_id, &path.with_field("Key"));
-        self.character_code = u32::read_property(object_id, &path.with_field("CharacterCode"));
-        self.key_code = u32::read_property(object_id, &path.with_field("KeyCode"));
+        self.key = dynamic::read_field(object_id, property_name, "Key");
+        self.character_code = dynamic::read_field(object_id, property_name, "CharacterCode");
+        self.key_code = dynamic::read_field(object_id, property_name, "KeyCode");
+    }
+
+    fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+        let Some(key) = dynamic::try_read_field::<FKey>(object_id, property_name, "Key") else {
+            return false;
+        };
+        let Some(character_code) =
+            dynamic::try_read_field::<u32>(object_id, property_name, "CharacterCode")
+        else {
+            return false;
+        };
+        let Some(key_code) = dynamic::try_read_field::<u32>(object_id, property_name, "KeyCode")
+        else {
+            return false;
+        };
+        self.key = key;
+        self.character_code = character_code;
+        self.key_code = key_code;
+        true
     }
 
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.key.write_property(object_id, &path.with_field("Key"));
-        self.character_code.write_property(object_id, &path.with_field("CharacterCode"));
-        self.key_code.write_property(object_id, &path.with_field("KeyCode"));
+        dynamic::write_field(object_id, property_name, "Key", &self.key);
+        dynamic::write_field(object_id, property_name, "CharacterCode", &self.character_code);
+        dynamic::write_field(object_id, property_name, "KeyCode", &self.key_code);
+    }
+
+    fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        dynamic::try_write_field_string(
+            object_id,
+            property_name,
+            "Key.KeyName",
+            sys::SCRIPT_TYPE_NAME,
+            self.key.as_str(),
+        ) && dynamic::try_write_field_bits(
+            object_id,
+            property_name,
+            "CharacterCode",
+            sys::SCRIPT_TYPE_UINT32,
+            u64::from(self.character_code),
+        ) && dynamic::try_write_field_bits(
+            object_id,
+            property_name,
+            "KeyCode",
+            sys::SCRIPT_TYPE_UINT32,
+            u64::from(self.key_code),
+        )
     }
 }
 
@@ -94,6 +134,14 @@ impl RurealValue for FKeyEvent {
             character_code: u32::read_property(object_id, &path.with_field("CharacterCode")),
             key_code: u32::read_property(object_id, &path.with_field("KeyCode")),
         }
+    }
+
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        Some(Self::new(
+            FKey::try_read_property(object_id, &path.with_field("Key"))?,
+            u32::try_read_property(object_id, &path.with_field("CharacterCode"))?,
+            u32::try_read_property(object_id, &path.with_field("KeyCode"))?,
+        ))
     }
 
     fn write_property(&self, object_id: u64, path: &Path) {
@@ -153,19 +201,66 @@ impl FMargin {
 
 impl StructSync for FMargin {
     fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.left = f32::read_property(object_id, &path.with_field("Left"));
-        self.top = f32::read_property(object_id, &path.with_field("Top"));
-        self.right = f32::read_property(object_id, &path.with_field("Right"));
-        self.bottom = f32::read_property(object_id, &path.with_field("Bottom"));
+        self.left = dynamic::read_field(object_id, property_name, "Left");
+        self.top = dynamic::read_field(object_id, property_name, "Top");
+        self.right = dynamic::read_field(object_id, property_name, "Right");
+        self.bottom = dynamic::read_field(object_id, property_name, "Bottom");
+    }
+
+    fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+        let Some(left) = dynamic::try_read_field::<f32>(object_id, property_name, "Left") else {
+            return false;
+        };
+        let Some(top) = dynamic::try_read_field::<f32>(object_id, property_name, "Top") else {
+            return false;
+        };
+        let Some(right) = dynamic::try_read_field::<f32>(object_id, property_name, "Right") else {
+            return false;
+        };
+        let Some(bottom) = dynamic::try_read_field::<f32>(object_id, property_name, "Bottom")
+        else {
+            return false;
+        };
+        self.left = left;
+        self.top = top;
+        self.right = right;
+        self.bottom = bottom;
+        true
     }
 
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.left.write_property(object_id, &path.with_field("Left"));
-        self.top.write_property(object_id, &path.with_field("Top"));
-        self.right.write_property(object_id, &path.with_field("Right"));
-        self.bottom.write_property(object_id, &path.with_field("Bottom"));
+        dynamic::write_field(object_id, property_name, "Left", &self.left);
+        dynamic::write_field(object_id, property_name, "Top", &self.top);
+        dynamic::write_field(object_id, property_name, "Right", &self.right);
+        dynamic::write_field(object_id, property_name, "Bottom", &self.bottom);
+    }
+
+    fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        dynamic::try_write_field_number(
+            object_id,
+            property_name,
+            "Left",
+            sys::SCRIPT_TYPE_FLOAT,
+            f64::from(self.left),
+        ) && dynamic::try_write_field_number(
+            object_id,
+            property_name,
+            "Top",
+            sys::SCRIPT_TYPE_FLOAT,
+            f64::from(self.top),
+        ) && dynamic::try_write_field_number(
+            object_id,
+            property_name,
+            "Right",
+            sys::SCRIPT_TYPE_FLOAT,
+            f64::from(self.right),
+        ) && dynamic::try_write_field_number(
+            object_id,
+            property_name,
+            "Bottom",
+            sys::SCRIPT_TYPE_FLOAT,
+            f64::from(self.bottom),
+        )
     }
 }
 
@@ -179,6 +274,15 @@ impl RurealValue for FMargin {
             right: f32::read_property(object_id, &path.with_field("Right")),
             bottom: f32::read_property(object_id, &path.with_field("Bottom")),
         }
+    }
+
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        Some(Self {
+            left: f32::try_read_property(object_id, &path.with_field("Left"))?,
+            top: f32::try_read_property(object_id, &path.with_field("Top"))?,
+            right: f32::try_read_property(object_id, &path.with_field("Right"))?,
+            bottom: f32::try_read_property(object_id, &path.with_field("Bottom"))?,
+        })
     }
 
     fn write_property(&self, object_id: u64, path: &Path) {
@@ -210,6 +314,201 @@ unsafe impl ScriptStructBlittable for FMargin {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CStr;
+    use std::sync::LazyLock;
+
+    use crate::binds::{ReflectionBinds, delegate_test_support::with_reflection};
+
+    unsafe extern "C" fn path_read(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        out: *mut sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if out.is_null() || path.is_null() {
+            return false;
+        }
+        // SAFETY: The host lends a live path and writes only into the provided payload.
+        unsafe {
+            let path = &*path;
+            let field = if path.field.is_null() {
+                ""
+            } else {
+                match CStr::from_ptr(path.field).to_str() {
+                    Ok(field) => field,
+                    Err(_) => return false,
+                }
+            };
+            if mode == sys::VALUE_MODE_TEXT as u32 {
+                if kind != sys::SCRIPT_TYPE_NAME || field != "Key.KeyName" {
+                    return false;
+                }
+                let text: &[u8] = match object_id {
+                    1 => b"",
+                    2 => b"A",
+                    _ => return false,
+                };
+                let out = &mut *out;
+                if !out.out_text.is_null() {
+                    if out.capacity <= text.len() as i32 {
+                        return false;
+                    }
+                    core::ptr::copy_nonoverlapping(
+                        text.as_ptr(),
+                        out.out_text.cast::<u8>(),
+                        text.len(),
+                    );
+                }
+                out.text_length = text.len() as i32;
+                return true;
+            }
+            if mode == sys::VALUE_MODE_BITS as u32 {
+                if kind != sys::SCRIPT_TYPE_UINT32 {
+                    return false;
+                }
+                let value = match (object_id, field) {
+                    (1, "CharacterCode" | "KeyCode") => 0,
+                    (2, "CharacterCode") => 97,
+                    (2, "KeyCode") => 65,
+                    _ => return false,
+                };
+                (*out).bits = value;
+                return true;
+            }
+            if mode == sys::VALUE_MODE_NUMBER as u32 {
+                if kind != sys::SCRIPT_TYPE_FLOAT {
+                    return false;
+                }
+                let value = match (object_id, field) {
+                    (1, "Left" | "Top" | "Right" | "Bottom") => 0.0,
+                    (2, "Left") => 1.0,
+                    (2, "Top") => 2.0,
+                    (2, "Right") => 3.0,
+                    (2, "Bottom") => 4.0,
+                    _ => return false,
+                };
+                (*out).number = value;
+                return true;
+            }
+        }
+        false
+    }
+
+    unsafe extern "C" fn path_write(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        payload: *const sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if object_id != 2 || path.is_null() || payload.is_null() {
+            return false;
+        }
+        // SAFETY: The host lends a live path and reads only the provided payload.
+        unsafe {
+            let path = &*path;
+            let field = if path.field.is_null() {
+                ""
+            } else {
+                match CStr::from_ptr(path.field).to_str() {
+                    Ok(field) => field,
+                    Err(_) => return false,
+                }
+            };
+            match (field, kind, mode) {
+                ("Key.KeyName", sys::SCRIPT_TYPE_NAME, mode)
+                    if mode == sys::VALUE_MODE_TEXT as u32 =>
+                {
+                    !(*payload).text.is_null()
+                }
+                ("CharacterCode" | "KeyCode", sys::SCRIPT_TYPE_UINT32, mode)
+                    if mode == sys::VALUE_MODE_BITS as u32 =>
+                {
+                    true
+                }
+                ("Left" | "Top" | "Right" | "Bottom", sys::SCRIPT_TYPE_FLOAT, mode)
+                    if mode == sys::VALUE_MODE_NUMBER as u32 =>
+                {
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    static REFLECTION: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+        let mut reflection = ReflectionBinds::unused_for_test();
+        reflection.value_codec_reflection_path_read = path_read;
+        reflection.value_codec_reflection_path_write = path_write;
+        reflection
+    });
+
+    #[test]
+    fn try_read_property_distinguishes_values_and_failures() {
+        with_reflection(&REFLECTION, || {
+            let path = Path::new("Value");
+            assert_eq!(FKeyEvent::try_read_property(1, &path), Some(FKeyEvent::default()));
+            assert_eq!(
+                FKeyEvent::try_read_property(2, &path),
+                Some(FKeyEvent::new(FKey::new("A"), 97, 65))
+            );
+            assert_eq!(FKeyEvent::try_read_property(3, &path), None);
+            assert_eq!(FKeyEvent::read_property(3, &path), FKeyEvent::default());
+
+            assert_eq!(FMargin::try_read_property(1, &path), Some(FMargin::default()));
+            assert_eq!(
+                FMargin::try_read_property(2, &path),
+                Some(FMargin {
+                    left: 1.0,
+                    top: 2.0,
+                    right: 3.0,
+                    bottom: 4.0,
+                })
+            );
+            assert_eq!(FMargin::try_read_property(3, &path), None);
+            assert_eq!(FMargin::read_property(3, &path), FMargin::default());
+        });
+    }
+
+    #[test]
+    fn checked_sync_accepts_zero_and_reports_host_failures() {
+        with_reflection(&REFLECTION, || {
+            let mut event = FKeyEvent::new(FKey::new("Old"), 1, 2);
+            assert!(event.try_sync_from_host(1, "Event"));
+            assert_eq!(event, FKeyEvent::default());
+            assert!(event.try_sync_from_host(2, "Event"));
+            assert_eq!(event, FKeyEvent::new(FKey::new("A"), 97, 65));
+            assert!(!event.try_sync_from_host(3, "Event"));
+            assert_eq!(event, FKeyEvent::new(FKey::new("A"), 97, 65));
+            assert!(event.try_sync_to_host(2, "Event"));
+            assert!(!event.try_sync_to_host(3, "Event"));
+
+            let mut margin = FMargin::uniform(9.0);
+            assert!(margin.try_sync_from_host(1, "Margin"));
+            assert_eq!(margin, FMargin::default());
+            assert!(margin.try_sync_from_host(2, "Margin"));
+            assert_eq!(
+                margin,
+                FMargin {
+                    left: 1.0,
+                    top: 2.0,
+                    right: 3.0,
+                    bottom: 4.0,
+                }
+            );
+            assert!(!margin.try_sync_from_host(3, "Margin"));
+            assert_eq!(margin.top, 2.0);
+            assert!(margin.try_sync_to_host(2, "Margin"));
+            assert!(!margin.try_sync_to_host(3, "Margin"));
+        });
+    }
 
     #[test]
     fn margin_helpers() {

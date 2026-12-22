@@ -108,8 +108,6 @@ public:
 	/** 验证脚本强引用能让对象跨越 GC 存活，并在之后正确释放。 */
 	void RunGcSelfTest();
 
-	/** 验证用户自定义枚举/结构体状态与结构体函数签名。 */
-	void RunScriptTypeSmokeTest();
 
 	/** 验证脚本访问进行中对象被销毁时的引用计数是否正确。 */
 	void RunReentrancySelfTest();
@@ -192,8 +190,6 @@ public:
 	/** 解析任意存活的 UObject id，包括普通引擎对象。 */
 	UObject* ResolveObjectId(uint64 ObjectId) const;
 
-	/** 生成、驱动、调用并销毁测试脚本 Actor，随后退出。 */
-	void RunScriptActorSmokeTest();
 
 	/** 将运行时状态打印到 Rureal 日志通道。 */
 	void LogStatus() const;

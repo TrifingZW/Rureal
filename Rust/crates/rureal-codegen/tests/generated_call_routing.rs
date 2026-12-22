@@ -1,18 +1,18 @@
 //! Checks the M3-06 routing and exclusion contracts in production generator output.
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rureal_codegen::{IR_VERSION, SCHEMA_VERSION, generate};
+use rureal_codegen::generate;
 use serde_json::json;
 
-// Unreal EFunctionFlags as serialized by the exporter.
-const FUNC_NET: u32 = 0x0000_0040;
-const FUNC_NATIVE: u32 = 0x0000_0400;
-const FUNC_EVENT: u32 = 0x0000_0800;
-const FUNC_STATIC: u32 = 0x0000_2000;
-const FUNC_NET_SERVER: u32 = 0x0020_0000;
+use common::{
+    FUNC_EVENT, FUNC_NATIVE, FUNC_NET, FUNC_NET_SERVER, FUNC_STATIC, capabilities, class,
+    function_with, snapshot,
+};
 
 struct ScratchDirectory(PathBuf);
 
@@ -34,36 +34,56 @@ fn routes_flagged_functions_without_exposing_explicit_custom_thunks() {
     let event_flags = FUNC_NATIVE | FUNC_EVENT;
     let rpc_flags = event_flags | FUNC_NET | FUNC_NET_SERVER;
     let static_flags = FUNC_NATIVE | FUNC_STATIC;
-    let shard = json!({
-        "schemaVersion": SCHEMA_VERSION,
-        "irVersion": IR_VERSION,
-        "classes": [{
-            "name": "URoutingFixture",
-            "path": "/Script/RurealFixture.RoutingFixture",
-            "interfaces": [],
-            "properties": [],
-            "functions": [
-                {"name": "ReadNative", "flags": FUNC_NATIVE, "params": []},
-                {"name": "ReadStatic", "flags": static_flags, "params": []},
-                {"name": "OnNativeEvent", "flags": event_flags, "params": []},
-                {"name": "SendServer", "flags": rpc_flags, "params": []},
-                {
-                    "name": "KindThunk", "kind": "custom_thunk",
-                    "flags": event_flags, "params": []
-                },
-                {
-                    "name": "MetadataThunk", "metadata": {"cUsToMtHuNk": ""},
-                    "flags": rpc_flags, "params": []
-                },
-                {
-                    "name": "StaticThunk", "customThunk": true,
-                    "flags": static_flags, "params": []
-                }
-            ]
-        }],
-        "structs": [],
-        "enums": []
-    });
+    let regular = capabilities(true, false, false, "Regular");
+    let shard = snapshot(vec![class(
+        "URoutingFixture",
+        "/Script/RurealFixture.RoutingFixture",
+        Vec::new(),
+        vec![
+            function_with("ReadNative", FUNC_NATIVE, regular.clone(), vec![], None, json!({})),
+            function_with("ReadStatic", static_flags, regular.clone(), vec![], None, json!({})),
+            function_with(
+                "OnNativeEvent",
+                event_flags,
+                capabilities(true, true, false, "Regular"),
+                vec![],
+                None,
+                json!({}),
+            ),
+            function_with(
+                "SendServer",
+                rpc_flags,
+                capabilities(true, true, true, "Regular"),
+                vec![],
+                None,
+                json!({}),
+            ),
+            function_with(
+                "KindThunk",
+                event_flags,
+                capabilities(false, false, false, "CustomThunk"),
+                vec![],
+                None,
+                json!({}),
+            ),
+            function_with(
+                "MetadataThunk",
+                rpc_flags,
+                capabilities(true, true, true, "Regular"),
+                vec![],
+                None,
+                json!({"cUsToMtHuNk": ""}),
+            ),
+            function_with(
+                "StaticThunk",
+                static_flags,
+                capabilities(false, false, false, "CustomThunk"),
+                vec![],
+                None,
+                json!({}),
+            ),
+        ],
+    )]);
     fs::write(directory.0.join("Routing.rureal.json"), shard.to_string())
         .expect("write routing shard");
     let output = directory.0.join("generated.rs");
@@ -71,23 +91,44 @@ fn routes_flagged_functions_without_exposing_explicit_custom_thunks() {
     let source = fs::read_to_string(output).expect("read generated routing bindings");
 
     let routes = [
-        ("read_native(&self)", "call.invoke_instance(self.raw(), layout)"),
-        ("read_static()", "call.invoke_static(layout)"),
-        ("on_native_event(&self)", "call.invoke_event(self.raw(), layout)"),
-        ("send_server(&self)", "call.invoke_rpc(self.raw(), layout)"),
+        (
+            "read_native",
+            "read_native(&self)",
+            "self.try_read_native()",
+            "frame.invoke_instance(self.raw())?;",
+        ),
+        ("read_static", "read_static()", "Self::try_read_static()", "frame.invoke_static()?;"),
+        (
+            "on_native_event",
+            "on_native_event(&self)",
+            "self.try_on_native_event()",
+            "frame.invoke_event(self.raw())?;",
+        ),
+        (
+            "send_server",
+            "send_server(&self)",
+            "self.try_send_server()",
+            "frame.invoke_rpc(self.raw())?;",
+        ),
     ];
-    for (signature, invoke) in routes {
-        let header = format!("    pub fn {signature} -> Option<()> {{\n");
+    for (stem, signature, wrapper_call, invoke) in routes {
+        let header = format!("    pub fn try_{signature} -> rureal_core::ScriptResult<()> {{\n");
         let (body, _) = source
             .split_once(&header)
             .and_then(|(_, rest)| rest.split_once("\n    }\n"))
-            .unwrap_or_else(|| panic!("missing generated wrapper for {signature}"));
-        let guard = format!("if !{invoke} {{\n            return None;\n        }}");
+            .unwrap_or_else(|| panic!("missing generated wrapper for {stem}"));
         assert!(
-            body.contains(&guard),
-            "wrong dispatch or failure handling for {signature}: {body}"
+            body.contains("TypedCallFrame::begin(&layout, plan)?;"),
+            "missing typed frame for {stem}: {body}"
         );
-        assert_eq!(body.matches("call.invoke_").count(), 1, "multiple dispatches for {signature}");
+        assert!(body.contains(invoke), "wrong dispatch or failure handling for {stem}: {body}");
+        assert_eq!(source.matches(invoke).count(), 1, "multiple dispatches for {stem}");
+        let wrapper_header = format!("    pub fn {signature} -> Option<()> {{\n");
+        let (_, wrapper_rest) = source
+            .split_once(&wrapper_header)
+            .unwrap_or_else(|| panic!("missing generated Option wrapper for {stem}"));
+        let (wrapper_body, _) = wrapper_rest.split_once("\n    }\n").expect("wrapper body");
+        assert!(wrapper_body.contains(wrapper_call), "wrapper for {stem}: {wrapper_body}");
     }
 
     for (reflected, method) in [

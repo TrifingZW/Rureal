@@ -138,7 +138,7 @@ bool FRsSettingsRegistrationTest::RunTest(const FString& Parameters)
 	Unsaved->SetPropertyValue_InContainer(Reader.Get(), -2);
 	UObject::FLoadConfigParams Load;
 	Load.ConfigClass = Class;
-	Load.OverrideFile = &Disk;
+	Load.OverrideFile_NoThreadSafety = &Disk;
 	Reader->LoadConfig(Load);
 	TestEqual(TEXT("A fresh object read the persisted value"), Saved->GetPropertyValue_InContainer(Reader.Get()), 406);
 	TestEqual(TEXT("The non-config property was not overwritten"), Unsaved->GetPropertyValue_InContainer(Reader.Get()), -2);

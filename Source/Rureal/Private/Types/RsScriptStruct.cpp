@@ -1,4 +1,5 @@
 #include "Types/RsScriptStruct.h"
+#include "RsHandleRegistry.h"
 
 #include "CoreGlobals.h"
 #include "UObject/FieldIterator.h"
@@ -142,6 +143,7 @@ void URsScriptStruct::SetFieldDefaults(const TMap<FName, double>& InNumericDefau
 #if WITH_EDITOR
 void URsScriptStruct::PrepareForRecompile()
 {
+	Rureal::Internal::BumpAllRsHandleReflectionEpochs();
 	if (GetStructureSize() == 0)
 	{
 		return;

@@ -207,12 +207,21 @@ impl RurealValue for FText {
     const KIND: u32 = sys::SCRIPT_TYPE_TEXT;
 
     fn read_property(object_id: u64, path: &Path) -> Self {
-        Self::from_wire(&access::get_element_string(object_id, path, 0, Self::KIND, SIDE_VALUE))
+        Self::from_wire(
+            &access::try_get_element_string(object_id, path, 0, Self::KIND, SIDE_VALUE)
+                .unwrap_or_default(),
+        )
+    }
+
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        let wire = access::try_get_element_string(object_id, path, 0, Self::KIND, SIDE_VALUE)?;
+        Self::try_from_wire(&wire)
     }
 
     fn write_property(&self, object_id: u64, path: &Path) {
         if let Some(wire) = self.try_to_wire() {
-            let _ = access::set_element_string(object_id, path, 0, Self::KIND, SIDE_VALUE, &wire);
+            let _ =
+                access::try_set_element_string(object_id, path, 0, Self::KIND, SIDE_VALUE, &wire);
         }
     }
 
@@ -233,6 +242,72 @@ impl ToOwnedScriptValue for FText {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::LazyLock;
+
+    use crate::binds::{ReflectionBinds, delegate_test_support::with_reflection};
+
+    static EMPTY_WIRE: LazyLock<String> = LazyLock::new(|| FText::default().to_wire());
+    static VALUE_WIRE: LazyLock<String> =
+        LazyLock::new(|| FText::localizable("N", "K", "S").to_wire());
+
+    unsafe extern "C" fn path_read(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        out: *mut sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if out.is_null()
+            || path.is_null()
+            || kind != sys::SCRIPT_TYPE_TEXT
+            || mode != sys::VALUE_MODE_TEXT as u32
+        {
+            return false;
+        }
+        let text: &[u8] = match object_id {
+            1 => EMPTY_WIRE.as_bytes(),
+            2 => VALUE_WIRE.as_bytes(),
+            4 => b"not-a-frame",
+            _ => return false,
+        };
+        // SAFETY: The host lends a writable payload whose out_text is backed by capacity bytes.
+        unsafe {
+            let out = &mut *out;
+            if !out.out_text.is_null() {
+                if out.capacity <= text.len() as i32 {
+                    return false;
+                }
+                core::ptr::copy_nonoverlapping(
+                    text.as_ptr(),
+                    out.out_text.cast::<u8>(),
+                    text.len(),
+                );
+            }
+            out.text_length = text.len() as i32;
+        }
+        true
+    }
+
+    static REFLECTION: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+        let mut reflection = ReflectionBinds::unused_for_test();
+        reflection.value_codec_reflection_path_read = path_read;
+        reflection
+    });
+
+    #[test]
+    fn try_read_property_distinguishes_frames_and_host_failures() {
+        with_reflection(&REFLECTION, || {
+            let path = Path::new("Text");
+            assert_eq!(FText::try_read_property(1, &path), Some(FText::default()));
+            assert_eq!(FText::try_read_property(2, &path), Some(FText::localizable("N", "K", "S")));
+            assert_eq!(FText::try_read_property(3, &path), None);
+            assert_eq!(FText::try_read_property(4, &path), None);
+            assert_eq!(FText::read_property(3, &path), FText::default());
+        });
+    }
 
     #[test]
     fn plain_text_always_has_a_frame() {

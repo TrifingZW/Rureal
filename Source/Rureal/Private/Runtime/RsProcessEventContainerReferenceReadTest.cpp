@@ -3,6 +3,7 @@
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
 #include "Components/SceneComponent.h"
+#include "Interop/RsValueCodec.h"
 #include "RsKeyedBinding.h"
 #include "Runtime/RsObjectId.h"
 #include "Types/RsFunction.h"
@@ -16,7 +17,11 @@ namespace
 	using namespace Rureal::KeyedAbi;
 	using Rureal::Interop::EScriptTypeKind;
 	using Rureal::Interop::FRsScriptCallContext;
-	using FReadReferenceElement = I32 (RUREAL_KEYED_CC *)(Bytes, Ptr, I32, I32, U32, U32, Bool, U64Out);
+	using Rureal::Interop::ValueCodec::FRsValueError;
+	using Rureal::Interop::ValueCodec::FRsValuePayload;
+	using FReadReferenceElement = bool (RUREAL_KEYED_CC *)(
+		uint8*, void*, uint8*, uint32, int32, int32, uint32, uint32, uint32,
+		FRsValuePayload*, FRsValueError*);
 
 	constexpr uint64 UnwrittenId = MAX_uint64;
 	constexpr int32 CallerOutput = -31;
@@ -50,10 +55,26 @@ namespace
 		}
 
 		void* Function = const_cast<void*>(Context->Function);
-		Probe.KeyStatus = Probe.Read(Context->Params, Function, 0, Probe.Entry,
-			static_cast<uint32>(EScriptTypeKind::Class), 1, false, &Probe.KeyId);
-		Probe.ValueStatus = Probe.Read(Context->Params, Function, 0, Probe.Entry,
-			static_cast<uint32>(Probe.DeclaredValueKind), 2, true, &Probe.ValueId);
+		const auto ReadReference = [&](uint32 Kind, uint32 Access, bool bOptional, uint64& OutId) -> int32
+		{
+			FRsValuePayload Payload{};
+			FRsValueError Error{};
+			const bool bOk = Probe.Read(Context->Params, Function, nullptr, 0, 0, Probe.Entry,
+				Access, Kind, bOptional ? 24 : 23, &Payload, &Error);
+			if (!bOk)
+			{
+				return -1;
+			}
+			if (!Payload.bIsSet)
+			{
+				return 0;
+			}
+			OutId = Payload.ObjectId;
+			return 1;
+		};
+		Probe.KeyStatus = ReadReference(static_cast<uint32>(EScriptTypeKind::Class), 1, false, Probe.KeyId);
+		Probe.ValueStatus = ReadReference(
+			static_cast<uint32>(Probe.DeclaredValueKind), 2, true, Probe.ValueId);
 		if (Probe.KeyStatus != (Probe.Entry == INDEX_NONE ? 0 : 1) || Probe.ValueStatus < 0)
 		{
 			return -1;
@@ -70,7 +91,7 @@ bool FRsProcessEventContainerReferenceReadTest::RunTest(const FString& Parameter
 {
 	(void)Parameters;
 	const auto Read = reinterpret_cast<FReadReferenceElement>(FRsBindsRegistry::GetBoundFunction(
-		"Bind_RsScript", "Bind_RsScript_GetParamElementObjectChecked_v1_i32_bytes_ptr_i32_i32_u32_u32_bool_u64out_c64",
+		"Bind_RsScript", "Bind_RsScript_ValueCodecFrameCellRead_v1_bool_bytes_ptr_bytes_u32_i32_i32_u32_u32_u32_valuepayloadout_valueerrorout_c64",
 		GetRurealFunctionSize(static_cast<FReadReferenceElement>(nullptr))));
 	if (!TestTrue(TEXT("The checked reference reader is registered under its keyed ABI"), Read != nullptr))
 	{

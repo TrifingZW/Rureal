@@ -11,7 +11,7 @@ namespace Bind_UReflection
 {
 	void InvalidateOwnedCallFrames();
 	void SetOwnedCallFrameAcceptance(bool bAccept);
-	bool IsOwnedCallFrameBusy();
+	RUREAL_API bool IsOwnedCallFrameBusy();
 	// Dispatch must not borrow the original delegate storage across callbacks for an owned frame.
 	bool InvokeDelegateWithFrame(UObject* Owner, UFunction* SignatureFunction, uint8* Params,
 		TFunctionRef<void(bool bOwned)> Dispatch);
@@ -51,10 +51,10 @@ namespace Rureal::Script
 	void ResetScriptPropertyCache();
 
 	/** 当前反射世代；缓存必须与该值绑定。 */
-	uint64 GetReflectionGeneration();
+	RUREAL_API uint64 GetReflectionGeneration();
 
 	/** 类布局、蓝图父类或模块生命周期变化后递增。 */
-	void BumpReflectionGeneration();
+	RUREAL_API void BumpReflectionGeneration();
 
 	/** Install/remove frame invalidation hooks with the lifetime of the runtime host. */
 	void StartOwnedCallFrames();

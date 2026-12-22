@@ -4,7 +4,7 @@
 #include "HAL/IConsoleManager.h"
 #include "Modules/ModuleManager.h"
 
-DECLARE_LOG_CATEGORY_EXTERN(LogRureal, Log, All);
+RUREAL_API DECLARE_LOG_CATEGORY_EXTERN(LogRureal, Log, All);
 
 class FRurealRuntimeHost;
 
@@ -43,8 +43,7 @@ private:
 	static void ConsoleTestReentrancy();
 	static void ConsoleTestStrings();
 	static void ConsoleTestEngineCalls();
-	static void ConsoleTestScriptTypes();
-	static void ConsoleSpawnScriptActor();
+
 	static void ConsoleReload();
 
 	FRurealRuntimeHost* RuntimeHost = nullptr;

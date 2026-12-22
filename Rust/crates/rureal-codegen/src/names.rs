@@ -125,30 +125,24 @@ impl TypeNames {
         self.class_paths.get(&path.to_ascii_lowercase()).map(String::as_str)
     }
 
-    /// 按完整路径或短名解析生成类。
+    /// 按完整路径或短名解析生成类；显式路径必须精确命中，不回退短名。
     pub(crate) fn resolve_class(&self, name: &TypeName) -> Option<&str> {
-        if let Some(path) = &name.path
-            && let Some(rust) = self.class_paths.get(&path.to_ascii_lowercase())
-        {
-            return Some(rust);
+        if let Some(path) = &name.path {
+            return self.class_paths.get(&path.to_ascii_lowercase()).map(String::as_str);
         }
         self.class_short.get(&name.name.to_ascii_lowercase()).map(String::as_str)
     }
 
     pub(crate) fn resolve_struct(&self, name: &TypeName) -> Option<&str> {
-        if let Some(path) = &name.path
-            && let Some(rust) = self.struct_paths.get(&path.to_ascii_lowercase())
-        {
-            return Some(rust);
+        if let Some(path) = &name.path {
+            return self.struct_paths.get(&path.to_ascii_lowercase()).map(String::as_str);
         }
         self.struct_short.get(&name.name.to_ascii_lowercase()).map(String::as_str)
     }
 
     pub(crate) fn resolve_enum(&self, name: &TypeName) -> Option<&str> {
-        if let Some(path) = &name.path
-            && let Some(rust) = self.enum_paths.get(&path.to_ascii_lowercase())
-        {
-            return Some(rust);
+        if let Some(path) = &name.path {
+            return self.enum_paths.get(&path.to_ascii_lowercase()).map(String::as_str);
         }
         self.enum_short.get(&name.name.to_ascii_lowercase()).map(String::as_str)
     }
@@ -354,6 +348,8 @@ mod tests {
         );
         // Short references pick the lexicographically first path.
         assert_eq!(names.resolve_class(&TypeName::from_short("UTest")), Some("UTest"));
+        // Explicit paths must not fall back to another module's same-named type.
+        assert_eq!(names.resolve_class(&TypeName::from_path("/Script/Other.Test")), None);
     }
 
     /// Input order must not change allocation.

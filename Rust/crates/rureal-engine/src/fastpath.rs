@@ -9,10 +9,10 @@ use crate::{FRotator, FVector};
 pub use rureal_core::fastpath::{
     ActorGetter, Mode, Read, ReadError, Route, Stats, read_actor, stats,
 };
-use rureal_core::{UObj, api::marker};
+use rureal_core::{WeakObjectPtr, api::marker};
 
-/// 与 [`crate::FHitResult::actor`] 同型，保留原始对象 ID；类型标记不能替代宿主的 Actor 检查。
-pub type ActorHandle = UObj<marker::AActor>;
+/// 与 [`crate::FHitResult::actor`] 同型，非拥有并保留原始对象 ID；类型标记不能替代宿主的 Actor 检查。
+pub type ActorHandle = WeakObjectPtr<marker::AActor>;
 
 /// 读取世界坐标，保留实际命中路径。
 pub fn actor_location(actor: &ActorHandle, mode: Mode) -> Result<Read<FVector>, ReadError> {
@@ -41,11 +41,13 @@ pub fn actor_velocity(actor: &ActorHandle, mode: Mode) -> Result<Read<FVector>, 
 #[cfg(test)]
 mod tests {
     use crate::{FRotator, FVector, fastpath};
-    use rureal_core::{UObj, api::marker, fastpath as binding};
+    use rureal_core::{WeakObjectPtr, api::marker, fastpath as binding};
 
     // 固定公开入口和 core 类型的对应关系，不能把同宽的旋转与向量互换。
-    type Accessor<T> =
-        fn(&UObj<marker::AActor>, binding::Mode) -> Result<binding::Read<T>, binding::ReadError>;
+    type Accessor<T> = fn(
+        &WeakObjectPtr<marker::AActor>,
+        binding::Mode,
+    ) -> Result<binding::Read<T>, binding::ReadError>;
     const _: Accessor<FVector> = fastpath::actor_location;
     const _: Accessor<FRotator> = fastpath::actor_rotation;
     const _: Accessor<FVector> = fastpath::actor_scale3d;

@@ -3,6 +3,7 @@
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
 #include "Interop/RsInterop.h"
+#include "Binds/RsBindTestSupport.h"
 #include "Kismet/KismetArrayLibrary.h"
 #include "Library/RsTypedThunkLibrary.h"
 #include "Misc/ScopeExit.h"
@@ -19,11 +20,6 @@ namespace Bind_UReflection
 	bool InvokeStaticFunction(UClass* Class, UFunction* Function, uint8* Params, uint8* ReturnAddress);
 }
 
-namespace Bind_RsScript
-{
-	int32 GetParamArrayLength(uint8* Params, void* Function, int32 ParamIndex);
-	uint64 GetParamArrayBits(uint8* Params, void* Function, int32 ParamIndex, int32 ElementIndex, uint32 Kind);
-}
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsTypedThunkArrayFrameTest, "Rureal.Interop.TypedThunk.ArrayFrame",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -146,18 +142,18 @@ bool FRsTypedThunkArrayFrameTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("An owned frame cannot be reused for another specialization"),
 		InvokeStaticFunction(Library, Other, Data, ReturnAddress));
 	TestFalse(TEXT("Missing return address prevents invocation"), InvokeStaticFunction(Library, Adapter, Data, nullptr));
-	TestEqual(TEXT("Rejected calls leave the array empty"), Bind_RsScript::GetParamArrayLength(Data, Adapter, 0), 0);
+	TestEqual(TEXT("Rejected calls leave the array empty"), RurealBindTestSupport::TestGetParamArrayLength(Data, Adapter, 0), 0);
 	if (!TestTrue(TEXT("Dispatch via the host's CDO path"), InvokeStaticFunction(Library, Adapter, Data, ReturnAddress))
 		|| !TestEqual(TEXT("First insertion index"), Result->GetPropertyValue_InContainer(Data), 0)
-		|| !TestEqual(TEXT("InOut array grew"), Bind_RsScript::GetParamArrayLength(Data, Adapter, 0), 1))
+		|| !TestEqual(TEXT("InOut array grew"), RurealBindTestSupport::TestGetParamArrayLength(Data, Adapter, 0), 1))
 	{
 		return false;
 	}
 	TestEqual(TEXT("Read back through the production array codec"),
-		Bind_RsScript::GetParamArrayBits(Data, Adapter, 0, 0, IntKind), uint64(41));
+		RurealBindTestSupport::TestGetParamArrayBits(Data, Adapter, 0, 0, IntKind), uint64(41));
 	TestTrue(TEXT("Duplicate still dispatches"), InvokeStaticFunction(Library, Adapter, Data, ReturnAddress));
 	TestEqual(TEXT("Kismet duplicate sentinel, not the existing index"), Result->GetPropertyValue_InContainer(Data), INDEX_NONE);
-	TestEqual(TEXT("Duplicate is not appended"), Bind_RsScript::GetParamArrayLength(Data, Adapter, 0), 1);
+	TestEqual(TEXT("Duplicate is not appended"), RurealBindTestSupport::TestGetParamArrayLength(Data, Adapter, 0), 1);
 	return true;
 }
 

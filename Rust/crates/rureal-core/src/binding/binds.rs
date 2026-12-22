@@ -206,6 +206,247 @@ pub(crate) mod delegate_test_support {
     unused_callback!(A, B, C, D, E, F, G, H, I, J);
 }
 
+/// Thread-local reference-pool override used only by unit tests.
+#[cfg(test)]
+pub(crate) mod reference_pool_test_support {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct ReferencePoolOverride {
+        pub add_strong: fn(u64) -> bool,
+        pub release_strong: fn(u64),
+        pub is_object_alive: fn(u64) -> bool,
+    }
+
+    thread_local! {
+        static OVERRIDE: RefCell<Option<ReferencePoolOverride>> = const { RefCell::new(None) };
+    }
+
+    struct Restore(Option<ReferencePoolOverride>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OVERRIDE.with(|cell| *cell.borrow_mut() = self.0);
+        }
+    }
+
+    pub(crate) fn with_reference_pool<T>(
+        override_callbacks: ReferencePoolOverride,
+        test: impl FnOnce() -> T,
+    ) -> T {
+        let previous = OVERRIDE.with(|cell| cell.replace(Some(override_callbacks)));
+        let _restore = Restore(previous);
+        test()
+    }
+
+    pub(super) fn add_strong(id: u64) -> Option<bool> {
+        OVERRIDE.with(|cell| {
+            let callbacks = *cell.borrow();
+            callbacks.map(|callbacks| (callbacks.add_strong)(id))
+        })
+    }
+
+    pub(super) fn release_strong(id: u64) -> bool {
+        OVERRIDE.with(|cell| {
+            let callbacks = *cell.borrow();
+            callbacks.map_or(false, |callbacks| {
+                (callbacks.release_strong)(id);
+                true
+            })
+        })
+    }
+
+    pub(super) fn is_object_alive(id: u64) -> Option<bool> {
+        OVERRIDE.with(|cell| {
+            let callbacks = *cell.borrow();
+            callbacks.map(|callbacks| (callbacks.is_object_alive)(id))
+        })
+    }
+}
+
+/// Add a strong reference; `None` means host bindings are unavailable.
+pub(crate) fn reference_pool_add_strong(id: u64) -> Option<bool> {
+    #[cfg(test)]
+    if let Some(result) = reference_pool_test_support::add_strong(id) {
+        return Some(result);
+    }
+    let binds = get()?;
+    // SAFETY: 宿主注册的引用池绑定接受普通对象 id。
+    Some(unsafe { (binds.reference_pool_add_strong)(id) })
+}
+
+/// Release a strong reference; unavailable bindings are ignored on this best-effort drop path.
+pub(crate) fn reference_pool_release_strong(id: u64) {
+    #[cfg(test)]
+    if reference_pool_test_support::release_strong(id) {
+        return;
+    }
+    if let Some(binds) = get() {
+        // SAFETY: 拥有句柄只释放自身持有的强引用。
+        unsafe { (binds.reference_pool_release_strong)(id) };
+    }
+}
+
+/// Check object liveness; `None` means host bindings are unavailable.
+pub(crate) fn reference_pool_is_object_alive(id: u64) -> Option<bool> {
+    #[cfg(test)]
+    if let Some(result) = reference_pool_test_support::is_object_alive(id) {
+        return Some(result);
+    }
+    let binds = get()?;
+    // SAFETY: 宿主注册的引用池绑定接受普通对象 id。
+    Some(unsafe { (binds.reference_pool_is_object_alive)(id) })
+}
+
+/// Host handle-registry bindings introduced for host-assigned type/member ids.
+#[derive(Clone, Copy)]
+pub(crate) struct HandleBindings {
+    // Read through the cfg(test) mock table; production epoch lookup resolves
+    // the standalone epoch binding so it can prefer it independently.
+    #[allow(dead_code)]
+    pub get_epoch: keyed::Bind_RsScript::GetHandleRegistryEpochFn,
+    pub resolve_type: keyed::Bind_RsScript::ResolveTypeHandleFn,
+    pub resolve_member: keyed::Bind_RsScript::ResolveMemberHandleFn,
+    pub validate_type: keyed::Bind_RsScript::ValidateTypeHandleFn,
+    pub validate_member: keyed::Bind_RsScript::ValidateMemberHandleFn,
+}
+
+/// Generic data-oriented codec bindings.
+#[derive(Clone, Copy)]
+pub(crate) struct CodecBindings {
+    pub get_builtin: keyed::Bind_RsScript::ValueCodecGetBuiltinFn,
+    pub compose_container_owned: keyed::Bind_RsScript::ValueCodecComposeContainerOwnedFn,
+    pub compose_struct_owned: keyed::Bind_RsScript::ValueCodecComposeStructOwnedFn,
+    pub describe: keyed::Bind_RsScript::ValueCodecDescribeFn,
+    pub read_value: keyed::Bind_RsScript::ValueCodecReadValueFn,
+    pub write_value: keyed::Bind_RsScript::ValueCodecWriteValueFn,
+    pub clone_value: keyed::Bind_RsScript::ValueCodecCloneValueFn,
+    pub get_value_size: keyed::Bind_RsScript::ValueCodecGetValueSizeFn,
+    pub container_op: keyed::Bind_RsScript::ValueCodecContainerOpFn,
+    pub validate: keyed::Bind_RsScript::ValueCodecValidateFn,
+    pub reset_registry: keyed::Bind_RsScript::ValueCodecResetRegistryFn,
+}
+
+#[cfg(test)]
+pub(crate) mod bridge_test_support {
+    use super::*;
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Default)]
+    struct Overrides {
+        handles: Option<&'static HandleBindings>,
+        codec: Option<&'static CodecBindings>,
+    }
+
+    thread_local! {
+        static OVERRIDES: Cell<Overrides> = const {
+            Cell::new(Overrides { handles: None, codec: None })
+        };
+    }
+
+    pub(crate) fn handle_bindings() -> Option<&'static HandleBindings> {
+        OVERRIDES.with(|overrides| overrides.get().handles)
+    }
+
+    pub(crate) fn codec_bindings() -> Option<&'static CodecBindings> {
+        OVERRIDES.with(|overrides| overrides.get().codec)
+    }
+
+    pub(crate) fn with_handle_bindings<T>(
+        bindings: &'static HandleBindings,
+        test: impl FnOnce() -> T,
+    ) -> T {
+        let previous = OVERRIDES.with(|overrides| overrides.get());
+        OVERRIDES.with(|overrides| {
+            overrides.set(Overrides {
+                handles: Some(bindings),
+                codec: previous.codec,
+            });
+        });
+        struct Restore(Overrides);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                OVERRIDES.with(|overrides| overrides.set(self.0));
+            }
+        }
+        let _restore = Restore(previous);
+        test()
+    }
+
+    pub(crate) fn with_codec_bindings<T>(
+        bindings: &'static CodecBindings,
+        test: impl FnOnce() -> T,
+    ) -> T {
+        let previous = OVERRIDES.with(|overrides| overrides.get());
+        OVERRIDES.with(|overrides| {
+            overrides.set(Overrides {
+                handles: previous.handles,
+                codec: Some(bindings),
+            });
+        });
+        struct Restore(Overrides);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                OVERRIDES.with(|overrides| overrides.set(self.0));
+            }
+        }
+        let _restore = Restore(previous);
+        test()
+    }
+}
+
+pub(crate) fn handle_epoch_binding() -> Option<keyed::Bind_RsScript::GetHandleRegistryEpochFn> {
+    #[cfg(test)]
+    if let Some(bindings) = bridge_test_support::handle_bindings() {
+        return Some(bindings.get_epoch);
+    }
+    static EPOCH: OnceLock<Option<keyed::Bind_RsScript::GetHandleRegistryEpochFn>> =
+        OnceLock::new();
+    cached_optional(&EPOCH, || keyed::Bind_RsScript::GetHandleRegistryEpoch.resolve_optional())
+}
+
+pub(crate) fn handle_bindings() -> Option<HandleBindings> {
+    #[cfg(test)]
+    if let Some(bindings) = bridge_test_support::handle_bindings() {
+        return Some(*bindings);
+    }
+    static HANDLES: OnceLock<Option<HandleBindings>> = OnceLock::new();
+    cached_optional(&HANDLES, || {
+        Some(HandleBindings {
+            get_epoch: keyed::Bind_RsScript::GetHandleRegistryEpoch.resolve_optional()?,
+            resolve_type: keyed::Bind_RsScript::ResolveTypeHandle.resolve_optional()?,
+            resolve_member: keyed::Bind_RsScript::ResolveMemberHandle.resolve_optional()?,
+            validate_type: keyed::Bind_RsScript::ValidateTypeHandle.resolve_optional()?,
+            validate_member: keyed::Bind_RsScript::ValidateMemberHandle.resolve_optional()?,
+        })
+    })
+}
+
+pub(crate) fn codec_bindings() -> Option<CodecBindings> {
+    #[cfg(test)]
+    if let Some(bindings) = bridge_test_support::codec_bindings() {
+        return Some(*bindings);
+    }
+    static CODEC: OnceLock<Option<CodecBindings>> = OnceLock::new();
+    cached_optional(&CODEC, || {
+        Some(CodecBindings {
+            get_builtin: keyed::Bind_RsScript::ValueCodecGetBuiltin.resolve_optional()?,
+            compose_container_owned: keyed::Bind_RsScript::ValueCodecComposeContainerOwned
+                .resolve_optional()?,
+            compose_struct_owned: keyed::Bind_RsScript::ValueCodecComposeStructOwned
+                .resolve_optional()?,
+            describe: keyed::Bind_RsScript::ValueCodecDescribe.resolve_optional()?,
+            read_value: keyed::Bind_RsScript::ValueCodecReadValue.resolve_optional()?,
+            write_value: keyed::Bind_RsScript::ValueCodecWriteValue.resolve_optional()?,
+            clone_value: keyed::Bind_RsScript::ValueCodecCloneValue.resolve_optional()?,
+            get_value_size: keyed::Bind_RsScript::ValueCodecGetValueSize.resolve_optional()?,
+            container_op: keyed::Bind_RsScript::ValueCodecContainerOp.resolve_optional()?,
+            validate: keyed::Bind_RsScript::ValueCodecValidate.resolve_optional()?,
+            reset_registry: keyed::Bind_RsScript::ValueCodecResetRegistry.resolve_optional()?,
+        })
+    })
+}
+
 pub(crate) fn cached_optional<T: Copy>(
     slot: &OnceLock<Option<T>>,
     resolve: impl FnOnce() -> Option<T>,
@@ -531,14 +772,15 @@ mod tests {
             assert!(probe.logs[0].1.contains("Bind_RsInstanceTable.Find"));
         });
 
-        let host =
-            probe_host(&["Bind_RsScript_GetPathElementBits_v1_u64_u64_accesspath_i32_u32_u32_c64"]);
+        let host = probe_host(&[
+            "Bind_RsScript_ValueCodecReflectionPropertyRead_v1_bool_u64_utf8_u32_u32_valuepayloadout_valueerrorout_c64",
+        ]);
         assert!(resolve_startup(&host).is_some());
         assert!(resolve_reflection(&host).is_none());
         POLICY_PROBE.with_borrow(|probe| {
             assert_eq!(probe.logs.len(), 1);
             assert_eq!(probe.logs[0].0, sys::LOG_ERROR);
-            assert!(probe.logs[0].1.contains("Bind_RsScript.GetPathElementBits"));
+            assert!(probe.logs[0].1.contains("Bind_RsScript.ValueCodecReflectionPropertyRead"));
         });
     }
 
@@ -546,17 +788,15 @@ mod tests {
     fn optional_reflection_keys_are_independent_without_legacy_fallback() {
         let host = probe_host(&[
             "Bind_UReflection_InvokeRpc_v1_ptr_ptr_u8ptr_u8ptr",
-            "Bind_RsScript_GetPathElementBitsChecked_v1_u64_path_i32_u32_u32_u64ptr",
-            "Bind_RsScript_GetPathContainerStateChecked_v1_i32_u64_accesspath_typedescriptor_c64",
+            "Bind_RsScript_ValueCodecFrameCellRead_v1_bool_bytes_ptr_bytes_u32_i32_i32_u32_u32_u32_valuepayloadout_valueerrorout_c64",
         ]);
         let reflection =
             resolve_reflection(&host).expect("optional misses may not disable reflection");
         assert!(reflection.invoke_event.is_some());
         assert!(reflection.invoke_rpc.is_none());
-        assert!(reflection.get_path_element_bits_checked.is_none());
-        assert!(reflection.get_path_container_state_checked.is_none());
+        assert!(reflection.value_codec_frame_cell_read.is_none());
         POLICY_PROBE.with_borrow(|probe| {
-            assert_eq!(probe.logs.len(), 3);
+            assert_eq!(probe.logs.len(), 2);
             assert!(probe.logs.iter().all(|(level, _)| *level == sys::LOG_WARNING));
             assert!(probe.requests.iter().all(|(_, key, _)| key.starts_with("Bind_")));
         });

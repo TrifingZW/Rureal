@@ -8,6 +8,7 @@ use rureal_sys as sys;
 
 use super::value::OwnedScriptValue;
 use crate::binds;
+use crate::script::cell;
 
 /// 具名集合属性中的元素数量。
 pub fn length(object_id: u64, name: &str) -> i32 {
@@ -18,8 +19,19 @@ pub fn length(object_id: u64, name: &str) -> i32 {
         return 0;
     };
 
-    // SAFETY: 宿主按名称解析该集合属性。
-    unsafe { (reflection.get_set_length)(object_id, name.as_ptr()) }
+    let mut count = 0;
+    cell::container_op(
+        reflection,
+        object_id,
+        name.as_ptr(),
+        cell::REFLECTION_CONTAINER_OP_LENGTH,
+        cell::FRAME_ACCESS_SET,
+        0,
+        ptr::null(),
+        ptr::null(),
+        &mut count,
+    );
+    count
 }
 
 fn get_number(object_id: u64, name: &str, index: i32, kind: u32) -> f64 {
@@ -30,8 +42,18 @@ fn get_number(object_id: u64, name: &str, index: i32, kind: u32) -> f64 {
         return 0.0;
     };
 
-    // SAFETY: 与 `length` 相同。
-    unsafe { (reflection.get_set_element_number)(object_id, name.as_ptr(), index, kind) }
+    let (_, payload) = cell::container_element_read(
+        reflection,
+        object_id,
+        name.as_ptr(),
+        index,
+        cell::FRAME_ACCESS_SET,
+        kind,
+        cell::MODE_NUMBER,
+        ptr::null_mut(),
+        0,
+    );
+    payload.number
 }
 
 /// 读取一个 `i32` 元素。
@@ -68,25 +90,36 @@ pub fn get_string(object_id: u64, name: &str, index: i32) -> String {
         return String::new();
     };
 
-    // SAFETY: 先探测容量，再进行限定范围的拷贝。
-    let needed = unsafe {
-        (reflection.get_set_element_string)(object_id, name.as_ptr(), index, ptr::null_mut(), 0)
-    };
+    let (_, probe) = cell::container_element_read(
+        reflection,
+        object_id,
+        name.as_ptr(),
+        index,
+        cell::FRAME_ACCESS_SET,
+        0,
+        cell::MODE_TEXT,
+        ptr::null_mut(),
+        0,
+    );
+    let needed = probe.text_length;
     if needed < 0 {
         return String::new();
     }
 
     let mut buffer = vec![0u8; needed as usize + 1];
-    let written = unsafe {
-        (reflection.get_set_element_string)(
-            object_id,
-            name.as_ptr(),
-            index,
-            buffer.as_mut_ptr() as *mut c_char,
-            buffer.len() as i32,
-        )
-    };
-    if written < 0 {
+    let (ok, payload) = cell::container_element_read(
+        reflection,
+        object_id,
+        name.as_ptr(),
+        index,
+        cell::FRAME_ACCESS_SET,
+        0,
+        cell::MODE_TEXT,
+        buffer.as_mut_ptr() as *mut c_char,
+        buffer.len() as i32,
+    );
+    let written = payload.text_length;
+    if !ok || written < 0 {
         return String::new();
     }
 
@@ -103,8 +136,18 @@ pub fn get_object(object_id: u64, name: &str, index: i32) -> u64 {
         return 0;
     };
 
-    // SAFETY: 与 `length` 相同。
-    unsafe { (reflection.get_set_element_object)(object_id, name.as_ptr(), index) }
+    let (_, payload) = cell::container_element_read(
+        reflection,
+        object_id,
+        name.as_ptr(),
+        index,
+        cell::FRAME_ACCESS_SET,
+        0,
+        cell::MODE_OBJECT,
+        ptr::null_mut(),
+        0,
+    );
+    payload.object_id
 }
 
 /// 移除所有元素。
@@ -116,8 +159,18 @@ pub fn clear(object_id: u64, name: &str) -> bool {
         return false;
     };
 
-    // SAFETY: 与 `length` 相同。
-    unsafe { (reflection.clear_set)(object_id, name.as_ptr()) }
+    let mut ignored = 0;
+    cell::container_op(
+        reflection,
+        object_id,
+        name.as_ptr(),
+        cell::REFLECTION_CONTAINER_OP_CLEAR,
+        cell::FRAME_ACCESS_SET,
+        0,
+        ptr::null(),
+        ptr::null(),
+        &mut ignored,
+    )
 }
 
 /// 添加一个元素。宿主在返回前复制该元素。
@@ -135,6 +188,17 @@ pub fn add(object_id: u64, name: &str, value: &OwnedScriptValue) -> bool {
         return false;
     };
 
-    // SAFETY: 名称及拥有式值均借用至宿主完成同步复制。
-    unsafe { (reflection.add_set_value)(object_id, name.as_ptr(), &value.as_value()) }
+    let value_value = value.as_value();
+    let mut ignored = 0;
+    cell::container_op(
+        reflection,
+        object_id,
+        name.as_ptr(),
+        cell::REFLECTION_CONTAINER_OP_ADD_SET,
+        cell::FRAME_ACCESS_SET,
+        0,
+        ptr::null(),
+        &value_value,
+        &mut ignored,
+    )
 }

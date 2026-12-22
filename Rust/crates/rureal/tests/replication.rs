@@ -178,7 +178,7 @@ fn generated_server_validation_rejects_bad_values_without_entering_the_receiver(
 
 #[test]
 fn empty_and_mixed_input_wrappers_never_send_without_a_target() {
-    let target = UObj::<APlainProbe>::default();
+    let target = UObj::<APlainProbe>::from_id(0);
     assert!(!APlainProbe::rpc_ping(&target));
     assert!(!APlainProbe::rpc_inputs(
         &target,
@@ -186,7 +186,7 @@ fn empty_and_mixed_input_wrappers_never_send_without_a_target() {
         &u64::MAX,
         FName::new("value"),
         &RsArray::from(vec![i64::MIN]),
-        UObj::default(),
+        UObj::from_id(0),
     ));
 }
 
@@ -239,8 +239,8 @@ fn client_and_multicast_wrappers_are_typed_and_fail_closed() {
     instance::insert(target.id(), ARpcProbe::default());
     assert!(!ARpcProbe::rpc_client_ping(&target, 7, "label"));
     assert!(!ARpcProbe::rpc_multicast_ping(&target));
-    assert!(!ARpcProbe::rpc_client_ping(&UObj::default(), 7, "label"));
-    assert!(!ARpcProbe::rpc_multicast_ping(&UObj::default()));
+    assert!(!ARpcProbe::rpc_client_ping(&UObj::from_id(0), 7, "label"));
+    assert!(!ARpcProbe::rpc_multicast_ping(&UObj::from_id(0)));
     let counts = instance::with::<ARpcProbe, _>(target.id(), |probe| {
         (probe.client_inputs, probe.multicast_inputs, probe.last_code, probe.last_label.clone())
     });

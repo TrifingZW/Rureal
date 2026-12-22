@@ -1,5 +1,6 @@
 #include "Runtime/RsRuntimeHost.h"
 #include "Runtime/RsComponentGraph.h"
+#include "Runtime/RsDescriptorValidation.h"
 #include "Runtime/RsFieldNotifyAdapterBinding.h"
 #include "Runtime/RsObjectId.h"
 
@@ -10,6 +11,7 @@
 #include "Types/RsBlueprint.h"
 #include "Types/RsFunction.h"
 #include "Types/RsClass.h"
+#include "Types/RsHandleRegistry.h"
 #include "Types/RsScriptStruct.h"
 
 #include "Components/ActorComponent.h"
@@ -51,6 +53,15 @@ using Rureal::Internal::NotifyScriptTypeRegistered;
 using Rureal::Internal::ScriptDelegateHandlerName;
 using Rureal::Internal::ValidateBorrowedTable;
 using Rureal::Internal::ValidateScriptMetadataTable;
+using Rureal::Internal::ERsMemberHandleKind;
+using Rureal::Internal::ERsTypeHandleKind;
+using Rureal::Internal::FRsHandleRegistry;
+using Rureal::Internal::FRsMemberHandle;
+using Rureal::Internal::FRsTypeHandle;
+using Rureal::Internal::GetRsHandleRegistry;
+using Rureal::Internal::SetPendingScriptClassOwner;
+using Rureal::Internal::FindPendingScriptClassOwner;
+using Rureal::Internal::ClearPendingScriptClassOwner;
 
 
 namespace
@@ -364,6 +375,25 @@ namespace
 			UE_LOG(LogRureal, Error, TEXT("%s: declaring-class state requires instance callbacks."), *Context);
 			return false;
 		}
+		if ((Descriptor.ClassFlags & ~Rureal::Internal::DescriptorValidation::KnownClassFlags) != 0)
+		{
+			UE_LOG(LogRureal, Error, TEXT("%s: unknown class flags 0x%x (expected mask 0x%x)."),
+				*Context, Descriptor.ClassFlags, Rureal::Internal::DescriptorValidation::KnownClassFlags);
+			return false;
+		}
+		if ((Descriptor.FeatureFlags & ~Rureal::Internal::DescriptorValidation::KnownClassFeatures) != 0)
+		{
+			UE_LOG(LogRureal, Error, TEXT("%s: unknown class feature flags 0x%llx (expected mask 0x%llx)."),
+				*Context, static_cast<unsigned long long>(Descriptor.FeatureFlags),
+				static_cast<unsigned long long>(Rureal::Internal::DescriptorValidation::KnownClassFeatures));
+			return false;
+		}
+		if ((Descriptor.FeatureFlags & Rureal::Interop::ScriptClassFeatures::ModuleInfo) != 0
+			&& (Descriptor.ModuleName == nullptr || Descriptor.ModuleName[0] == '\0'))
+		{
+			UE_LOG(LogRureal, Error, TEXT("%s: ModuleInfo feature requires a non-empty ModuleName."), *Context);
+			return false;
+		}
 
 		constexpr uint32 WithValidationFlag =
 			static_cast<uint32>(Rureal::Interop::EScriptFunctionFlags::WithValidation);
@@ -387,6 +417,12 @@ namespace
 			const FName FunctionKey(*FunctionName);
 			const FString FunctionContext = FString::Printf(TEXT("%s function '%s'"), *Context,
 				Function.Name != nullptr ? UTF8_TO_TCHAR(Function.Name) : TEXT("<null>"));
+			if ((Function.Flags & ~Rureal::Internal::DescriptorValidation::KnownFunctionFlags) != 0)
+			{
+				UE_LOG(LogRureal, Error, TEXT("%s: unknown function flags 0x%x (expected mask 0x%x)."),
+					*FunctionContext, Function.Flags, Rureal::Internal::DescriptorValidation::KnownFunctionFlags);
+				return false;
+			}
 			if (FunctionName.IsEmpty() || FunctionKey.IsNone() || FunctionNames.Contains(FunctionKey)
 				|| Function.Invoke == nullptr)
 			{
@@ -440,6 +476,12 @@ namespace
 						*FunctionContext);
 					return false;
 				}
+				if (!Rureal::Internal::DescriptorValidation::IsValidParamDirectionFlags(Param.Flags))
+				{
+					UE_LOG(LogRureal, Error, TEXT("%s: invalid direction flags 0x%x at parameter index %d."),
+						*FunctionContext, Param.Flags, ParamIndex);
+					return false;
+				}
 				if ((Rureal::Interop::ScriptTypeRules::TraitsFor(Param.Kind) & Rureal::Interop::ScriptTypeRules::ScriptCall) == 0
 					|| (Param.TypeTree != nullptr && Param.TypeTree->Kind != Param.Kind))
 				{
@@ -450,6 +492,12 @@ namespace
 				}
 
 				const FString ParamContext = FString::Printf(TEXT("%s parameter %d"), *FunctionContext, ParamIndex);
+				if (!Rureal::Internal::DescriptorValidation::ValidateFlatTypeDescriptor(
+					Param.Kind, Param.TypePath, 0, nullptr, 0, nullptr, 0, nullptr, Param.TypeTree,
+					ParamContext, TEXT("parameter"), false))
+				{
+					return false;
+				}
 				if (!ValidateScriptMetadataTable(Param.Metadata, Param.MetadataCount, ParamContext))
 				{
 					return false;
@@ -464,11 +512,27 @@ namespace
 			}
 		}
 
+		TSet<FName> PropertyNames;
 		for (int32 Index = 0; Index < Descriptor.PropertyCount; ++Index)
 		{
 			const auto& Property = Descriptor.Properties[Index];
+			const FString PropertyName = Property.Name != nullptr ? FString(UTF8_TO_TCHAR(Property.Name)) : FString();
+			const FName PropertyKey(*PropertyName);
 			const FString PropertyContext = FString::Printf(TEXT("%s property '%s'"), *Context,
 				Property.Name != nullptr ? UTF8_TO_TCHAR(Property.Name) : TEXT("<null>"));
+			if (PropertyName.IsEmpty() || PropertyKey.IsNone() || PropertyNames.Contains(PropertyKey))
+			{
+				UE_LOG(LogRureal, Error, TEXT("%s: invalid or duplicate property at index %d ('%s')."),
+					*Context, Index, *PropertyName);
+				return false;
+			}
+			PropertyNames.Add(PropertyKey);
+			if ((Property.Flags & ~Rureal::Internal::DescriptorValidation::KnownPropertyFlags) != 0)
+			{
+				UE_LOG(LogRureal, Error, TEXT("%s: unknown property flags 0x%x (expected mask 0x%x)."),
+					*PropertyContext, Property.Flags, Rureal::Internal::DescriptorValidation::KnownPropertyFlags);
+				return false;
+			}
 			if (!ValidateScriptMetadataTable(Property.Metadata, Property.MetadataCount, PropertyContext))
 			{
 				return false;
@@ -485,11 +549,38 @@ namespace
 			{
 				return false;
 			}
+			if (Rureal::Interop::ScriptTypeRules::TraitsFor(Property.Kind) == 0
+				|| (Property.TypeTree != nullptr && Property.TypeTree->Kind != Property.Kind))
+			{
+				UE_LOG(LogRureal, Error, TEXT("%s: property '%s' has unsupported declared type %u or a mismatched type tree."),
+					*Context, *PropertyName, Property.Kind);
+				return false;
+			}
+			if (!Rureal::Internal::DescriptorValidation::ValidateFlatTypeDescriptor(
+				Property.Kind, Property.TypePath, Property.InnerKind, Property.InnerTypePath,
+				Property.KeyKind, Property.KeyTypePath, Property.ValueKind, Property.ValueTypePath,
+				Property.TypeTree, PropertyContext, TEXT("property")))
+			{
+				return false;
+			}
 		}
 
+		TSet<FName> ComponentNames;
 		for (int32 Index = 0; Index < Descriptor.ComponentCount; ++Index)
 		{
 			const auto& Component = Descriptor.Components[Index];
+			const FString ComponentName = Component.Name != nullptr ? FString(UTF8_TO_TCHAR(Component.Name)) : FString();
+			const FName ComponentKey(*ComponentName);
+			FText InvalidNameReason;
+			if (ComponentName.IsEmpty() || ComponentKey.IsNone() || !ComponentKey.IsValidObjectName(InvalidNameReason)
+				|| ComponentNames.Contains(ComponentKey)
+				|| (Component.Flags & ~Rureal::Internal::DescriptorValidation::KnownComponentFlags) != 0)
+			{
+				UE_LOG(LogRureal, Error, TEXT("%s: invalid or duplicate component declaration at index %d ('%s')."),
+					*Context, Index, *ComponentName);
+				return false;
+			}
+			ComponentNames.Add(ComponentKey);
 			const FString ComponentContext = FString::Printf(TEXT("%s component '%s'"), *Context,
 				Component.Name != nullptr ? UTF8_TO_TCHAR(Component.Name) : TEXT("<null>"));
 			if (!ValidateScriptMetadataTable(Component.Metadata, Component.MetadataCount, ComponentContext))
@@ -506,6 +597,25 @@ namespace
 					Component.ClassPath != nullptr ? UTF8_TO_TCHAR(Component.ClassPath) : TEXT("<null>"));
 				return false;
 			}
+		}
+
+		TSet<FName> InterfaceNames;
+		for (int32 Index = 0; Index < Descriptor.InterfaceCount; ++Index)
+		{
+			const ANSICHAR* InterfaceReference = Descriptor.Interfaces[Index];
+			if (InterfaceReference == nullptr || InterfaceReference[0] == '\0')
+			{
+				UE_LOG(LogRureal, Error, TEXT("%s: missing interface reference at index %d."), *Context, Index);
+				return false;
+			}
+			const FString InterfaceName(UTF8_TO_TCHAR(InterfaceReference));
+			const FName InterfaceKey(*InterfaceName);
+			if (InterfaceKey.IsNone() || InterfaceNames.Contains(InterfaceKey))
+			{
+				UE_LOG(LogRureal, Error, TEXT("%s: unresolved or duplicate interface '%s'."), *Context, *InterfaceName);
+				return false;
+			}
+			InterfaceNames.Add(InterfaceKey);
 		}
 		return true;
 	}
@@ -805,6 +915,7 @@ void FRurealRuntimeHost::FPendingScriptClass::ReleaseDescriptor()
 {
 	const FPendingScriptClass Completed = *this;
 	*this = {};
+	ClearPendingScriptClassOwner(Completed.Descriptor);
 	if (Completed.Release != nullptr)
 	{
 		Completed.Release(Completed.Owner);
@@ -855,6 +966,7 @@ bool FRurealRuntimeHost::RegisterScriptClassInternal(FPendingScriptClass Registr
 		return false;
 	}
 
+	SetPendingScriptClassOwner(Descriptor, GetRsHandleRegistry(this).GetActiveModule());
 	PendingScriptClasses.Add(Registration);
 	UE_LOG(LogRureal, Log, TEXT("Script class queued until engine init: %s"),
 		Descriptor->ClassName != nullptr ? UTF8_TO_TCHAR(Descriptor->ClassName) : TEXT("<null>"));
@@ -1034,6 +1146,16 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 	{
 		UE_LOG(LogRureal, Error, TEXT("Script class rejected: duplicate registration for '%s'."), *ClassName);
 		return false;
+	}
+	const FString ClassCanonicalPath = FString::Printf(TEXT("/Script/RurealGenerated.%s_C"), *ClassName);
+	{
+		FRsTypeHandle ExistingHandle;
+		if (GetRsHandleRegistry(this).FindTypeByPath(ClassCanonicalPath, ExistingHandle))
+		{
+			UE_LOG(LogRureal, Error, TEXT("Script class rejected: duplicate canonical type path '%s' conflicts with '%s' (module '%s')."),
+				*ClassCanonicalPath, *ExistingHandle.ShortName, *ExistingHandle.ModuleName);
+			return false;
+		}
 	}
 
 	constexpr TCHAR GeneratedPrefix[] = TEXT("/Script/RurealGenerated.");
@@ -2050,6 +2172,58 @@ bool FRurealRuntimeHost::CompileScriptClass(const Rureal::Interop::FRsScriptClas
 		return Fail(*ComponentError);
 	}
 
+	FString ModuleOwner = FindPendingScriptClassOwner(Descriptor);
+	if (ModuleOwner.IsEmpty())
+	{
+		ModuleOwner = GetRsHandleRegistry(this).GetActiveModule();
+	}
+	if (ModuleOwner.IsEmpty() && Descriptor->ModuleName != nullptr)
+	{
+		ModuleOwner = FString(UTF8_TO_TCHAR(Descriptor->ModuleName));
+	}
+	FRsTypeHandle TypeHandle;
+	FString HandleError;
+	if (!GetRsHandleRegistry(this).RegisterType(ClassCanonicalPath, ClassName, ERsTypeHandleKind::Class,
+		NewClass, TypeHandle, HandleError, ModuleOwner))
+	{
+		return Fail(*FString::Printf(TEXT("handle registry rejected class: %s"), *HandleError));
+	}
+	for (int32 Index = 0; Index < FunctionCount; ++Index)
+	{
+		const ANSICHAR* MemberName = Descriptor->Functions[Index].Name;
+		FRsMemberHandle MemberHandle;
+		if (MemberName == nullptr || MemberName[0] == '\0'
+			|| !GetRsHandleRegistry(this).RegisterMember(TypeHandle.TypeId, FString(UTF8_TO_TCHAR(MemberName)),
+				ERsMemberHandleKind::Function, MemberHandle, HandleError))
+		{
+			GetRsHandleRegistry(this).RemoveType(TypeHandle.TypeId);
+			return Fail(*FString::Printf(TEXT("handle registry rejected function member: %s"), *HandleError));
+		}
+	}
+	for (int32 Index = 0; Index < PropertyCount; ++Index)
+	{
+		const ANSICHAR* MemberName = Descriptor->Properties[Index].Name;
+		FRsMemberHandle MemberHandle;
+		if (MemberName == nullptr || MemberName[0] == '\0'
+			|| !GetRsHandleRegistry(this).RegisterMember(TypeHandle.TypeId, FString(UTF8_TO_TCHAR(MemberName)),
+				ERsMemberHandleKind::Property, MemberHandle, HandleError))
+		{
+			GetRsHandleRegistry(this).RemoveType(TypeHandle.TypeId);
+			return Fail(*FString::Printf(TEXT("handle registry rejected property member: %s"), *HandleError));
+		}
+	}
+	for (int32 Index = 0; Index < Descriptor->ComponentCount; ++Index)
+	{
+		const ANSICHAR* MemberName = Descriptor->Components[Index].Name;
+		FRsMemberHandle MemberHandle;
+		if (MemberName == nullptr || MemberName[0] == '\0'
+			|| !GetRsHandleRegistry(this).RegisterMember(TypeHandle.TypeId, FString(UTF8_TO_TCHAR(MemberName)),
+				ERsMemberHandleKind::Component, MemberHandle, HandleError))
+		{
+			GetRsHandleRegistry(this).RemoveType(TypeHandle.TypeId);
+			return Fail(*FString::Printf(TEXT("handle registry rejected component member: %s"), *HandleError));
+		}
+	}
 	NewClass->AddToRoot();
 	ScriptClasses.Add(FName(*ClassName), NewClass);
 	CompiledClasses.Add(NewClass, Compiled);
@@ -2566,6 +2740,7 @@ void FRurealRuntimeHost::RollbackModuleScriptClasses(const TSet<FRsCompiledScrip
 			{
 				Script->UnbindCustomReplication();
 			}
+			GetRsHandleRegistry(this).RemoveTypesByReflectionObject(Class);
 			DuplicatedScriptClasses.Remove(Rureal::Interop::MakeObjectId(Class));
 			for (TFieldIterator<URsFunction> It(Class, EFieldIteratorFlags::ExcludeSuper); It; ++It)
 			{
@@ -2651,4 +2826,6 @@ void FRurealRuntimeHost::RollbackModuleScriptClasses(const TSet<FRsCompiledScrip
 	ScriptDelegates.Empty();
 	DelegateImpls.Empty();
 	InterfaceProperties.Empty();
+	// The shutdown path already bumped the script generation and synced handle epochs.
+	GetRsHandleRegistry(this).ClearAll(/*bBumpEpoch=*/false);
 }

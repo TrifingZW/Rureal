@@ -6,6 +6,7 @@
 use core::ffi::c_char;
 
 use rureal_core::script::StructSync;
+use rureal_core::script::dynamic;
 use rureal_core::script::structure::ScriptStructInfo;
 use rureal_core::value::{Path, RurealValue};
 use rureal_sys as sys;
@@ -81,29 +82,40 @@ impl FPlane {
 
 impl StructSync for FPlane {
     fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
-        self.x = <f64 as RurealValue>::read_property(
-            object_id,
-            &Path::new(property_name).with_field("X"),
-        );
-        self.y = <f64 as RurealValue>::read_property(
-            object_id,
-            &Path::new(property_name).with_field("Y"),
-        );
-        self.z = <f64 as RurealValue>::read_property(
-            object_id,
-            &Path::new(property_name).with_field("Z"),
-        );
-        self.w = <f64 as RurealValue>::read_property(
-            object_id,
-            &Path::new(property_name).with_field("W"),
-        );
+        self.x = dynamic::read_field(object_id, property_name, "X");
+        self.y = dynamic::read_field(object_id, property_name, "Y");
+        self.z = dynamic::read_field(object_id, property_name, "Z");
+        self.w = dynamic::read_field(object_id, property_name, "W");
+    }
+
+    fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+        let next = (|| -> Option<Self> {
+            Some(Self::new(
+                dynamic::try_read_field::<f64>(object_id, property_name, "X")?,
+                dynamic::try_read_field::<f64>(object_id, property_name, "Y")?,
+                dynamic::try_read_field::<f64>(object_id, property_name, "Z")?,
+                dynamic::try_read_field::<f64>(object_id, property_name, "W")?,
+            ))
+        })();
+        let Some(next) = next else {
+            return false;
+        };
+        *self = next;
+        true
     }
 
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
-        self.x.write_property(object_id, &Path::new(property_name).with_field("X"));
-        self.y.write_property(object_id, &Path::new(property_name).with_field("Y"));
-        self.z.write_property(object_id, &Path::new(property_name).with_field("Z"));
-        self.w.write_property(object_id, &Path::new(property_name).with_field("W"));
+        dynamic::write_field(object_id, property_name, "X", &self.x);
+        dynamic::write_field(object_id, property_name, "Y", &self.y);
+        dynamic::write_field(object_id, property_name, "Z", &self.z);
+        dynamic::write_field(object_id, property_name, "W", &self.w);
+    }
+
+    fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        dynamic::try_write_field(object_id, property_name, "X", &self.x)
+            && dynamic::try_write_field(object_id, property_name, "Y", &self.y)
+            && dynamic::try_write_field(object_id, property_name, "Z", &self.z)
+            && dynamic::try_write_field(object_id, property_name, "W", &self.w)
     }
 }
 
@@ -138,6 +150,42 @@ impl ScriptStructInfo for FPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_plane_sync_accepts_zero_and_propagates_failures() {
+        crate::test_support::ensure_mock_host();
+        let _ = crate::test_support::take_writes();
+        let mut plane = FPlane::new(9.0, 9.0, 9.0, 9.0);
+
+        assert!(plane.try_sync_from_host(1, "Plane"));
+        assert_eq!(plane, FPlane::new(0.0, 0.0, 0.0, 0.0));
+        assert!(plane.try_sync_from_host(2, "Plane"));
+        assert_eq!(plane, FPlane::new(1.0, 2.0, 3.0, 4.0));
+
+        let before = plane;
+        assert!(!plane.try_sync_from_host(3, "Plane"));
+        assert_eq!(plane, before);
+        assert!(!plane.try_sync_from_host(4, "Plane"));
+        assert_eq!(plane, before, "partial read failure must not commit defaults");
+
+        let _ = crate::test_support::take_writes();
+        assert!(plane.try_sync_to_host(2, "Plane"));
+        let writes = crate::test_support::take_writes();
+        assert_eq!(writes.len(), 4);
+        assert!(writes.iter().any(|write| write.field == "W" && write.number == 4.0));
+
+        let _ = crate::test_support::take_writes();
+        assert!(!plane.try_sync_to_host(3, "Plane"));
+        assert_eq!(crate::test_support::take_writes().len(), 1);
+
+        let _ = crate::test_support::take_writes();
+        assert!(!plane.try_sync_to_host(4, "Plane"));
+        let partial = crate::test_support::take_writes();
+        assert_eq!(partial.len(), 4);
+        let last = partial.last().expect("last write attempt");
+        assert_eq!(last.field, "W");
+        assert_eq!(last.number, 4.0, "rejected write must carry the real value");
+    }
 
     fn approx_eq(a: f64, b: f64) -> bool {
         (a - b).abs() < 1.0e-9

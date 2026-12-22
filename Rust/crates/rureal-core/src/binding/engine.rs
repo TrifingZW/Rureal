@@ -23,6 +23,8 @@ use std::sync::{Mutex, OnceLock};
 use crate::binds::{
     self, OwnedCallFrameLive, OwnedCallFrameSlotWidth, OwnedSlotKind, ReflectionBinds,
 };
+use crate::error::{ScriptError, ScriptErrorCode, ScriptResult};
+use crate::script::cell;
 use rureal_sys as sys;
 
 #[cfg(test)]
@@ -39,6 +41,9 @@ pub use reuse::{FrameReuseStats, frame_reuse_stats};
 const MAX_PARAMS: usize = 64;
 
 /// 非拥有的引擎对象指针。
+///
+/// 裸指针仅在 crate 内部绑定层使用；外部应通过类型化句柄（`UObj`/`UObjView`）
+/// 或对象 id 获取身份。
 #[derive(Clone, Copy)]
 pub struct ObjectPtr {
     raw: *mut c_void,
@@ -71,8 +76,8 @@ impl ObjectPtr {
         unsafe { Self::from_raw((reflection.get_object_pointer)(id)) }
     }
 
-    /// 返回底层的原始指针。
-    pub fn raw(self) -> *mut c_void {
+    /// 返回底层的原始指针，仅供 crate 内部绑定层使用。
+    pub(crate) fn raw_ptr(self) -> *mut c_void {
         self.raw
     }
 
@@ -88,11 +93,6 @@ impl ObjectPtr {
             Some(reflection) => unsafe { (reflection.get_object_id)(self.raw) },
             None => 0,
         }
-    }
-
-    /// 非拥有的类型化句柄。
-    pub fn handle<T: ?Sized>(self) -> crate::object::UObj<T> {
-        crate::object::UObj::from_id(self.id())
     }
 
     /// 解析对象路径（如 `/Script/Engine.KismetMathLibrary`）对应的类默认对象。
@@ -211,24 +211,84 @@ impl ObjectPtr {
         (!object.is_null()).then_some(unsafe { Self::from_raw(object) })
     }
 
-    /// 按资产路径加载对象。
+    /// 按资产路径加载对象；兼容包装，内部保留具体错误分类；公开签名不变。
     pub fn load(path: &str) -> Option<Self> {
-        let reflection = binds::reflection()?;
-        let path = CString::new(path).ok()?;
+        Self::try_load(path).ok()
+    }
+
+    /// 按资产路径加载对象；空路径、非法 UTF-8、缺少绑定或未找到时返回具体错误。
+    pub(crate) fn try_load(path: &str) -> ScriptResult<Self> {
+        let target = format!("object path '{path}'");
+        if path.is_empty() {
+            return Err(ScriptError::new(ScriptErrorCode::InvalidArgument)
+                .with_context("object path is empty")
+                .with_target(target, "load"));
+        }
+        if path.as_bytes().contains(&0) {
+            return Err(ScriptError::new(ScriptErrorCode::InvalidUtf8)
+                .with_context("object path contains NUL")
+                .with_target(target, "load"));
+        }
+        let reflection = binds::reflection().ok_or_else(|| {
+            ScriptError::new(ScriptErrorCode::BindingsUnavailable)
+                .with_context("reflection bindings unavailable")
+                .with_target(target.clone(), "load")
+        })?;
+        let path = CString::new(path).map_err(|_| {
+            ScriptError::new(ScriptErrorCode::InvalidUtf8)
+                .with_context("object path contains NUL")
+                .with_target(target.clone(), "load")
+        })?;
 
         // SAFETY: 路径以 NUL 结尾，且在加载期间保持有效。
         let object = unsafe { (reflection.load_object)(path.as_ptr()) };
-        (!object.is_null()).then_some(unsafe { Self::from_raw(object) })
+        if object.is_null() {
+            return Err(ScriptError::new(ScriptErrorCode::NotFound)
+                .with_context("object path could not be resolved")
+                .with_target(target, "load"));
+        }
+        // SAFETY: 非空指针由宿主返回；指针不取得所有权。
+        Ok(unsafe { Self::from_raw(object) })
     }
 
-    /// 按资产路径加载类。
+    /// 按资产路径加载类；兼容包装，内部保留具体错误分类。
     pub fn load_class(path: &str) -> Option<Self> {
-        let reflection = binds::reflection()?;
-        let path = CString::new(path).ok()?;
+        Self::try_load_class(path).ok()
+    }
 
-        // SAFETY: 与 `load` 相同。
+    /// 按资产路径加载类；空路径、非法 UTF-8、缺少绑定或未找到时返回具体错误。
+    pub(crate) fn try_load_class(path: &str) -> ScriptResult<Self> {
+        let target = format!("class path '{path}'");
+        if path.is_empty() {
+            return Err(ScriptError::new(ScriptErrorCode::InvalidArgument)
+                .with_context("class path is empty")
+                .with_target(target, "load_class"));
+        }
+        if path.as_bytes().contains(&0) {
+            return Err(ScriptError::new(ScriptErrorCode::InvalidUtf8)
+                .with_context("class path contains NUL")
+                .with_target(target, "load_class"));
+        }
+        let reflection = binds::reflection().ok_or_else(|| {
+            ScriptError::new(ScriptErrorCode::BindingsUnavailable)
+                .with_context("reflection bindings unavailable")
+                .with_target(target.clone(), "load_class")
+        })?;
+        let path = CString::new(path).map_err(|_| {
+            ScriptError::new(ScriptErrorCode::InvalidUtf8)
+                .with_context("class path contains NUL")
+                .with_target(target.clone(), "load_class")
+        })?;
+
+        // SAFETY: 与 `try_load` 相同。
         let class = unsafe { (reflection.load_class)(path.as_ptr()) };
-        (!class.is_null()).then_some(unsafe { Self::from_raw(class) })
+        if class.is_null() {
+            return Err(ScriptError::new(ScriptErrorCode::NotFound)
+                .with_context("class path could not be resolved")
+                .with_target(target, "load_class"));
+        }
+        // SAFETY: 非空指针由宿主返回；指针不取得所有权。
+        Ok(unsafe { Self::from_raw(class) })
     }
 
     /// 销毁对象；仅在游戏线程上调用。
@@ -460,7 +520,7 @@ fn validate_param_directions(
 
 fn validate_indexed_param_directions(
     get_flags: Option<binds::keyed::Bind_UReflection::GetParamFlagsFn>,
-    get_indexed_offset: binds::keyed::Bind_RsScript::GetParamOffsetByIndexFn,
+    get_indexed_offset: impl Fn(*mut c_void, i32) -> i32,
     function: *mut c_void,
     names: &[&str],
     expected: &[u8],
@@ -473,8 +533,7 @@ fn validate_indexed_param_directions(
         return false;
     }
     for (index, &offset) in offsets.iter().enumerate() {
-        // SAFETY: `function` was described on the game thread; the frame bounds the index.
-        if unsafe { get_indexed_offset(function, index as i32) } != offset {
+        if get_indexed_offset(function, index as i32) != offset {
             crate::log_error(&format!(
                 "engine: parameter '{}' does not match delegate slot {index}",
                 names[index]
@@ -664,9 +723,49 @@ impl FunctionLayout {
         self.shape.return_offset
     }
 
+    /// 解析时的规范类路径。
+    pub const fn class_name(&self) -> &'static str {
+        self.class_name
+    }
+
+    /// 解析时的函数名称。
+    pub const fn function_name(&self) -> &'static str {
+        self.function_name
+    }
+
+    /// 已解析参数的数量。
+    pub fn parameter_count(&self) -> usize {
+        self.offsets.iter().take_while(|&&offset| offset >= 0).count()
+    }
+
     /// 第 `index` 个参数的偏移；未解析时为 -1。
     pub fn offset(&self, index: usize) -> i32 {
         self.offsets.get(index).copied().unwrap_or(-1)
+    }
+
+    /// 用已解析的布局核对宿主参数方向；不重新查找类或函数。
+    ///
+    /// 方向码与生成器一致：0 输入、1 纯输出、2 引用、3 只读引用。
+    /// 缺少 `GetParamFlags` 绑定、布局世代过期或任一方向不匹配时返回 `false`。
+    pub fn validate_parameter_directions(&self, param_names: &[&str], directions: &[u8]) -> bool {
+        if directions.len() != param_names.len() {
+            return false;
+        }
+        let Some(reflection) = binds::reflection() else {
+            return false;
+        };
+        if host_reflection_generation(reflection) != Some(self.generation) {
+            return false;
+        }
+        if !validate_param_directions(
+            reflection.get_param_flags,
+            self.function,
+            param_names,
+            directions,
+        ) {
+            return false;
+        }
+        host_reflection_generation(reflection) == Some(self.generation)
     }
 }
 
@@ -897,7 +996,7 @@ impl CallBuffer {
             && (!shape.matches_return_presence(has_return)
                 || !validate_indexed_param_directions(
                     reflection.get_param_flags,
-                    reflection.get_param_offset_by_index,
+                    |function, index| cell::param_offset(reflection, function, index),
                     function,
                     names,
                     directions,
@@ -1290,8 +1389,7 @@ impl CallBuffer {
 
     /// 写入枚举参数：按宿主反射的属性和元数据验证槽位宽度与枚举值。
     pub fn write_enum(&mut self, offset: i32, value: i64) -> bool {
-        let Some(write) = binds::keyed::Bind_RsScript::SetParamEnumByOffset.resolve_optional()
-        else {
+        let Some(reflection) = binds::reflection() else {
             return false;
         };
         if !self.is_current() {
@@ -1300,8 +1398,23 @@ impl CallBuffer {
         let Some(params) = self.raw_params() else {
             return false;
         };
-        // SAFETY: The frame is live and in bounds; the host validates the enum slot at this offset.
-        unsafe { write(params, self.function, offset, value as u64) }
+        let payload = sys::RsValuePayload {
+            bits: value as u64,
+            ..sys::RsValuePayload::default()
+        };
+        cell::frame_write(
+            reflection,
+            params,
+            self.function,
+            ptr::null_mut(),
+            cell::FRAME_TARGET_PARAM_BY_OFFSET,
+            offset,
+            -1,
+            cell::FRAME_ACCESS_TOP,
+            sys::SCRIPT_TYPE_ENUM,
+            cell::FRAME_MODE_TOP_ENUM,
+            &payload,
+        )
     }
 
     /// 写入 u32 参数。
@@ -1369,7 +1482,7 @@ impl CallBuffer {
         {
             return false;
         }
-        let raw = object.raw() as usize;
+        let raw = object.raw_ptr() as usize;
         // SAFETY: The host confirmed an eight-byte plain object/class slot here and
         // the frame is alive, so the aligned pointer write stays in bounds.
         unsafe { ptr::write_unaligned(self.base().add(offset as usize).cast::<usize>(), raw) };
@@ -1518,16 +1631,6 @@ impl CallBuffer {
         self.read_utf8_slot(offset, OwnedSlotKind::Utf8String, reflection.copy_utf8_string_param)
     }
 
-    /// 持有式帧不接纳 `FText`。
-    pub fn set_text(&mut self, _offset: i32, _value: &str) -> bool {
-        false
-    }
-
-    /// Owned frames currently reject soft-reference properties.
-    pub fn set_soft_path(&mut self, _offset: i32, _value: &str) -> bool {
-        false
-    }
-
     /// 读取 FName 参数槽为字符串。
     pub fn read_name(&self, offset: i32) -> Option<String> {
         let reflection = binds::reflection()?;
@@ -1659,16 +1762,6 @@ impl CallBuffer {
         self.read_utf8_slot(offset, OwnedSlotKind::String, reflection.copy_string_param)
     }
 
-    /// 持有式帧不接纳 `FText`。
-    pub fn read_text(&self, _offset: i32) -> Option<String> {
-        None
-    }
-
-    /// Owned frames currently reject soft-reference properties.
-    pub fn read_soft_path(&self, _offset: i32) -> Option<String> {
-        None
-    }
-
     fn read_utf8_slot(
         &self,
         offset: i32,
@@ -1698,37 +1791,431 @@ impl CallBuffer {
         Some((reflection, self.base_const() as *mut u8, self.function))
     }
 
-    /// 读取容器参数的元素数量。
-    pub fn param_array_length(&self, index: usize) -> i32 {
+    fn param_read_cell_checked(
+        &self,
+        index: usize,
+        entry: i32,
+        access: u32,
+        kind: u32,
+        mode: u32,
+        out_text: *mut c_char,
+        capacity: i32,
+    ) -> ScriptResult<sys::RsValuePayload> {
         let Some((reflection, params, function)) = self.param_call() else {
-            return 0;
+            return Err(ScriptError::new(ScriptErrorCode::Rejected)
+                .with_context("container parameter frame is unavailable"));
         };
-        // SAFETY: 宿主按描述符解析该数组参数。
-        unsafe { (reflection.get_param_array_length)(params, function, index as i32) }
+        cell::try_frame_read(
+            reflection,
+            params,
+            function,
+            ptr::null_mut(),
+            cell::FRAME_TARGET_PARAM,
+            index as i32,
+            entry,
+            access,
+            kind,
+            mode,
+            out_text,
+            capacity,
+        )
     }
 
-    /// 调整容器参数的大小。
-    pub fn resize_param_array(&mut self, index: usize, length: i32) -> bool {
+    fn param_container_cell_checked(
+        &self,
+        index: i32,
+        op: u32,
+        access: u32,
+        length: i32,
+        key: *const crate::script::ScriptValue,
+        value: *const crate::script::ScriptValue,
+    ) -> ScriptResult<i32> {
         let Some((reflection, params, function)) = self.param_call() else {
-            return false;
+            return Err(ScriptError::new(ScriptErrorCode::Rejected)
+                .with_context("container parameter frame is unavailable"));
         };
-        // SAFETY: 与 `param_array_length` 相同。
-        unsafe { (reflection.resize_param_array)(params, function, index as i32, length) }
+        let mut count = 0;
+        cell::try_frame_container_op(
+            reflection,
+            params,
+            function,
+            ptr::null_mut(),
+            cell::FRAME_TARGET_PARAM,
+            index,
+            op,
+            access,
+            length,
+            key,
+            value,
+            &mut count,
+        )?;
+        Ok(count)
     }
 
-    /// 读取数组元素或映射键/值数值。
-    fn param_container_number(
+    fn param_container_number_checked(
         &self,
         index: usize,
         entry: i32,
         kind: u32,
-        reader: unsafe extern "C" fn(*mut u8, *mut c_void, i32, i32, u32) -> f64,
-    ) -> f64 {
-        let Some((_, params, function)) = self.param_call() else {
-            return 0.0;
+        access: u32,
+    ) -> ScriptResult<f64> {
+        Ok(self
+            .param_read_cell_checked(
+                index,
+                entry,
+                access,
+                kind,
+                cell::MODE_NUMBER,
+                ptr::null_mut(),
+                0,
+            )?
+            .number)
+    }
+
+    fn param_container_bits_checked(
+        &self,
+        index: usize,
+        entry: i32,
+        kind: u32,
+        access: u32,
+    ) -> ScriptResult<u64> {
+        Ok(self
+            .param_read_cell_checked(
+                index,
+                entry,
+                access,
+                kind,
+                cell::MODE_BITS,
+                ptr::null_mut(),
+                0,
+            )?
+            .bits)
+    }
+
+    fn param_container_object_checked(
+        &self,
+        index: usize,
+        entry: i32,
+        access: u32,
+    ) -> ScriptResult<u64> {
+        Ok(self
+            .param_read_cell_checked(
+                index,
+                entry,
+                access,
+                0,
+                cell::MODE_OBJECT,
+                ptr::null_mut(),
+                0,
+            )?
+            .object_id)
+    }
+
+    fn read_text_cell_checked(
+        current: impl Fn() -> bool,
+        read: impl Fn(*mut c_char, i32) -> ScriptResult<i32>,
+    ) -> ScriptResult<String> {
+        let failure = core::cell::RefCell::new(None);
+        let value = marshal::read_utf8(current, |out, capacity| match read(out, capacity) {
+            Ok(length) => length,
+            Err(error) => {
+                let mut slot = failure.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(error);
+                }
+                -1
+            }
+        });
+        value.ok_or_else(|| {
+            failure.into_inner().unwrap_or_else(|| {
+                ScriptError::new(ScriptErrorCode::ConversionFailed)
+                    .with_context("host returned no decodable container string element")
+                    .with_types("String", "host returned no decodable slot value")
+            })
+        })
+    }
+
+    fn param_container_string_checked(
+        &self,
+        index: usize,
+        entry: i32,
+        access: u32,
+    ) -> ScriptResult<String> {
+        let index = i32::try_from(index).map_err(|_| {
+            ScriptError::new(ScriptErrorCode::InvalidArgument)
+                .with_context("container parameter index exceeds i32")
+        })?;
+        let Some((reflection, params, function)) = self.param_call() else {
+            return Err(ScriptError::new(ScriptErrorCode::Rejected)
+                .with_context("container parameter frame is unavailable"));
         };
-        // SAFETY: 宿主按描述符解析该容器参数。
-        unsafe { reader(params, function, index as i32, entry, kind) }
+        Self::read_text_cell_checked(
+            || self.is_current(),
+            |out, capacity| {
+                Ok(cell::try_frame_read(
+                    reflection,
+                    params,
+                    function,
+                    ptr::null_mut(),
+                    cell::FRAME_TARGET_PARAM,
+                    index,
+                    entry,
+                    access,
+                    0,
+                    cell::MODE_TEXT,
+                    out,
+                    capacity,
+                )?
+                .text_length)
+            },
+        )
+    }
+
+    fn param_write_cell(
+        &self,
+        index: i32,
+        entry: i32,
+        access: u32,
+        kind: u32,
+        mode: u32,
+        payload: &sys::RsValuePayload,
+    ) -> bool {
+        let Some((reflection, params, function)) = self.param_call() else {
+            return false;
+        };
+        cell::frame_write(
+            reflection,
+            params,
+            function,
+            ptr::null_mut(),
+            cell::FRAME_TARGET_PARAM,
+            index,
+            entry,
+            access,
+            kind,
+            mode,
+            payload,
+        )
+    }
+
+    fn param_container_cell(
+        &self,
+        index: i32,
+        op: u32,
+        access: u32,
+        length: i32,
+        key: *const crate::script::ScriptValue,
+        value: *const crate::script::ScriptValue,
+    ) -> (bool, i32) {
+        let Some((reflection, params, function)) = self.param_call() else {
+            return (false, 0);
+        };
+        let mut count = 0;
+        let ok = cell::frame_container_op(
+            reflection,
+            params,
+            function,
+            ptr::null_mut(),
+            cell::FRAME_TARGET_PARAM,
+            index,
+            op,
+            access,
+            length,
+            key,
+            value,
+            &mut count,
+        );
+        (ok, count)
+    }
+
+    fn return_read_cell_checked(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+        access: u32,
+        kind: u32,
+        mode: u32,
+        out_text: *mut c_char,
+        capacity: i32,
+    ) -> ScriptResult<sys::RsValuePayload> {
+        let Some((address, function)) = self.return_call(layout) else {
+            return Err(ScriptError::new(ScriptErrorCode::Rejected)
+                .with_context("container return frame is unavailable"));
+        };
+        let Some(reflection) = binds::reflection() else {
+            return Err(ScriptError::new(ScriptErrorCode::BindingsUnavailable)
+                .with_context("reflection bindings unavailable"));
+        };
+        cell::try_frame_read(
+            reflection,
+            ptr::null_mut(),
+            function,
+            address,
+            cell::FRAME_TARGET_RETURN,
+            0,
+            entry,
+            access,
+            kind,
+            mode,
+            out_text,
+            capacity,
+        )
+    }
+
+    fn return_container_number_checked(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+        kind: u32,
+        access: u32,
+    ) -> ScriptResult<f64> {
+        Ok(self
+            .return_read_cell_checked(
+                layout,
+                entry,
+                access,
+                kind,
+                cell::MODE_NUMBER,
+                ptr::null_mut(),
+                0,
+            )?
+            .number)
+    }
+
+    fn return_container_bits_checked(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+        kind: u32,
+        access: u32,
+    ) -> ScriptResult<u64> {
+        Ok(self
+            .return_read_cell_checked(
+                layout,
+                entry,
+                access,
+                kind,
+                cell::MODE_BITS,
+                ptr::null_mut(),
+                0,
+            )?
+            .bits)
+    }
+
+    fn return_container_object_checked(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+        access: u32,
+    ) -> ScriptResult<u64> {
+        Ok(self
+            .return_read_cell_checked(
+                layout,
+                entry,
+                access,
+                0,
+                cell::MODE_OBJECT,
+                ptr::null_mut(),
+                0,
+            )?
+            .object_id)
+    }
+
+    fn return_container_string_checked(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+        access: u32,
+    ) -> ScriptResult<String> {
+        let Some((address, function)) = self.return_call(layout) else {
+            return Err(ScriptError::new(ScriptErrorCode::Rejected)
+                .with_context("container return frame is unavailable"));
+        };
+        let Some(reflection) = binds::reflection() else {
+            return Err(ScriptError::new(ScriptErrorCode::BindingsUnavailable)
+                .with_context("reflection bindings unavailable"));
+        };
+        Self::read_text_cell_checked(
+            || self.is_current(),
+            |out, capacity| {
+                Ok(cell::try_frame_read(
+                    reflection,
+                    ptr::null_mut(),
+                    function,
+                    address,
+                    cell::FRAME_TARGET_RETURN,
+                    0,
+                    entry,
+                    access,
+                    0,
+                    cell::MODE_TEXT,
+                    out,
+                    capacity,
+                )?
+                .text_length)
+            },
+        )
+    }
+
+    fn return_container_cell(
+        &self,
+        layout: &FunctionLayout,
+        op: u32,
+        access: u32,
+        length: i32,
+    ) -> (bool, i32) {
+        let Some((address, function)) = self.return_call(layout) else {
+            return (false, 0);
+        };
+        let Some(reflection) = binds::reflection() else {
+            return (false, 0);
+        };
+        let mut count = 0;
+        let ok = cell::frame_container_op(
+            reflection,
+            ptr::null_mut(),
+            function,
+            address,
+            cell::FRAME_TARGET_RETURN,
+            0,
+            op,
+            access,
+            length,
+            ptr::null(),
+            ptr::null(),
+            &mut count,
+        );
+        (ok, count)
+    }
+
+    /// 读取容器参数的元素数量。
+    pub fn param_array_length(&self, index: usize) -> i32 {
+        self.param_array_length_checked(index).unwrap_or(0)
+    }
+
+    pub(crate) fn param_array_length_checked(&self, index: usize) -> Option<i32> {
+        let (ok, count) = self.param_container_cell(
+            index as i32,
+            cell::FRAME_CONTAINER_OP_LENGTH,
+            cell::FRAME_ACCESS_ARRAY,
+            0,
+            ptr::null(),
+            ptr::null(),
+        );
+        ok.then_some(count)
+    }
+
+    /// 调整容器参数的大小。
+    pub fn resize_param_array(&mut self, index: usize, length: i32) -> bool {
+        self.param_container_cell(
+            index as i32,
+            cell::FRAME_CONTAINER_OP_RESIZE,
+            cell::FRAME_ACCESS_ARRAY,
+            length,
+            ptr::null(),
+            ptr::null(),
+        )
+        .0
     }
 
     /// 写入数组元素数值。
@@ -1739,30 +2226,46 @@ impl CallBuffer {
         kind: u32,
         value: f64,
     ) -> bool {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return false;
+        let payload = sys::RsValuePayload {
+            number: value,
+            ..sys::RsValuePayload::default()
         };
-        // SAFETY: 与 `param_array_length` 相同。
-        unsafe {
-            (reflection.set_param_array_number)(params, function, index as i32, entry, kind, value)
-        }
+        self.param_write_cell(
+            index as i32,
+            entry,
+            cell::FRAME_ACCESS_ARRAY,
+            kind,
+            cell::MODE_NUMBER,
+            &payload,
+        )
     }
 
     /// 读取数组元素数值。
     pub fn param_array_number(&self, index: usize, entry: i32, kind: u32) -> f64 {
-        let Some(reflection) = binds::reflection() else {
-            return 0.0;
-        };
-        self.param_container_number(index, entry, kind, reflection.get_param_array_number)
+        self.param_array_number_checked(index, entry, kind).unwrap_or(0.0)
+    }
+
+    pub(crate) fn param_array_number_checked(
+        &self,
+        index: usize,
+        entry: i32,
+        kind: u32,
+    ) -> ScriptResult<f64> {
+        self.param_container_number_checked(index, entry, kind, cell::FRAME_ACCESS_ARRAY)
     }
 
     /// 读取数组元素整数的精确载荷。
     pub fn param_array_bits(&self, index: usize, entry: i32, kind: u32) -> u64 {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return 0;
-        };
-        // SAFETY: 宿主按描述符解析该数组参数。
-        unsafe { (reflection.get_param_array_bits)(params, function, index as i32, entry, kind) }
+        self.param_array_bits_checked(index, entry, kind).unwrap_or(0)
+    }
+
+    pub(crate) fn param_array_bits_checked(
+        &self,
+        index: usize,
+        entry: i32,
+        kind: u32,
+    ) -> ScriptResult<u64> {
+        self.param_container_bits_checked(index, entry, kind, cell::FRAME_ACCESS_ARRAY)
     }
 
     /// 写入数组元素整数的精确载荷。
@@ -1773,13 +2276,18 @@ impl CallBuffer {
         kind: u32,
         value: u64,
     ) -> bool {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return false;
+        let payload = sys::RsValuePayload {
+            bits: value,
+            ..sys::RsValuePayload::default()
         };
-        // SAFETY: 与 `param_array_bits` 相同。
-        unsafe {
-            (reflection.set_param_array_bits)(params, function, index as i32, entry, kind, value)
-        }
+        self.param_write_cell(
+            index as i32,
+            entry,
+            cell::FRAME_ACCESS_ARRAY,
+            kind,
+            cell::MODE_BITS,
+            &payload,
+        )
     }
 
     /// 一次调整数组长度并批量写入数值元素。
@@ -1798,22 +2306,18 @@ impl CallBuffer {
         {
             return false;
         }
-        let Some((reflection, params, function)) = self.param_call() else {
-            return false;
-        };
         values.iter().enumerate().all(|(entry, value)| {
-            // SAFETY: `param_call` checked this frame; the host revalidates the
-            // live slot and element type for every entry.
-            unsafe {
-                (reflection.set_param_array_number)(
-                    params,
-                    function,
-                    slot,
-                    entry as i32,
-                    kind,
-                    *value,
-                )
-            }
+            self.param_write_cell(
+                slot,
+                entry as i32,
+                cell::FRAME_ACCESS_ARRAY,
+                kind,
+                cell::MODE_NUMBER,
+                &sys::RsValuePayload {
+                    number: *value,
+                    ..sys::RsValuePayload::default()
+                },
+            )
         }) && self.is_current()
     }
 
@@ -1830,21 +2334,18 @@ impl CallBuffer {
         {
             return false;
         }
-        let Some((reflection, params, function)) = self.param_call() else {
-            return false;
-        };
         values.iter().enumerate().all(|(entry, value)| {
-            // SAFETY: Same live-frame and per-entry host validation as the scalar setter.
-            unsafe {
-                (reflection.set_param_array_bits)(
-                    params,
-                    function,
-                    slot,
-                    entry as i32,
-                    kind,
-                    *value,
-                )
-            }
+            self.param_write_cell(
+                slot,
+                entry as i32,
+                cell::FRAME_ACCESS_ARRAY,
+                kind,
+                cell::MODE_BITS,
+                &sys::RsValuePayload {
+                    bits: *value,
+                    ..sys::RsValuePayload::default()
+                },
+            )
         }) && self.is_current()
     }
 
@@ -1862,14 +2363,18 @@ impl CallBuffer {
         {
             return false;
         }
-        let Some((reflection, params, function)) = self.param_call() else {
-            return false;
-        };
         values.iter().enumerate().all(|(entry, value)| {
-            // SAFETY: Same live-frame and per-entry host validation as the scalar setter.
-            unsafe {
-                (reflection.set_param_array_object)(params, function, slot, entry as i32, *value)
-            }
+            self.param_write_cell(
+                slot,
+                entry as i32,
+                cell::FRAME_ACCESS_ARRAY,
+                kind,
+                cell::MODE_OBJECT,
+                &sys::RsValuePayload {
+                    object_id: *value,
+                    ..sys::RsValuePayload::default()
+                },
+            )
         }) && self.is_current()
     }
 
@@ -1886,46 +2391,104 @@ impl CallBuffer {
         kind: u32,
         out: &mut [f64],
     ) -> Option<usize> {
-        let slot = i32::try_from(index).ok()?;
+        self.param_array_numbers_into_checked(index, kind, out).ok()
+    }
+
+    pub(crate) fn param_array_numbers_into_checked(
+        &self,
+        index: usize,
+        kind: u32,
+        out: &mut [f64],
+    ) -> ScriptResult<usize> {
+        let slot = i32::try_from(index).map_err(|_| {
+            ScriptError::new(ScriptErrorCode::InvalidArgument)
+                .with_context("array parameter index exceeds i32")
+        })?;
         if !self.container_matches(slot, (sys::SCRIPT_TYPE_ARRAY, kind, 0)) {
-            return None;
+            return Err(ScriptError::new(ScriptErrorCode::Rejected)
+                .with_context("array parameter slot does not match element kind"));
         }
-        let (reflection, params, function) = self.param_call()?;
-        let length = unsafe { (reflection.get_param_array_length)(params, function, slot) };
-        let count = usize::try_from(length).ok()?;
+        let length = self.param_container_cell_checked(
+            slot,
+            cell::FRAME_CONTAINER_OP_LENGTH,
+            cell::FRAME_ACCESS_ARRAY,
+            0,
+            ptr::null(),
+            ptr::null(),
+        )?;
+        let count = usize::try_from(length).map_err(|_| {
+            ScriptError::new(ScriptErrorCode::ConversionFailed)
+                .with_context("host returned a negative array length")
+        })?;
         if count > out.len() {
-            return None;
+            return Err(ScriptError::new(ScriptErrorCode::InvalidArgument)
+                .with_context("output buffer is smaller than array length"));
         }
         for (entry, value) in out.iter_mut().take(count).enumerate() {
-            // SAFETY: The host resolves the indexed array entry on the live frame.
-            *value = unsafe {
-                (reflection.get_param_array_number)(params, function, slot, entry as i32, kind)
-            };
+            *value = self.param_container_number_checked(
+                index,
+                entry as i32,
+                kind,
+                cell::FRAME_ACCESS_ARRAY,
+            )?;
         }
-        self.is_current().then_some(count)
+        if !self.is_current() {
+            return Err(ScriptError::new(ScriptErrorCode::Rejected)
+                .with_context("call frame became stale while reading array elements"));
+        }
+        Ok(count)
     }
 
     /// 把数组整数位载荷读入调用方提供的连续存储。语义同
     /// [`Self::param_array_numbers_into`]。
     #[must_use]
     pub fn param_array_bits_into(&self, index: usize, kind: u32, out: &mut [u64]) -> Option<usize> {
-        let slot = i32::try_from(index).ok()?;
+        self.param_array_bits_into_checked(index, kind, out).ok()
+    }
+
+    pub(crate) fn param_array_bits_into_checked(
+        &self,
+        index: usize,
+        kind: u32,
+        out: &mut [u64],
+    ) -> ScriptResult<usize> {
+        let slot = i32::try_from(index).map_err(|_| {
+            ScriptError::new(ScriptErrorCode::InvalidArgument)
+                .with_context("array parameter index exceeds i32")
+        })?;
         if !self.container_matches(slot, (sys::SCRIPT_TYPE_ARRAY, kind, 0)) {
-            return None;
+            return Err(ScriptError::new(ScriptErrorCode::Rejected)
+                .with_context("array parameter slot does not match element kind"));
         }
-        let (reflection, params, function) = self.param_call()?;
-        let length = unsafe { (reflection.get_param_array_length)(params, function, slot) };
-        let count = usize::try_from(length).ok()?;
+        let length = self.param_container_cell_checked(
+            slot,
+            cell::FRAME_CONTAINER_OP_LENGTH,
+            cell::FRAME_ACCESS_ARRAY,
+            0,
+            ptr::null(),
+            ptr::null(),
+        )?;
+        let count = usize::try_from(length).map_err(|_| {
+            ScriptError::new(ScriptErrorCode::ConversionFailed)
+                .with_context("host returned a negative array length")
+        })?;
         if count > out.len() {
-            return None;
+            return Err(ScriptError::new(ScriptErrorCode::InvalidArgument)
+                .with_context("output buffer is smaller than array length"));
         }
         for (entry, value) in out.iter_mut().take(count).enumerate() {
-            // SAFETY: The host resolves the indexed array entry on the live frame.
-            *value = unsafe {
-                (reflection.get_param_array_bits)(params, function, slot, entry as i32, kind)
-            };
+            *value = self.param_container_bits_checked(
+                index,
+                entry as i32,
+                kind,
+                cell::FRAME_ACCESS_ARRAY,
+            )?;
         }
-        self.is_current().then_some(count)
+        if !self.is_current() {
+            return Err(ScriptError::new(ScriptErrorCode::Rejected)
+                .with_context("call frame became stale while reading array elements"));
+        }
+        Ok(count)
     }
 
     /// 把数组对象 ID 读入调用方提供的连续存储。语义同
@@ -1937,45 +2500,61 @@ impl CallBuffer {
         kind: u32,
         out: &mut [u64],
     ) -> Option<usize> {
-        let slot = i32::try_from(index).ok()?;
-        if !self.container_matches(slot, (sys::SCRIPT_TYPE_ARRAY, kind, 0)) {
-            return None;
-        }
-        let (reflection, params, function) = self.param_call()?;
-        let length = unsafe { (reflection.get_param_array_length)(params, function, slot) };
-        let count = usize::try_from(length).ok()?;
-        if count > out.len() {
-            return None;
-        }
-        for (entry, value) in out.iter_mut().take(count).enumerate() {
-            // SAFETY: The host resolves the indexed array entry on the live frame.
-            *value = unsafe {
-                (reflection.get_param_array_object)(params, function, slot, entry as i32)
-            };
-        }
-        self.is_current().then_some(count)
+        self.param_array_objects_into_checked(index, kind, out).ok()
     }
 
-    /// 读取容器参数元素字符串。
-    fn param_container_string(
+    pub(crate) fn param_array_objects_into_checked(
         &self,
         index: usize,
-        entry: i32,
-        reader: unsafe extern "C" fn(*mut u8, *mut c_void, i32, i32, *mut c_char, i32) -> i32,
-    ) -> Option<String> {
-        let index = i32::try_from(index).ok()?;
-        let (_, params, function) = self.param_call()?;
-        marshal::read_utf8(
-            || self.is_current(),
-            // SAFETY: Each call resolves the element anew; no element address escapes.
-            |out, capacity| unsafe { reader(params, function, index, entry, out, capacity) },
-        )
+        kind: u32,
+        out: &mut [u64],
+    ) -> ScriptResult<usize> {
+        let slot = i32::try_from(index).map_err(|_| {
+            ScriptError::new(ScriptErrorCode::InvalidArgument)
+                .with_context("array parameter index exceeds i32")
+        })?;
+        if !self.container_matches(slot, (sys::SCRIPT_TYPE_ARRAY, kind, 0)) {
+            return Err(ScriptError::new(ScriptErrorCode::Rejected)
+                .with_context("array parameter slot does not match element kind"));
+        }
+        let length = self.param_container_cell_checked(
+            slot,
+            cell::FRAME_CONTAINER_OP_LENGTH,
+            cell::FRAME_ACCESS_ARRAY,
+            0,
+            ptr::null(),
+            ptr::null(),
+        )?;
+        let count = usize::try_from(length).map_err(|_| {
+            ScriptError::new(ScriptErrorCode::ConversionFailed)
+                .with_context("host returned a negative array length")
+        })?;
+        if count > out.len() {
+            return Err(ScriptError::new(ScriptErrorCode::InvalidArgument)
+                .with_context("output buffer is smaller than array length"));
+        }
+        for (entry, value) in out.iter_mut().take(count).enumerate() {
+            *value =
+                self.param_container_object_checked(index, entry as i32, cell::FRAME_ACCESS_ARRAY)?;
+        }
+        if !self.is_current() {
+            return Err(ScriptError::new(ScriptErrorCode::Rejected)
+                .with_context("call frame became stale while reading array elements"));
+        }
+        Ok(count)
     }
 
     /// 读取数组元素字符串。
     pub fn param_array_string(&self, index: usize, entry: i32) -> Option<String> {
-        let reflection = binds::reflection()?;
-        self.param_container_string(index, entry, reflection.get_param_array_string)
+        self.param_array_string_checked(index, entry).ok()
+    }
+
+    pub(crate) fn param_array_string_checked(
+        &self,
+        index: usize,
+        entry: i32,
+    ) -> ScriptResult<String> {
+        self.param_container_string_checked(index, entry, cell::FRAME_ACCESS_ARRAY)
     }
 
     /// 写入数组元素字符串。
@@ -1988,13 +2567,18 @@ impl CallBuffer {
     }
 
     fn write_array_string(&mut self, index: i32, entry: i32, value: &std::ffi::CStr) -> bool {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return false;
+        let payload = sys::RsValuePayload {
+            text: value.as_ptr(),
+            ..sys::RsValuePayload::default()
         };
-        // SAFETY: 宿主按当前数组布局把 UTF-8 值拷贝到元素中。
-        let ok = unsafe {
-            (reflection.set_param_array_string)(params, function, index, entry, value.as_ptr())
-        };
+        let ok = self.param_write_cell(
+            index,
+            entry,
+            cell::FRAME_ACCESS_ARRAY,
+            0,
+            cell::MODE_TEXT,
+            &payload,
+        );
         ok && self.is_current()
     }
 
@@ -2030,104 +2614,164 @@ impl CallBuffer {
 
     /// 读取数组元素对象 id。
     pub fn param_array_object(&self, index: usize, entry: i32) -> u64 {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return 0;
-        };
-        // SAFETY: 宿主按描述符解析该数组参数。
-        unsafe { (reflection.get_param_array_object)(params, function, index as i32, entry) }
+        self.param_array_object_checked(index, entry).unwrap_or(0)
+    }
+
+    pub(crate) fn param_array_object_checked(&self, index: usize, entry: i32) -> ScriptResult<u64> {
+        self.param_container_object_checked(index, entry, cell::FRAME_ACCESS_ARRAY)
     }
 
     /// 写入数组元素对象 id。
     pub fn set_param_array_object(&mut self, index: usize, entry: i32, value: u64) -> bool {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return false;
-        };
-        // SAFETY: 与 `param_array_object` 相同。
-        unsafe { (reflection.set_param_array_object)(params, function, index as i32, entry, value) }
+        self.param_write_cell(
+            index as i32,
+            entry,
+            cell::FRAME_ACCESS_ARRAY,
+            0,
+            cell::MODE_OBJECT,
+            &sys::RsValuePayload {
+                object_id: value,
+                ..sys::RsValuePayload::default()
+            },
+        )
     }
 
     /// 映射条目数量。
     pub fn param_map_length(&self, index: usize) -> i32 {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return 0;
-        };
-        // SAFETY: 宿主按描述符解析该映射参数。
-        unsafe { (reflection.get_param_map_length)(params, function, index as i32) }
+        self.param_map_length_checked(index).unwrap_or(0)
+    }
+
+    pub(crate) fn param_map_length_checked(&self, index: usize) -> Option<i32> {
+        let (ok, count) = self.param_container_cell(
+            index as i32,
+            cell::FRAME_CONTAINER_OP_LENGTH,
+            cell::FRAME_ACCESS_MAP_KEY,
+            0,
+            ptr::null(),
+            ptr::null(),
+        );
+        ok.then_some(count)
     }
 
     /// 读取映射键数值。
     pub fn param_map_key_number(&self, index: usize, entry: i32, kind: u32) -> f64 {
-        let Some(reflection) = binds::reflection() else {
-            return 0.0;
-        };
-        self.param_container_number(index, entry, kind, reflection.get_param_map_key_number)
+        self.param_map_key_number_checked(index, entry, kind).unwrap_or(0.0)
+    }
+
+    pub(crate) fn param_map_key_number_checked(
+        &self,
+        index: usize,
+        entry: i32,
+        kind: u32,
+    ) -> ScriptResult<f64> {
+        self.param_container_number_checked(index, entry, kind, cell::FRAME_ACCESS_MAP_KEY)
     }
 
     /// 读取映射键整数的精确载荷。
     pub fn param_map_key_bits(&self, index: usize, entry: i32, kind: u32) -> u64 {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return 0;
-        };
-        // SAFETY: 宿主按描述符解析该映射参数。
-        unsafe { (reflection.get_param_map_key_bits)(params, function, index as i32, entry, kind) }
+        self.param_map_key_bits_checked(index, entry, kind).unwrap_or(0)
+    }
+
+    pub(crate) fn param_map_key_bits_checked(
+        &self,
+        index: usize,
+        entry: i32,
+        kind: u32,
+    ) -> ScriptResult<u64> {
+        self.param_container_bits_checked(index, entry, kind, cell::FRAME_ACCESS_MAP_KEY)
     }
 
     /// 读取映射值整数的精确载荷。
     pub fn param_map_value_bits(&self, index: usize, entry: i32, kind: u32) -> u64 {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return 0;
-        };
-        // SAFETY: 与 `param_map_key_bits` 相同。
-        unsafe {
-            (reflection.get_param_map_value_bits)(params, function, index as i32, entry, kind)
-        }
+        self.param_map_value_bits_checked(index, entry, kind).unwrap_or(0)
+    }
+
+    pub(crate) fn param_map_value_bits_checked(
+        &self,
+        index: usize,
+        entry: i32,
+        kind: u32,
+    ) -> ScriptResult<u64> {
+        self.param_container_bits_checked(index, entry, kind, cell::FRAME_ACCESS_MAP_VALUE)
     }
 
     /// 读取映射值数值。
     pub fn param_map_value_number(&self, index: usize, entry: i32, kind: u32) -> f64 {
-        let Some(reflection) = binds::reflection() else {
-            return 0.0;
-        };
-        self.param_container_number(index, entry, kind, reflection.get_param_map_value_number)
+        self.param_map_value_number_checked(index, entry, kind).unwrap_or(0.0)
+    }
+
+    pub(crate) fn param_map_value_number_checked(
+        &self,
+        index: usize,
+        entry: i32,
+        kind: u32,
+    ) -> ScriptResult<f64> {
+        self.param_container_number_checked(index, entry, kind, cell::FRAME_ACCESS_MAP_VALUE)
     }
 
     /// 读取映射键字符串。
     pub fn param_map_key_string(&self, index: usize, entry: i32) -> Option<String> {
-        let reflection = binds::reflection()?;
-        self.param_container_string(index, entry, reflection.get_param_map_key_string)
+        self.param_map_key_string_checked(index, entry).ok()
+    }
+
+    pub(crate) fn param_map_key_string_checked(
+        &self,
+        index: usize,
+        entry: i32,
+    ) -> ScriptResult<String> {
+        self.param_container_string_checked(index, entry, cell::FRAME_ACCESS_MAP_KEY)
     }
 
     /// 读取映射值字符串。
     pub fn param_map_value_string(&self, index: usize, entry: i32) -> Option<String> {
-        let reflection = binds::reflection()?;
-        self.param_container_string(index, entry, reflection.get_param_map_value_string)
+        self.param_map_value_string_checked(index, entry).ok()
+    }
+
+    pub(crate) fn param_map_value_string_checked(
+        &self,
+        index: usize,
+        entry: i32,
+    ) -> ScriptResult<String> {
+        self.param_container_string_checked(index, entry, cell::FRAME_ACCESS_MAP_VALUE)
     }
 
     /// 读取映射键对象 id。
     pub fn param_map_key_object(&self, index: usize, entry: i32) -> u64 {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return 0;
-        };
-        // SAFETY: 宿主按描述符解析该映射参数。
-        unsafe { (reflection.get_param_map_key_object)(params, function, index as i32, entry) }
+        self.param_map_key_object_checked(index, entry).unwrap_or(0)
+    }
+
+    pub(crate) fn param_map_key_object_checked(
+        &self,
+        index: usize,
+        entry: i32,
+    ) -> ScriptResult<u64> {
+        self.param_container_object_checked(index, entry, cell::FRAME_ACCESS_MAP_KEY)
     }
 
     /// 读取映射值对象 id。
     pub fn param_map_value_object(&self, index: usize, entry: i32) -> u64 {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return 0;
-        };
-        // SAFETY: 与 `param_map_key_object` 相同。
-        unsafe { (reflection.get_param_map_value_object)(params, function, index as i32, entry) }
+        self.param_map_value_object_checked(index, entry).unwrap_or(0)
+    }
+
+    pub(crate) fn param_map_value_object_checked(
+        &self,
+        index: usize,
+        entry: i32,
+    ) -> ScriptResult<u64> {
+        self.param_container_object_checked(index, entry, cell::FRAME_ACCESS_MAP_VALUE)
     }
 
     /// 清空映射参数。
     pub fn clear_param_map(&mut self, index: usize) -> bool {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return false;
-        };
-        // SAFETY: 与 `param_map_length` 相同。
-        unsafe { (reflection.clear_param_map)(params, function, index as i32) }
+        self.param_container_cell(
+            index as i32,
+            cell::FRAME_CONTAINER_OP_CLEAR,
+            cell::FRAME_ACCESS_MAP_KEY,
+            0,
+            ptr::null(),
+            ptr::null(),
+        )
+        .0
     }
 
     /// Add a map entry from raw script values.
@@ -2143,64 +2787,99 @@ impl CallBuffer {
         key: &crate::script::ScriptValue,
         value: &crate::script::ScriptValue,
     ) -> bool {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return false;
-        };
-        // SAFETY: param_call checks frame liveness; the caller keeps any string
-        // payloads valid for the synchronous host call.
-        unsafe { (reflection.add_param_map_value)(params, function, index as i32, key, value) }
+        self.param_container_cell(
+            index as i32,
+            cell::FRAME_CONTAINER_OP_ADD_MAP,
+            cell::FRAME_ACCESS_MAP_KEY,
+            0,
+            key,
+            value,
+        )
+        .0
     }
 
     /// 集合元素数量。
     pub fn param_set_length(&self, index: usize) -> i32 {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return 0;
-        };
-        // SAFETY: 宿主按描述符解析该集合参数。
-        unsafe { (reflection.get_param_set_length)(params, function, index as i32) }
+        self.param_set_length_checked(index).unwrap_or(0)
+    }
+
+    pub(crate) fn param_set_length_checked(&self, index: usize) -> Option<i32> {
+        let (ok, count) = self.param_container_cell(
+            index as i32,
+            cell::FRAME_CONTAINER_OP_LENGTH,
+            cell::FRAME_ACCESS_SET,
+            0,
+            ptr::null(),
+            ptr::null(),
+        );
+        ok.then_some(count)
     }
 
     /// 读取集合元素数值。
     pub fn param_set_element_number(&self, index: usize, entry: i32, kind: u32) -> f64 {
-        let Some(reflection) = binds::reflection() else {
-            return 0.0;
-        };
-        self.param_container_number(index, entry, kind, reflection.get_param_set_element_number)
+        self.param_set_element_number_checked(index, entry, kind).unwrap_or(0.0)
+    }
+
+    pub(crate) fn param_set_element_number_checked(
+        &self,
+        index: usize,
+        entry: i32,
+        kind: u32,
+    ) -> ScriptResult<f64> {
+        self.param_container_number_checked(index, entry, kind, cell::FRAME_ACCESS_SET)
     }
 
     /// 读取集合元素整数的精确载荷。
     pub fn param_set_element_bits(&self, index: usize, entry: i32, kind: u32) -> u64 {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return 0;
-        };
-        // SAFETY: 宿主按描述符解析该集合参数。
-        unsafe {
-            (reflection.get_param_set_element_bits)(params, function, index as i32, entry, kind)
-        }
+        self.param_set_element_bits_checked(index, entry, kind).unwrap_or(0)
+    }
+
+    pub(crate) fn param_set_element_bits_checked(
+        &self,
+        index: usize,
+        entry: i32,
+        kind: u32,
+    ) -> ScriptResult<u64> {
+        self.param_container_bits_checked(index, entry, kind, cell::FRAME_ACCESS_SET)
     }
 
     /// 读取集合元素字符串。
     pub fn param_set_element_string(&self, index: usize, entry: i32) -> Option<String> {
-        let reflection = binds::reflection()?;
-        self.param_container_string(index, entry, reflection.get_param_set_element_string)
+        self.param_set_element_string_checked(index, entry).ok()
+    }
+
+    pub(crate) fn param_set_element_string_checked(
+        &self,
+        index: usize,
+        entry: i32,
+    ) -> ScriptResult<String> {
+        self.param_container_string_checked(index, entry, cell::FRAME_ACCESS_SET)
     }
 
     /// 读取集合元素对象 id。
     pub fn param_set_element_object(&self, index: usize, entry: i32) -> u64 {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return 0;
-        };
-        // SAFETY: 宿主按描述符解析该集合参数。
-        unsafe { (reflection.get_param_set_element_object)(params, function, index as i32, entry) }
+        self.param_set_element_object_checked(index, entry).unwrap_or(0)
+    }
+
+    pub(crate) fn param_set_element_object_checked(
+        &self,
+        index: usize,
+        entry: i32,
+    ) -> ScriptResult<u64> {
+        self.param_container_object_checked(index, entry, cell::FRAME_ACCESS_SET)
     }
 
     /// 清空集合参数。
     pub fn clear_param_set(&mut self, index: usize) -> bool {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return false;
-        };
-        // SAFETY: 与 `param_set_length` 相同。
-        unsafe { (reflection.clear_param_set)(params, function, index as i32) }
+        self.param_container_cell(
+            index as i32,
+            cell::FRAME_CONTAINER_OP_CLEAR,
+            cell::FRAME_ACCESS_SET,
+            0,
+            ptr::null(),
+            ptr::null(),
+        )
+        .0
     }
 
     /// Add a set element from a raw script value.
@@ -2215,12 +2894,15 @@ impl CallBuffer {
         index: usize,
         value: &crate::script::ScriptValue,
     ) -> bool {
-        let Some((reflection, params, function)) = self.param_call() else {
-            return false;
-        };
-        // SAFETY: param_call checks frame liveness; the caller keeps any string
-        // payload valid for the synchronous host call.
-        unsafe { (reflection.add_param_set_value)(params, function, index as i32, value) }
+        self.param_container_cell(
+            index as i32,
+            cell::FRAME_CONTAINER_OP_ADD_SET,
+            cell::FRAME_ACCESS_SET,
+            0,
+            ptr::null(),
+            value,
+        )
+        .0
     }
 
     /// 验证布局属于本帧，并返回槽位偏移（-1 表示无返回值）。
@@ -2255,75 +2937,86 @@ impl CallBuffer {
 
     /// 数组返回值长度。
     pub fn return_array_length(&self, layout: &FunctionLayout) -> i32 {
-        let Some((address, function)) = self.return_call(layout) else {
-            return 0;
-        };
-        let Some(reflection) = binds::reflection() else {
-            return 0;
-        };
-        // SAFETY: 返回槽与函数属于同一次调用。
-        unsafe { (reflection.get_return_array_length)(address, function) }
+        self.return_array_length_checked(layout).unwrap_or(0)
+    }
+
+    pub(crate) fn return_array_length_checked(&self, layout: &FunctionLayout) -> Option<i32> {
+        let (ok, count) = self.return_container_cell(
+            layout,
+            cell::FRAME_CONTAINER_OP_LENGTH,
+            cell::FRAME_ACCESS_ARRAY,
+            0,
+        );
+        ok.then_some(count)
     }
 
     /// 读取数组返回值元素数值。
     pub fn return_array_number(&self, layout: &FunctionLayout, entry: i32, kind: u32) -> f64 {
-        let Some((address, function)) = self.return_call(layout) else {
-            return 0.0;
-        };
-        let Some(reflection) = binds::reflection() else {
-            return 0.0;
-        };
-        // SAFETY: 与 `return_array_length` 相同。
-        unsafe { (reflection.get_return_array_number)(address, function, entry, kind) }
+        self.return_array_number_checked(layout, entry, kind).unwrap_or(0.0)
+    }
+
+    pub(crate) fn return_array_number_checked(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+        kind: u32,
+    ) -> ScriptResult<f64> {
+        self.return_container_number_checked(layout, entry, kind, cell::FRAME_ACCESS_ARRAY)
     }
 
     /// 读取数组返回值元素的精确整数载荷。
     pub fn return_array_bits(&self, layout: &FunctionLayout, entry: i32, kind: u32) -> u64 {
-        let Some((address, function)) = self.return_call(layout) else {
-            return 0;
-        };
-        let Some(reflection) = binds::reflection() else {
-            return 0;
-        };
-        // SAFETY: 与 `return_array_length` 相同。
-        unsafe { (reflection.get_return_array_bits)(address, function, entry, kind) }
+        self.return_array_bits_checked(layout, entry, kind).unwrap_or(0)
+    }
+
+    pub(crate) fn return_array_bits_checked(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+        kind: u32,
+    ) -> ScriptResult<u64> {
+        self.return_container_bits_checked(layout, entry, kind, cell::FRAME_ACCESS_ARRAY)
     }
 
     /// 读取数组返回值元素字符串。
     pub fn return_array_string(&self, layout: &FunctionLayout, entry: i32) -> Option<String> {
-        let (address, function) = self.return_call(layout)?;
-        let reflection = binds::reflection()?;
-        marshal::read_utf8(
-            || self.is_current(),
-            // SAFETY: The checked return address belongs to this live frame.
-            |out, capacity| unsafe {
-                (reflection.get_return_array_string)(address, function, entry, out, capacity)
-            },
-        )
+        self.return_array_string_checked(layout, entry).ok()
+    }
+
+    pub(crate) fn return_array_string_checked(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+    ) -> ScriptResult<String> {
+        self.return_container_string_checked(layout, entry, cell::FRAME_ACCESS_ARRAY)
     }
 
     /// 读取数组返回值元素对象 id。
     pub fn return_array_object(&self, layout: &FunctionLayout, entry: i32) -> u64 {
-        let Some((address, function)) = self.return_call(layout) else {
-            return 0;
-        };
-        let Some(reflection) = binds::reflection() else {
-            return 0;
-        };
-        // SAFETY: 与 `return_array_length` 相同。
-        unsafe { (reflection.get_return_array_object)(address, function, entry) }
+        self.return_array_object_checked(layout, entry).unwrap_or(0)
+    }
+
+    pub(crate) fn return_array_object_checked(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+    ) -> ScriptResult<u64> {
+        self.return_container_object_checked(layout, entry, cell::FRAME_ACCESS_ARRAY)
     }
 
     /// 映射返回值长度。
     pub fn return_map_length(&self, layout: &FunctionLayout) -> i32 {
-        let Some((address, function)) = self.return_call(layout) else {
-            return 0;
-        };
-        let Some(reflection) = binds::reflection() else {
-            return 0;
-        };
-        // SAFETY: 与 `return_array_length` 相同。
-        unsafe { (reflection.get_return_map_length)(address, function) }
+        self.return_map_length_checked(layout).unwrap_or(0)
+    }
+
+    pub(crate) fn return_map_length_checked(&self, layout: &FunctionLayout) -> Option<i32> {
+        let (ok, count) = self.return_container_cell(
+            layout,
+            cell::FRAME_CONTAINER_OP_LENGTH,
+            cell::FRAME_ACCESS_MAP_VALUE,
+            0,
+        );
+        ok.then_some(count)
     }
 
     /// 读取映射返回值键/值数值。
@@ -2334,14 +3027,22 @@ impl CallBuffer {
         kind: u32,
         key: bool,
     ) -> f64 {
-        let Some((address, function)) = self.return_call(layout) else {
-            return 0.0;
+        self.return_map_number_checked(layout, entry, kind, key).unwrap_or(0.0)
+    }
+
+    pub(crate) fn return_map_number_checked(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+        kind: u32,
+        key: bool,
+    ) -> ScriptResult<f64> {
+        let access = if key {
+            cell::FRAME_ACCESS_MAP_KEY
+        } else {
+            cell::FRAME_ACCESS_MAP_VALUE
         };
-        let Some(reflection) = binds::reflection() else {
-            return 0.0;
-        };
-        // SAFETY: 与 `return_array_length` 相同。
-        unsafe { (reflection.get_return_map_number)(address, function, entry, kind, key) }
+        self.return_container_number_checked(layout, entry, kind, access)
     }
 
     /// 读取映射返回值键/值的精确整数载荷。
@@ -2352,14 +3053,22 @@ impl CallBuffer {
         kind: u32,
         key: bool,
     ) -> u64 {
-        let Some((address, function)) = self.return_call(layout) else {
-            return 0;
+        self.return_map_bits_checked(layout, entry, kind, key).unwrap_or(0)
+    }
+
+    pub(crate) fn return_map_bits_checked(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+        kind: u32,
+        key: bool,
+    ) -> ScriptResult<u64> {
+        let access = if key {
+            cell::FRAME_ACCESS_MAP_KEY
+        } else {
+            cell::FRAME_ACCESS_MAP_VALUE
         };
-        let Some(reflection) = binds::reflection() else {
-            return 0;
-        };
-        // SAFETY: 与 `return_array_length` 相同。
-        unsafe { (reflection.get_return_map_bits)(address, function, entry, kind, key) }
+        self.return_container_bits_checked(layout, entry, kind, access)
     }
 
     /// 读取映射返回值键/值字符串。
@@ -2369,88 +3078,109 @@ impl CallBuffer {
         entry: i32,
         key: bool,
     ) -> Option<String> {
-        let (address, function) = self.return_call(layout)?;
-        let reflection = binds::reflection()?;
-        marshal::read_utf8(
-            || self.is_current(),
-            // SAFETY: The host resolves the current sparse entry and copies the key or value.
-            |out, capacity| unsafe {
-                (reflection.get_return_map_string)(address, function, entry, out, capacity, key)
-            },
-        )
+        self.return_map_string_checked(layout, entry, key).ok()
+    }
+
+    pub(crate) fn return_map_string_checked(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+        key: bool,
+    ) -> ScriptResult<String> {
+        let access = if key {
+            cell::FRAME_ACCESS_MAP_KEY
+        } else {
+            cell::FRAME_ACCESS_MAP_VALUE
+        };
+        self.return_container_string_checked(layout, entry, access)
     }
 
     /// 读取映射返回值键/值对象 id。
     pub fn return_map_object(&self, layout: &FunctionLayout, entry: i32, key: bool) -> u64 {
-        let Some((address, function)) = self.return_call(layout) else {
-            return 0;
+        self.return_map_object_checked(layout, entry, key).unwrap_or(0)
+    }
+
+    pub(crate) fn return_map_object_checked(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+        key: bool,
+    ) -> ScriptResult<u64> {
+        let access = if key {
+            cell::FRAME_ACCESS_MAP_KEY
+        } else {
+            cell::FRAME_ACCESS_MAP_VALUE
         };
-        let Some(reflection) = binds::reflection() else {
-            return 0;
-        };
-        // SAFETY: 与 `return_array_length` 相同。
-        unsafe { (reflection.get_return_map_object)(address, function, entry, key) }
+        self.return_container_object_checked(layout, entry, access)
     }
 
     /// 集合返回值长度。
     pub fn return_set_length(&self, layout: &FunctionLayout) -> i32 {
-        let Some((address, function)) = self.return_call(layout) else {
-            return 0;
-        };
-        let Some(reflection) = binds::reflection() else {
-            return 0;
-        };
-        // SAFETY: 与 `return_array_length` 相同。
-        unsafe { (reflection.get_return_set_length)(address, function) }
+        self.return_set_length_checked(layout).unwrap_or(0)
+    }
+
+    pub(crate) fn return_set_length_checked(&self, layout: &FunctionLayout) -> Option<i32> {
+        let (ok, count) = self.return_container_cell(
+            layout,
+            cell::FRAME_CONTAINER_OP_LENGTH,
+            cell::FRAME_ACCESS_SET,
+            0,
+        );
+        ok.then_some(count)
     }
 
     /// 读取集合返回值元素数值。
     pub fn return_set_element_number(&self, layout: &FunctionLayout, entry: i32, kind: u32) -> f64 {
-        let Some((address, function)) = self.return_call(layout) else {
-            return 0.0;
-        };
-        let Some(reflection) = binds::reflection() else {
-            return 0.0;
-        };
-        // SAFETY: 与 `return_array_length` 相同。
-        unsafe { (reflection.get_return_set_element_number)(address, function, entry, kind) }
+        self.return_set_element_number_checked(layout, entry, kind).unwrap_or(0.0)
+    }
+
+    pub(crate) fn return_set_element_number_checked(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+        kind: u32,
+    ) -> ScriptResult<f64> {
+        self.return_container_number_checked(layout, entry, kind, cell::FRAME_ACCESS_SET)
     }
 
     /// 读取集合返回值元素的精确整数载荷。
     pub fn return_set_element_bits(&self, layout: &FunctionLayout, entry: i32, kind: u32) -> u64 {
-        let Some((address, function)) = self.return_call(layout) else {
-            return 0;
-        };
-        let Some(reflection) = binds::reflection() else {
-            return 0;
-        };
-        // SAFETY: 与 `return_array_length` 相同。
-        unsafe { (reflection.get_return_set_element_bits)(address, function, entry, kind) }
+        self.return_set_element_bits_checked(layout, entry, kind).unwrap_or(0)
+    }
+
+    pub(crate) fn return_set_element_bits_checked(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+        kind: u32,
+    ) -> ScriptResult<u64> {
+        self.return_container_bits_checked(layout, entry, kind, cell::FRAME_ACCESS_SET)
     }
 
     /// 读取集合返回值元素字符串。
     pub fn return_set_element_string(&self, layout: &FunctionLayout, entry: i32) -> Option<String> {
-        let (address, function) = self.return_call(layout)?;
-        let reflection = binds::reflection()?;
-        marshal::read_utf8(
-            || self.is_current(),
-            // SAFETY: The host resolves the current sparse entry, never a borrowed element.
-            |out, capacity| unsafe {
-                (reflection.get_return_set_element_string)(address, function, entry, out, capacity)
-            },
-        )
+        self.return_set_element_string_checked(layout, entry).ok()
+    }
+
+    pub(crate) fn return_set_element_string_checked(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+    ) -> ScriptResult<String> {
+        self.return_container_string_checked(layout, entry, cell::FRAME_ACCESS_SET)
     }
 
     /// 读取集合返回值元素对象 id。
     pub fn return_set_element_object(&self, layout: &FunctionLayout, entry: i32) -> u64 {
-        let Some((address, function)) = self.return_call(layout) else {
-            return 0;
-        };
-        let Some(reflection) = binds::reflection() else {
-            return 0;
-        };
-        // SAFETY: 与 `return_array_length` 相同。
-        unsafe { (reflection.get_return_set_element_object)(address, function, entry) }
+        self.return_set_element_object_checked(layout, entry).unwrap_or(0)
+    }
+
+    pub(crate) fn return_set_element_object_checked(
+        &self,
+        layout: &FunctionLayout,
+        entry: i32,
+    ) -> ScriptResult<u64> {
+        self.return_container_object_checked(layout, entry, cell::FRAME_ACCESS_SET)
     }
 
     /// 从同一次可变借用获取参数帧和对应的返回槽地址。
@@ -2505,7 +3235,7 @@ impl CallBuffer {
             return false;
         };
         // SAFETY: 布局已与本帧匹配；事件入口由宿主校验事件标志与对象身份。
-        let invoked = unsafe { invoke(context.raw(), layout.function, params, result) };
+        let invoked = unsafe { invoke(context.raw_ptr(), layout.function, params, result) };
         invoked && self.is_current()
     }
 
@@ -2522,7 +3252,7 @@ impl CallBuffer {
             return false;
         };
         // SAFETY: 布局已与本帧匹配；宿主校验网络标志、原生入口与 callspace。
-        let invoked = unsafe { invoke(context.raw(), layout.function, params, result) };
+        let invoked = unsafe { invoke(context.raw_ptr(), layout.function, params, result) };
         invoked && self.is_current()
     }
 
@@ -2536,8 +3266,9 @@ impl CallBuffer {
             return false;
         };
         // SAFETY: 布局已与本帧匹配，`context` 是调用方提供的引擎对象指针。
-        let invoked =
-            unsafe { (reflection.invoke_function)(context.raw(), layout.function, params, result) };
+        let invoked = unsafe {
+            (reflection.invoke_function)(context.raw_ptr(), layout.function, params, result)
+        };
         invoked && self.is_current()
     }
 }
@@ -2618,6 +3349,120 @@ pub fn assert_struct_size(struct_path: &str, expected: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static LOAD_OBJECT_RESULT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        static LOAD_CLASS_RESULT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    unsafe extern "C" fn mock_load_object(_: *const c_char) -> *mut c_void {
+        LOAD_OBJECT_RESULT.with(|value| value.get() as *mut c_void)
+    }
+
+    unsafe extern "C" fn mock_load_class(_: *const c_char) -> *mut c_void {
+        LOAD_CLASS_RESULT.with(|value| value.get() as *mut c_void)
+    }
+
+    unsafe extern "C" fn mock_object_id(raw: *const c_void) -> u64 {
+        raw as usize as u64
+    }
+
+    static LOAD_REFLECTION: std::sync::LazyLock<ReflectionBinds> = std::sync::LazyLock::new(|| {
+        let mut reflection = ReflectionBinds::unused_for_test();
+        reflection.load_object = mock_load_object;
+        reflection.load_class = mock_load_class;
+        reflection.get_object_id = mock_object_id;
+        reflection
+    });
+
+    #[test]
+    fn object_load_validates_paths_and_reports_unavailable_bindings() {
+        let empty = ObjectPtr::try_load("").unwrap_err();
+        assert_eq!(empty.code(), ScriptErrorCode::InvalidArgument);
+        let context = empty.context().expect("context");
+        assert_eq!(context.message, "object path is empty");
+        assert_eq!(context.target.as_deref(), Some("object path ''"));
+        assert_eq!(context.member.as_deref(), Some("load"));
+        assert!(ObjectPtr::load("").is_none());
+
+        let nul = ObjectPtr::try_load("bad\0path").unwrap_err();
+        assert_eq!(nul.code(), ScriptErrorCode::InvalidUtf8);
+        let context = nul.context().expect("context");
+        assert_eq!(context.message, "object path contains NUL");
+        assert_eq!(context.target.as_deref(), Some("object path 'bad\0path'"));
+        assert_eq!(context.member.as_deref(), Some("load"));
+        assert!(ObjectPtr::load("bad\0path").is_none());
+
+        let unavailable = ObjectPtr::try_load("/Game/Hero.Hero").unwrap_err();
+        assert_eq!(unavailable.code(), ScriptErrorCode::BindingsUnavailable);
+        let context = unavailable.context().expect("context");
+        assert_eq!(context.message, "reflection bindings unavailable");
+        assert_eq!(context.target.as_deref(), Some("object path '/Game/Hero.Hero'"));
+        assert_eq!(context.member.as_deref(), Some("load"));
+        assert!(ObjectPtr::load("/Game/Hero.Hero").is_none());
+
+        let empty_class = ObjectPtr::try_load_class("").unwrap_err();
+        assert_eq!(empty_class.code(), ScriptErrorCode::InvalidArgument);
+        let context = empty_class.context().expect("context");
+        assert_eq!(context.message, "class path is empty");
+        assert_eq!(context.target.as_deref(), Some("class path ''"));
+        assert_eq!(context.member.as_deref(), Some("load_class"));
+
+        let nul_class = ObjectPtr::try_load_class("bad\0path").unwrap_err();
+        assert_eq!(nul_class.code(), ScriptErrorCode::InvalidUtf8);
+        let context = nul_class.context().expect("context");
+        assert_eq!(context.message, "class path contains NUL");
+        assert_eq!(context.member.as_deref(), Some("load_class"));
+
+        let unavailable_class = ObjectPtr::try_load_class("/Script/Engine.Actor").unwrap_err();
+        assert_eq!(unavailable_class.code(), ScriptErrorCode::BindingsUnavailable);
+        let context = unavailable_class.context().expect("context");
+        assert_eq!(context.message, "reflection bindings unavailable");
+        assert_eq!(context.target.as_deref(), Some("class path '/Script/Engine.Actor'"));
+        assert_eq!(context.member.as_deref(), Some("load_class"));
+    }
+
+    #[test]
+    fn object_load_maps_null_to_not_found_and_returns_success() {
+        use binds::delegate_test_support::with_reflection;
+
+        LOAD_OBJECT_RESULT.with(|value| value.set(0));
+        LOAD_CLASS_RESULT.with(|value| value.set(0));
+        let missing = with_reflection(&LOAD_REFLECTION, || {
+            ObjectPtr::try_load("/Game/Missing.Missing").unwrap_err()
+        });
+        assert_eq!(missing.code(), ScriptErrorCode::NotFound);
+        let context = missing.context().expect("context");
+        assert_eq!(context.message, "object path could not be resolved");
+        assert_eq!(context.target.as_deref(), Some("object path '/Game/Missing.Missing'"));
+        assert_eq!(context.member.as_deref(), Some("load"));
+        assert!(with_reflection(&LOAD_REFLECTION, || ObjectPtr::load("/Game/Missing.Missing")
+            .is_none()));
+
+        let missing_class = with_reflection(&LOAD_REFLECTION, || {
+            ObjectPtr::try_load_class("/Script/Engine.DoesNotExist").unwrap_err()
+        });
+        assert_eq!(missing_class.code(), ScriptErrorCode::NotFound);
+        let context = missing_class.context().expect("context");
+        assert_eq!(context.message, "class path could not be resolved");
+        assert_eq!(context.member.as_deref(), Some("load_class"));
+
+        LOAD_OBJECT_RESULT.with(|value| value.set(42));
+        LOAD_CLASS_RESULT.with(|value| value.set(77));
+        with_reflection(&LOAD_REFLECTION, || {
+            let object = ObjectPtr::try_load("/Game/Hero.Hero").expect("object");
+            assert!(!object.is_null());
+            assert_eq!(object.id(), 42);
+            assert_eq!(ObjectPtr::load("/Game/Hero.Hero").map(ObjectPtr::id), Some(42));
+
+            let class = ObjectPtr::try_load_class("/Script/Engine.Actor").expect("class");
+            assert!(!class.is_null());
+            assert_eq!(class.id(), 77);
+            assert_eq!(ObjectPtr::load_class("/Script/Engine.Actor").map(ObjectPtr::id), Some(77));
+        });
+        LOAD_OBJECT_RESULT.with(|value| value.set(0));
+        LOAD_CLASS_RESULT.with(|value| value.set(0));
+    }
 
     unsafe extern "C" fn no_live_frame(_: u64, _: *const c_void, _: *const c_void) -> i32 {
         0
@@ -2836,6 +3681,30 @@ mod tests {
             HOST.with_borrow_mut(|host| host.writes += 1);
             index == 1 && length == 0
         }
+        unsafe extern "C" fn frame_container_op(
+            _: *mut u8,
+            _: *mut c_void,
+            _: *mut u8,
+            target: u32,
+            param_index: i32,
+            op: u32,
+            access: u32,
+            length: i32,
+            _: *const crate::script::ScriptValue,
+            _: *const crate::script::ScriptValue,
+            _: *mut i32,
+            _: *mut sys::RsValueError,
+        ) -> bool {
+            unsafe {
+                if target != cell::FRAME_TARGET_PARAM
+                    || op != cell::FRAME_CONTAINER_OP_RESIZE
+                    || access != cell::FRAME_ACCESS_ARRAY
+                {
+                    return false;
+                }
+                resize(ptr::null_mut(), ptr::null_mut(), param_index, length)
+            }
+        }
         unsafe extern "C" fn invoke(
             _: *mut c_void,
             _: *mut c_void,
@@ -2849,7 +3718,7 @@ mod tests {
             let mut reflection = ReflectionBinds::unused_for_test();
             reflection.is_game_thread = game_thread;
             reflection.get_reflection_generation = generation;
-            reflection.resize_param_array = resize;
+            reflection.value_codec_frame_container_op = Some(frame_container_op);
             reflection.invoke_static_function = invoke;
             DelegateTestBinds {
                 reflection,
@@ -3218,13 +4087,101 @@ mod tests {
             1
         }
 
+        unsafe extern "C" fn frame_cell_read(
+            params: *mut u8,
+            function: *mut c_void,
+            return_address: *mut u8,
+            target: u32,
+            param_index: i32,
+            entry: i32,
+            access: u32,
+            kind: u32,
+            mode: u32,
+            out: *mut sys::RsValuePayload,
+            _: *mut sys::RsValueError,
+        ) -> bool {
+            unsafe {
+                if target == cell::FRAME_TARGET_PARAM
+                    && access == cell::FRAME_ACCESS_ARRAY
+                    && mode == cell::MODE_TEXT
+                    && entry == 0
+                    && !out.is_null()
+                {
+                    let written = retire_during_array_string_size(
+                        params,
+                        function,
+                        param_index,
+                        entry,
+                        (*out).out_text,
+                        (*out).capacity,
+                    );
+                    (*out).text_length = written;
+                    return written >= 0;
+                }
+                if target == cell::FRAME_TARGET_RETURN {
+                    // No element reads are expected from this fixture.
+                    let _ = (return_address, kind);
+                    return false;
+                }
+                false
+            }
+        }
+
+        unsafe extern "C" fn frame_cell_write(
+            _: *mut u8,
+            _: *mut c_void,
+            _: *mut u8,
+            _: u32,
+            _: i32,
+            _: i32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: *const sys::RsValuePayload,
+            _: *mut sys::RsValueError,
+        ) -> bool {
+            unsafe { false }
+        }
+
+        unsafe extern "C" fn frame_container_op(
+            params: *mut u8,
+            function: *mut c_void,
+            _: *mut u8,
+            target: u32,
+            param_index: i32,
+            op: u32,
+            access: u32,
+            _: i32,
+            _: *const crate::script::ScriptValue,
+            _: *const crate::script::ScriptValue,
+            out_count: *mut i32,
+            _: *mut sys::RsValueError,
+        ) -> bool {
+            unsafe {
+                if access != cell::FRAME_ACCESS_ARRAY || op != cell::FRAME_CONTAINER_OP_LENGTH {
+                    return false;
+                }
+                let count = if target == cell::FRAME_TARGET_PARAM {
+                    param_length(params, function, param_index)
+                } else if target == cell::FRAME_TARGET_RETURN {
+                    return_length(params, function)
+                } else {
+                    0
+                };
+                if !out_count.is_null() {
+                    *out_count = count;
+                }
+                true
+            }
+        }
+
         static REFLECTION: std::sync::LazyLock<ReflectionBinds> = std::sync::LazyLock::new(|| {
             let mut reflection = ReflectionBinds::unused_for_test();
             reflection.is_game_thread = game_thread;
             reflection.get_reflection_generation = generation;
-            reflection.get_param_array_length = param_length;
-            reflection.get_param_array_string = retire_during_array_string_size;
-            reflection.get_return_array_length = return_length;
+            reflection.value_codec_frame_cell_read = Some(frame_cell_read);
+            reflection.value_codec_frame_cell_write = Some(frame_cell_write);
+            reflection.value_codec_frame_container_op = Some(frame_container_op);
             reflection
         });
         binds::delegate_test_support::with_reflection(&REFLECTION, || {
@@ -3484,10 +4441,6 @@ mod tests {
                 _ => 0,
             }
         }
-        unsafe extern "C" fn offset(_: *mut c_void, index: i32) -> i32 {
-            index * 4
-        }
-
         let function = core::ptr::null_mut();
         let names = ["Input", "Output", "InOut", "ConstRef"];
         let directions = [
@@ -3498,7 +4451,14 @@ mod tests {
         ];
         let offsets = [0, 4, 8, 12];
         let validate = |binding, names: &[&str], directions: &[u8], offsets: &[i32]| {
-            validate_indexed_param_directions(binding, offset, function, names, directions, offsets)
+            validate_indexed_param_directions(
+                binding,
+                |_, index| index * 4,
+                function,
+                names,
+                directions,
+                offsets,
+            )
         };
         assert!(validate(Some(flags), &names, &directions, &offsets));
         assert!(validate(None, &[], &[], &[]));
@@ -3526,5 +4486,42 @@ mod tests {
         assert_eq!(direction_from_flags(16 | 1 | 2 | 4), Some(sys::PARAM_DIRECTION_CONST_REF));
         assert_eq!(direction_from_flags(0), None);
         assert_eq!(direction_from_flags(16 | 8), None);
+    }
+
+    #[test]
+    fn resolved_layout_validates_directions_without_re_resolution() {
+        unsafe extern "C" fn on_game_thread() -> bool {
+            true
+        }
+        unsafe extern "C" fn generation() -> u64 {
+            1
+        }
+        unsafe extern "C" fn flags(_: *mut c_void, name: *const core::ffi::c_char) -> u32 {
+            // SAFETY: the validator passes a live CString to the host binding.
+            match unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes() {
+                b"Input" => PARAM_FLAG_FOUND,
+                b"Output" => PARAM_FLAG_FOUND | 1,
+                _ => 0,
+            }
+        }
+        static REFLECTION: std::sync::LazyLock<ReflectionBinds> = std::sync::LazyLock::new(|| {
+            let mut reflection = ReflectionBinds::unused_for_test();
+            reflection.is_game_thread = on_game_thread;
+            reflection.get_reflection_generation = generation;
+            reflection.get_param_flags = Some(flags);
+            reflection
+        });
+        let layout = test_layout();
+        let names = ["Input", "Output"];
+        let directions = [sys::PARAM_DIRECTION_IN, sys::PARAM_DIRECTION_OUT];
+        crate::binds::delegate_test_support::with_reflection(&REFLECTION, || {
+            assert!(layout.validate_parameter_directions(&names, &directions));
+            assert!(!layout.validate_parameter_directions(&names, &[directions[1], directions[0]]));
+            assert!(!layout.validate_parameter_directions(&names, &[directions[0]]));
+            assert!(layout.validate_parameter_directions(&[], &[]));
+            let mut stale = test_layout();
+            stale.generation = 9;
+            assert!(!stale.validate_parameter_directions(&names, &directions));
+        });
     }
 }

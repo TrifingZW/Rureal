@@ -6,9 +6,12 @@
 #include "Extensions/DeveloperSettings/RsSettingsLifecycle.h"
 #include "Internal/RsRuntimeAccess.h"
 #include "Internal/RsRuntimeInternal.h"
+#include "Interop/RsValueCodecRust.h"
 #include "Rureal.h"
 #include "Runtime/RsAsyncTaskTracker.h"
+#include "Runtime/RsModuleFingerprint.h"
 #include "Runtime/RsObjectId.h"
+#include "Types/RsHandleRegistry.h"
 
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
@@ -28,6 +31,7 @@
 #include "Misc/EngineVersion.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "UObject/Object.h"
@@ -57,6 +61,7 @@ bool FRurealRuntimeHost::Initialize()
 	RuntimeRootDir = RsPaths::GetRuntimeRootDir();
 	BuildHostTable();
 	Rureal::Script::StartOwnedCallFrames();
+	Rureal::Internal::InstallRsHandleReflectionHooks(this);
 
 	ReferencePool.Initialize();
 	InstanceTable.Initialize();
@@ -200,6 +205,7 @@ bool FRurealRuntimeHost::Shutdown(bool bForHotReload)
 	// Return owned descriptors and drop borrowed ones before any module teardown.
 	DiscardPendingScriptClassesForShutdown();
 	Rureal::Script::StopOwnedCallFrames();
+	Rureal::Internal::RemoveRsHandleReflectionHooks(this);
 	if (ScriptInstanceTracker.IsValid())
 	{
 		ScriptInstanceTracker->DrainDeletions();
@@ -264,6 +270,7 @@ bool FRurealRuntimeHost::Shutdown(bool bForHotReload)
 
 	LoadedModules.Reset();
 	Manifests.Reset();
+	Rureal::Interop::ValueCodec::RustBridge::ResetRegistry(this);
 
 	if (ScriptInstanceTracker.IsValid())
 	{
@@ -1025,6 +1032,15 @@ bool FRurealRuntimeHost::LoadModule(const FRsManifestEntry& Manifest)
 		return false;
 	}
 
+	const Rureal::Internal::FRsFingerprintVerification FingerprintVerification =
+		Rureal::Internal::VerifyLoadedModuleGeneratedAbiFingerprint(Handle, Manifest.Name, LibraryPath);
+	Rureal::Internal::ReportGeneratedAbiFingerprintVerification(Manifest.Name, LibraryPath, FingerprintVerification);
+	if (!FingerprintVerification.IsAccepted())
+	{
+		FPlatformProcess::FreeDllHandle(Handle);
+		return false;
+	}
+
 	if (const TCHAR* Missing = Exports.Resolve<EModuleExportPhase::BeforeEntry>(LookupExport))
 	{
 		return RejectMissingExport(Missing);
@@ -1032,9 +1048,16 @@ bool FRurealRuntimeHost::LoadModule(const FRsManifestEntry& Manifest)
 
 	const uint64 TaskToken = Exports.ModuleToken != nullptr ? Exports.ModuleToken() : 0;
 	uint64 EntryId = 0;
+	Rureal::Internal::FRsHandleRegistry& HandleRegistry = Rureal::Internal::GetRsHandleRegistry(this);
+	HandleRegistry.BeginModule(Manifest.Name);
 	const int32 EntryResult = RunModuleEntry([&] { return Exports.Entry(&HostTable); }, Exports.Shutdown, &EntryId, TaskToken);
+	HandleRegistry.EndModule();
 	if (EntryResult != static_cast<int32>(Rureal::Interop::EResult::Ok))
 	{
+		HandleRegistry.RemoveModule(Manifest.Name, /*bBumpEpoch=*/false);
+		Rureal::Script::ResetScriptPropertyCache();
+		// Failed entry rollback/shutdown has completed; release only this module's arena.
+		Rureal::Interop::ValueCodec::RustBridge::ResetModule(this, TaskToken, EntryId);
 		UE_LOG(LogRureal, Error, TEXT("Rureal module '%s': entry failed (%d: %s); keeping %s resident until process exit."),
 			*Manifest.Name, EntryResult, ResultToString(EntryResult), *LibraryPath);
 		FRsLoadedModule& Failed = FailedModules.AddDefaulted_GetRef();
@@ -1093,6 +1116,15 @@ int32 FRurealRuntimeHost::RunModuleEntry(
 	check(IsInGameThread() && EntryReflection == nullptr && !bRollingBackEntry && ActiveListenerEntryId == 0);
 	TGuardValue<bool> Transition(bLifecycleTransition, true);
 	const uint64 EntryId = ++LastEntryId;
+	if (OutEntryId != nullptr)
+	{
+		*OutEntryId = EntryId;
+	}
+	Rureal::Interop::ValueCodec::RustBridge::BeginModuleScope(this, TaskToken, EntryId);
+	ON_SCOPE_EXIT
+	{
+		Rureal::Interop::ValueCodec::RustBridge::EndModuleScope(this);
+	};
 	TSet<FRsCompiledScriptClass*> PreviousRegistrations;
 	for (const auto& Pair : CompiledClasses)
 	{
@@ -1112,10 +1144,6 @@ int32 FRurealRuntimeHost::RunModuleEntry(
 	}
 	if (Result == static_cast<int32>(Rureal::Interop::EResult::Ok))
 	{
-		if (OutEntryId != nullptr)
-		{
-			*OutEntryId = EntryId;
-		}
 		TaskScope.EndCapture();
 		PublishEntryReflection(Reflection);
 		TaskScope.Commit();
@@ -1167,10 +1195,19 @@ void FRurealRuntimeHost::UnloadModule(FRsLoadedModule& Module)
 	if (Module.Shutdown != nullptr)
 	{
 		TGuardValue<uint64> ListenerScope(ActiveListenerEntryId, Module.EntryId);
+		Rureal::Interop::ValueCodec::RustBridge::BeginModuleScope(this, Module.TaskToken, Module.EntryId);
+		ON_SCOPE_EXIT
+		{
+			Rureal::Interop::ValueCodec::RustBridge::EndModuleScope(this);
+		};
 		Module.Shutdown();
 		Module.Shutdown = nullptr;
 	}
 	InstanceTable.RemoveEntryDeletionCallbacks(Module.EntryId);
+	Rureal::Internal::GetRsHandleRegistry(this).RemoveModule(Module.Name, /*bBumpEpoch=*/false);
+	Rureal::Script::ResetScriptPropertyCache();
+	// Release only this module's composed codec arena after shutdown and before DLL free.
+	Rureal::Interop::ValueCodec::RustBridge::ResetModule(this, Module.TaskToken, Module.EntryId);
 
 	if (Module.Handle != nullptr)
 	{

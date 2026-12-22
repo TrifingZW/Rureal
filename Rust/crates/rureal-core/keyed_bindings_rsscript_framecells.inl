@@ -1,0 +1,6 @@
+// Shared with rureal-core/build.rs. No include guard.
+// Generic cell primitives; registered under Bind_RsScript and excluded from the legacy per-kind baseline.
+RUREAL_KEYED_BINDING(Bind_RsScript, ValueCodecFrameCellRead, "Bind_RsScript_ValueCodecFrameCellRead_v1_bool_bytes_ptr_bytes_u32_i32_i32_u32_u32_u32_valuepayloadout_valueerrorout_c64", Bool, Bytes, Ptr, Bytes, U32, I32, I32, U32, U32, U32, ValuePayloadOut, ValueErrorOut)
+RUREAL_KEYED_BINDING(Bind_RsScript, ValueCodecFrameCellWrite, "Bind_RsScript_ValueCodecFrameCellWrite_v1_bool_bytes_ptr_bytes_u32_i32_i32_u32_u32_u32_valuepayload_valueerrorout_c64", Bool, Bytes, Ptr, Bytes, U32, I32, I32, U32, U32, U32, ValuePayload, ValueErrorOut)
+RUREAL_KEYED_BINDING(Bind_RsScript, ValueCodecFrameContainerOp, "Bind_RsScript_ValueCodecFrameContainerOp_v1_bool_bytes_ptr_bytes_u32_i32_u32_u32_i32_scriptvaluein_scriptvaluein_i32out_valueerrorout_c64", Bool, Bytes, Ptr, Bytes, U32, I32, U32, U32, I32, ScriptValueIn, ScriptValueIn, I32Out, ValueErrorOut)
+RUREAL_KEYED_BINDING(Bind_RsScript, ValueCodecFrameElementSchema, "Bind_RsScript_ValueCodecFrameElementSchema_v1_bool_ptr_i32_u32_u32_bool_u32_valueerrorout_c64", Bool, Ptr, I32, U32, U32, Bool, U32, ValueErrorOut)

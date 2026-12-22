@@ -138,6 +138,16 @@ pub fn insert<T: 'static>(object_id: u64, value: T) {
     drop(old);
 }
 
+/// 清空当前游戏线程上的全部实例值与生命周期作用域，并释放实例值。
+///
+/// 可重复调用。调用前提：宿主在游戏线程执行模块关闭；`INSTANCES` 与
+/// `LIFECYCLE` 都是线程局部状态，此路径不会覆盖其他线程。
+pub(crate) fn cleanup() {
+    LIFECYCLE.set(None);
+    let retired = INSTANCES.with_borrow_mut(std::mem::take);
+    drop(retired);
+}
+
 /// 销毁回调只撤销自己的声明。作用域外的旧接口只移除手写独立值，不能释放
 /// 仍由 UE 持有的父/子类；重复删除和失败构造后的清理均为空操作。
 pub fn remove(object_id: u64) {
@@ -298,5 +308,29 @@ mod tests {
         assert!(with::<String, _>(id, |_| ()).is_none());
         assert_eq!(with::<i32, _>(id, |value| *value), Some(7));
         remove(id);
+    }
+
+    #[test]
+    fn cleanup_releases_instances_clears_lifecycle_and_is_idempotent() {
+        let id = unique_id();
+        let dropped = Arc::new(AtomicBool::new(false));
+        LIFECYCLE.set(Some(Lifecycle {
+            object_id: id,
+            declaration: 0x5001,
+            creating: true,
+        }));
+        insert(id, DropProbe(dropped.clone()));
+        assert!(with::<DropProbe, _>(id, |_| ()).is_some());
+        assert!(LIFECYCLE.get().is_some());
+
+        cleanup();
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(LIFECYCLE.get().is_none());
+        assert!(with::<DropProbe, _>(id, |_| ()).is_none());
+        assert!(INSTANCES.with_borrow(HashMap::is_empty));
+
+        cleanup();
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(INSTANCES.with_borrow(HashMap::is_empty));
     }
 }

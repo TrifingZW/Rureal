@@ -128,8 +128,12 @@ fn renders_uint32_properties_and_call_frames() {
     assert!(generated.contains("pub fn count(&self) -> u32"));
     assert!(generated.contains("pub fn set_count(&self, value: u32)"));
     assert!(generated.contains("value: u32"));
-    assert!(generated.contains("call.write_u32("));
-    assert!(generated.contains("call.read_u32("));
+    assert!(
+        generated.contains("pub fn try_echo(&self, value: u32) -> rureal_core::ScriptResult<u32>")
+    );
+    assert!(generated.contains("frame.write_arg(0, &value)?;"));
+    assert!(generated.contains("frame.read_return()?;"));
+    assert!(generated.contains("pub fn echo(&self, value: u32) -> Option<u32>"));
 }
 
 #[test]
@@ -148,14 +152,46 @@ fn renders_engine_enums_as_unknown_preserving_newtypes() {
     assert!(generated.contains("pub const High: Self = Self(255);"));
     assert!(generated.contains("pub const fn contains(self, other: Self) -> bool"));
     assert!(generated.contains("impl rureal_core::script::value::RurealValue for EFlag"));
-    assert!(generated.contains("impl rureal_core::script::container::RurealKey for EFlag"));
+    assert!(generated.contains("impl rureal_core::script::value::ScriptEnum for EFlag"));
+    assert!(generated.contains("impl rureal_core::script::types::ScriptTypeMeta for EFlag"));
+    assert!(generated.contains("const KIND: u32 = rureal_core::rureal_sys::SCRIPT_TYPE_ENUM;"));
+    assert!(generated.contains("const PATH: &'static str = \"/Script/Test.EFlag\";"));
     assert!(generated.contains("fn try_read_property("));
-    assert!(generated.contains("rureal_core::script::access::try_get_element_bits("));
+    assert!(generated.contains("rureal_core::handle::try_get_element_bits_path("));
     assert!(generated.contains("Some(Self::from_raw(bits as u8))"));
     let (_, checked) = generated.split_once("fn try_read_property(").expect("checked enum read");
     let (checked, _) = checked.split_once("fn write_property(").expect("checked enum read body");
     assert!(!checked.contains("is_known"), "open enums must not reject unknown raw values");
     assert!(!generated.contains("pub enum EFlag"));
+}
+
+#[test]
+fn generated_types_emit_script_type_meta_for_every_nominal_kind() {
+    let mut fixture = class("UProbe", "/Script/Test.Probe");
+    fixture.properties = Vec::new();
+    fixture.functions = Vec::new();
+    let mut interface = class("IProbe", "/Script/Other.IProbe");
+    interface.is_interface = true;
+    let stats = structure("FStats", "/Script/Test.Stats", vec![("Count", TypeRef::Int32)]);
+    let mode = enumeration("EMode", "/Script/Other.EMode", EnumUnderlying::Int32, false);
+
+    let generated = render(&[fixture, interface], &[stats], &[mode]).expect("render succeeds");
+    for (name, kind, path) in [
+        ("UProbe", "SCRIPT_TYPE_OBJECT", "/Script/Test.Probe"),
+        ("IProbe", "SCRIPT_TYPE_INTERFACE", "/Script/Other.IProbe"),
+        ("FStats", "SCRIPT_TYPE_STRUCT", "/Script/Test.Stats"),
+        ("EMode", "SCRIPT_TYPE_ENUM", "/Script/Other.EMode"),
+    ] {
+        assert!(
+            generated.contains(&format!(
+                "impl rureal_core::script::types::ScriptTypeMeta for {name} {{\n    const KIND: u32 = rureal_core::rureal_sys::{kind};\n    const PATH: &'static str = {path:?};"
+            )),
+            "missing metadata for {name}:\n{generated}"
+        );
+        assert!(generated.contains(&format!(
+            "const PATH_PTR: *const core::ffi::c_char = concat!({path:?}, \"\\0\").as_ptr() as *const core::ffi::c_char;"
+        )));
+    }
 }
 
 #[test]
@@ -170,9 +206,111 @@ fn renders_property_accessors_and_respects_read_only() {
     let generated = render(&[fixture], &[], &[]).expect("render succeeds");
     assert!(generated.contains("pub fn max_health(&self) -> f64"));
     assert!(generated.contains("pub fn set_max_health(&self, value: f64)"));
-    assert!(generated.contains("Path::new(\"Health\")"));
+    assert!(generated.contains("rureal_core::handle::PropertyHandle<f64>"));
+    assert!(
+        generated.contains("pub fn try_get_max_health(&self) -> rureal_core::ScriptResult<f64>")
+    );
+    assert!(
+        generated.contains(
+            "pub fn try_set_max_health(&self, value: f64) -> rureal_core::ScriptResult<()>"
+        )
+    );
+    assert!(!generated.contains("Path::new(\"Health\")"));
+    assert!(generated.contains("rureal_core::handle::HandleCache<"));
     assert!(generated.contains("pub fn owner(&self) -> rureal_core::SoftObjectPtr"));
     assert!(!generated.contains("pub fn set_owner("));
+}
+
+#[test]
+fn property_handles_map_scalars_and_object_ids() {
+    let target = class("UOther", "/Script/Test.UOther");
+    let mut fixture = class("UTest", "/Script/Test.UTest");
+    fixture.properties = vec![
+        property("Health", TypeRef::Double),
+        property("Count", TypeRef::Uint32),
+        property("Label", TypeRef::String),
+        property("Alias", TypeRef::Name),
+        property("Title", TypeRef::Text),
+        property("bEnabled", TypeRef::Bool),
+        property("Owner", TypeRef::Object(TypeName::from_short("UOther"))),
+        property("Raw", TypeRef::Object(TypeName::from_short("UMissing"))),
+        property("Klass", TypeRef::Class(TypeName::from_short("UOther"))),
+        property("LooseClass", TypeRef::Class(TypeName::from_short("UMissing"))),
+        property("Face", TypeRef::Interface(TypeName::from_short("UOther"))),
+        property("LooseFace", TypeRef::Interface(TypeName::from_short("UMissing"))),
+    ];
+    let generated = render(&[target, fixture], &[], &[]).expect("render succeeds");
+    for (kind, property) in [
+        ("f64", "Health"),
+        ("u32", "Count"),
+        ("String", "Label"),
+        ("rureal_core::FName", "Alias"),
+        ("rureal_core::FText", "Title"),
+        ("bool", "bEnabled"),
+    ] {
+        assert!(
+            generated.contains(&format!("rureal_core::handle::PropertyHandle<{kind}>")),
+            "missing handle for {property}"
+        );
+        assert!(!generated.contains(&format!("Path::new({property:?})")), "{property}");
+    }
+    assert!(generated.contains("pub fn try_get_enabled(&self) -> rureal_core::ScriptResult<bool>"));
+    assert!(
+        generated.contains(
+            "pub fn try_set_enabled(&self, value: bool) -> rureal_core::ScriptResult<()>"
+        )
+    );
+    assert!(generated.contains("PropertyHandle<rureal_core::handle::ObjectId>"));
+    assert!(
+        generated
+            .contains("Ok(UOther::from_object(rureal_core::ObjectPtr::from_id((value).raw())))")
+    );
+    assert!(generated.contains("ObjectId::new((value).raw().id())"));
+    assert!(generated.contains("rureal_core::UObj::from_id((value).raw())"));
+    assert!(generated.contains("rureal_core::SubclassOf::<UOther>::from_id((value).raw())"));
+    assert!(generated.contains("rureal_core::SubclassOf::<()>::from_id((value).raw())"));
+    assert!(generated.contains("rureal_core::UInterface::from_id((value).raw())"));
+    assert!(
+        generated.contains("UOther::from_object(rureal_core::ObjectPtr::from_id((value).raw()))")
+    );
+    assert!(!generated.contains(".unwrap("));
+    assert!(!generated.contains(".expect("));
+    crate::compile_fixture::compile_module(&generated).expect("handle-backed properties compile");
+}
+
+#[test]
+fn function_layouts_resolve_through_handles() {
+    let mut fixture = class("UTest", "/Script/Test.UTest");
+    fixture.functions = vec![
+        function(
+            "Probe",
+            FunctionKind::Normal,
+            vec![
+                param("Count", TypeRef::Int32, ParamDirection::In),
+                param("Result", TypeRef::Int32, ParamDirection::Out),
+            ],
+        ),
+        function("Ping", FunctionKind::Normal, Vec::new()),
+    ];
+    let generated = render(&[fixture], &[], &[]).expect("render succeeds");
+    assert!(generated.contains(
+        "rureal_core::handle::FunctionHandle::resolve(\"/Script/Test.UTest\", \"Probe\")"
+    ));
+    assert!(generated.contains(
+        "rureal_core::handle::FunctionHandle::resolve(\"/Script/Test.UTest\", \"Probe\")"
+    ));
+    assert!(generated.contains("handle.layout_with_directions(&[\"Count\", \"Result\"], &[0, 1])"));
+    assert!(!generated.contains("validate_function_directions"));
+    assert!(!generated.contains("FunctionLayout::resolve_with_directions("));
+    let (_, ping) = generated.split_once("fn layout_test_ping()").unwrap();
+    let (ping_body, _) = ping.split_once("\n}\n").unwrap();
+    assert!(ping_body.contains(
+        "rureal_core::handle::FunctionHandle::resolve(\"/Script/Test.UTest\", \"Ping\")"
+    ));
+    assert!(ping_body.contains("handle.layout_with_directions(&[], &[])"));
+    assert!(!generated.contains(".unwrap("));
+    assert!(!generated.contains(".expect("));
+    crate::compile_fixture::compile_module(&generated).expect("function handle layouts compile");
 }
 
 #[test]
@@ -253,10 +391,11 @@ fn renders_nested_container_properties() {
     }
     let (_, enum_getter) = generated.split_once("pub fn by_flag(&self)").expect("enum map getter");
     let (body, _) = enum_getter.split_once("\n    }\n").expect("enum map getter body");
-    assert!(body.contains("::try_read_property("));
-    assert!(!body.contains("::read_property("));
-    assert_eq!(generated.matches("::try_write_property(&value,").count(), 4);
+    assert!(body.contains("self.try_get_by_flag()"));
+    assert!(!body.contains("Path::new"));
+    assert_eq!(generated.matches("handle.set(self.raw().id(), value)").count(), 4);
     assert!(!generated.contains("::write_property(&value,"));
+    assert!(!generated.contains("Path::new("));
     assert!(generated.contains("rureal_core::log_warn(&format!(\"ReplacePathValue failed"));
 }
 
@@ -300,6 +439,7 @@ fn atomic_setters_respect_existing_accessor_and_type_limits() {
         "with_native_setter",
         "plane",
         "set_plane",
+        "try_set_plane",
         "planes",
         "assets",
         "set_with_native_getter",
@@ -313,7 +453,6 @@ fn atomic_setters_respect_existing_accessor_and_type_limits() {
         "try_set_read_only_items",
         "set_with_native_setter",
         "try_set_with_native_setter",
-        "try_set_plane",
         "set_planes",
         "try_set_planes",
         "set_assets",
@@ -322,11 +461,9 @@ fn atomic_setters_respect_existing_accessor_and_type_limits() {
         assert!(!generated.contains(&format!("pub fn {method}(")), "unexpected {method}");
     }
     assert!(!generated.contains("impl rureal_core::script::value::RurealValue for FPlane"));
-    assert!(
-        generated.contains(
-            "<FPlane as rureal_core::script::value::RurealValue>::write_property(&value,"
-        )
-    );
+    assert!(generated.contains("rureal_core::handle::PropertyPathHandle<FPlane>"));
+    assert!(generated.contains("self.try_set_plane(value)"));
+    assert!(!generated.contains("Path::new("));
 }
 
 #[test]
@@ -405,44 +542,46 @@ fn atomic_setters_use_shared_kind_rules_and_negative_exporter_hint() {
     use serde_json::json;
 
     let mut fixture = class("UTest", "/Script/Test.UTest");
-    let text = json!({"kind": "text"});
-    let array = json!({"kind": "array", "inner": text});
-    let map_with_text_key = json!({"kind": "map", "key": text, "value": {"kind": "int32"}});
+    let text = json!({"shape": {"kind": "String", "encoding": "Text"}});
+    let array = json!({"shape": {"kind": "Array", "element": text}});
+    let map_with_text_key = json!({"shape": {"kind": "Map", "key": text, "value": {"shape": {"kind": "Scalar", "scalar": "Int32"}}}});
+    let replaceable = json!({"replaceable": true});
+    let unsupported = json!({"replaceable": false});
     let cases = [
-        (json!({"name": "Labels", "type": array}), "labels", true, None),
         (
-            json!({"name": "ById", "type": {"kind": "map", "key": {"kind": "int32"}, "value": text}}),
+            json!({"name": "Labels", "type": array, "capabilities": replaceable}),
+            "labels",
+            true,
+            None,
+        ),
+        (
+            json!({"name": "ById", "type": {"shape": {"kind": "Map", "key": {"shape": {"kind": "Scalar", "scalar": "Int32"}}, "value": text}}, "capabilities": replaceable}),
             "by_id",
             true,
             None,
         ),
         (
-            json!({"name": "UniqueLabels", "type": {"kind": "set", "inner": text}}),
+            json!({"name": "UniqueLabels", "type": {"shape": {"kind": "Set", "element": text}}, "capabilities": replaceable}),
             "unique_labels",
             true,
             Some("property-replacement-type"),
         ),
         (
-            json!({"name": "Nested", "type": {"kind": "array", "inner": map_with_text_key}, "propertyReplacementUnsupported": false}),
+            json!({"name": "Nested", "type": {"shape": {"kind": "Array", "element": map_with_text_key}}, "capabilities": replaceable}),
             "nested",
             true,
             Some("property-replacement-type"),
         ),
         (
-            json!({"name": "ExportRejected", "type": array, "propertyReplacementUnsupported": true}),
+            json!({"name": "ExportRejected", "type": array, "capabilities": unsupported}),
             "export_rejected",
             true,
             Some("property-replacement-unsupported"),
         ),
-        (
-            json!({"name": "Label", "type": text, "propertyReplacementUnsupported": true}),
-            "label",
-            false,
-            None,
-        ),
+        (json!({"name": "Label", "type": text, "capabilities": unsupported}), "label", false, None),
     ];
     for (json, _, atomic, reason) in &cases {
-        let property = crate::parse::parse_property(json, "Test.rureal.json").unwrap();
+        let property = crate::adapter::test_property(json.clone());
         assert_eq!(property_write_rejection(&property, *atomic, &empty_context()), *reason);
         fixture.properties.push(property);
     }
@@ -451,10 +590,10 @@ fn atomic_setters_use_shared_kind_rules_and_negative_exporter_hint() {
     for (_, accessor, atomic, reason) in cases {
         assert!(generated.contains(&format!("pub fn {accessor}(&self)")));
         assert_eq!(generated.contains(&format!("pub fn set_{accessor}(")), reason.is_none());
-        assert_eq!(
-            generated.contains(&format!("pub fn try_set_{accessor}(")),
-            atomic && reason.is_none()
-        );
+        // Label is a handle-backed scalar, so it adds a fallible try_set despite not being a
+        // whole-value replacement setter.
+        let expected_try_set = reason.is_none() && (atomic || accessor == "label");
+        assert_eq!(generated.contains(&format!("pub fn try_set_{accessor}(")), expected_try_set);
     }
     crate::compile_fixture::compile_module(&generated).expect("replacement fixture compiles");
 }
@@ -484,12 +623,15 @@ fn renders_multicast_delegate_methods() {
     for name in ["bind_pinged", "unbind_pinged", "is_pinged_bound", "broadcast_pinged"] {
         assert!(generated.contains(&format!("pub fn {name}(")), "{name}");
     }
-    assert!(generated.contains("rureal_core::script::delegate::add"));
+    assert!(generated.contains("handle.try_add(self.raw().id(), target, function)"));
     assert!(generated.contains("pub fn broadcast_pinged(&self) -> bool"));
+    assert!(
+        generated.contains("pub fn try_broadcast_pinged(&self) -> rureal_core::ScriptResult<()>")
+    );
     assert!(generated.contains(concat!(
-        "delegate::execute_checked(self.raw().id(), \"OnPing\", ",
+        "handle.try_broadcast_checked(self.raw().id(), ",
         "&rureal_core::script::delegate::CheckedSignature::new(&[], &[], &[], None), ",
-        "&[], |_| Some(())).is_some()"
+        "&[], |_| Ok::<(), rureal_core::ScriptError>(()))"
     )));
 }
 
@@ -509,7 +651,7 @@ fn renders_sparse_delegate_methods_through_multicast_storage() {
     }
     assert!(generated.contains(&format!(
         concat!(
-            "delegate::execute_checked(self.raw().id(), \"OnChange\", ",
+            "handle.try_broadcast_checked(self.raw().id(), ",
             "&rureal_core::script::delegate::CheckedSignature::new(&[\"Value\"], &[{}],"
         ),
         direction_code(ParamDirection::In)
@@ -522,33 +664,29 @@ fn renders_sparse_delegate_methods_through_multicast_storage() {
 fn renders_single_cast_with_typed_inputs_in_reflected_order() {
     let mut fixture = class("UTest", "/Script/Test.UTest");
     fixture.properties.push(
-        crate::parse::parse_property(
-            &serde_json::json!({
-                "name": "OnQuery",
-                "type": {"kind": "delegate", "delegateKind": "single"},
-                "delegateSignature": {"params": [
-                    {"name": "Number", "type": {"kind": "int32"}, "direction": "in"},
-                    {"name": "Label", "type": {"kind": "string"}, "out": true, "const": true}
-                ]}
-            }),
-            "test",
-        )
-        .expect("delegate schema parses"),
+        crate::adapter::test_property(serde_json::json!({
+            "name": "OnQuery",
+            "type": {"shape": {"kind": "Delegate", "delegateKind": "Single"}},
+            "delegateSignature": {"params": [
+                {"name": "Number", "type": {"shape": {"kind": "Scalar", "scalar": "Int32"}}, "direction": "in"},
+                {"name": "Label", "type": {"shape": {"kind": "String", "encoding": "FString"}}, "direction": "const_ref"}
+            ]}
+        })),
     );
     let generated = render(&[fixture], &[], &[]).expect("single-cast delegate renders");
     assert!(generated.contains("pub fn bind_on_query(&self, target: ObjectPtr, function: &str)"));
     assert!(generated.contains("pub fn unbind_on_query(&self) -> bool"));
-    assert!(generated.contains("delegate::remove(self.raw().id(), \"OnQuery\", 0, \"\")"));
+    assert!(generated.contains("handle.try_clear(self.raw().id())"));
     assert!(generated.contains("pub fn is_on_query_bound("));
     assert!(generated.contains("pub fn execute_on_query(&self, number: i32, label: &str) -> bool"));
     assert!(generated.contains(&format!(
         concat!(
-            "delegate::execute_checked(self.raw().id(), \"OnQuery\", ",
+            "handle.try_execute_checked(self.raw().id(), ",
             "&rureal_core::script::delegate::CheckedSignature::new(&[\"Number\", \"Label\"], &[{}, {}], ",
             "&[Some(rureal_core::script::delegate::SlotType::I32), ",
             "Some(rureal_core::script::delegate::SlotType::String)], None), &[",
             "(0 as i32, rureal_core::script::delegate::Value::I32(number)), ",
-            "(1 as i32, rureal_core::script::delegate::Value::Str(label))], |_| Some(())).is_some()"
+            "(1 as i32, rureal_core::script::delegate::Value::Str(label))], |_| Ok::<(), rureal_core::ScriptError>(()))"
         ),
         direction_code(ParamDirection::In),
         direction_code(ParamDirection::ConstRef)
@@ -560,81 +698,69 @@ fn renders_single_cast_with_typed_inputs_in_reflected_order() {
 fn renders_single_cast_return_value() {
     let mut fixture = class("UTest", "/Script/Test.UTest");
     fixture.properties.push(
-        crate::parse::parse_property(
-            &serde_json::json!({
-                "name": "OnQuery",
-                "type": {"kind": "delegate", "delegateKind": "single"},
-                "delegateSignature": {
-                    "params": [
-                        {"name": "Number", "type": {"kind": "int32"}, "direction": "in"}
-                    ],
-                    "return": {"kind": "int32"}
-                }
-            }),
-            "test",
-        )
-        .expect("delegate schema parses"),
+        crate::adapter::test_property(serde_json::json!({
+            "name": "OnQuery",
+            "type": {"shape": {"kind": "Delegate", "delegateKind": "Single"}},
+            "delegateSignature": {
+                "params": [
+                    {"name": "Number", "type": {"shape": {"kind": "Scalar", "scalar": "Int32"}}, "direction": "in"}
+                ],
+                "return": {"shape": {"kind": "Scalar", "scalar": "Int32"}}
+            }
+        })),
     );
     let generated = render(&[fixture], &[], &[]).expect("single-cast return renders");
     assert!(generated.contains("pub fn execute_on_query(&self, number: i32) -> Option<i32>"));
     assert!(generated.contains(concat!(
-        "delegate::execute_checked(self.raw().id(), \"OnQuery\", ",
+        "handle.try_execute_checked(self.raw().id(), ",
         "&rureal_core::script::delegate::CheckedSignature::new(&[\"Number\"]"
     )));
     assert!(generated.contains(concat!(
         "&[Some(rureal_core::script::delegate::SlotType::I32)], ",
         "Some(rureal_core::script::delegate::SlotType::I32)), &["
     )));
-    assert!(generated.contains("frame.return_i32()"));
+    assert!(generated.contains("frame.try_return_i32()?"));
 }
 
 #[test]
 fn renders_single_cast_out_parameter() {
     let mut fixture = class("UTest", "/Script/Test.UTest");
     fixture.properties.push(
-        crate::parse::parse_property(
-            &serde_json::json!({
-                "name": "OnQuery",
-                "type": {"kind": "delegate", "delegateKind": "single"},
-                "delegateSignature": {
-                    "params": [
-                        {"name": "Input", "type": {"kind": "int32"}, "direction": "in"},
-                        {"name": "Result", "type": {"kind": "int32"}, "direction": "out"}
-                    ]
-                }
-            }),
-            "test",
-        )
-        .expect("delegate schema parses"),
+        crate::adapter::test_property(serde_json::json!({
+            "name": "OnQuery",
+            "type": {"shape": {"kind": "Delegate", "delegateKind": "Single"}},
+            "delegateSignature": {
+                "params": [
+                    {"name": "Input", "type": {"shape": {"kind": "Scalar", "scalar": "Int32"}}, "direction": "in"},
+                    {"name": "Result", "type": {"shape": {"kind": "Scalar", "scalar": "Int32"}}, "direction": "out"}
+                ]
+            }
+        })),
     );
     let generated = render(&[fixture], &[], &[]).expect("single-cast out renders");
     assert!(
         generated
             .contains("pub fn execute_on_query(&self, input: i32, result: &mut i32) -> Option<()>")
     );
-    assert!(generated.contains("let delegate_out = frame.out_i32(1 as i32)?;"));
+    assert!(generated.contains("let delegate_out = frame.try_out_i32(1 as i32)?;"));
     assert!(generated.contains("*result = delegate_out;"));
-    assert!(generated.contains("Some(())"));
+    assert!(generated.contains("Ok(())"));
 }
 
 #[test]
 fn renders_single_cast_object_parameters_with_checked_writes() {
     let mut fixture = class("UTest", "/Script/Test.UTest");
     fixture.properties.push(
-        crate::parse::parse_property(
-            &serde_json::json!({
-                "name": "OnQuery",
-                "type": {"kind": "delegate", "delegateKind": "single"},
-                "delegateSignature": {
-                    "params": [
-                        {"name": "Target", "type": {"kind": "object", "path": "/Script/Engine.Actor"}, "direction": "in"},
-                        {"name": "Result", "type": {"kind": "object", "path": "/Script/Engine.Actor"}, "direction": "out"}
-                    ]
-                }
-            }),
-            "test",
-        )
-        .expect("delegate schema parses"),
+        crate::adapter::test_property(serde_json::json!({
+            "name": "OnQuery",
+            "type": {"shape": {"kind": "Delegate", "delegateKind": "Single"}},
+            "delegateSignature": {
+                "params": [
+                    {"name": "Target", "type": {"shape": {"kind": "Object", "class": {"path": "/Script/Engine.Actor", "shortName": "Actor"}, "reference": "Object"}}, "direction": "in"},
+                    {"name": "Result", "type": {"shape": {"kind": "Object", "class": {"path": "/Script/Engine.Actor", "shortName": "Actor"}, "reference": "Object"}}, "direction": "out"}
+                ]
+            }
+        })),
     );
     let actor = class("AActor", "/Script/Engine.Actor");
     let generated = render(&[fixture, actor], &[], &[]).expect("object delegate renders");
@@ -651,7 +777,7 @@ fn renders_single_cast_object_parameters_with_checked_writes() {
         "&[(0 as i32, rureal_core::script::delegate::Value::ObjectChecked((target).raw().id(), \"/Script/Engine.Actor\", false))]"
     )));
     assert!(generated.contains(concat!(
-        "let delegate_out = AActor::from_object(frame.out_reference(1 as i32, ",
+        "let delegate_out = AActor::from_object(frame.try_out_reference(1 as i32, ",
         "rureal_core::script::delegate::SlotType::Object(\"/Script/Engine.Actor\"))?);"
     )));
     crate::compile_fixture::compile_module(&generated).expect("typed object delegate compiles");
@@ -661,20 +787,16 @@ fn renders_single_cast_object_parameters_with_checked_writes() {
 fn renders_single_cast_interface_parameters_with_checked_writes() {
     let mut fixture = class("UTest", "/Script/Test.UTest");
     fixture.properties.push(
-        crate::parse::parse_property(
-            &serde_json::json!({
-                "name": "OnQuery",
-                "type": {"kind": "delegate", "delegateKind": "single"},
-                "delegateSignature": {
-                    "params": [
-                        {"name": "Target", "type": {"kind": "interface", "path": "/Script/Test.MyInterface"}, "direction": "in"},
-                        {"name": "Result", "type": {"kind": "interface", "path": "/Script/Test.MyInterface"}, "direction": "out"}
-                    ]
-                }
-            }),
-            "test",
-        )
-        .expect("delegate schema parses"),
+        crate::adapter::test_property(serde_json::json!({
+            "name": "OnQuery",
+            "type": {"shape": {"kind": "Delegate", "delegateKind": "Single"}},
+            "delegateSignature": {
+                "params": [
+                    {"name": "Target", "type": {"shape": {"kind": "Interface", "key": {"path": "/Script/Test.MyInterface", "shortName": "MyInterface"}}}, "direction": "in"},
+                    {"name": "Result", "type": {"shape": {"kind": "Interface", "key": {"path": "/Script/Test.MyInterface", "shortName": "MyInterface"}}}, "direction": "out"}
+                ]
+            }
+        })),
     );
     let mut interface = class("UMyInterface", "/Script/Test.MyInterface");
     interface.is_interface = true;
@@ -693,7 +815,7 @@ fn renders_single_cast_interface_parameters_with_checked_writes() {
     )));
     assert!(
         generated.contains(
-            "UMyInterface::from_object(frame.out_reference(1 as i32, rureal_core::script::delegate::SlotType::Interface(\"/Script/Test.MyInterface\"))?)"
+            "UMyInterface::from_object(frame.try_out_reference(1 as i32, rureal_core::script::delegate::SlotType::Interface(\"/Script/Test.MyInterface\"))?)"
         )
     );
     crate::compile_fixture::compile_module(&generated).expect("typed interface delegate compiles");
@@ -722,8 +844,8 @@ fn renders_delegate_class_slots_with_metaclass_expectations() {
         "&[(0 as i32, rureal_core::script::delegate::Value::ObjectChecked((read_only).id(), \"/Script/Engine.Actor\", true)), ",
         "(2 as i32, rureal_core::script::delegate::Value::ObjectChecked((in_out_value).id(), \"/Script/Engine.Actor\", true))]"
     )));
-    let first = generated.find("frame.out_reference(1 as i32, rureal_core::script::delegate::SlotType::Class(\"/Script/Engine.Actor\"))?").expect("checked pure out");
-    let second = generated.find("frame.out_reference(2 as i32, rureal_core::script::delegate::SlotType::Class(\"/Script/Engine.Actor\"))?").expect("checked inout");
+    let first = generated.find("frame.try_out_reference(1 as i32, rureal_core::script::delegate::SlotType::Class(\"/Script/Engine.Actor\"))?").expect("checked pure out");
+    let second = generated.find("frame.try_out_reference(2 as i32, rureal_core::script::delegate::SlotType::Class(\"/Script/Engine.Actor\"))?").expect("checked inout");
     for target in ["*result =", "*in_out_value ="] {
         let publish = generated.find(target).expect("publish decoded class");
         assert!(first < publish && second < publish, "all reads precede {target}");
@@ -829,33 +951,31 @@ fn unsupported_delegate_call_directions_do_not_remove_binding_operations() {
     }
     assert!(generated.contains("pub fn bind_in_out("));
     assert!(generated.contains("pub fn execute_in_out(&self, result: &mut i32) -> Option<()>"));
-    assert!(generated.contains("let delegate_out = frame.out_i32(0 as i32)?;"));
+    assert!(generated.contains("let delegate_out = frame.try_out_i32(0 as i32)?;"));
     assert!(generated.contains("pub fn count("));
 }
 
 #[test]
 fn renders_uht_scalar_delegate_parameter_directions() {
-    use crate::parse::parse_property;
     use serde_json::json;
 
     let mut fixture = class("UTest", "/Script/Test.UTest");
+    let int = json!({"shape": {"kind": "Scalar", "scalar": "Int32"}});
+    let float = json!({"shape": {"kind": "Scalar", "scalar": "Float"}});
+    let string = json!({"shape": {"kind": "String", "encoding": "FString"}});
     let field = json!({
         "name": "Probe",
-        "type": {"kind": "delegate", "delegateKind": "single"},
+        "type": {"shape": {"kind": "Delegate", "delegateKind": "Single"}},
         "delegateSignature": {"params": [
-            {"name": "ByValue", "type": {"kind": "int32"}, "direction": "in", "const": true},
-            {"name": "ReadOnly", "type": {"kind": "int32"}, "direction": "const_ref",
-             "out": true, "const": true},
-            {"name": "Weight", "type": {"kind": "float"}, "direction": "const_ref",
-             "ref": true, "const": true},
-            {"name": "OutValue", "type": {"kind": "int32"}, "direction": "out", "out": true},
-            {"name": "InOutValue", "type": {"kind": "int32"}, "direction": "inout",
-             "out": true, "ref": true},
-            {"name": "Label", "type": {"kind": "string"}, "direction": "const_ref",
-             "out": true, "const": true}
+            {"name": "ByValue", "type": int, "direction": "in"},
+            {"name": "ReadOnly", "type": int, "direction": "const_ref"},
+            {"name": "Weight", "type": float, "direction": "const_ref"},
+            {"name": "OutValue", "type": int, "direction": "out"},
+            {"name": "InOutValue", "type": int, "direction": "inout"},
+            {"name": "Label", "type": string, "direction": "const_ref"}
         ]}
     });
-    fixture.properties.push(parse_property(&field, "Test.rureal.json").unwrap());
+    fixture.properties.push(crate::adapter::test_property(field));
 
     let generated = render(&[fixture], &[], &[]).expect("scalar delegate renders");
     assert!(generated.contains(concat!(
@@ -882,9 +1002,9 @@ fn renders_uht_scalar_delegate_parameter_directions() {
         .map(|slot| format!("Some(rureal_core::script::delegate::SlotType::{slot})"))
         .join(", ");
     assert!(generated.contains(&format!("&[{expected_slots}], None), &[")));
-    assert!(generated.contains("frame.out_i32(3 as i32)?"));
-    assert!(generated.contains("frame.out_i32(4 as i32)?"));
-    assert_eq!(generated.matches("frame.out_").count(), 2);
+    assert!(generated.contains("frame.try_out_i32(3 as i32)?"));
+    assert!(generated.contains("frame.try_out_i32(4 as i32)?"));
+    assert_eq!(generated.matches("frame.try_out_").count(), 2);
 }
 
 #[test]
@@ -924,9 +1044,11 @@ fn renders_container_delegate_inputs_and_stages_single_cast_outputs() {
         fixture.properties.push(field);
         let generated = render(&[fixture], &[], &[]).expect("container delegate renders");
         assert!(generated.contains(reader), "missing {reader} in {name}");
-        assert!(generated.contains(&format!(
-            "delegate::execute_checked(self.raw().id(), {name:?}, &rureal_core::script::delegate::CheckedSignature::new("
-        )));
+        assert!(generated.contains(
+            "handle.try_execute_checked(self.raw().id(), &rureal_core::script::delegate::CheckedSignature::new("
+        ) || generated.contains(
+            "handle.try_broadcast_checked(self.raw().id(), &rureal_core::script::delegate::CheckedSignature::new("
+        ));
         assert!(generated.contains("|mut call|"));
         let array_slot = concat!(
             "Some(rureal_core::script::delegate::SlotType::Container((rureal_core::rureal_sys::SCRIPT_TYPE_ARRAY, ",
@@ -985,7 +1107,7 @@ fn renders_container_delegate_inputs_and_stages_single_cast_outputs() {
                 ))
                 .expect("passes the expected return shape to checked dispatch");
             let decoded = generated
-                .find(&format!(".return_container({kinds})?"))
+                .find(&format!(".try_read_return_container({kinds}, |call|"))
                 .expect("checks the return shape before decoding");
             let published = generated.find("*frame =").expect("publishes out array");
             assert!(expected < decoded && decoded < published);
@@ -999,7 +1121,8 @@ fn renders_container_delegate_inputs_and_stages_single_cast_outputs() {
             );
             assert!(generated.contains("resize_param_array(0,"));
             assert!(generated.contains("add_param_set_value(2,"));
-            assert!(generated.contains("}).is_some()"));
+            assert!(generated.contains("pub fn broadcast_"));
+            assert!(generated.contains("Ok(()) => true"));
         }
     }
 }
@@ -1145,8 +1268,13 @@ fn renders_plain_object_slots_and_checked_interface_slots() {
     fixture.functions = vec![take_object, take_interface, take_interface_path];
 
     let generated = render(&[fixture], &[], &[]).expect("render succeeds");
-    assert!(generated.contains("call.write_object(layout.offset(0),"));
-    assert!(generated.contains("call.write_interface_checked(layout.offset(0),"));
+    assert!(generated.contains("frame.write_arg(0, &value)?;"));
+    assert!(
+        generated.contains(
+            "ScriptShape::object(None, rureal_core::script::types::ObjectRefKind::Object)"
+        )
+    );
+    assert!(generated.contains("ScriptShape::interface(\"/Script/Test.MyInterface\")"));
     assert!(!generated.contains("\"TakeInterface\""));
 }
 
@@ -1187,13 +1315,20 @@ fn renders_pod_structs_only_with_a_verified_full_path() {
 
     let generated = render(&[fixture], &structs, &[]).expect("render succeeds");
     assert!(generated.contains("pub unsafe fn take_point(&self, point: FPoint) -> Option<()>"));
+    assert!(generated.contains(
+        "pub unsafe fn try_take_point(&self, point: FPoint) -> rureal_core::ScriptResult<()>"
+    ));
     assert!(generated.contains("/// # Safety\n"));
     assert!(generated.contains("/// - `Point`: `FPoint` ↔ `/Script/Test.Point`."));
     assert!(generated.contains("Struct inputs must not overlap their slots"));
     assert!(!generated.contains("Struct outputs must contain initialized bytes"));
     assert!(generated.contains(
-        "unsafe { call.write_struct_verified(layout.offset(0), \"/Script/Test.Point\", &point) }"
+        "unsafe { rureal_core::script::types::write_struct_host_slot(call, offset, shape, &ffi) }"
     ));
+    assert!(generated.contains(
+        "rureal_core::script::types::read_struct_host_slot::<Self>(call, offset, shape)"
+    ));
+    assert!(generated.contains("frame.write_arg(0, &point)?;"));
     // A short name alone cannot identify the layout at run time.
     assert!(!generated.contains("\"TakeShort\""));
     assert!(!generated.contains("call.write_struct("));
@@ -1281,9 +1416,12 @@ fn omits_unsupported_owned_frame_slots_with_their_exact_position() {
     assert!(
         generated.contains("pub fn return_strings(&self) -> Option<rureal_core::RsArray<String>>")
     );
-    assert!(generated.contains("call.return_array_string(layout, entry)?"));
-    // An unreadable frame must not be reported as an empty container result.
-    assert!(generated.contains("if !call.return_readable(layout) {"));
+    assert!(generated.contains(
+        "pub fn try_return_strings(&self) -> rureal_core::ScriptResult<rureal_core::RsArray<String>>"
+    ));
+    assert!(generated.contains("frame.ensure_return_readable()?;"));
+    assert!(generated.contains("frame.read_return()?;"));
+    assert!(!generated.contains("call.return_array_string("));
 }
 
 #[test]
@@ -1450,7 +1588,8 @@ fn forward_frame_rejects_fname_hash_positions_only() {
         )
     });
     assert_eq!(validate_function(fixture.functions.last().unwrap(), &ctx), Ok(()));
-    let (generated, stats) = render_with_stats(&[fixture], &[], &[]).expect("render succeeds");
+    let (generated, stats) =
+        render_with_stats(&[fixture], &[], &[], TEST_ABI_FINGERPRINT).expect("render succeeds");
     assert_eq!(stats.functions, 1);
     for name in rejected {
         assert!(!generated.contains(&format!("\"{name}\"")), "unexpected layout for {name}");
@@ -1499,40 +1638,41 @@ fn forward_container_preflight_precedes_scalar_writes_and_dispatch() {
         ),
     ];
     let generated = render(&[fixture], &[], &[]).expect("render forward frame wrappers");
-    let body = |name: &str| {
+    let try_body = |name: &str| {
         generated
-            .split_once(&format!("pub fn {name}("))
+            .split_once(&format!("pub fn try_{name}("))
             .unwrap()
             .1
             .split_once("\n    }\n")
             .unwrap()
             .0
     };
-    let (before_write, after_write) = body("probe").split_once("call.write_i32(").unwrap();
-    let (_, rest) =
-        before_write.split_once("CallBuffer::new_with_containers(layout, &[\n").unwrap();
-    let (checks, after_check) = rest.split_once("])?;").unwrap();
-    assert_eq!(checks.trim().lines().count(), 5);
-    let tag = |name| format!("rureal_core::rureal_sys::SCRIPT_TYPE_{name}");
-    for (index, kind, first, second) in [
-        (1, "ARRAY", "UINT64", None),
-        (2, "ARRAY", "NAME", None),
-        (3, "MAP", "STRING", Some("NAME")),
-        (4, "ARRAY", "UTF8_STRING", None),
-        (-1, "SET", "STRING", None),
-    ] {
-        let second = second.map_or_else(|| "0".to_owned(), tag);
-        let expected = format!("({index}, ({}, {}, {second})),", tag(kind), tag(first));
-        assert!(checks.lines().any(|line| line.trim() == expected), "missing {expected}");
-    }
-    assert_eq!(after_check.trim(), "if !");
-    assert!(after_write.contains("call.invoke_instance("));
+    let probe = try_body("probe");
+    let (begin, after_begin) = probe.split_once("TypedCallFrame::begin(&layout, plan)?;").unwrap();
+    assert!(begin.contains("plan.validate()?;"));
+    assert!(
+        after_begin.find("frame.write_arg(0, &guard)?;").unwrap()
+            < after_begin.find("frame.invoke_instance(self.raw())?;").unwrap()
+    );
+    assert!(after_begin.contains("frame.write_arg(1, &values)?;"));
+    assert!(after_begin.contains("frame.write_arg(2, names)?;"));
+    assert!(!after_begin.contains("frame.write_arg(3,"));
+    assert!(after_begin.contains("frame.write_arg(4, &*labels)?;"));
+    let (pre_dispatch, _) = after_begin.split_once("frame.invoke_instance(self.raw())?;").unwrap();
+    assert!(!pre_dispatch.contains("frame.write_arg(3,"));
+    assert!(generated.contains("rureal_core::script::types::ScriptShape::array("));
+    assert!(generated.contains("rureal_core::script::types::ScriptShape::map("));
+    assert!(generated.contains("rureal_core::script::types::ScriptShape::set("));
 
-    let (return_preflight, _) = body("return_only").split_once("call.invoke_static(").unwrap();
-    assert!(return_preflight.contains("CallBuffer::new_with_containers("));
-    assert!(return_preflight.contains(&format!("(-1, ({}, {}, 0))", tag("ARRAY"), tag("INT32"))));
-    assert!(body("scalar_only").contains("CallBuffer::new(layout)?"));
-    assert!(!body("scalar_only").contains("new_with_containers"));
+    let return_only = try_body("return_only");
+    assert!(return_only.contains("frame.invoke_static()?;"));
+    assert!(return_only.contains("frame.ensure_return_readable()?;"));
+    assert!(return_only.contains("frame.read_return()?;"));
+    let scalar_only = try_body("scalar_only");
+    assert!(scalar_only.contains("TypedCallFrame::begin(&layout, plan)?;"));
+    assert!(scalar_only.contains("Ok(())"));
+    assert!(!scalar_only.contains("frame.read_return()"));
+    assert!(!generated.contains("CallBuffer::new_with_containers(layout, &[\n"));
 }
 
 #[test]
@@ -1567,7 +1707,7 @@ fn function_entry_kinds_are_preserved_and_unsupported_entries_isolated() {
     ];
     let generated = render(&[fixture], &[], &[]).expect("render succeeds");
     assert!(generated.contains("pub fn on_cdo() -> Option<()>"));
-    assert!(generated.contains("call.invoke_static(layout)"));
+    assert!(generated.contains("frame.invoke_static()?;"));
     assert!(!generated.contains("native_only"));
     assert!(!generated.contains("server_rpc"));
     assert!(!generated.contains("local_rpc"));
@@ -1577,9 +1717,9 @@ fn function_entry_kinds_are_preserved_and_unsupported_entries_isolated() {
     assert!(generated.contains("pub fn static_probe()"));
     assert!(generated.contains("pub fn regular(&self)"));
     assert!(generated.contains("pub fn blueprint_hook(&self)"));
-    assert!(generated.contains("call.invoke_event(self.raw(), layout)"));
+    assert!(generated.contains("frame.invoke_event(self.raw())?;"));
     assert!(generated.contains("pub fn native_rpc(&self)"));
-    assert!(generated.contains("call.invoke_rpc(self.raw(), layout)"));
+    assert!(generated.contains("frame.invoke_rpc(self.raw())?;"));
     for (entry, prefix) in [
         (FunctionKind::Rpc, R_RPC_CALLSPACE),
         (FunctionKind::Native, R_NATIVE_FUNCTION),
@@ -1609,23 +1749,18 @@ fn function_entry_kinds_are_preserved_and_unsupported_entries_isolated() {
             .expect("RPC return must be rejected")
             .starts_with(R_RPC_CALLSPACE)
     );
-    assert!(generated.contains("call.invoke_instance(self.raw(), layout)"));
+    assert!(generated.contains("frame.invoke_instance(self.raw())?;"));
 }
 
 #[test]
 fn full_and_default_entries_share_the_receiver_and_dispatch_once() {
     for (name, kind, flags, invoke) in [
-        ("Plain", FunctionKind::Normal, FUNC_NATIVE, "invoke_instance(self.raw(), layout)"),
-        ("Pure", FunctionKind::BlueprintPure, FUNC_NATIVE | FUNC_STATIC, "invoke_static(layout)"),
-        ("StaticProbe", FunctionKind::Static, FUNC_NATIVE, "invoke_static(layout)"),
-        ("Defaults", FunctionKind::Cdo, 0, "invoke_static(layout)"),
-        ("Hook", FunctionKind::BlueprintEvent, 0, "invoke_event(self.raw(), layout)"),
-        (
-            "Notify",
-            FunctionKind::Normal,
-            FUNC_NATIVE | FUNC_EVENT,
-            "invoke_event(self.raw(), layout)",
-        ),
+        ("Plain", FunctionKind::Normal, FUNC_NATIVE, "invoke_instance(self.raw())"),
+        ("Pure", FunctionKind::BlueprintPure, FUNC_NATIVE | FUNC_STATIC, "invoke_static()"),
+        ("StaticProbe", FunctionKind::Static, FUNC_NATIVE, "invoke_static()"),
+        ("Defaults", FunctionKind::Cdo, 0, "invoke_static()"),
+        ("Hook", FunctionKind::BlueprintEvent, 0, "invoke_event(self.raw())"),
+        ("Notify", FunctionKind::Normal, FUNC_NATIVE | FUNC_EVENT, "invoke_event(self.raw())"),
     ] {
         let mut fixture = class("UTest", "/Script/Test.UTest");
         let count = ParamDef {
@@ -1643,15 +1778,26 @@ fn full_and_default_entries_share_the_receiver_and_dispatch_once() {
         } else {
             ("&self", "self.", "&self, ")
         };
-        let header = format!("pub fn {method}({first}count: &i32) -> Option<()> {{");
-        let (_, rest) = generated.split_once(&header).unwrap_or_else(|| panic!("missing {header}"));
+        let try_header =
+            format!("pub fn try_{method}({first}count: &i32) -> rureal_core::ScriptResult<()> {{");
+        let (_, rest) =
+            generated.split_once(&try_header).unwrap_or_else(|| panic!("missing {try_header}"));
         let (body, _) = rest.split_once("\n    }\n").unwrap();
-        let (before_frame, _) = body.split_once("CallBuffer::new(layout)?").unwrap();
-        assert!(before_frame.contains("if layout.return_offset() != -1"));
-        assert!(body.contains(&format!("if !call.{invoke} {{")), "{body}");
-        assert_eq!(generated.matches("call.invoke_").count(), 1, "{name}");
+        let (before_frame, _) = body.split_once("TypedCallFrame::begin(&layout, plan)?;").unwrap();
+        assert!(before_frame.contains("plan.validate()?;"));
+        assert!(body.contains(&format!("frame.{invoke}?;")), "{body}");
+        assert_eq!(generated.matches(&format!("frame.{invoke}?;")).count(), 1, "{name}");
+        let wrapper_header = format!("pub fn {method}({first}count: &i32) -> Option<()> {{");
+        let (_, wrapper_rest) = generated
+            .split_once(&wrapper_header)
+            .unwrap_or_else(|| panic!("missing {wrapper_header}"));
+        let (wrapper_body, _) = wrapper_rest.split_once("\n    }\n").unwrap();
+        assert!(wrapper_body.contains(&format!("{receiver}try_{method}(count)")));
         assert!(generated.contains(&format!(
-            "pub fn {method}_with_defaults({params}) -> Option<()> {{\n        {receiver}{method}(&7_i32)\n    }}"
+            "pub fn try_{method}_with_defaults({params}) -> rureal_core::ScriptResult<()> {{\n        {receiver}try_{method}(&7_i32)\n    }}"
+        )));
+        assert!(generated.contains(&format!(
+            "pub fn {method}_with_defaults({params}) -> Option<()> {{\n        match {receiver}try_{method}_with_defaults() {{"
         )));
     }
 }
@@ -1659,46 +1805,51 @@ fn full_and_default_entries_share_the_receiver_and_dispatch_once() {
 #[test]
 fn directions_drive_layout_writes_and_return_before_writeback() {
     let mut fixture = class("UTest", "/Script/Test.UTest");
-    let probe = crate::parse::parse_function(
-        &serde_json::json!({
-            "name": "Probe", "flags": FUNC_NATIVE,
-            "params": [
-                {"name": "CallResult", "type": {"kind": "int32"}},
-                {"name": "Input", "type": {"kind": "int32"}, "out": true, "ref": true, "const": true},
-                {"name": "Output", "type": {"kind": "int32"}, "out": true},
-                {"name": "State", "type": {"kind": "int32"}, "ref": true, "default": 8},
-                {"name": "Label", "type": {"kind": "string"}, "ref": true, "const": true, "default": "ok"}
-            ],
-            "return": {"kind": "bool"}
-        }),
-        "test",
-    )
-    .unwrap();
+    let int = serde_json::json!({"shape": {"kind": "Scalar", "scalar": "Int32"}});
+    let probe = crate::adapter::test_function(serde_json::json!({
+        "name": "Probe", "flags": FUNC_NATIVE,
+        "capabilities": {"callable": true, "frameLayoutVerified": true, "thunkKind": "Regular"},
+        "params": [
+            {"name": "CallResult", "type": int, "direction": "in"},
+            {"name": "Input", "type": int, "direction": "const_ref"},
+            {"name": "Output", "type": int, "direction": "out"},
+            {"name": "State", "type": int, "direction": "inout", "default": {"kind": "Integer", "value": 8}},
+            {"name": "Label", "type": {"shape": {"kind": "String", "encoding": "FString"}}, "direction": "const_ref", "default": {"kind": "String", "value": "ok"}}
+        ],
+        "return": {"name": "ReturnValue", "type": {"shape": {"kind": "Scalar", "scalar": "Bool"}}, "direction": "out"}
+    }));
     fixture.functions.push(probe);
     let generated = render(&[fixture], &[], &[]).unwrap();
     assert!(generated.contains(
-        r#""Probe", &["CallResult", "Input", "Output", "State", "Label"], &[0, 3, 1, 2, 3])"#
+        r#"handle.layout_with_directions(&["CallResult", "Input", "Output", "State", "Label"], &[0, 3, 1, 2, 3])"#
     ));
-    let (_, rest) = generated.split_once("pub fn probe(").unwrap();
+    let (_, rest) = generated.split_once("pub fn try_probe(").unwrap();
     let (body, _) = rest.split_once("\n    }\n").unwrap();
-    let (inputs, outputs) = body.split_once("call.invoke_instance(self.raw(), layout)").unwrap();
-    let (layout, writes) = inputs.split_once("CallBuffer::new(layout)?").unwrap();
-    assert!(layout.contains("if layout.return_offset() < 0"));
-    assert!(writes.contains("call.write_i32(layout.offset(0), call_result)"));
-    assert!(writes.contains("call.write_i32(layout.offset(1), *input)"));
-    assert!(!writes.contains("layout.offset(2)"));
-    assert!(writes.contains("call.write_i32(layout.offset(3), *state)"));
-    assert!(writes.contains("call.set_string(layout.offset(4), label)"));
-    let (guard, publish) = outputs.split_once("call.read_bool(layout.return_offset())?").unwrap();
-    assert!(guard.contains("if !call.return_readable(layout)"));
-    assert_eq!(outputs.matches("call.read_i32(").count(), 2);
-    assert!(publish.contains("*output = call.read_i32(layout.offset(2))?;"));
-    assert!(publish.contains("*state = call.read_i32(layout.offset(3))?;"));
-    assert!(publish.trim_end().ends_with("Some(call_result_2)"));
+    let (inputs, outputs) = body.split_once("frame.invoke_instance(self.raw())?;").unwrap();
+    assert!(inputs.contains("TypedCallFrame::begin(&layout, plan)?;"));
+    assert!(inputs.contains("frame.write_arg(0, &call_result)?;"));
+    assert!(inputs.contains("frame.write_arg(1, input)?;"));
+    assert!(!inputs.contains("frame.write_arg(2,"));
+    assert!(inputs.contains("frame.write_arg(3, &*state)?;"));
+    assert!(inputs.contains("frame.write_str_arg(4, label)?;"));
+    let (guard, rest_out) =
+        outputs.split_once("let call_result_2: bool = frame.read_return()?;").unwrap();
+    assert!(guard.contains("frame.ensure_return_readable()?;"));
+    assert!(guard.contains("let output_out: i32 = frame.read_out(2)?;"));
+    assert!(guard.contains("let state_out: i32 = frame.read_out(3)?;"));
+    assert_eq!(body.matches("frame.read_out(").count(), 2);
+    assert!(rest_out.contains("*output = output_out;"));
+    assert!(rest_out.contains("*state = state_out;"));
+    assert!(rest_out.trim_end().ends_with("Ok(call_result_2)"));
+    assert!(generated.contains(concat!(
+        "pub fn try_probe_with_defaults(&self, call_result: i32, input: &i32, ",
+        "output: &mut i32, state: &mut i32) -> rureal_core::ScriptResult<bool> {\n",
+        "        self.try_probe(call_result, input, output, state, \"ok\")"
+    )));
     assert!(generated.contains(concat!(
         "pub fn probe_with_defaults(&self, call_result: i32, input: &i32, ",
         "output: &mut i32, state: &mut i32) -> Option<bool> {\n",
-        "        self.probe(call_result, input, output, state, \"ok\")"
+        "        match self.try_probe_with_defaults(call_result, input, output, state) {"
     )));
 }
 
@@ -1764,7 +1915,8 @@ fn rpc_targets_must_match_the_declared_callspace() {
             callspace,
             ..function("Send", FunctionKind::Rpc, Vec::new())
         }];
-        let (generated, stats) = render_with_stats(&[fixture], &[], &[]).unwrap();
+        let (generated, stats) =
+            render_with_stats(&[fixture], &[], &[], TEST_ABI_FINGERPRINT).unwrap();
         assert_eq!(stats.functions, 0);
         assert!(stats.typed_thunk_adapters.is_empty());
         assert_eq!(stats.rpc_exclusions.len(), 1);
@@ -1874,7 +2026,7 @@ fn a_default_does_not_bypass_typed_thunk_validation() {
     });
     fixture.functions.push(function("Keep", FunctionKind::Normal, vec![]));
 
-    let (generated, stats) = render_with_stats(&[fixture], &[], &[]).unwrap();
+    let (generated, stats) = render_with_stats(&[fixture], &[], &[], TEST_ABI_FINGERPRINT).unwrap();
     assert_eq!(stats.functions, 1);
     assert!(stats.typed_thunk_adapters.is_empty());
     assert!(generated.contains("pub fn keep(&self)"));
@@ -1951,7 +2103,10 @@ fn generates_default_wrappers_for_trailing_inputs() {
     )];
     let generated = render(&[fixture], &[], &[]).expect("render succeeds");
     assert!(generated.contains("pub fn probe_with_defaults(&self, count: i32) -> Option<()>"));
-    assert!(generated.contains("self.probe(count, 1.5_f32, \"hi\")"));
+    assert!(generated.contains("self.try_probe(count, 1.5_f32, \"hi\")"));
+    assert!(generated.contains(
+        "pub fn try_probe_with_defaults(&self, count: i32) -> rureal_core::ScriptResult<()>"
+    ));
 }
 
 #[test]
@@ -1974,7 +2129,7 @@ fn ambiguous_cpp_integer_stays_explicit_before_a_known_default() {
     let generated = render(&[fixture], &[], &[]).expect("render succeeds");
     assert!(generated.contains("pub fn probe(&self, count: i32, scale: f32)"));
     assert!(generated.contains("pub fn probe_with_defaults(&self, count: i32)"));
-    assert!(generated.contains("self.probe(count, 0.5_f32)"));
+    assert!(generated.contains("self.try_probe(count, 0.5_f32)"));
 }
 
 #[test]
@@ -2002,25 +2157,21 @@ fn does_not_generate_default_wrappers_around_out_parameters() {
 #[test]
 fn conflicting_cpp_defaults_keep_the_parameter_but_not_the_known_suffix_explicit() {
     let mut fixture = class("UTest", "/Script/Test.UTest");
-    fixture.functions.push(
-        crate::parse::parse_function(
-            &serde_json::json!({
-                "name": "Configure",
-                "params": [
-                    {"name": "Count", "type": {"kind": "int32"}},
-                    {"name": "Scale", "type": {"kind": "float"}}
-                ],
-                "metadata": {"CPP_Default_Count": "1", "cpp_default_COUNT": "2",
-                             "CPP_Default_Scale": "1.500e+0"}
-            }),
-            "test",
-        )
-        .unwrap(),
-    );
+    fixture.functions.push(crate::adapter::test_function(serde_json::json!({
+        "name": "Configure",
+        "flags": FUNC_NATIVE,
+        "capabilities": {"callable": true, "frameLayoutVerified": true, "thunkKind": "Regular"},
+        "params": [
+            {"name": "Count", "type": {"shape": {"kind": "Scalar", "scalar": "Int32"}}, "direction": "in"},
+            {"name": "Scale", "type": {"shape": {"kind": "Scalar", "scalar": "Float"}}, "direction": "in"}
+        ],
+        "metadata": {"CPP_Default_Count": "1", "cpp_default_COUNT": "2",
+                     "CPP_Default_Scale": "1.500e+0"}
+    })));
     let generated = render(&[fixture], &[], &[]).unwrap();
     assert!(generated.contains(r#"UHT default for "Scale": CPP_Default "1.500e+0"."#));
     assert!(generated.contains("pub fn configure_with_defaults(&self, count: i32)"));
-    assert!(generated.contains("self.configure(count, 1.5_f32)"));
+    assert!(generated.contains("self.try_configure(count, 1.5_f32)"));
 }
 
 #[test]
@@ -2114,24 +2265,23 @@ fn enum_getters_use_the_checked_channel_without_defaults() {
         assert!(generated.contains(&header), "missing checked getter {method}");
         let (_, rest) = generated.split_once(&format!("pub fn {method}(&self)")).unwrap();
         let (body, _) = rest.split_once("\n    }\n").unwrap();
-        assert!(body.contains("::try_read_property("), "unchecked {method}: {body}");
-        assert!(!body.contains("::read_property("), "infallible {method}: {body}");
+        assert!(body.contains(&format!("self.try_get_{method}()")), "unchecked {method}: {body}");
+        assert!(!body.contains("Path::new"), "legacy path in {method}: {body}");
         assert!(!body.contains("unwrap_or"), "default substitution in {method}");
     }
     assert!(generated.contains("pub fn count(&self) -> i32"));
+    assert!(generated.contains("pub fn try_get_count(&self) -> rureal_core::ScriptResult<i32>"));
     let (_, count) = generated.split_once("pub fn count(&self)").unwrap();
     let (count_body, _) = count.split_once("\n    }\n").unwrap();
-    assert!(count_body.contains("::read_property("));
+    assert!(count_body.contains("self.try_get_count()"));
+    assert!(!count_body.contains("Path::new"));
 
     let (_, state_impl) =
         generated.split_once("impl rureal_core::script::value::RurealValue for FState").unwrap();
     let (state_impl, _) =
         state_impl.split_once("impl rureal_core::script::value::ToOwnedScriptValue").unwrap();
     assert!(state_impl.contains("fn try_read_property("));
-    assert!(
-        state_impl
-            .contains("<EKind as rureal_core::script::value::RurealValue>::try_read_property(")
-    );
+    assert!(state_impl.contains("rureal_core::handle::try_read_field_value::<EKind>("));
     assert!(state_impl.contains("?,"));
 }
 
@@ -2162,10 +2312,7 @@ fn struct_with_enum_field_round_trips_through_property_paths() {
             "&& encoder.field(\"ExactValue\", |encoder| encoder.value(&self.exact_value))"
         )
     );
-    assert!(generated.contains(concat!(
-        "encoder.leaf(",
-        "rureal_core::script::value::ToOwnedScriptValue::to_owned_script_value(self))"
-    )));
+    assert!(generated.contains("rureal_core::handle::encode_leaf_value(encoder, self)"));
 }
 
 #[test]
@@ -2215,4 +2362,69 @@ fn unsupported_structs_are_isolated_and_dependencies_fail_with_reasons() {
     );
     let error = validate_function(&float_key, &ctx).err().unwrap();
     assert!(error.starts_with(R_FLOAT_MAP_KEY));
+}
+
+#[test]
+fn renders_handle_cache_typed_contract_and_fingerprint_export() {
+    let actor = class("AActor", "/Script/Engine.Actor");
+    let mut fixture = class("UProbe", "/Script/Test.Probe");
+    fixture.properties = vec![
+        property("Kind", TypeRef::Enum(TypeName::from_short("EKind"))),
+        property("Point", TypeRef::Struct(TypeName::from_short("FPoint"))),
+        property("Items", TypeRef::Array(Box::new(TypeRef::Int32))),
+        property("Maybe", TypeRef::Optional(Box::new(TypeRef::String))),
+        property("Utf8", TypeRef::Utf8String),
+        property("Path", TypeRef::FieldPath),
+        property("Owner", TypeRef::Object(TypeName::from_short("AActor"))),
+        property("Soft", TypeRef::SoftObject(TypeName::from_short("AActor"))),
+        property("Weak", TypeRef::WeakObject(TypeName::from_short("AActor"))),
+        property("Lazy", TypeRef::LazyObject(TypeName::from_short("AActor"))),
+    ];
+    fixture.functions = vec![function(
+        "EchoKind",
+        FunctionKind::Normal,
+        vec![param("Kind", TypeRef::Enum(TypeName::from_short("EKind")), ParamDirection::In)],
+    )];
+    let point = structure("FPoint", "/Script/Test.Point", vec![("X", TypeRef::Double)]);
+    let kind = enumeration("EKind", "/Script/Test.EKind", EnumUnderlying::Uint8, false);
+    let generated = render(&[actor, fixture], &[point], &[kind]).expect("render succeeds");
+    for expected in [
+        "rureal_core::handle::HandleCache<",
+        "rureal_core::handle::PropertyPathHandle<EKind>",
+        "rureal_core::handle::PropertyPathHandle<FPoint>",
+        "rureal_core::handle::PropertyPathHandle<rureal_core::RsArray<i32>>",
+        "rureal_core::handle::PropertyPathHandle<Option<String>>",
+        "rureal_core::handle::PropertyHandle<rureal_core::FUtf8String>",
+        "rureal_core::handle::PropertyHandle<rureal_core::FFieldPath>",
+        "rureal_core::handle::PropertyHandle<rureal_core::SoftObjectPtr<AActor>>",
+        "rureal_core::handle::PropertyHandle<rureal_core::WeakObjectPtr<AActor>>",
+        "rureal_core::handle::PropertyHandle<rureal_core::LazyObjectPtr<AActor>>",
+        "impl rureal_core::script::types::ScriptType for AActor",
+        "impl rureal_core::script::types::ScriptType for UProbe",
+        "impl rureal_core::script::types::ScriptType for FPoint",
+        "impl rureal_core::script::types::ScriptType for EKind",
+        "unsafe impl rureal_core::script::types::ScriptFfi for FPoint",
+        "unsafe impl rureal_core::script::types::ScriptFfi for EKind",
+        "rureal_core::script::types::ScriptObjectId",
+        "rureal_core::script::types::TypedCallPlan",
+        "pub fn validate_call_plans() -> rureal_core::ScriptResult<()>",
+        "static RUREAL_ABI_FINGERPRINT_NUL: &[u8] = concat!(",
+        "#[unsafe(no_mangle)]",
+        "pub extern \"C\" fn rureal_generated_abi_fingerprint() -> *const ::core::ffi::c_char",
+        "RUREAL_ABI_FINGERPRINT_NUL.as_ptr().cast::<::core::ffi::c_char>()",
+    ] {
+        assert!(generated.contains(expected), "missing generated output: {expected}");
+    }
+    for forbidden in [
+        "Path::new(",
+        "script::convert::read_",
+        "script::access::",
+        "script::legacy::",
+        "SyncPropertyHandle",
+        "std::sync::OnceLock",
+        "validate_function_directions",
+        "FunctionLayout::resolve_with_directions(",
+    ] {
+        assert!(!generated.contains(forbidden), "legacy output remains: {forbidden}");
+    }
 }

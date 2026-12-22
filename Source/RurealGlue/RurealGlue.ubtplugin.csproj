@@ -16,6 +16,8 @@
     <ItemGroup>
         <EmbeddedResource Include="../../Rust/crates/rureal-sys/script_types.inl"
                           LogicalName="RurealGlue.ScriptTypeRules" />
+        <EmbeddedResource Include="../../Rust/crates/rureal-sys/type_capabilities.inl"
+                          LogicalName="RurealGlue.TypeCapabilities" />
         <EmbeddedResource Include="../../Rust/crates/rureal-sys/ue_param_directions.inl"
                           LogicalName="RurealGlue.UeParamDirections" />
         <Reference Include="EpicGames.Build">

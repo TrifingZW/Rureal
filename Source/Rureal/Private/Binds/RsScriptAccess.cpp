@@ -7,6 +7,7 @@
 #include "Containers/Utf8String.h"
 #include "Runtime/RsRuntimeHost.h"
 #include "Types/RsEnum.h"
+#include "Types/RsHandleRegistry.h"
 
 #include "UObject/Class.h"
 #include "UObject/GarbageCollection.h"
@@ -80,18 +81,19 @@ namespace Rureal::Script
 #endif
 	}
 
-	uint64 GetReflectionGeneration()
+	RUREAL_API uint64 GetReflectionGeneration()
 	{
 		return GReflectionGeneration;
 	}
 
-	void BumpReflectionGeneration()
+	RUREAL_API void BumpReflectionGeneration()
 	{
 		++GReflectionGeneration;
 		if (GReflectionGeneration == 0)
 		{
 			GReflectionGeneration = 1;
 		}
+		Rureal::Internal::SyncAllRsHandleReflectionEpochs(GReflectionGeneration);
 		Bind_UReflection::InvalidateOwnedCallFrames();
 	}
 

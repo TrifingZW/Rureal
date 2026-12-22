@@ -6,6 +6,7 @@
 use rureal_sys as sys;
 
 use crate::script::class::StructSync;
+use crate::script::dynamic;
 use crate::script::name::FName;
 use crate::script::value::{Path, PropertyValueEncoder, RurealValue};
 
@@ -82,15 +83,45 @@ impl core::fmt::Debug for FTopLevelAssetPath {
 
 impl StructSync for FTopLevelAssetPath {
     fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.package_name = FName::read_property(object_id, &path.with_field("PackageName"));
-        self.asset_name = FName::read_property(object_id, &path.with_field("AssetName"));
+        self.package_name = dynamic::read_field(object_id, property_name, "PackageName");
+        self.asset_name = dynamic::read_field(object_id, property_name, "AssetName");
+    }
+
+    fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+        let Some(package_name) =
+            dynamic::try_read_field::<FName>(object_id, property_name, "PackageName")
+        else {
+            return false;
+        };
+        let Some(asset_name) =
+            dynamic::try_read_field::<FName>(object_id, property_name, "AssetName")
+        else {
+            return false;
+        };
+        self.package_name = package_name;
+        self.asset_name = asset_name;
+        true
     }
 
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.package_name.write_property(object_id, &path.with_field("PackageName"));
-        self.asset_name.write_property(object_id, &path.with_field("AssetName"));
+        dynamic::write_field(object_id, property_name, "PackageName", &self.package_name);
+        dynamic::write_field(object_id, property_name, "AssetName", &self.asset_name);
+    }
+
+    fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        dynamic::try_write_field_string(
+            object_id,
+            property_name,
+            "PackageName",
+            sys::SCRIPT_TYPE_NAME,
+            self.package_name.as_str(),
+        ) && dynamic::try_write_field_string(
+            object_id,
+            property_name,
+            "AssetName",
+            sys::SCRIPT_TYPE_NAME,
+            self.asset_name.as_str(),
+        )
     }
 }
 
@@ -102,6 +133,13 @@ impl RurealValue for FTopLevelAssetPath {
             FName::read_property(object_id, &path.with_field("PackageName")),
             FName::read_property(object_id, &path.with_field("AssetName")),
         )
+    }
+
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        Some(Self::from_names(
+            FName::try_read_property(object_id, &path.with_field("PackageName"))?,
+            FName::try_read_property(object_id, &path.with_field("AssetName"))?,
+        ))
     }
 
     fn write_property(&self, object_id: u64, path: &Path) {
@@ -120,6 +158,143 @@ impl RurealValue for FTopLevelAssetPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CStr;
+    use std::sync::LazyLock;
+
+    use crate::binds::{ReflectionBinds, delegate_test_support::with_reflection};
+    use rureal_sys as sys;
+
+    unsafe extern "C" fn path_read(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        out: *mut sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if out.is_null()
+            || path.is_null()
+            || kind != sys::SCRIPT_TYPE_NAME
+            || mode != sys::VALUE_MODE_TEXT as u32
+        {
+            return false;
+        }
+        let text: &[u8] = {
+            // SAFETY: The host lends a live path and writes only into the provided payload.
+            unsafe {
+                let path = &*path;
+                let field = if path.field.is_null() {
+                    ""
+                } else {
+                    match CStr::from_ptr(path.field).to_str() {
+                        Ok(field) => field,
+                        Err(_) => return false,
+                    }
+                };
+                match (object_id, field) {
+                    (1, "PackageName" | "AssetName") => b"",
+                    (2, "PackageName") => b"/Game/Hero",
+                    (2, "AssetName") => b"Hero",
+                    (3, "PackageName") => b"/Game/Hero",
+                    _ => return false,
+                }
+            }
+        };
+        // SAFETY: The host lends a writable payload whose out_text is backed by capacity bytes.
+        unsafe {
+            let out = &mut *out;
+            if !out.out_text.is_null() {
+                if out.capacity <= text.len() as i32 {
+                    return false;
+                }
+                core::ptr::copy_nonoverlapping(
+                    text.as_ptr(),
+                    out.out_text.cast::<u8>(),
+                    text.len(),
+                );
+            }
+            out.text_length = text.len() as i32;
+        }
+        true
+    }
+
+    unsafe extern "C" fn path_write(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        payload: *const sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if object_id != 2
+            || path.is_null()
+            || payload.is_null()
+            || kind != sys::SCRIPT_TYPE_NAME
+            || mode != sys::VALUE_MODE_TEXT as u32
+        {
+            return false;
+        }
+        // SAFETY: The host lends a live path and reads only the provided payload.
+        unsafe {
+            let path = &*path;
+            let field = if path.field.is_null() {
+                ""
+            } else {
+                match CStr::from_ptr(path.field).to_str() {
+                    Ok(field) => field,
+                    Err(_) => return false,
+                }
+            };
+            matches!(field, "PackageName" | "AssetName") && !(*payload).text.is_null()
+        }
+    }
+
+    static REFLECTION: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+        let mut reflection = ReflectionBinds::unused_for_test();
+        reflection.value_codec_reflection_path_read = path_read;
+        reflection.value_codec_reflection_path_write = path_write;
+        reflection
+    });
+
+    #[test]
+    fn try_read_property_distinguishes_values_and_failures() {
+        with_reflection(&REFLECTION, || {
+            let path = Path::new("AssetPath");
+            assert_eq!(
+                FTopLevelAssetPath::try_read_property(1, &path),
+                Some(FTopLevelAssetPath::default())
+            );
+            assert_eq!(
+                FTopLevelAssetPath::try_read_property(2, &path),
+                Some(FTopLevelAssetPath::new("/Game/Hero", "Hero"))
+            );
+            assert_eq!(FTopLevelAssetPath::try_read_property(3, &path), None);
+            assert_eq!(
+                FTopLevelAssetPath::read_property(3, &path),
+                FTopLevelAssetPath::from_names(FName::new("/Game/Hero"), FName::default())
+            );
+        });
+    }
+
+    #[test]
+    fn checked_sync_accepts_empty_names_and_reports_host_failures() {
+        with_reflection(&REFLECTION, || {
+            let mut path = FTopLevelAssetPath::new("Old", "Old");
+            assert!(path.try_sync_from_host(1, "AssetPath"));
+            assert_eq!(path, FTopLevelAssetPath::default());
+            assert!(path.try_sync_from_host(2, "AssetPath"));
+            assert_eq!(path, FTopLevelAssetPath::new("/Game/Hero", "Hero"));
+            let before = path.clone();
+            assert!(!path.try_sync_from_host(3, "AssetPath"));
+            assert_eq!(path, before);
+            assert!(path.try_sync_to_host(2, "AssetPath"));
+            assert!(!path.try_sync_to_host(3, "AssetPath"));
+        });
+    }
 
     #[test]
     fn accessors_and_validity() {

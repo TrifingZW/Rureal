@@ -6,6 +6,7 @@
 use core::ffi::c_char;
 
 use rureal_core::script::StructSync;
+use rureal_core::script::dynamic;
 use rureal_core::script::structure::ScriptStructInfo;
 use rureal_core::value::{Path, RurealValue};
 use rureal_sys as sys;
@@ -29,6 +30,12 @@ impl Default for FTransform {
             scale3d: FVector::ONE,
         }
     }
+}
+
+impl rureal_core::script::types::ScriptTypeMeta for FTransform {
+    const KIND: u32 = sys::SCRIPT_TYPE_STRUCT;
+    const PATH: &'static str = "/Script/CoreUObject.Transform";
+    const PATH_PTR: *const c_char = c"/Script/CoreUObject.Transform".as_ptr();
 }
 
 impl FTransform {
@@ -123,31 +130,85 @@ impl FTransform {
 
 impl StructSync for FTransform {
     fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.rotation.x = f64::read_property(object_id, &path.with_field("Rotation.X"));
-        self.rotation.y = f64::read_property(object_id, &path.with_field("Rotation.Y"));
-        self.rotation.z = f64::read_property(object_id, &path.with_field("Rotation.Z"));
-        self.rotation.w = f64::read_property(object_id, &path.with_field("Rotation.W"));
-        self.translation.x = f64::read_property(object_id, &path.with_field("Translation.X"));
-        self.translation.y = f64::read_property(object_id, &path.with_field("Translation.Y"));
-        self.translation.z = f64::read_property(object_id, &path.with_field("Translation.Z"));
-        self.scale3d.x = f64::read_property(object_id, &path.with_field("Scale3D.X"));
-        self.scale3d.y = f64::read_property(object_id, &path.with_field("Scale3D.Y"));
-        self.scale3d.z = f64::read_property(object_id, &path.with_field("Scale3D.Z"));
+        self.rotation.x = dynamic::read_field(object_id, property_name, "Rotation.X");
+        self.rotation.y = dynamic::read_field(object_id, property_name, "Rotation.Y");
+        self.rotation.z = dynamic::read_field(object_id, property_name, "Rotation.Z");
+        self.rotation.w = dynamic::read_field(object_id, property_name, "Rotation.W");
+        self.translation.x = dynamic::read_field(object_id, property_name, "Translation.X");
+        self.translation.y = dynamic::read_field(object_id, property_name, "Translation.Y");
+        self.translation.z = dynamic::read_field(object_id, property_name, "Translation.Z");
+        self.scale3d.x = dynamic::read_field(object_id, property_name, "Scale3D.X");
+        self.scale3d.y = dynamic::read_field(object_id, property_name, "Scale3D.Y");
+        self.scale3d.z = dynamic::read_field(object_id, property_name, "Scale3D.Z");
+    }
+
+    fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+        let next = (|| -> Option<Self> {
+            Some(Self::new(
+                FQuat::new(
+                    dynamic::try_read_field::<f64>(object_id, property_name, "Rotation.X")?,
+                    dynamic::try_read_field::<f64>(object_id, property_name, "Rotation.Y")?,
+                    dynamic::try_read_field::<f64>(object_id, property_name, "Rotation.Z")?,
+                    dynamic::try_read_field::<f64>(object_id, property_name, "Rotation.W")?,
+                ),
+                FVector::new(
+                    dynamic::try_read_field::<f64>(object_id, property_name, "Translation.X")?,
+                    dynamic::try_read_field::<f64>(object_id, property_name, "Translation.Y")?,
+                    dynamic::try_read_field::<f64>(object_id, property_name, "Translation.Z")?,
+                ),
+                FVector::new(
+                    dynamic::try_read_field::<f64>(object_id, property_name, "Scale3D.X")?,
+                    dynamic::try_read_field::<f64>(object_id, property_name, "Scale3D.Y")?,
+                    dynamic::try_read_field::<f64>(object_id, property_name, "Scale3D.Z")?,
+                ),
+            ))
+        })();
+        let Some(next) = next else {
+            return false;
+        };
+        *self = next;
+        true
     }
 
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.rotation.x.write_property(object_id, &path.with_field("Rotation.X"));
-        self.rotation.y.write_property(object_id, &path.with_field("Rotation.Y"));
-        self.rotation.z.write_property(object_id, &path.with_field("Rotation.Z"));
-        self.rotation.w.write_property(object_id, &path.with_field("Rotation.W"));
-        self.translation.x.write_property(object_id, &path.with_field("Translation.X"));
-        self.translation.y.write_property(object_id, &path.with_field("Translation.Y"));
-        self.translation.z.write_property(object_id, &path.with_field("Translation.Z"));
-        self.scale3d.x.write_property(object_id, &path.with_field("Scale3D.X"));
-        self.scale3d.y.write_property(object_id, &path.with_field("Scale3D.Y"));
-        self.scale3d.z.write_property(object_id, &path.with_field("Scale3D.Z"));
+        dynamic::write_field(object_id, property_name, "Rotation.X", &self.rotation.x);
+        dynamic::write_field(object_id, property_name, "Rotation.Y", &self.rotation.y);
+        dynamic::write_field(object_id, property_name, "Rotation.Z", &self.rotation.z);
+        dynamic::write_field(object_id, property_name, "Rotation.W", &self.rotation.w);
+        dynamic::write_field(object_id, property_name, "Translation.X", &self.translation.x);
+        dynamic::write_field(object_id, property_name, "Translation.Y", &self.translation.y);
+        dynamic::write_field(object_id, property_name, "Translation.Z", &self.translation.z);
+        dynamic::write_field(object_id, property_name, "Scale3D.X", &self.scale3d.x);
+        dynamic::write_field(object_id, property_name, "Scale3D.Y", &self.scale3d.y);
+        dynamic::write_field(object_id, property_name, "Scale3D.Z", &self.scale3d.z);
+    }
+
+    fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        dynamic::try_write_field(object_id, property_name, "Rotation.X", &self.rotation.x)
+            && dynamic::try_write_field(object_id, property_name, "Rotation.Y", &self.rotation.y)
+            && dynamic::try_write_field(object_id, property_name, "Rotation.Z", &self.rotation.z)
+            && dynamic::try_write_field(object_id, property_name, "Rotation.W", &self.rotation.w)
+            && dynamic::try_write_field(
+                object_id,
+                property_name,
+                "Translation.X",
+                &self.translation.x,
+            )
+            && dynamic::try_write_field(
+                object_id,
+                property_name,
+                "Translation.Y",
+                &self.translation.y,
+            )
+            && dynamic::try_write_field(
+                object_id,
+                property_name,
+                "Translation.Z",
+                &self.translation.z,
+            )
+            && dynamic::try_write_field(object_id, property_name, "Scale3D.X", &self.scale3d.x)
+            && dynamic::try_write_field(object_id, property_name, "Scale3D.Y", &self.scale3d.y)
+            && dynamic::try_write_field(object_id, property_name, "Scale3D.Z", &self.scale3d.z)
     }
 }
 
@@ -198,6 +259,59 @@ impl ScriptStructInfo for FTransform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_transform_sync_accepts_zero_and_propagates_failures() {
+        crate::test_support::ensure_mock_host();
+        let _ = crate::test_support::take_writes();
+        let mut transform = FTransform::new(
+            FQuat::new(9.0, 9.0, 9.0, 9.0),
+            FVector::new(9.0, 9.0, 9.0),
+            FVector::new(9.0, 9.0, 9.0),
+        );
+
+        assert!(transform.try_sync_from_host(1, "Transform"));
+        assert_eq!(
+            transform,
+            FTransform::new(FQuat::new(0.0, 0.0, 0.0, 0.0), FVector::ZERO, FVector::ZERO)
+        );
+        assert_ne!(transform, FTransform::default());
+
+        assert!(transform.try_sync_from_host(2, "Transform"));
+        assert_eq!(
+            transform,
+            FTransform::new(
+                FQuat::new(1.0, 2.0, 3.0, 4.0),
+                FVector::new(1.0, 2.0, 3.0),
+                FVector::new(1.0, 2.0, 3.0)
+            )
+        );
+
+        let before = transform;
+        assert!(!transform.try_sync_from_host(3, "Transform"));
+        assert_eq!(transform, before);
+        assert!(!transform.try_sync_from_host(4, "Transform"));
+        assert_eq!(transform, before, "partial read failure must not commit defaults");
+
+        let _ = crate::test_support::take_writes();
+        assert!(transform.try_sync_to_host(2, "Transform"));
+        let writes = crate::test_support::take_writes();
+        assert_eq!(writes.len(), 10);
+        assert!(writes.iter().any(|write| write.field == "Rotation.W" && write.number == 4.0));
+        assert!(writes.iter().any(|write| write.field == "Scale3D.Z" && write.number == 3.0));
+
+        let _ = crate::test_support::take_writes();
+        assert!(!transform.try_sync_to_host(3, "Transform"));
+        assert_eq!(crate::test_support::take_writes().len(), 1);
+
+        let _ = crate::test_support::take_writes();
+        assert!(!transform.try_sync_to_host(4, "Transform"));
+        let partial = crate::test_support::take_writes();
+        assert_eq!(partial.len(), 10);
+        let last = partial.last().expect("last write attempt");
+        assert_eq!(last.field, "Scale3D.Z");
+        assert_eq!(last.number, 3.0, "rejected write must carry the real value");
+    }
 
     const EPSILON: f64 = 1.0e-9;
 

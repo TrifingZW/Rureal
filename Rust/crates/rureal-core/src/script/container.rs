@@ -20,7 +20,7 @@ use crate::script::value::ScriptEnum;
 ///
 /// 该 trait 为 `f32`/`f64` 提供规范化相等与哈希，使其能像其他标量一样作为容器键；
 /// 其余实现直接委托给 `Eq` 与 `Hash`。
-pub trait RurealKey: Clone {
+pub trait RurealKey {
     /// 按键语义比较两个值。
     fn key_eq(&self, other: &Self) -> bool;
 
@@ -179,11 +179,24 @@ impl<T: ?Sized> RurealKey for SubclassOf<T> {
 
 impl RurealKey for crate::ObjectPtr {
     fn key_eq(&self, other: &Self) -> bool {
-        self.id() == other.id()
+        object_ptr_key(self) == object_ptr_key(other)
     }
 
     fn key_hash<H: Hasher>(&self, state: &mut H) {
-        self.id().hash(state);
+        object_ptr_key(self).hash(state);
+    }
+}
+
+/// 优先使用宿主对象 id；无反射绑定时退回原始指针身份，避免所有键折叠为 0。
+fn object_ptr_key(object: &crate::ObjectPtr) -> (u64, usize) {
+    if object.is_null() {
+        return (0, 0);
+    }
+    let id = object.id();
+    if id != 0 {
+        (id, 0)
+    } else {
+        (0, object.raw_ptr() as usize)
     }
 }
 
@@ -191,7 +204,7 @@ impl RurealKey for crate::ObjectPtr {
 #[doc(hidden)]
 pub struct KeyValue<K>(K);
 
-impl<K: RurealKey> Clone for KeyValue<K> {
+impl<K: RurealKey + Clone> Clone for KeyValue<K> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
@@ -330,9 +343,16 @@ impl<'a, T> IntoIterator for &'a RsArray<T> {
 }
 
 /// 在 Rust 中镜像的映射属性值。
-#[derive(Clone)]
 pub struct RsMap<K: RurealKey, V> {
     values: HashMap<KeyValue<K>, V>,
+}
+
+impl<K: RurealKey + Clone, V: Clone> Clone for RsMap<K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            values: self.values.clone(),
+        }
+    }
 }
 
 impl<K: RurealKey, V> RsMap<K, V> {
@@ -376,22 +396,34 @@ impl<K: RurealKey, V> RsMap<K, V> {
     }
 
     /// 查找一个条目。
-    pub fn get(&self, key: &K) -> Option<&V> {
+    pub fn get(&self, key: &K) -> Option<&V>
+    where
+        K: Clone,
+    {
         self.values.get(&KeyValue(key.clone()))
     }
 
     /// 可变查找一个条目。
-    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V>
+    where
+        K: Clone,
+    {
         self.values.get_mut(&KeyValue(key.clone()))
     }
 
     /// 映射是否包含指定键。
-    pub fn contains_key(&self, key: &K) -> bool {
+    pub fn contains_key(&self, key: &K) -> bool
+    where
+        K: Clone,
+    {
         self.values.contains_key(&KeyValue(key.clone()))
     }
 
     /// 移除一个条目。
-    pub fn remove(&mut self, key: &K) -> Option<V> {
+    pub fn remove(&mut self, key: &K) -> Option<V>
+    where
+        K: Clone,
+    {
         self.values.remove(&KeyValue(key.clone()))
     }
 
@@ -522,9 +554,16 @@ impl<'a, K: RurealKey, V> IntoIterator for &'a mut RsMap<K, V> {
 }
 
 /// 在 Rust 中镜像的集合属性值。
-#[derive(Clone)]
 pub struct RsSet<T: RurealKey> {
     values: HashSet<KeyValue<T>>,
+}
+
+impl<T: RurealKey + Clone> Clone for RsSet<T> {
+    fn clone(&self) -> Self {
+        Self {
+            values: self.values.clone(),
+        }
+    }
 }
 
 impl<T: RurealKey> RsSet<T> {
@@ -568,12 +607,18 @@ impl<T: RurealKey> RsSet<T> {
     }
 
     /// 移除一个元素。
-    pub fn remove(&mut self, value: &T) -> bool {
+    pub fn remove(&mut self, value: &T) -> bool
+    where
+        T: Clone,
+    {
         self.values.remove(&KeyValue(value.clone()))
     }
 
     /// 集合是否包含该值。
-    pub fn contains(&self, value: &T) -> bool {
+    pub fn contains(&self, value: &T) -> bool
+    where
+        T: Clone,
+    {
         self.values.contains(&KeyValue(value.clone()))
     }
 
@@ -754,12 +799,23 @@ mod tests {
         use crate::script::class_ref::SubclassOf;
 
         let mut objects: RsMap<UObj, i32> = RsMap::new();
-        objects.insert(UObj::from_id(7), 1);
-        assert_eq!(objects.get(&UObj::from_id(7)), Some(&1));
-        assert!(!objects.contains_key(&UObj::from_id(8)));
+        assert_eq!(objects.insert(UObj::from_id(7), 1), None);
+        assert_eq!(objects.insert(UObj::from_id(7), 2), Some(1));
+        assert_eq!(objects.insert(UObj::from_id(8), 3), None);
+        assert_eq!(objects.len(), 2);
 
         let mut classes: RsMap<SubclassOf, i32> = RsMap::new();
         classes.insert(SubclassOf::from_id(3), 9);
         assert_eq!(classes.get(&SubclassOf::from_id(3)), Some(&9));
+
+        let first = unsafe { crate::ObjectPtr::from_raw(0x100 as *mut core::ffi::c_void) };
+        let second = unsafe { crate::ObjectPtr::from_raw(0x200 as *mut core::ffi::c_void) };
+        assert_ne!(first, second);
+        let mut pointers: RsMap<crate::ObjectPtr, i32> = RsMap::new();
+        pointers.insert(first, 1);
+        pointers.insert(second, 2);
+        assert_eq!(pointers.len(), 2);
+        assert_eq!(pointers.get(&first), Some(&1));
+        assert_eq!(pointers.get(&second), Some(&2));
     }
 }

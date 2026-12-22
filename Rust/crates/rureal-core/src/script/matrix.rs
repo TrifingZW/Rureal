@@ -9,6 +9,7 @@ use core::ops::Mul;
 use rureal_sys as sys;
 
 use crate::script::class::StructSync;
+use crate::script::dynamic;
 use crate::script::structure::{ScriptStructBlittable, ScriptStructInfo};
 use crate::script::value::{Path, PropertyValueEncoder, RurealValue};
 use crate::script::vector4::{FVector4, FVector4f};
@@ -208,19 +209,44 @@ impl Mul for FMatrix {
 
 impl StructSync for FMatrix {
     fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.x_plane = read_plane(object_id, &path, "XPlane");
-        self.y_plane = read_plane(object_id, &path, "YPlane");
-        self.z_plane = read_plane(object_id, &path, "ZPlane");
-        self.w_plane = read_plane(object_id, &path, "WPlane");
+        self.x_plane = dynamic_read_plane(object_id, property_name, "XPlane");
+        self.y_plane = dynamic_read_plane(object_id, property_name, "YPlane");
+        self.z_plane = dynamic_read_plane(object_id, property_name, "ZPlane");
+        self.w_plane = dynamic_read_plane(object_id, property_name, "WPlane");
+    }
+
+    fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+        let Some(x_plane) = dynamic_try_read_plane(object_id, property_name, "XPlane") else {
+            return false;
+        };
+        let Some(y_plane) = dynamic_try_read_plane(object_id, property_name, "YPlane") else {
+            return false;
+        };
+        let Some(z_plane) = dynamic_try_read_plane(object_id, property_name, "ZPlane") else {
+            return false;
+        };
+        let Some(w_plane) = dynamic_try_read_plane(object_id, property_name, "WPlane") else {
+            return false;
+        };
+        self.x_plane = x_plane;
+        self.y_plane = y_plane;
+        self.z_plane = z_plane;
+        self.w_plane = w_plane;
+        true
     }
 
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        write_plane(object_id, &path, "XPlane", self.x_plane);
-        write_plane(object_id, &path, "YPlane", self.y_plane);
-        write_plane(object_id, &path, "ZPlane", self.z_plane);
-        write_plane(object_id, &path, "WPlane", self.w_plane);
+        dynamic_write_plane(object_id, property_name, "XPlane", self.x_plane);
+        dynamic_write_plane(object_id, property_name, "YPlane", self.y_plane);
+        dynamic_write_plane(object_id, property_name, "ZPlane", self.z_plane);
+        dynamic_write_plane(object_id, property_name, "WPlane", self.w_plane);
+    }
+
+    fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        dynamic_try_write_plane(object_id, property_name, "XPlane", self.x_plane)
+            && dynamic_try_write_plane(object_id, property_name, "YPlane", self.y_plane)
+            && dynamic_try_write_plane(object_id, property_name, "ZPlane", self.z_plane)
+            && dynamic_try_write_plane(object_id, property_name, "WPlane", self.w_plane)
     }
 }
 
@@ -234,6 +260,15 @@ impl RurealValue for FMatrix {
             z_plane: read_plane(object_id, path, "ZPlane"),
             w_plane: read_plane(object_id, path, "WPlane"),
         }
+    }
+
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        Some(Self {
+            x_plane: try_read_plane(object_id, path, "XPlane")?,
+            y_plane: try_read_plane(object_id, path, "YPlane")?,
+            z_plane: try_read_plane(object_id, path, "ZPlane")?,
+            w_plane: try_read_plane(object_id, path, "WPlane")?,
+        })
     }
 
     fn write_property(&self, object_id: u64, path: &Path) {
@@ -360,19 +395,44 @@ impl Mul for FMatrix44f {
 
 impl StructSync for FMatrix44f {
     fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.x_plane = read_plane_f32(object_id, &path, "XPlane");
-        self.y_plane = read_plane_f32(object_id, &path, "YPlane");
-        self.z_plane = read_plane_f32(object_id, &path, "ZPlane");
-        self.w_plane = read_plane_f32(object_id, &path, "WPlane");
+        self.x_plane = dynamic_read_plane_f32(object_id, property_name, "XPlane");
+        self.y_plane = dynamic_read_plane_f32(object_id, property_name, "YPlane");
+        self.z_plane = dynamic_read_plane_f32(object_id, property_name, "ZPlane");
+        self.w_plane = dynamic_read_plane_f32(object_id, property_name, "WPlane");
+    }
+
+    fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+        let Some(x_plane) = dynamic_try_read_plane_f32(object_id, property_name, "XPlane") else {
+            return false;
+        };
+        let Some(y_plane) = dynamic_try_read_plane_f32(object_id, property_name, "YPlane") else {
+            return false;
+        };
+        let Some(z_plane) = dynamic_try_read_plane_f32(object_id, property_name, "ZPlane") else {
+            return false;
+        };
+        let Some(w_plane) = dynamic_try_read_plane_f32(object_id, property_name, "WPlane") else {
+            return false;
+        };
+        self.x_plane = x_plane;
+        self.y_plane = y_plane;
+        self.z_plane = z_plane;
+        self.w_plane = w_plane;
+        true
     }
 
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        write_plane_f32(object_id, &path, "XPlane", self.x_plane);
-        write_plane_f32(object_id, &path, "YPlane", self.y_plane);
-        write_plane_f32(object_id, &path, "ZPlane", self.z_plane);
-        write_plane_f32(object_id, &path, "WPlane", self.w_plane);
+        dynamic_write_plane_f32(object_id, property_name, "XPlane", self.x_plane);
+        dynamic_write_plane_f32(object_id, property_name, "YPlane", self.y_plane);
+        dynamic_write_plane_f32(object_id, property_name, "ZPlane", self.z_plane);
+        dynamic_write_plane_f32(object_id, property_name, "WPlane", self.w_plane);
+    }
+
+    fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        dynamic_try_write_plane_f32(object_id, property_name, "XPlane", self.x_plane)
+            && dynamic_try_write_plane_f32(object_id, property_name, "YPlane", self.y_plane)
+            && dynamic_try_write_plane_f32(object_id, property_name, "ZPlane", self.z_plane)
+            && dynamic_try_write_plane_f32(object_id, property_name, "WPlane", self.w_plane)
     }
 }
 
@@ -386,6 +446,15 @@ impl RurealValue for FMatrix44f {
             z_plane: read_plane_f32(object_id, path, "ZPlane"),
             w_plane: read_plane_f32(object_id, path, "WPlane"),
         }
+    }
+
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        Some(Self {
+            x_plane: try_read_plane_f32(object_id, path, "XPlane")?,
+            y_plane: try_read_plane_f32(object_id, path, "YPlane")?,
+            z_plane: try_read_plane_f32(object_id, path, "ZPlane")?,
+            w_plane: try_read_plane_f32(object_id, path, "WPlane")?,
+        })
     }
 
     fn write_property(&self, object_id: u64, path: &Path) {
@@ -423,6 +492,134 @@ fn encode_matrix<T: RurealValue>(encoder: &mut PropertyValueEncoder, planes: [&[
     })
 }
 
+fn dynamic_read_plane(object_id: u64, property_name: &str, plane: &str) -> [f64; 4] {
+    dynamic::with_field_path(property_name, plane, |path| {
+        [
+            f64::read_property(object_id, &path.with_field("X")),
+            f64::read_property(object_id, &path.with_field("Y")),
+            f64::read_property(object_id, &path.with_field("Z")),
+            f64::read_property(object_id, &path.with_field("W")),
+        ]
+    })
+}
+
+fn dynamic_write_plane(object_id: u64, property_name: &str, plane: &str, values: [f64; 4]) {
+    dynamic::with_field_path(property_name, plane, |path| {
+        values[0].write_property(object_id, &path.with_field("X"));
+        values[1].write_property(object_id, &path.with_field("Y"));
+        values[2].write_property(object_id, &path.with_field("Z"));
+        values[3].write_property(object_id, &path.with_field("W"));
+    });
+}
+
+fn dynamic_try_read_plane(object_id: u64, property_name: &str, plane: &str) -> Option<[f64; 4]> {
+    dynamic::with_field_path(property_name, plane, |path| {
+        Some([
+            f64::try_read_property(object_id, &path.with_field("X"))?,
+            f64::try_read_property(object_id, &path.with_field("Y"))?,
+            f64::try_read_property(object_id, &path.with_field("Z"))?,
+            f64::try_read_property(object_id, &path.with_field("W"))?,
+        ])
+    })
+}
+
+fn dynamic_try_write_plane(
+    object_id: u64,
+    property_name: &str,
+    plane: &str,
+    values: [f64; 4],
+) -> bool {
+    dynamic::with_field_path(property_name, plane, |path| {
+        dynamic::try_write_path_number(
+            object_id,
+            &path.with_field("X"),
+            sys::SCRIPT_TYPE_DOUBLE,
+            values[0],
+        ) && dynamic::try_write_path_number(
+            object_id,
+            &path.with_field("Y"),
+            sys::SCRIPT_TYPE_DOUBLE,
+            values[1],
+        ) && dynamic::try_write_path_number(
+            object_id,
+            &path.with_field("Z"),
+            sys::SCRIPT_TYPE_DOUBLE,
+            values[2],
+        ) && dynamic::try_write_path_number(
+            object_id,
+            &path.with_field("W"),
+            sys::SCRIPT_TYPE_DOUBLE,
+            values[3],
+        )
+    })
+}
+
+fn dynamic_read_plane_f32(object_id: u64, property_name: &str, plane: &str) -> [f32; 4] {
+    dynamic::with_field_path(property_name, plane, |path| {
+        [
+            f32::read_property(object_id, &path.with_field("X")),
+            f32::read_property(object_id, &path.with_field("Y")),
+            f32::read_property(object_id, &path.with_field("Z")),
+            f32::read_property(object_id, &path.with_field("W")),
+        ]
+    })
+}
+
+fn dynamic_write_plane_f32(object_id: u64, property_name: &str, plane: &str, values: [f32; 4]) {
+    dynamic::with_field_path(property_name, plane, |path| {
+        values[0].write_property(object_id, &path.with_field("X"));
+        values[1].write_property(object_id, &path.with_field("Y"));
+        values[2].write_property(object_id, &path.with_field("Z"));
+        values[3].write_property(object_id, &path.with_field("W"));
+    });
+}
+
+fn dynamic_try_read_plane_f32(
+    object_id: u64,
+    property_name: &str,
+    plane: &str,
+) -> Option<[f32; 4]> {
+    dynamic::with_field_path(property_name, plane, |path| {
+        Some([
+            f32::try_read_property(object_id, &path.with_field("X"))?,
+            f32::try_read_property(object_id, &path.with_field("Y"))?,
+            f32::try_read_property(object_id, &path.with_field("Z"))?,
+            f32::try_read_property(object_id, &path.with_field("W"))?,
+        ])
+    })
+}
+
+fn dynamic_try_write_plane_f32(
+    object_id: u64,
+    property_name: &str,
+    plane: &str,
+    values: [f32; 4],
+) -> bool {
+    dynamic::with_field_path(property_name, plane, |path| {
+        dynamic::try_write_path_number(
+            object_id,
+            &path.with_field("X"),
+            sys::SCRIPT_TYPE_FLOAT,
+            f64::from(values[0]),
+        ) && dynamic::try_write_path_number(
+            object_id,
+            &path.with_field("Y"),
+            sys::SCRIPT_TYPE_FLOAT,
+            f64::from(values[1]),
+        ) && dynamic::try_write_path_number(
+            object_id,
+            &path.with_field("Z"),
+            sys::SCRIPT_TYPE_FLOAT,
+            f64::from(values[2]),
+        ) && dynamic::try_write_path_number(
+            object_id,
+            &path.with_field("W"),
+            sys::SCRIPT_TYPE_FLOAT,
+            f64::from(values[3]),
+        )
+    })
+}
+
 fn read_plane(object_id: u64, path: &Path, plane: &str) -> [f64; 4] {
     [
         f64::read_property(object_id, &path.with_field(plane).with_field("X")),
@@ -430,6 +627,16 @@ fn read_plane(object_id: u64, path: &Path, plane: &str) -> [f64; 4] {
         f64::read_property(object_id, &path.with_field(plane).with_field("Z")),
         f64::read_property(object_id, &path.with_field(plane).with_field("W")),
     ]
+}
+
+fn try_read_plane(object_id: u64, path: &Path, plane: &str) -> Option<[f64; 4]> {
+    let plane = path.with_field(plane);
+    Some([
+        f64::try_read_property(object_id, &plane.with_field("X"))?,
+        f64::try_read_property(object_id, &plane.with_field("Y"))?,
+        f64::try_read_property(object_id, &plane.with_field("Z"))?,
+        f64::try_read_property(object_id, &plane.with_field("W"))?,
+    ])
 }
 
 fn write_plane(object_id: u64, path: &Path, plane: &str, values: [f64; 4]) {
@@ -448,6 +655,16 @@ fn read_plane_f32(object_id: u64, path: &Path, plane: &str) -> [f32; 4] {
     ]
 }
 
+fn try_read_plane_f32(object_id: u64, path: &Path, plane: &str) -> Option<[f32; 4]> {
+    let plane = path.with_field(plane);
+    Some([
+        f32::try_read_property(object_id, &plane.with_field("X"))?,
+        f32::try_read_property(object_id, &plane.with_field("Y"))?,
+        f32::try_read_property(object_id, &plane.with_field("Z"))?,
+        f32::try_read_property(object_id, &plane.with_field("W"))?,
+    ])
+}
+
 fn write_plane_f32(object_id: u64, path: &Path, plane: &str, values: [f32; 4]) {
     values[0].write_property(object_id, &path.with_field(plane).with_field("X"));
     values[1].write_property(object_id, &path.with_field(plane).with_field("Y"));
@@ -458,6 +675,183 @@ fn write_plane_f32(object_id: u64, path: &Path, plane: &str, values: [f32; 4]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CStr;
+    use std::sync::LazyLock;
+
+    use crate::binds::{ReflectionBinds, delegate_test_support::with_reflection};
+
+    unsafe extern "C" fn path_read(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        out: *mut sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if out.is_null()
+            || path.is_null()
+            || !matches!(kind, sys::SCRIPT_TYPE_FLOAT | sys::SCRIPT_TYPE_DOUBLE)
+            || mode != sys::VALUE_MODE_NUMBER as u32
+        {
+            return false;
+        }
+        // SAFETY: The host lends a live path and writes only into the provided payload.
+        unsafe {
+            let path = &*path;
+            let field = if path.field.is_null() {
+                ""
+            } else {
+                match CStr::from_ptr(path.field).to_str() {
+                    Ok(field) => field,
+                    Err(_) => return false,
+                }
+            };
+            let value = match object_id {
+                1 => match field {
+                    "XPlane.X" | "XPlane.Y" | "XPlane.Z" | "XPlane.W" | "YPlane.X" | "YPlane.Y"
+                    | "YPlane.Z" | "YPlane.W" | "ZPlane.X" | "ZPlane.Y" | "ZPlane.Z"
+                    | "ZPlane.W" | "WPlane.X" | "WPlane.Y" | "WPlane.Z" | "WPlane.W" => 0.0,
+                    _ => return false,
+                },
+                2 => {
+                    let Some((plane, component)) = field.split_once('.') else {
+                        return false;
+                    };
+                    let plane_index = match plane {
+                        "XPlane" => 0,
+                        "YPlane" => 1,
+                        "ZPlane" => 2,
+                        "WPlane" => 3,
+                        _ => return false,
+                    };
+                    let component_index = match component {
+                        "X" => 0,
+                        "Y" => 1,
+                        "Z" => 2,
+                        "W" => 3,
+                        _ => return false,
+                    };
+                    (plane_index * 4 + component_index + 1) as f64
+                }
+                3 => {
+                    if field == "WPlane.W" {
+                        return false;
+                    }
+                    0.0
+                }
+                _ => return false,
+            };
+            (*out).number = value;
+        }
+        true
+    }
+
+    unsafe extern "C" fn path_write(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        payload: *const sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if object_id != 2
+            || path.is_null()
+            || payload.is_null()
+            || !matches!(kind, sys::SCRIPT_TYPE_FLOAT | sys::SCRIPT_TYPE_DOUBLE)
+            || mode != sys::VALUE_MODE_NUMBER as u32
+        {
+            return false;
+        }
+        // SAFETY: The host lends a live path and reads only the provided payload.
+        unsafe {
+            let path = &*path;
+            let field = if path.field.is_null() {
+                ""
+            } else {
+                match CStr::from_ptr(path.field).to_str() {
+                    Ok(field) => field,
+                    Err(_) => return false,
+                }
+            };
+            let Some((plane, component)) = field.split_once('.') else {
+                return false;
+            };
+            matches!(plane, "XPlane" | "YPlane" | "ZPlane" | "WPlane")
+                && matches!(component, "X" | "Y" | "Z" | "W")
+        }
+    }
+
+    static REFLECTION: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+        let mut reflection = ReflectionBinds::unused_for_test();
+        reflection.value_codec_reflection_path_read = path_read;
+        reflection.value_codec_reflection_path_write = path_write;
+        reflection
+    });
+
+    #[test]
+    fn try_read_property_distinguishes_values_and_failures() {
+        with_reflection(&REFLECTION, || {
+            let path = Path::new("Matrix");
+            assert_eq!(FMatrix::try_read_property(1, &path), Some(FMatrix::ZERO));
+            assert_eq!(FMatrix44f::try_read_property(1, &path), Some(FMatrix44f::ZERO));
+
+            let rows_f64 = [
+                [1.0, 2.0, 3.0, 4.0],
+                [5.0, 6.0, 7.0, 8.0],
+                [9.0, 10.0, 11.0, 12.0],
+                [13.0, 14.0, 15.0, 16.0],
+            ];
+            let rows_f32 = [
+                [1.0, 2.0, 3.0, 4.0],
+                [5.0, 6.0, 7.0, 8.0],
+                [9.0, 10.0, 11.0, 12.0],
+                [13.0, 14.0, 15.0, 16.0],
+            ];
+            assert_eq!(FMatrix::try_read_property(2, &path), Some(FMatrix::from_rows(rows_f64)));
+            assert_eq!(
+                FMatrix44f::try_read_property(2, &path),
+                Some(FMatrix44f::from_rows(rows_f32))
+            );
+
+            assert_eq!(FMatrix::try_read_property(3, &path), None);
+            assert_eq!(FMatrix44f::try_read_property(3, &path), None);
+            assert_eq!(FMatrix::read_property(3, &path), FMatrix::ZERO);
+            assert_eq!(FMatrix44f::read_property(3, &path), FMatrix44f::ZERO);
+        });
+    }
+
+    #[test]
+    fn checked_sync_accepts_zero_and_reports_host_failures() {
+        with_reflection(&REFLECTION, || {
+            let mut matrix = FMatrix::IDENTITY;
+            assert!(matrix.try_sync_from_host(1, "Matrix"));
+            assert_eq!(matrix, FMatrix::ZERO);
+            assert!(matrix.try_sync_from_host(2, "Matrix"));
+            assert_eq!(matrix.x_plane, [1.0, 2.0, 3.0, 4.0]);
+            assert_eq!(matrix.w_plane, [13.0, 14.0, 15.0, 16.0]);
+            let before = matrix;
+            assert!(!matrix.try_sync_from_host(3, "Matrix"));
+            assert_eq!(matrix, before);
+            assert!(matrix.try_sync_to_host(2, "Matrix"));
+            assert!(!matrix.try_sync_to_host(3, "Matrix"));
+
+            let mut matrix32 = FMatrix44f::IDENTITY;
+            assert!(matrix32.try_sync_from_host(1, "Matrix"));
+            assert_eq!(matrix32, FMatrix44f::ZERO);
+            assert!(matrix32.try_sync_from_host(2, "Matrix"));
+            assert_eq!(matrix32.x_plane, [1.0, 2.0, 3.0, 4.0]);
+            assert_eq!(matrix32.w_plane, [13.0, 14.0, 15.0, 16.0]);
+            let before = matrix32;
+            assert!(!matrix32.try_sync_from_host(3, "Matrix"));
+            assert_eq!(matrix32, before);
+            assert!(matrix32.try_sync_to_host(2, "Matrix"));
+            assert!(!matrix32.try_sync_to_host(3, "Matrix"));
+        });
+    }
 
     #[test]
     fn identity_preserves_vectors() {

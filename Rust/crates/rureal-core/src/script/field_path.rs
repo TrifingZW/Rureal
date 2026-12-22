@@ -85,16 +85,104 @@ impl RurealValue for FFieldPath {
     const KIND: u32 = sys::SCRIPT_TYPE_FIELD_PATH;
 
     fn read_property(object_id: u64, path: &Path) -> Self {
-        Self(access::get_element_string(object_id, path, 0, Self::KIND, SIDE_VALUE))
+        Self(
+            access::try_get_element_string(object_id, path, 0, Self::KIND, SIDE_VALUE)
+                .unwrap_or_default(),
+        )
+    }
+
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        access::try_get_element_string(object_id, path, 0, Self::KIND, SIDE_VALUE).map(Self)
     }
 
     fn write_property(&self, object_id: u64, path: &Path) {
-        let _ = access::set_element_string(object_id, path, 0, Self::KIND, SIDE_VALUE, &self.0);
+        let _ = access::try_set_element_string(object_id, path, 0, Self::KIND, SIDE_VALUE, &self.0);
     }
 }
 
 impl ToOwnedScriptValue for FFieldPath {
     fn to_owned_script_value(&self) -> OwnedScriptValue {
         OwnedScriptValue::text(sys::SCRIPT_TYPE_FIELD_PATH, CString::new(self.0.as_str()).ok())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CStr;
+    use std::sync::LazyLock;
+
+    use crate::binds::{ReflectionBinds, delegate_test_support::with_reflection};
+
+    unsafe extern "C" fn path_read(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        out: *mut sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if out.is_null()
+            || path.is_null()
+            || kind != sys::SCRIPT_TYPE_FIELD_PATH
+            || mode != sys::VALUE_MODE_TEXT as u32
+        {
+            return false;
+        }
+        let text: &[u8] = match object_id {
+            1 => b"FieldPath.Value",
+            2 => b"",
+            _ => return false,
+        };
+        // SAFETY: The host lends a live path and writes only into the provided payload.
+        unsafe {
+            let path = &*path;
+            let field = if path.field.is_null() {
+                ""
+            } else {
+                match CStr::from_ptr(path.field).to_str() {
+                    Ok(field) => field,
+                    Err(_) => return false,
+                }
+            };
+            if !field.is_empty() {
+                return false;
+            }
+            let out = &mut *out;
+            if !out.out_text.is_null() {
+                if out.capacity <= text.len() as i32 {
+                    return false;
+                }
+                core::ptr::copy_nonoverlapping(
+                    text.as_ptr(),
+                    out.out_text.cast::<u8>(),
+                    text.len(),
+                );
+            }
+            out.text_length = text.len() as i32;
+        }
+        true
+    }
+
+    static REFLECTION: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+        let mut reflection = ReflectionBinds::unused_for_test();
+        reflection.value_codec_reflection_path_read = path_read;
+        reflection
+    });
+
+    #[test]
+    fn try_read_property_distinguishes_values_and_failures() {
+        with_reflection(&REFLECTION, || {
+            let path = Path::new("Value");
+            assert_eq!(
+                FFieldPath::try_read_property(1, &path),
+                Some(FFieldPath::new("FieldPath.Value"))
+            );
+            assert_eq!(FFieldPath::try_read_property(2, &path), Some(FFieldPath::new("")));
+            assert_eq!(FFieldPath::try_read_property(3, &path), None);
+            assert_eq!(FFieldPath::read_property(3, &path), FFieldPath::default());
+        });
     }
 }

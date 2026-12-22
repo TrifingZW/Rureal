@@ -8,6 +8,7 @@ use core::ops::{Add, Mul, Neg, Sub};
 use rureal_sys as sys;
 
 use crate::script::class::StructSync;
+use crate::script::dynamic;
 use crate::script::structure::{ScriptStructBlittable, ScriptStructInfo};
 use crate::script::value::{Path, PropertyValueEncoder, RurealValue};
 
@@ -88,15 +89,41 @@ impl Neg for FIntPoint {
 
 impl StructSync for FIntPoint {
     fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.x = i32::read_property(object_id, &path.with_field("X"));
-        self.y = i32::read_property(object_id, &path.with_field("Y"));
+        self.x = dynamic::read_field(object_id, property_name, "X");
+        self.y = dynamic::read_field(object_id, property_name, "Y");
+    }
+
+    fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+        let Some(x) = dynamic::try_read_field::<i32>(object_id, property_name, "X") else {
+            return false;
+        };
+        let Some(y) = dynamic::try_read_field::<i32>(object_id, property_name, "Y") else {
+            return false;
+        };
+        self.x = x;
+        self.y = y;
+        true
     }
 
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.x.write_property(object_id, &path.with_field("X"));
-        self.y.write_property(object_id, &path.with_field("Y"));
+        dynamic::write_field(object_id, property_name, "X", &self.x);
+        dynamic::write_field(object_id, property_name, "Y", &self.y);
+    }
+
+    fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        dynamic::try_write_field_bits(
+            object_id,
+            property_name,
+            "X",
+            sys::SCRIPT_TYPE_INT32,
+            self.x as i64 as u64,
+        ) && dynamic::try_write_field_bits(
+            object_id,
+            property_name,
+            "Y",
+            sys::SCRIPT_TYPE_INT32,
+            self.y as i64 as u64,
+        )
     }
 }
 
@@ -108,6 +135,13 @@ impl RurealValue for FIntPoint {
             i32::read_property(object_id, &path.with_field("X")),
             i32::read_property(object_id, &path.with_field("Y")),
         )
+    }
+
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        Some(Self::new(
+            i32::try_read_property(object_id, &path.with_field("X"))?,
+            i32::try_read_property(object_id, &path.with_field("Y"))?,
+        ))
     }
 
     fn write_property(&self, object_id: u64, path: &Path) {
@@ -211,17 +245,53 @@ impl Neg for FIntVector {
 
 impl StructSync for FIntVector {
     fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.x = i32::read_property(object_id, &path.with_field("X"));
-        self.y = i32::read_property(object_id, &path.with_field("Y"));
-        self.z = i32::read_property(object_id, &path.with_field("Z"));
+        self.x = dynamic::read_field(object_id, property_name, "X");
+        self.y = dynamic::read_field(object_id, property_name, "Y");
+        self.z = dynamic::read_field(object_id, property_name, "Z");
+    }
+
+    fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+        let Some(x) = dynamic::try_read_field::<i32>(object_id, property_name, "X") else {
+            return false;
+        };
+        let Some(y) = dynamic::try_read_field::<i32>(object_id, property_name, "Y") else {
+            return false;
+        };
+        let Some(z) = dynamic::try_read_field::<i32>(object_id, property_name, "Z") else {
+            return false;
+        };
+        self.x = x;
+        self.y = y;
+        self.z = z;
+        true
     }
 
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.x.write_property(object_id, &path.with_field("X"));
-        self.y.write_property(object_id, &path.with_field("Y"));
-        self.z.write_property(object_id, &path.with_field("Z"));
+        dynamic::write_field(object_id, property_name, "X", &self.x);
+        dynamic::write_field(object_id, property_name, "Y", &self.y);
+        dynamic::write_field(object_id, property_name, "Z", &self.z);
+    }
+
+    fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        dynamic::try_write_field_bits(
+            object_id,
+            property_name,
+            "X",
+            sys::SCRIPT_TYPE_INT32,
+            self.x as i64 as u64,
+        ) && dynamic::try_write_field_bits(
+            object_id,
+            property_name,
+            "Y",
+            sys::SCRIPT_TYPE_INT32,
+            self.y as i64 as u64,
+        ) && dynamic::try_write_field_bits(
+            object_id,
+            property_name,
+            "Z",
+            sys::SCRIPT_TYPE_INT32,
+            self.z as i64 as u64,
+        )
     }
 }
 
@@ -234,6 +304,14 @@ impl RurealValue for FIntVector {
             i32::read_property(object_id, &path.with_field("Y")),
             i32::read_property(object_id, &path.with_field("Z")),
         )
+    }
+
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        Some(Self::new(
+            i32::try_read_property(object_id, &path.with_field("X"))?,
+            i32::try_read_property(object_id, &path.with_field("Y"))?,
+            i32::try_read_property(object_id, &path.with_field("Z"))?,
+        ))
     }
 
     fn write_property(&self, object_id: u64, path: &Path) {
@@ -263,6 +341,141 @@ unsafe impl ScriptStructBlittable for FIntVector {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CStr;
+    use std::sync::LazyLock;
+
+    use crate::binds::{ReflectionBinds, delegate_test_support::with_reflection};
+
+    unsafe extern "C" fn path_read(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        out: *mut sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if out.is_null()
+            || path.is_null()
+            || kind != sys::SCRIPT_TYPE_INT32
+            || mode != sys::VALUE_MODE_BITS as u32
+        {
+            return false;
+        }
+        // SAFETY: The host lends a live path and writes only into the provided payload.
+        unsafe {
+            let path = &*path;
+            let field = if path.field.is_null() {
+                ""
+            } else {
+                match CStr::from_ptr(path.field).to_str() {
+                    Ok(field) => field,
+                    Err(_) => return false,
+                }
+            };
+            let value: i64 = match object_id {
+                1 => match field {
+                    "X" | "Y" | "Z" => 0,
+                    _ => return false,
+                },
+                2 => match field {
+                    "X" => 1,
+                    "Y" => -2,
+                    "Z" => 3,
+                    _ => return false,
+                },
+                3 => match field {
+                    "X" => 0,
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            (*out).bits = value as u64;
+        }
+        true
+    }
+
+    unsafe extern "C" fn path_write(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        payload: *const sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if object_id != 2
+            || path.is_null()
+            || payload.is_null()
+            || kind != sys::SCRIPT_TYPE_INT32
+            || mode != sys::VALUE_MODE_BITS as u32
+        {
+            return false;
+        }
+        // SAFETY: The host lends a live path and reads only the provided payload.
+        unsafe {
+            let path = &*path;
+            let field = if path.field.is_null() {
+                ""
+            } else {
+                match CStr::from_ptr(path.field).to_str() {
+                    Ok(field) => field,
+                    Err(_) => return false,
+                }
+            };
+            matches!(field, "X" | "Y" | "Z")
+        }
+    }
+
+    static REFLECTION: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+        let mut reflection = ReflectionBinds::unused_for_test();
+        reflection.value_codec_reflection_path_read = path_read;
+        reflection.value_codec_reflection_path_write = path_write;
+        reflection
+    });
+
+    #[test]
+    fn try_read_property_distinguishes_values_and_failures() {
+        with_reflection(&REFLECTION, || {
+            let path = Path::new("Point");
+            assert_eq!(FIntPoint::try_read_property(1, &path), Some(FIntPoint::ZERO));
+            assert_eq!(FIntPoint::try_read_property(2, &path), Some(FIntPoint::new(1, -2)));
+            assert_eq!(FIntPoint::try_read_property(3, &path), None);
+            assert_eq!(FIntPoint::read_property(3, &path), FIntPoint::ZERO);
+
+            assert_eq!(FIntVector::try_read_property(1, &path), Some(FIntVector::ZERO));
+            assert_eq!(FIntVector::try_read_property(2, &path), Some(FIntVector::new(1, -2, 3)));
+            assert_eq!(FIntVector::try_read_property(3, &path), None);
+            assert_eq!(FIntVector::read_property(3, &path), FIntVector::ZERO);
+        });
+    }
+
+    #[test]
+    fn checked_sync_accepts_zero_and_reports_host_failures() {
+        with_reflection(&REFLECTION, || {
+            let mut point = FIntPoint::new(9, 9);
+            assert!(point.try_sync_from_host(1, "Point"));
+            assert_eq!(point, FIntPoint::ZERO);
+            assert!(point.try_sync_from_host(2, "Point"));
+            assert_eq!(point, FIntPoint::new(1, -2));
+            assert!(!point.try_sync_from_host(3, "Point"));
+            assert_eq!(point, FIntPoint::new(1, -2));
+            assert!(point.try_sync_to_host(2, "Point"));
+            assert!(!point.try_sync_to_host(3, "Point"));
+
+            let mut vector = FIntVector::new(9, 9, 9);
+            assert!(vector.try_sync_from_host(1, "Vector"));
+            assert_eq!(vector, FIntVector::ZERO);
+            assert!(vector.try_sync_from_host(2, "Vector"));
+            assert_eq!(vector, FIntVector::new(1, -2, 3));
+            assert!(!vector.try_sync_from_host(3, "Vector"));
+            assert_eq!(vector, FIntVector::new(1, -2, 3));
+            assert!(vector.try_sync_to_host(2, "Vector"));
+            assert!(!vector.try_sync_to_host(3, "Vector"));
+        });
+    }
 
     #[test]
     fn point_arithmetic() {

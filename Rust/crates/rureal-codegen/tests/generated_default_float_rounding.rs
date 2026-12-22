@@ -10,12 +10,16 @@
 //! exponent form) keep their existing behavior, and ambiguous leading-zero
 //! digits remain rejected.
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rureal_codegen::{IR_VERSION, SCHEMA_VERSION, generate};
+use rureal_codegen::generate;
 use serde_json::json;
+
+use common::{class, ordinary_function_with_metadata, param, scalar, snapshot};
 
 struct ScratchDirectory(PathBuf);
 
@@ -23,6 +27,15 @@ impl Drop for ScratchDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn defaulted_scalar_function(name: &str, scalar_name: &str, default: &str) -> serde_json::Value {
+    ordinary_function_with_metadata(
+        name,
+        vec![param("Value", scalar(scalar_name), "in")],
+        None,
+        json!({"CPP_Default_Value": default}),
+    )
 }
 
 #[test]
@@ -33,98 +46,36 @@ fn integral_cpp_defaults_never_round_into_float_parameters() {
     fs::create_dir(&directory).expect("create isolated float defaults fixture directory");
     let directory = ScratchDirectory(directory);
 
-    let shard = json!({
-        "schemaVersion": SCHEMA_VERSION,
-        "irVersion": IR_VERSION,
-        "classes": [{
-            "name": "UFloatDefaultFixture",
-            "path": "/Script/RurealFixture.FloatDefaultFixture",
-            "interfaces": [],
-            "properties": [],
-            "functions": [
-                // 2^24: the last integer boundary whose neighbours are still
-                // exactly representable in f32.
-                {
-                    "name": "F32Exact",
-                    "kind": "normal",
-                    "params": [{"name": "Value", "type": {"kind": "float"}}],
-                    "metadata": {"CPP_Default_Value": "16777216"}
-                },
-                // 2^24 + 1 rounds to 16777216 in f32 and must stay explicit.
-                {
-                    "name": "F32Rounded",
-                    "kind": "normal",
-                    "params": [{"name": "Value", "type": {"kind": "float"}}],
-                    "metadata": {"CPP_Default_Value": "16777217"}
-                },
-                {
-                    "name": "F32NegativeRounded",
-                    "kind": "normal",
-                    "params": [{"name": "Value", "type": {"kind": "float"}}],
-                    "metadata": {"CPP_Default_Value": "-16777217"}
-                },
-                // The same token is exact in f64, so the destination type, not
-                // the token alone, decides whether the value is faithful.
-                {
-                    "name": "F64Exact",
-                    "kind": "normal",
-                    "params": [{"name": "Value", "type": {"kind": "double"}}],
-                    "metadata": {"CPP_Default_Value": "16777217"}
-                },
-                // 2^53 is the last consecutive integer f64 represents exactly.
-                {
-                    "name": "F64BoundaryExact",
-                    "kind": "normal",
-                    "params": [{"name": "Value", "type": {"kind": "double"}}],
-                    "metadata": {"CPP_Default_Value": "9007199254740992"}
-                },
-                {
-                    "name": "F64Rounded",
-                    "kind": "normal",
-                    "params": [{"name": "Value", "type": {"kind": "double"}}],
-                    "metadata": {"CPP_Default_Value": "9007199254740993"}
-                },
-                // Larger than u64 and not f64-exact either: rejected explicitly
-                // instead of being emitted as a rounded literal.
-                {
-                    "name": "F64HugeUnsigned",
-                    "kind": "normal",
-                    "params": [{"name": "Value", "type": {"kind": "double"}}],
-                    "metadata": {"CPP_Default_Value": "18446744073709551615"}
-                },
-                // Non-integral spellings keep their existing interpretation.
-                {
-                    "name": "DecimalFloat",
-                    "kind": "normal",
-                    "params": [{"name": "Value", "type": {"kind": "float"}}],
-                    "metadata": {"CPP_Default_Value": "1.5"}
-                },
-                // Signed zero is exactly representable and must keep its sign.
-                {
-                    "name": "SignedZero",
-                    "kind": "normal",
-                    "params": [{"name": "Value", "type": {"kind": "float"}}],
-                    "metadata": {"CPP_Default_Value": "-0"}
-                },
-                // Ambiguous leading-zero digits stay rejected.
-                {
-                    "name": "LeadingZero",
-                    "kind": "normal",
-                    "params": [{"name": "Value", "type": {"kind": "float"}}],
-                    "metadata": {"CPP_Default_Value": "010"}
-                },
-                // Integer destinations keep their existing behavior.
-                {
-                    "name": "IntExact",
-                    "kind": "normal",
-                    "params": [{"name": "Value", "type": {"kind": "int32"}}],
-                    "metadata": {"CPP_Default_Value": "2"}
-                }
-            ]
-        }],
-        "structs": [],
-        "enums": []
-    });
+    let shard = snapshot(vec![class(
+        "UFloatDefaultFixture",
+        "/Script/RurealFixture.FloatDefaultFixture",
+        Vec::new(),
+        vec![
+            // 2^24: the last integer boundary whose neighbours are still
+            // exactly representable in f32.
+            defaulted_scalar_function("F32Exact", "Float", "16777216"),
+            // 2^24 + 1 rounds to 16777216 in f32 and must stay explicit.
+            defaulted_scalar_function("F32Rounded", "Float", "16777217"),
+            defaulted_scalar_function("F32NegativeRounded", "Float", "-16777217"),
+            // The same token is exact in f64, so the destination type, not
+            // the token alone, decides whether the value is faithful.
+            defaulted_scalar_function("F64Exact", "Double", "16777217"),
+            // 2^53 is the last consecutive integer f64 represents exactly.
+            defaulted_scalar_function("F64BoundaryExact", "Double", "9007199254740992"),
+            defaulted_scalar_function("F64Rounded", "Double", "9007199254740993"),
+            // Larger than u64 and not f64-exact either: rejected explicitly
+            // instead of being emitted as a rounded literal.
+            defaulted_scalar_function("F64HugeUnsigned", "Double", "18446744073709551615"),
+            // Non-integral spellings keep their existing interpretation.
+            defaulted_scalar_function("DecimalFloat", "Float", "1.5"),
+            // Signed zero is exactly representable and must keep its sign.
+            defaulted_scalar_function("SignedZero", "Float", "-0"),
+            // Ambiguous leading-zero digits stay rejected.
+            defaulted_scalar_function("LeadingZero", "Float", "010"),
+            // Integer destinations keep their existing behavior.
+            defaulted_scalar_function("IntExact", "Int32", "2"),
+        ],
+    )]);
     fs::write(directory.0.join("FloatDefaults.rureal.json"), shard.to_string())
         .expect("write float defaults shard");
     let output = directory.0.join("generated.rs");
@@ -154,18 +105,18 @@ fn integral_cpp_defaults_never_round_into_float_parameters() {
         source.contains("pub fn f32_exact_with_defaults(&self) -> Option<()>"),
         "exact f32 default lost its convenience entry"
     );
-    assert!(source.contains("self.f32_exact(16777216.0_f32)"));
+    assert!(source.contains("self.try_f32_exact(16777216.0_f32)"));
     assert!(source.contains("pub fn f64_exact_with_defaults(&self) -> Option<()>"));
-    assert!(source.contains("self.f64_exact(16777217.0_f64)"));
+    assert!(source.contains("self.try_f64_exact(16777217.0_f64)"));
     assert!(source.contains("pub fn f64_boundary_exact_with_defaults(&self) -> Option<()>"));
 
     // Non-integral and signed-zero spellings are unchanged.
     assert!(source.contains("pub fn decimal_float_with_defaults(&self) -> Option<()>"));
-    assert!(source.contains("self.decimal_float(1.5_f32)"));
+    assert!(source.contains("self.try_decimal_float(1.5_f32)"));
     assert!(source.contains("pub fn signed_zero_with_defaults(&self) -> Option<()>"));
-    assert!(source.contains("self.signed_zero(-0.0_f32)"));
+    assert!(source.contains("self.try_signed_zero(-0.0_f32)"));
     assert!(source.contains("pub fn int_exact_with_defaults(&self) -> Option<()>"));
-    assert!(source.contains("self.int_exact(2_i32)"));
+    assert!(source.contains("self.try_int_exact(2_i32)"));
 
     // Rounding, overflow and ambiguity produce no convenience entry.
     for wrapper in [

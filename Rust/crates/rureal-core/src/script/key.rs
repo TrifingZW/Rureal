@@ -6,6 +6,7 @@
 use rureal_sys as sys;
 
 use crate::script::class::StructSync;
+use crate::script::dynamic;
 use crate::script::name::FName;
 use crate::script::structure;
 use crate::script::value::{Path, RurealValue};
@@ -157,8 +158,27 @@ impl StructSync for FKey {
         self.key_name = FName::new(structure::get_name(object_id, property_name, "KeyName"));
     }
 
+    fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+        let Some(key_name) = dynamic::try_read_field::<FName>(object_id, property_name, "KeyName")
+        else {
+            return false;
+        };
+        self.key_name = key_name;
+        true
+    }
+
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
         let _ = structure::set_name(object_id, property_name, "KeyName", self.key_name.as_str());
+    }
+
+    fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        dynamic::try_write_field_string(
+            object_id,
+            property_name,
+            "KeyName",
+            sys::SCRIPT_TYPE_NAME,
+            self.key_name.as_str(),
+        )
     }
 }
 
@@ -171,6 +191,10 @@ impl RurealValue for FKey {
         Self::from_name(FName::read_property(object_id, &path.with_field("KeyName")))
     }
 
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        FName::try_read_property(object_id, &path.with_field("KeyName")).map(Self::from_name)
+    }
+
     fn write_property(&self, object_id: u64, path: &Path) {
         self.key_name.write_property(object_id, &path.with_field("KeyName"));
     }
@@ -179,6 +203,133 @@ impl RurealValue for FKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CStr;
+    use std::sync::LazyLock;
+
+    use crate::binds::{ReflectionBinds, delegate_test_support::with_reflection};
+
+    unsafe extern "C" fn path_read(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        out: *mut sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if out.is_null()
+            || path.is_null()
+            || kind != sys::SCRIPT_TYPE_NAME
+            || mode != sys::VALUE_MODE_TEXT as u32
+        {
+            return false;
+        }
+        let text: &[u8] = {
+            // SAFETY: The host lends a live path and writes only into the provided payload.
+            unsafe {
+                let path = &*path;
+                let field = if path.field.is_null() {
+                    ""
+                } else {
+                    match CStr::from_ptr(path.field).to_str() {
+                        Ok(field) => field,
+                        Err(_) => return false,
+                    }
+                };
+                if field != "KeyName" {
+                    return false;
+                }
+                match object_id {
+                    1 => b"",
+                    2 => b"SpaceBar",
+                    _ => return false,
+                }
+            }
+        };
+        // SAFETY: The host lends a writable payload whose out_text is backed by capacity bytes.
+        unsafe {
+            let out = &mut *out;
+            if !out.out_text.is_null() {
+                if out.capacity <= text.len() as i32 {
+                    return false;
+                }
+                core::ptr::copy_nonoverlapping(
+                    text.as_ptr(),
+                    out.out_text.cast::<u8>(),
+                    text.len(),
+                );
+            }
+            out.text_length = text.len() as i32;
+        }
+        true
+    }
+
+    unsafe extern "C" fn path_write(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        payload: *const sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if object_id != 2
+            || path.is_null()
+            || payload.is_null()
+            || kind != sys::SCRIPT_TYPE_NAME
+            || mode != sys::VALUE_MODE_TEXT as u32
+        {
+            return false;
+        }
+        // SAFETY: The host lends a live path and reads only the provided payload.
+        unsafe {
+            let path = &*path;
+            let field = if path.field.is_null() {
+                ""
+            } else {
+                match CStr::from_ptr(path.field).to_str() {
+                    Ok(field) => field,
+                    Err(_) => return false,
+                }
+            };
+            field == "KeyName" && !(*payload).text.is_null()
+        }
+    }
+
+    static REFLECTION: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+        let mut reflection = ReflectionBinds::unused_for_test();
+        reflection.value_codec_reflection_path_read = path_read;
+        reflection.value_codec_reflection_path_write = path_write;
+        reflection
+    });
+
+    #[test]
+    fn try_read_property_distinguishes_values_and_failures() {
+        with_reflection(&REFLECTION, || {
+            let path = Path::new("Key");
+            assert_eq!(FKey::try_read_property(1, &path), Some(FKey::default()));
+            assert_eq!(FKey::try_read_property(2, &path), Some(FKey::new("SpaceBar")));
+            assert_eq!(FKey::try_read_property(3, &path), None);
+            assert_eq!(FKey::read_property(3, &path), FKey::default());
+        });
+    }
+
+    #[test]
+    fn checked_sync_accepts_empty_key_and_reports_host_failures() {
+        with_reflection(&REFLECTION, || {
+            let mut key = FKey::new("Old");
+            assert!(key.try_sync_from_host(1, "Key"));
+            assert_eq!(key, FKey::default());
+            assert!(key.try_sync_from_host(2, "Key"));
+            assert_eq!(key, FKey::new("SpaceBar"));
+            assert!(!key.try_sync_from_host(3, "Key"));
+            assert_eq!(key, FKey::new("SpaceBar"));
+            assert!(key.try_sync_to_host(2, "Key"));
+            assert!(!key.try_sync_to_host(3, "Key"));
+        });
+    }
 
     #[test]
     fn empty_and_valid_track_name() {

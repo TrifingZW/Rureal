@@ -130,18 +130,21 @@ fn write_keyed_bindings(out: &Path) {
         "reflection_bindings_reference_pool.inl",
         "reflection_bindings_host.inl",
         "reflection_bindings_instance_table.inl",
-        "reflection_bindings_path.inl",
-        "reflection_bindings_structs.inl",
         "reflection_bindings_test.inl",
         "reflection_bindings_ureflection.inl",
     ];
     const SCHEMAS: &[&str] = &[
         "keyed_bindings_freferencepool.inl",
         "keyed_bindings_rsscript.inl",
-        "keyed_bindings_rsscript_containers.inl",
-        "keyed_bindings_rsscript_delegates.inl",
+        "keyed_bindings_rsscript_cells.inl",
+        "keyed_bindings_rsscript_codec.inl",
+        "keyed_bindings_rsscript_handles.inl",
         "keyed_bindings_rsscript_path.inl",
-        "keyed_bindings_rsscript_structs.inl",
+        "keyed_bindings_rsscript_pathcells.inl",
+        "keyed_bindings_rsscript_pathcontainercells.inl",
+        "keyed_bindings_rsscript_framecells.inl",
+        "keyed_bindings_rsscript_containercells.inl",
+        "keyed_bindings_rsscript_delegatecells.inl",
         "keyed_bindings_rurealhost.inl",
         "keyed_bindings_ureflection.inl",
         "keyed_bindings_ururealassetmanager.inl",
@@ -406,12 +409,7 @@ fn write_binding_policy(
         } else {
             // These bindings gate host capability at preflight time but have no
             // Rust call site yet; keep them required and silence only the field.
-            let unused = matches!(
-                *field,
-                "is_param_array_optional_set"
-                    | "is_param_map_value_optional_set"
-                    | "is_param_set_element_optional_set"
-            );
+            let unused = false;
             let attribute = if unused {
                 "#[allow(dead_code)] "
             } else {

@@ -5,7 +5,7 @@
 	/**
 	 * 将生成的 Rust 蓝图资产呈现为只读的 "Rust Class" 资产。
 	 */
-	class FRsAssetTypeActions_Blueprint : public FAssetTypeActions_Blueprint
+	class RUREALEDITOR_API FRsAssetTypeActions_Blueprint : public FAssetTypeActions_Blueprint
 	{
 	public:
 		virtual FText GetName() const override;

@@ -181,11 +181,18 @@ impl RurealValue for FName {
     const KIND: u32 = sys::SCRIPT_TYPE_NAME;
 
     fn read_property(object_id: u64, path: &Path) -> Self {
-        Self(access::get_element_string(object_id, path, 0, Self::KIND, SIDE_VALUE))
+        Self(
+            access::try_get_element_string(object_id, path, 0, Self::KIND, SIDE_VALUE)
+                .unwrap_or_default(),
+        )
+    }
+
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        access::try_get_element_string(object_id, path, 0, Self::KIND, SIDE_VALUE).map(Self)
     }
 
     fn write_property(&self, object_id: u64, path: &Path) {
-        let _ = access::set_element_string(object_id, path, 0, Self::KIND, SIDE_VALUE, &self.0);
+        let _ = access::try_set_element_string(object_id, path, 0, Self::KIND, SIDE_VALUE, &self.0);
     }
 
     fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {
@@ -203,6 +210,79 @@ impl ToOwnedScriptValue for FName {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::ffi::CStr;
+    use std::sync::LazyLock;
+
+    use crate::binds::{ReflectionBinds, delegate_test_support::with_reflection};
+
+    unsafe extern "C" fn path_read(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        out: *mut sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if out.is_null()
+            || path.is_null()
+            || kind != sys::SCRIPT_TYPE_NAME
+            || mode != sys::VALUE_MODE_TEXT as u32
+        {
+            return false;
+        }
+        let text: &[u8] = match object_id {
+            1 => b"Player",
+            2 => b"",
+            _ => return false,
+        };
+        // SAFETY: The host lends a live path and writes only into the provided payload.
+        unsafe {
+            let path = &*path;
+            let field = if path.field.is_null() {
+                ""
+            } else {
+                match CStr::from_ptr(path.field).to_str() {
+                    Ok(field) => field,
+                    Err(_) => return false,
+                }
+            };
+            if field != "DisplayName" {
+                return false;
+            }
+            let out = &mut *out;
+            if !out.out_text.is_null() {
+                if out.capacity <= text.len() as i32 {
+                    return false;
+                }
+                core::ptr::copy_nonoverlapping(
+                    text.as_ptr(),
+                    out.out_text.cast::<u8>(),
+                    text.len(),
+                );
+            }
+            out.text_length = text.len() as i32;
+        }
+        true
+    }
+
+    static REFLECTION: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+        let mut reflection = ReflectionBinds::unused_for_test();
+        reflection.value_codec_reflection_path_read = path_read;
+        reflection
+    });
+
+    #[test]
+    fn try_read_property_distinguishes_values_and_failures() {
+        with_reflection(&REFLECTION, || {
+            let path = Path::new("Value").with_field("DisplayName");
+            assert_eq!(FName::try_read_property(1, &path), Some(FName::new("Player")));
+            assert_eq!(FName::try_read_property(2, &path), Some(FName::new("")));
+            assert_eq!(FName::try_read_property(3, &path), None);
+            assert_eq!(FName::read_property(3, &path), FName::default());
+        });
+    }
 
     #[test]
     fn equality_and_hashing_ignore_ascii_case() {

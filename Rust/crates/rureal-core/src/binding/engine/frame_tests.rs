@@ -13,7 +13,7 @@ struct Host {
     descriptions: usize,
     invalidate_on_describe: bool,
     misalign: bool,
-    storage: Option<Box<[u64; 2]>>,
+    storage: Option<Box<[u64; 3]>>,
     id: u64,
     releases: usize,
     wrong_leaf: bool,
@@ -25,9 +25,16 @@ struct Host {
     number_reads: Option<Vec<f64>>,
     bits_reads: Option<Vec<u64>>,
     object_reads: Option<Vec<u64>>,
+    text_reads: Option<Vec<String>>,
     fail_number_entry: Option<i32>,
     fail_bits_entry: Option<i32>,
     fail_object_entry: Option<i32>,
+    fail_read_entry: Option<i32>,
+    read_error_code: Option<i32>,
+    read_error_index: Option<i32>,
+    fail_length: bool,
+    frame_size: Option<i32>,
+    return_offset: Option<i32>,
     expected_kind: Option<u32>,
     retire_on_write: bool,
 }
@@ -76,12 +83,14 @@ unsafe extern "C" fn describe(
     if function != signature().cast_const() || count != 2 {
         return -1;
     }
+    let (size, return_offset) =
+        HOST.with_borrow(|h| (h.frame_size.unwrap_or(16), h.return_offset.unwrap_or(-1)));
     // SAFETY: The named protocol supplies two terminated names and five output words.
     unsafe {
         if CStr::from_ptr(*names) != c"AB" || CStr::from_ptr(*names.add(1)) != c"C" {
             return -3;
         }
-        out.cast::<[i32; 5]>().write([16, 8, -1, 0, 8]);
+        out.cast::<[i32; 5]>().write([size, 8, return_offset, 0, 8]);
     }
     0
 }
@@ -95,14 +104,14 @@ unsafe extern "C" fn create(
     HOST.with_borrow_mut(|h| {
         if h.storage.is_some()
             || function != signature().cast_const()
-            || (size, alignment) != (16, 8)
+            || (size, alignment) != (h.frame_size.unwrap_or(16), 8)
         {
             return ptr::null_mut();
         }
         h.id += 1;
         // SAFETY: The frame protocol requires a writable ID output.
         unsafe { id.write(h.id) };
-        let base = h.storage.insert(Box::new([0; 2])).as_mut_ptr().cast::<u8>();
+        let base = h.storage.insert(Box::new([0; 3])).as_mut_ptr().cast::<u8>();
         base.wrapping_add(h.misalign as usize).cast()
     })
 }
@@ -265,8 +274,185 @@ unsafe extern "C" fn array_length(_: *mut u8, _: *mut c_void, _: i32) -> i32 {
             .map(|values| values.len() as i32)
             .or_else(|| h.bits_reads.as_ref().map(|values| values.len() as i32))
             .or_else(|| h.object_reads.as_ref().map(|values| values.len() as i32))
+            .or_else(|| h.text_reads.as_ref().map(|values| values.len() as i32))
             .unwrap_or(0)
     })
+}
+
+unsafe fn report_read_error(error: *mut sys::RsValueError) {
+    if error.is_null() {
+        return;
+    }
+    let (code, index) = HOST.with_borrow(|h| {
+        (
+            h.read_error_code.unwrap_or(sys::RESULT_INVALID_ARGUMENT),
+            h.read_error_index.unwrap_or(-1),
+        )
+    });
+    // SAFETY: The caller supplies a writable error and the message is a static literal.
+    unsafe {
+        (*error).code = code;
+        (*error).message = c"mock host element read failed".as_ptr();
+        (*error).index = index;
+    }
+}
+
+unsafe extern "C" fn frame_cell_read(
+    params: *mut u8,
+    function: *mut c_void,
+    _: *mut u8,
+    target: u32,
+    param_index: i32,
+    entry: i32,
+    access: u32,
+    kind: u32,
+    mode: u32,
+    out: *mut sys::RsValuePayload,
+    error: *mut sys::RsValueError,
+) -> bool {
+    unsafe {
+        if !matches!(target, cell::FRAME_TARGET_PARAM | cell::FRAME_TARGET_RETURN)
+            || !matches!(
+                access,
+                cell::FRAME_ACCESS_ARRAY
+                    | cell::FRAME_ACCESS_MAP_KEY
+                    | cell::FRAME_ACCESS_MAP_VALUE
+                    | cell::FRAME_ACCESS_SET
+            )
+            || out.is_null()
+        {
+            return false;
+        }
+        if HOST.with_borrow(|h| h.fail_read_entry == Some(entry)) {
+            report_read_error(error);
+            return false;
+        }
+        match mode {
+            cell::MODE_NUMBER => {
+                let value = get_number(params, function, param_index, entry, kind);
+                // SAFETY: The caller supplies a writable payload.
+                unsafe { (*out).number = value };
+                true
+            }
+            cell::MODE_BITS => {
+                let value = get_bits(params, function, param_index, entry, kind);
+                // SAFETY: The caller supplies a writable payload.
+                unsafe { (*out).bits = value };
+                true
+            }
+            cell::MODE_OBJECT => {
+                let value = get_object(params, function, param_index, entry);
+                // SAFETY: The caller supplies a writable payload.
+                unsafe { (*out).object_id = value };
+                true
+            }
+            cell::MODE_TEXT => {
+                let text = HOST.with_borrow(|h| {
+                    h.text_reads
+                        .as_ref()
+                        .and_then(|values| values.get(entry as usize))
+                        .cloned()
+                        .unwrap_or_default()
+                });
+                // SAFETY: The caller supplies a writable payload and its output buffer is
+                // written only when the host-declared capacity exceeds the byte length.
+                unsafe {
+                    (*out).text_length = text.len() as i32;
+                    if !(*out).out_text.is_null() && (*out).capacity > text.len() as i32 {
+                        ptr::copy_nonoverlapping(
+                            text.as_ptr(),
+                            (*out).out_text.cast::<u8>(),
+                            text.len(),
+                        );
+                        *(*out).out_text.cast::<u8>().add(text.len()) = 0;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+unsafe extern "C" fn frame_cell_write(
+    params: *mut u8,
+    function: *mut c_void,
+    _: *mut u8,
+    target: u32,
+    param_index: i32,
+    entry: i32,
+    access: u32,
+    kind: u32,
+    mode: u32,
+    payload: *const sys::RsValuePayload,
+    _: *mut sys::RsValueError,
+) -> bool {
+    unsafe {
+        if target != cell::FRAME_TARGET_PARAM
+            || access != cell::FRAME_ACCESS_ARRAY
+            || payload.is_null()
+        {
+            return false;
+        }
+        // SAFETY: The caller supplies a readable payload for the synchronous call.
+        let payload = unsafe { &*payload };
+        match mode {
+            cell::MODE_NUMBER => {
+                set_number(params, function, param_index, entry, kind, payload.number)
+            }
+            cell::MODE_BITS => set_bits(params, function, param_index, entry, kind, payload.bits),
+            cell::MODE_TEXT => set_string(params, function, param_index, entry, payload.text),
+            cell::MODE_OBJECT => {
+                set_object(params, function, param_index, entry, payload.object_id)
+            }
+            _ => false,
+        }
+    }
+}
+
+unsafe extern "C" fn frame_container_op(
+    params: *mut u8,
+    function: *mut c_void,
+    _: *mut u8,
+    target: u32,
+    param_index: i32,
+    op: u32,
+    access: u32,
+    length: i32,
+    _: *const crate::script::ScriptValue,
+    _: *const crate::script::ScriptValue,
+    out_count: *mut i32,
+    error: *mut sys::RsValueError,
+) -> bool {
+    unsafe {
+        if !matches!(target, cell::FRAME_TARGET_PARAM | cell::FRAME_TARGET_RETURN)
+            || !matches!(
+                access,
+                cell::FRAME_ACCESS_ARRAY
+                    | cell::FRAME_ACCESS_MAP_KEY
+                    | cell::FRAME_ACCESS_MAP_VALUE
+                    | cell::FRAME_ACCESS_SET
+            )
+        {
+            return false;
+        }
+        match op {
+            cell::FRAME_CONTAINER_OP_LENGTH => {
+                if HOST.with_borrow(|h| h.fail_length) {
+                    report_read_error(error);
+                    return false;
+                }
+                let count = array_length(params, function, param_index);
+                if !out_count.is_null() {
+                    // SAFETY: The caller supplies a writable count output.
+                    unsafe { *out_count = count };
+                }
+                true
+            }
+            cell::FRAME_CONTAINER_OP_RESIZE => resize(params, function, param_index, length),
+            _ => false,
+        }
+    }
 }
 
 static BINDS: LazyLock<DelegateTestBinds> = LazyLock::new(|| {
@@ -276,15 +462,9 @@ static BINDS: LazyLock<DelegateTestBinds> = LazyLock::new(|| {
     reflection.find_class = find_class;
     reflection.find_function = find_function;
     reflection.get_param_flags = Some(flags);
-    reflection.resize_param_array = resize;
-    reflection.set_param_array_string = set_string;
-    reflection.get_param_array_length = array_length;
-    reflection.set_param_array_number = set_number;
-    reflection.get_param_array_number = get_number;
-    reflection.set_param_array_bits = set_bits;
-    reflection.get_param_array_bits = get_bits;
-    reflection.set_param_array_object = set_object;
-    reflection.get_param_array_object = get_object;
+    reflection.value_codec_frame_cell_read = Some(frame_cell_read);
+    reflection.value_codec_frame_cell_write = Some(frame_cell_write);
+    reflection.value_codec_frame_container_op = Some(frame_container_op);
     DelegateTestBinds {
         reflection,
         describe,
@@ -632,6 +812,411 @@ fn bulk_array_empty_kind_and_first_rejection_boundaries_hold() {
                     HOST.with_borrow(|h| (h.numbers.len(), h.bits.len(), h.objects.len())),
                     written
                 );
+            });
+        }
+    });
+}
+
+fn assert_host_element_error<T: core::fmt::Debug>(result: ScriptResult<T>) {
+    let error = result.expect_err("checked container read must fail");
+    assert_eq!(error.code(), ScriptErrorCode::InvalidArgument);
+    let context = error.context().expect("error context");
+    assert!(
+        context.message.contains("mock host element read failed"),
+        "missing host message: {}",
+        context.message
+    );
+    assert!(context.message.contains("index 3"), "missing host index: {}", context.message);
+}
+
+#[test]
+fn checked_container_reads_preserve_host_failures_over_defaults() {
+    let _cache_guard = reuse::test_cache_guard();
+    with_bindings(&BINDS, || {
+        for enabled in [false, true] {
+            reuse::with_mode(enabled, || {
+                HOST.set(Host {
+                    generation: 1301,
+                    expected_kind: Some(sys::SCRIPT_TYPE_INT32),
+                    number_reads: Some(vec![0.0]),
+                    bits_reads: Some(vec![0]),
+                    object_reads: Some(vec![0]),
+                    text_reads: Some(vec![String::new()]),
+                    fail_read_entry: Some(0),
+                    read_error_code: Some(sys::RESULT_INVALID_ARGUMENT),
+                    read_error_index: Some(3),
+                    ..Host::default()
+                });
+                let layout = FunctionLayout::resolve_with_directions(
+                    "CheckedReadFixture",
+                    "Array",
+                    &["AB", "C"],
+                    &[0, 0],
+                )
+                .unwrap();
+                let frame = CallBuffer::new(&layout).unwrap();
+                assert!(frame.is_current());
+
+                assert_host_element_error(frame.param_array_number_checked(
+                    0,
+                    0,
+                    sys::SCRIPT_TYPE_INT32,
+                ));
+                assert_host_element_error(frame.param_array_bits_checked(
+                    0,
+                    0,
+                    sys::SCRIPT_TYPE_INT64,
+                ));
+                assert_host_element_error(frame.param_array_object_checked(0, 0));
+                assert_host_element_error(frame.param_array_string_checked(0, 0));
+                assert_host_element_error(frame.param_map_key_number_checked(
+                    0,
+                    0,
+                    sys::SCRIPT_TYPE_INT32,
+                ));
+                assert_host_element_error(frame.param_map_key_bits_checked(
+                    0,
+                    0,
+                    sys::SCRIPT_TYPE_INT64,
+                ));
+                assert_host_element_error(frame.param_map_key_object_checked(0, 0));
+                assert_host_element_error(frame.param_map_key_string_checked(0, 0));
+                assert_host_element_error(frame.param_map_value_number_checked(
+                    0,
+                    0,
+                    sys::SCRIPT_TYPE_INT32,
+                ));
+                assert_host_element_error(frame.param_map_value_bits_checked(
+                    0,
+                    0,
+                    sys::SCRIPT_TYPE_INT64,
+                ));
+                assert_host_element_error(frame.param_map_value_object_checked(0, 0));
+                assert_host_element_error(frame.param_map_value_string_checked(0, 0));
+                assert_host_element_error(frame.param_set_element_number_checked(
+                    0,
+                    0,
+                    sys::SCRIPT_TYPE_INT32,
+                ));
+                assert_host_element_error(frame.param_set_element_bits_checked(
+                    0,
+                    0,
+                    sys::SCRIPT_TYPE_INT64,
+                ));
+                assert_host_element_error(frame.param_set_element_object_checked(0, 0));
+                assert_host_element_error(frame.param_set_element_string_checked(0, 0));
+
+                assert_eq!(frame.param_array_number(0, 0, sys::SCRIPT_TYPE_INT32), 0.0);
+                assert_eq!(frame.param_array_bits(0, 0, sys::SCRIPT_TYPE_INT64), 0);
+                assert_eq!(frame.param_array_object(0, 0), 0);
+                assert_eq!(frame.param_array_string(0, 0), None);
+                assert_eq!(frame.param_map_key_number(0, 0, sys::SCRIPT_TYPE_INT32), 0.0);
+                assert_eq!(frame.param_map_key_string(0, 0), None);
+                assert_eq!(frame.param_set_element_object(0, 0), 0);
+                drop(frame);
+
+                HOST.with_borrow_mut(|h| {
+                    h.generation = 1302;
+                    h.frame_size = Some(24);
+                    h.return_offset = Some(16);
+                });
+                let return_layout = FunctionLayout::resolve_with_directions(
+                    "CheckedReturnFixture",
+                    "Array",
+                    &["AB", "C"],
+                    &[0, 0],
+                )
+                .unwrap();
+                assert_eq!(return_layout.return_offset(), 16);
+                let frame = CallBuffer::new(&return_layout).unwrap();
+                assert!(frame.is_current());
+                assert_host_element_error(frame.return_array_number_checked(
+                    &return_layout,
+                    0,
+                    sys::SCRIPT_TYPE_INT32,
+                ));
+                assert_host_element_error(frame.return_array_bits_checked(
+                    &return_layout,
+                    0,
+                    sys::SCRIPT_TYPE_INT64,
+                ));
+                assert_host_element_error(frame.return_array_object_checked(&return_layout, 0));
+                assert_host_element_error(frame.return_array_string_checked(&return_layout, 0));
+                assert_host_element_error(frame.return_map_number_checked(
+                    &return_layout,
+                    0,
+                    sys::SCRIPT_TYPE_INT32,
+                    true,
+                ));
+                assert_host_element_error(frame.return_map_bits_checked(
+                    &return_layout,
+                    0,
+                    sys::SCRIPT_TYPE_INT64,
+                    true,
+                ));
+                assert_host_element_error(frame.return_map_object_checked(&return_layout, 0, true));
+                assert_host_element_error(frame.return_map_string_checked(&return_layout, 0, true));
+                assert_host_element_error(frame.return_map_number_checked(
+                    &return_layout,
+                    0,
+                    sys::SCRIPT_TYPE_INT32,
+                    false,
+                ));
+                assert_host_element_error(frame.return_map_bits_checked(
+                    &return_layout,
+                    0,
+                    sys::SCRIPT_TYPE_INT64,
+                    false,
+                ));
+                assert_host_element_error(frame.return_map_object_checked(
+                    &return_layout,
+                    0,
+                    false,
+                ));
+                assert_host_element_error(frame.return_map_string_checked(
+                    &return_layout,
+                    0,
+                    false,
+                ));
+                assert_host_element_error(frame.return_set_element_number_checked(
+                    &return_layout,
+                    0,
+                    sys::SCRIPT_TYPE_INT32,
+                ));
+                assert_host_element_error(frame.return_set_element_bits_checked(
+                    &return_layout,
+                    0,
+                    sys::SCRIPT_TYPE_INT64,
+                ));
+                assert_host_element_error(
+                    frame.return_set_element_object_checked(&return_layout, 0),
+                );
+                assert_host_element_error(
+                    frame.return_set_element_string_checked(&return_layout, 0),
+                );
+                assert_eq!(
+                    frame.return_array_number(&return_layout, 0, sys::SCRIPT_TYPE_INT32),
+                    0.0
+                );
+                assert_eq!(frame.return_set_element_string(&return_layout, 0), None);
+            });
+        }
+    });
+}
+
+#[test]
+fn checked_container_reads_accept_zero_empty_string_and_empty_containers() {
+    use crate::script::types::{ScalarKind, ScriptFrameValue, ScriptShape, StringEncoding};
+
+    static INT_SHAPE: ScriptShape = ScriptShape::scalar(ScalarKind::Int32);
+    static INT_ARRAY: ScriptShape = ScriptShape::array(&INT_SHAPE);
+    static STRING_SHAPE: ScriptShape = ScriptShape::string(StringEncoding::FString);
+    static STRING_ARRAY: ScriptShape = ScriptShape::array(&STRING_SHAPE);
+
+    let _cache_guard = reuse::test_cache_guard();
+    with_bindings(&BINDS, || {
+        for enabled in [false, true] {
+            reuse::with_mode(enabled, || {
+                HOST.set(Host {
+                    generation: 1401,
+                    expected_kind: Some(sys::SCRIPT_TYPE_INT32),
+                    number_reads: Some(vec![0.0]),
+                    bits_reads: Some(vec![0]),
+                    object_reads: Some(vec![0]),
+                    text_reads: Some(vec![String::new()]),
+                    ..Host::default()
+                });
+                let layout = FunctionLayout::resolve_with_directions(
+                    "CheckedZeroFixture",
+                    "Array",
+                    &["AB", "C"],
+                    &[0, 0],
+                )
+                .unwrap();
+                let frame = CallBuffer::new(&layout).unwrap();
+
+                assert_eq!(
+                    frame
+                        .param_array_number_checked(0, 0, sys::SCRIPT_TYPE_INT32)
+                        .expect("zero number"),
+                    0.0
+                );
+                assert_eq!(
+                    frame
+                        .param_array_bits_checked(0, 0, sys::SCRIPT_TYPE_INT64)
+                        .expect("zero bits"),
+                    0
+                );
+                assert_eq!(frame.param_array_object_checked(0, 0).expect("zero object"), 0);
+                assert_eq!(
+                    frame.param_array_string_checked(0, 0).expect("empty string"),
+                    String::new()
+                );
+                assert_eq!(
+                    frame
+                        .param_map_value_number_checked(0, 0, sys::SCRIPT_TYPE_INT32)
+                        .expect("map zero"),
+                    0.0
+                );
+                assert_eq!(
+                    frame
+                        .param_set_element_bits_checked(0, 0, sys::SCRIPT_TYPE_INT64)
+                        .expect("set zero"),
+                    0
+                );
+                assert_eq!(
+                    frame.param_set_element_string_checked(0, 0).expect("set empty string"),
+                    String::new()
+                );
+
+                let numbers = <crate::RsArray<i32> as ScriptFrameValue>::read_frame_out(
+                    &frame, 0, 0, &INT_ARRAY,
+                )
+                .expect("zero element array succeeds");
+                assert_eq!(numbers.as_slice(), &[0]);
+
+                HOST.with_borrow_mut(|h| {
+                    h.number_reads = Some(Vec::new());
+                    h.fail_read_entry = Some(0);
+                });
+                let empty = <crate::RsArray<i32> as ScriptFrameValue>::read_frame_out(
+                    &frame, 0, 0, &INT_ARRAY,
+                )
+                .expect("empty array succeeds without reading elements");
+                assert!(empty.is_empty());
+
+                HOST.with_borrow_mut(|h| {
+                    h.expected_kind = Some(sys::SCRIPT_TYPE_STRING);
+                    h.number_reads = None;
+                    h.bits_reads = None;
+                    h.object_reads = None;
+                    h.text_reads = Some(vec![String::new()]);
+                    h.fail_read_entry = None;
+                });
+                let strings = <crate::RsArray<String> as ScriptFrameValue>::read_frame_out(
+                    &frame,
+                    0,
+                    0,
+                    &STRING_ARRAY,
+                )
+                .expect("empty string element succeeds");
+                assert_eq!(strings.as_slice(), &[String::new()]);
+
+                HOST.with_borrow_mut(|h| {
+                    h.expected_kind = Some(sys::SCRIPT_TYPE_INT32);
+                    h.number_reads = Some(vec![7.0, 8.0]);
+                    h.bits_reads = None;
+                    h.object_reads = None;
+                    h.text_reads = None;
+                    h.fail_read_entry = Some(1);
+                    h.read_error_code = Some(sys::RESULT_INVALID_ARGUMENT);
+                    h.read_error_index = Some(3);
+                });
+                let err = <crate::RsArray<i32> as ScriptFrameValue>::read_frame_out(
+                    &frame, 0, 0, &INT_ARRAY,
+                )
+                .expect_err("host rejection must not become a default element");
+                assert_eq!(err.code(), ScriptErrorCode::InvalidArgument);
+                assert!(err.context().is_some_and(|context| {
+                    context.message.contains("mock host element read failed")
+                }));
+            });
+        }
+    });
+}
+
+#[test]
+fn bulk_array_into_checked_rejects_length_and_element_failures() {
+    let _cache_guard = reuse::test_cache_guard();
+    with_bindings(&BINDS, || {
+        for enabled in [false, true] {
+            reuse::with_mode(enabled, || {
+                HOST.set(Host {
+                    generation: 1501,
+                    expected_kind: Some(sys::SCRIPT_TYPE_INT32),
+                    number_reads: Some(vec![7.0, 8.0]),
+                    ..Host::default()
+                });
+                let layout = FunctionLayout::resolve_with_directions(
+                    "BulkReadFixture",
+                    "Array",
+                    &["AB", "C"],
+                    &[0, 0],
+                )
+                .unwrap();
+                let frame = CallBuffer::new(&layout).unwrap();
+
+                let mut numbers = [0.0; 3];
+                assert_eq!(
+                    frame.param_array_numbers_into(0, sys::SCRIPT_TYPE_INT32, &mut numbers),
+                    Some(2)
+                );
+                let mut numbers = [9.0; 3];
+                HOST.with_borrow_mut(|h| {
+                    h.fail_read_entry = Some(1);
+                    h.read_error_code = Some(sys::RESULT_INVALID_ARGUMENT);
+                    h.read_error_index = Some(3);
+                });
+                assert_eq!(
+                    frame.param_array_numbers_into(0, sys::SCRIPT_TYPE_INT32, &mut numbers),
+                    None
+                );
+                assert_eq!(numbers, [7.0, 9.0, 9.0]);
+                assert_host_element_error(frame.param_array_numbers_into_checked(
+                    0,
+                    sys::SCRIPT_TYPE_INT32,
+                    &mut numbers,
+                ));
+
+                HOST.with_borrow_mut(|h| {
+                    h.expected_kind = Some(sys::SCRIPT_TYPE_INT64);
+                    h.number_reads = None;
+                    h.bits_reads = Some(vec![15, 16]);
+                });
+                let mut bits = [9; 3];
+                assert_eq!(frame.param_array_bits_into(0, sys::SCRIPT_TYPE_INT64, &mut bits), None);
+                assert_eq!(bits, [15, 9, 9]);
+                assert_host_element_error(frame.param_array_bits_into_checked(
+                    0,
+                    sys::SCRIPT_TYPE_INT64,
+                    &mut bits,
+                ));
+
+                HOST.with_borrow_mut(|h| {
+                    h.expected_kind = Some(sys::SCRIPT_TYPE_OBJECT);
+                    h.bits_reads = None;
+                    h.object_reads = Some(vec![11, 12]);
+                });
+                let mut objects = [9; 3];
+                assert_eq!(
+                    frame.param_array_objects_into(0, sys::SCRIPT_TYPE_OBJECT, &mut objects),
+                    None
+                );
+                assert_eq!(objects, [11, 9, 9]);
+                assert_host_element_error(frame.param_array_objects_into_checked(
+                    0,
+                    sys::SCRIPT_TYPE_OBJECT,
+                    &mut objects,
+                ));
+
+                HOST.with_borrow_mut(|h| {
+                    h.expected_kind = Some(sys::SCRIPT_TYPE_INT32);
+                    h.object_reads = None;
+                    h.number_reads = Some(vec![7.0]);
+                    h.fail_read_entry = None;
+                    h.fail_length = true;
+                });
+                let mut numbers = [3.0; 2];
+                assert_eq!(
+                    frame.param_array_numbers_into(0, sys::SCRIPT_TYPE_INT32, &mut numbers),
+                    None
+                );
+                assert_eq!(numbers, [3.0; 2]);
+                assert_host_element_error(frame.param_array_numbers_into_checked(
+                    0,
+                    sys::SCRIPT_TYPE_INT32,
+                    &mut numbers,
+                ));
             });
         }
     });

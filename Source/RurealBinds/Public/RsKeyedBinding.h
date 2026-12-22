@@ -14,6 +14,17 @@ class UObject;
 
 namespace Rureal::Interop
 {
+	namespace ValueCodec
+	{
+		struct FRsValueCodec;
+		struct FRsValueError;
+		struct FRsValueContext;
+		struct FRsValueSlot;
+		struct FRsValuePayload;
+		struct FRsValueContainerRequest;
+		struct FRsValueStructField;
+	}
+
 	struct FRsScriptAccessPath;
 	struct FRsScriptTypeDescriptor;
 	struct FRsScriptValue;

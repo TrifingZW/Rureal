@@ -22,6 +22,8 @@ pub mod hit_result;
 pub mod input;
 pub mod math;
 pub mod plane;
+#[cfg(test)]
+mod test_support;
 pub mod transform;
 
 pub use generated::*;

@@ -10,6 +10,7 @@
 #include "Net/Core/PropertyConditions/RepChangedPropertyTracker.h"
 #include "Runtime/RsObjectId.h"
 #include "Runtime/RsRuntimeHost.h"
+#include "RsHandleRegistry.h"
 #include "Rureal.h"
 #include "UObject/CoreNet.h"
 #include "UObject/GarbageCollection.h"
@@ -191,6 +192,7 @@ void URsClass::PostDuplicate(bool bDuplicateForPIE)
 {
 	Super::PostDuplicate(bDuplicateForPIE);
 	bDeferredCreation = false;
+	Rureal::Internal::BumpAllRsHandleReflectionEpochs();
 
 #if WITH_EDITOR
 	// PIE 与编辑器复制会创建新的类对象。复用源类的受管注册，使副本的实例仍能
@@ -221,6 +223,7 @@ void URsClass::PostDuplicate(bool bDuplicateForPIE)
 
 void URsClass::PurgeClass(bool bRecompilingOnLoad)
 {
+	Rureal::Internal::BumpAllRsHandleReflectionEpochs();
 	UnbindCustomReplication();
 	CustomReplicationProperties.Reset();
 	Super::PurgeClass(bRecompilingOnLoad);

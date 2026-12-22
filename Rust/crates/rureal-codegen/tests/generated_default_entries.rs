@@ -2,12 +2,19 @@
 //! `CPP_Default_*` metadata into convenience entries while keeping parameters
 //! with opaque or ambiguous defaults explicit.
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rureal_codegen::{IR_VERSION, SCHEMA_VERSION, generate};
+use rureal_codegen::generate;
 use serde_json::json;
+
+use common::{
+    class, enum_type, enumeration, ordinary_function_with_metadata, param, scalar, snapshot,
+    variant,
+};
 
 struct ScratchDirectory(PathBuf);
 
@@ -25,92 +32,83 @@ fn metadata_defaults_generate_only_faithful_convenience_entries() {
     fs::create_dir(&directory).expect("create isolated defaults fixture directory");
     let directory = ScratchDirectory(directory);
 
-    let shard = json!({
-        "schemaVersion": SCHEMA_VERSION,
-        "irVersion": IR_VERSION,
-        "classes": [{
-            "name": "UDefaultFixture",
-            "path": "/Script/RurealFixture.DefaultFixture",
-            "interfaces": [],
-            "properties": [],
-            "functions": [
-                {
-                    "name": "Configure",
-                    "kind": "normal",
-                    "params": [
-                        {"name": "Count", "type": {"kind": "int32"}},
-                        {"name": "Opaque", "type": {"kind": "string"}},
-                        {"name": "Kind", "type": {"kind": "enum", "path": "/Script/RurealFixture.EKind"}},
-                        {"name": "Scale", "type": {"kind": "float"}}
+    let kind_type = || enum_type("/Script/RurealFixture.EKind", "Int32", false);
+    let shard = snapshot(vec![
+        class(
+            "UDefaultFixture",
+            "/Script/RurealFixture.DefaultFixture",
+            Vec::new(),
+            vec![
+                ordinary_function_with_metadata(
+                    "Configure",
+                    vec![
+                        param("Count", scalar("Int32"), "in"),
+                        param("Opaque", common::string("FString"), "in"),
+                        param("Kind", kind_type(), "in"),
+                        param("Scale", scalar("Float"), "in"),
                     ],
-                    "metadata": {
+                    None,
+                    json!({
                         "CPP_Default_Opaque": "opaque",
                         "CPP_Default_Kind": "Second",
                         "CPP_Default_Scale": "1.5"
-                    }
-                },
-                {
-                    "name": "NumericKind",
-                    "kind": "normal",
-                    "params": [
-                        {"name": "Kind", "type": {"kind": "enum", "path": "/Script/RurealFixture.EKind"}}
+                    }),
+                ),
+                ordinary_function_with_metadata(
+                    "NumericKind",
+                    vec![param("Kind", kind_type(), "in")],
+                    None,
+                    json!({"CPP_Default_Kind": "2"}),
+                ),
+                ordinary_function_with_metadata(
+                    "OnlyOpaque",
+                    vec![
+                        param("Count", scalar("Int32"), "in"),
+                        param("Opaque", common::string("FString"), "in"),
                     ],
-                    "metadata": {"CPP_Default_Kind": "2"}
-                },
-                {
-                    "name": "OnlyOpaque",
-                    "kind": "normal",
-                    "params": [
-                        {"name": "Count", "type": {"kind": "int32"}},
-                        {"name": "Opaque", "type": {"kind": "string"}}
-                    ],
-                    "metadata": {"CPP_Default_Opaque": "opaque"}
-                },
-                {
-                    "name": "UnknownKind",
-                    "kind": "normal",
-                    "params": [
-                        {"name": "Kind", "type": {"kind": "enum", "path": "/Script/RurealFixture.EKind"}}
-                    ],
-                    "metadata": {"CPP_Default_Kind": "Missing"}
-                },
-                {
-                    "name": "AmbiguousLeadingZero",
-                    "kind": "normal",
-                    "params": [
-                        {"name": "Count", "type": {"kind": "int32"}}
-                    ],
-                    "metadata": {"CPP_Default_Count": "010"}
-                },
+                    None,
+                    json!({"CPP_Default_Opaque": "opaque"}),
+                ),
+                ordinary_function_with_metadata(
+                    "UnknownKind",
+                    vec![param("Kind", kind_type(), "in")],
+                    None,
+                    json!({"CPP_Default_Kind": "Missing"}),
+                ),
+                ordinary_function_with_metadata(
+                    "AmbiguousLeadingZero",
+                    vec![param("Count", scalar("Int32"), "in")],
+                    None,
+                    json!({"CPP_Default_Count": "010"}),
+                ),
                 // UHT 布尔默认值可保真解释；数字拼写无法分辨，仍保持显式。
-                {
-                    "name": "Toggle",
-                    "kind": "normal",
-                    "params": [
-                        {"name": "bUnparsed", "type": {"kind": "bool"}},
-                        {"name": "bEnabled", "type": {"kind": "bool"}}
+                ordinary_function_with_metadata(
+                    "Toggle",
+                    vec![
+                        param("bUnparsed", scalar("Bool"), "in"),
+                        param("bEnabled", scalar("Bool"), "in"),
                     ],
-                    "metadata": {
+                    None,
+                    json!({
                         "CPP_Default_bUnparsed": "1",
                         "CPP_Default_bEnabled": "True"
-                    }
-                }
-            ]
-        }],
-        "structs": [],
-        "enums": [{
-            "name": "EKind",
-            "path": "/Script/RurealFixture.EKind",
-            "underlying": "int32",
-            "flags": false,
-            "values": [
+                    }),
+                ),
+            ],
+        ),
+        enumeration(
+            "EKind",
+            "/Script/RurealFixture.EKind",
+            "Int32",
+            false,
+            vec![
                 // The exporter keeps qualified identities, while UHT writes the
                 // bare value name into `CPP_Default_*` metadata.
-                {"name": "EKind::First", "value": 0},
-                {"name": "EKind::Second", "value": 2}
-            ]
-        }]
-    });
+                variant("EKind::First", 0),
+                variant("EKind::Second", 2),
+            ],
+        ),
+    ]);
     fs::write(directory.0.join("Defaults.rureal.json"), shard.to_string())
         .expect("write defaults shard");
     let output = directory.0.join("generated.rs");
@@ -136,11 +134,11 @@ fn metadata_defaults_generate_only_faithful_convenience_entries() {
     assert!(wrapper.contains("opaque: &str"), "missing explicit opaque default: {wrapper}");
     assert!(!wrapper.contains("kind:"), "enum default was not interpreted: {wrapper}");
     assert!(!wrapper.contains("scale:"), "float default was not interpreted: {wrapper}");
-    assert!(source.contains("self.configure(count, opaque, EKind::EKind__Second, 1.5_f32)"));
+    assert!(source.contains("self.try_configure(count, opaque, EKind::EKind__Second, 1.5_f32)"));
 
     // A numeric enum default resolves through the declared value.
     assert!(source.contains("pub fn numeric_kind_with_defaults(&self) -> Option<()>"));
-    assert!(source.contains("self.numeric_kind(EKind::from_raw(2_i32))"));
+    assert!(source.contains("self.try_numeric_kind(EKind::from_raw(2_i32))"));
 
     // Opaque, unknown and ambiguous defaults keep the parameter explicit and
     // produce no convenience entry.
@@ -156,7 +154,7 @@ fn metadata_defaults_generate_only_faithful_convenience_entries() {
         source.contains("pub fn toggle(&self, b_unparsed: bool, b_enabled: bool) -> Option<()>")
     );
     assert!(source.contains("pub fn toggle_with_defaults(&self, b_unparsed: bool) -> Option<()>"));
-    assert!(source.contains("self.toggle(b_unparsed, true)"));
+    assert!(source.contains("self.try_toggle(b_unparsed, true)"));
 
     // The raw metadata stays visible even when it is not interpreted.
     assert!(source.contains("/// UHT default for \"Opaque\": CPP_Default \"opaque\"."));

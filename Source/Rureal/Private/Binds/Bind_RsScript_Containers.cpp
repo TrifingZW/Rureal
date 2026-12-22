@@ -1,6 +1,7 @@
 #include "Binds/RsScriptAccess.h"
 #include "Runtime/RsObjectId.h"
 #include "RsKeyedBinding.h"
+#include "Types/RsValueCodecBuilder.h"
 
 #include "Internal/RsRuntimeAccess.h"
 #include "Rureal.h"
@@ -15,153 +16,12 @@
 DECLARE_RUREAL_BINDER_CONTINUATION(Bind_RsScript)
 {
 using namespace Rureal::Script;
+namespace ValueCodecNs = Rureal::Interop::ValueCodec;
+// Legacy container exports keep their symbols/signatures and delegate to generic value codec primitives.
 
 	static bool CanAccessContainerStorage()
 	{
 		return IsInGameThread() && !IsGarbageCollecting() && !IsIncrementalReachabilityAnalysisPending();
-	}
-
-	FArrayProperty* FindArrayProperty(UObject* Object, const ANSICHAR* PropertyName, bool bForWrite = false)
-	{
-		if (!CanAccessContainerStorage())
-		{
-			return nullptr;
-		}
-		FProperty* Property = FindScriptProperty(Object, PropertyName);
-		return CanAccessPropertyStorage(Property, bForWrite) ? CastField<FArrayProperty>(Property) : nullptr;
-	}
-
-	int32 GetArrayLength(uint64 ObjectId, const ANSICHAR* PropertyName)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FArrayProperty* Array = FindArrayProperty(Object, PropertyName);
-		if (!CanAccessContainerStorage() || Object == nullptr || Array == nullptr)
-		{
-			return -1;
-		}
-
-		FScriptArrayHelper Helper(Array, Array->ContainerPtrToValuePtr<void>(Object));
-		return Helper.Num();
-	}
-
-	bool ResizeArray(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Length)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FArrayProperty* Array = FindArrayProperty(Object, PropertyName, true);
-		if (!CanAccessContainerStorage() || Object == nullptr || Array == nullptr || Length < 0)
-		{
-			return false;
-		}
-
-		FScriptArrayHelper Helper(Array, Array->ContainerPtrToValuePtr<void>(Object));
-		Helper.Resize(Length);
-		return true;
-	}
-
-	double GetArrayNumber(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, uint32 Kind)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FArrayProperty* Array = FindArrayProperty(Object, PropertyName);
-		if (!CanAccessContainerStorage() || Object == nullptr || Array == nullptr || Array->Inner == nullptr)
-		{
-			return GetValueNumber(nullptr, nullptr, Kind);
-		}
-
-		FScriptArrayHelper Helper(Array, Array->ContainerPtrToValuePtr<void>(Object));
-		return GetValueNumber(Array->Inner, Helper.IsValidIndex(Index) ? Helper.GetRawPtr(Index) : nullptr, Kind);
-	}
-
-	bool SetArrayNumber(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, uint32 Kind, double Value)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FArrayProperty* Array = FindArrayProperty(Object, PropertyName, true);
-		if (!CanAccessContainerStorage() || Object == nullptr || Array == nullptr || Array->Inner == nullptr)
-		{
-			return false;
-		}
-
-		FScriptArrayHelper Helper(Array, Array->ContainerPtrToValuePtr<void>(Object));
-		if (!Helper.IsValidIndex(Index))
-		{
-			return false;
-		}
-
-		return SetValueNumber(Array->Inner, Helper.GetRawPtr(Index), Kind, Value);
-	}
-
-	int32 GetArrayString(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, ANSICHAR* Out, int32 Capacity)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FArrayProperty* Array = FindArrayProperty(Object, PropertyName);
-		if (!CanAccessContainerStorage() || Object == nullptr || Array == nullptr || Array->Inner == nullptr)
-		{
-			return -1;
-		}
-
-		FScriptArrayHelper Helper(Array, Array->ContainerPtrToValuePtr<void>(Object));
-		if (!Helper.IsValidIndex(Index))
-		{
-			return -1;
-		}
-
-		return GetValueString(Array->Inner, Helper.GetRawPtr(Index), Out, Capacity);
-	}
-
-	bool SetArrayString(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, const ANSICHAR* Value)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FArrayProperty* Array = FindArrayProperty(Object, PropertyName, true);
-		if (!CanAccessContainerStorage() || Object == nullptr || Array == nullptr || Array->Inner == nullptr)
-		{
-			return false;
-		}
-
-		FScriptArrayHelper Helper(Array, Array->ContainerPtrToValuePtr<void>(Object));
-		if (!Helper.IsValidIndex(Index))
-		{
-			return false;
-		}
-
-		return SetValueString(Array->Inner, Helper.GetRawPtr(Index), Value);
-	}
-
-	uint64 GetArrayObject(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FArrayProperty* Array = FindArrayProperty(Object, PropertyName);
-		FObjectPropertyBase* Inner = Array != nullptr ? CastField<FObjectPropertyBase>(Array->Inner) : nullptr;
-		if (!CanAccessContainerStorage() || Object == nullptr || Array == nullptr || Inner == nullptr)
-		{
-			return 0;
-		}
-
-		FScriptArrayHelper Helper(Array, Array->ContainerPtrToValuePtr<void>(Object));
-		if (!Helper.IsValidIndex(Index))
-		{
-			return 0;
-		}
-
-		UObject* Value = Inner->GetObjectPropertyValue_InContainer(Helper.GetRawPtr(Index));
-		return Value != nullptr ? Rureal::Interop::MakeObjectId(Value) : 0;
-	}
-
-	bool SetArrayObject(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, uint64 Value)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FArrayProperty* Array = FindArrayProperty(Object, PropertyName, true);
-		FObjectPropertyBase* Inner = Array != nullptr ? CastField<FObjectPropertyBase>(Array->Inner) : nullptr;
-		if (!CanAccessContainerStorage() || Object == nullptr || Array == nullptr || Inner == nullptr)
-		{
-			return false;
-		}
-
-		FScriptArrayHelper Helper(Array, Array->ContainerPtrToValuePtr<void>(Object));
-		if (!Helper.IsValidIndex(Index))
-		{
-			return false;
-		}
-
-		return SetObjectIdOnValue(Inner, Helper.GetRawPtr(Index), Value);
 	}
 
 	FMapProperty* FindMapProperty(UObject* Object, const ANSICHAR* PropertyName, bool bForWrite = false)
@@ -184,289 +44,332 @@ using namespace Rureal::Script;
 		return CanAccessPropertyStorage(Property, bForWrite) ? CastField<FSetProperty>(Property) : nullptr;
 	}
 
-	int32 GetMapLength(uint64 ObjectId, const ANSICHAR* PropertyName)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FMapProperty* Map = FindMapProperty(Object, PropertyName);
-		if (!CanAccessContainerStorage() || Object == nullptr || Map == nullptr)
-		{
-			return -1;
-		}
 
-		FScriptMapHelper Helper(Map, Map->ContainerPtrToValuePtr<void>(Object));
-		return Helper.Num();
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+	// Legacy wire-value insertion path; container storage remains owned by UE reflection.
+
+	// Legacy wire-value insertion path; container storage remains owned by UE reflection.
+	namespace
+	{
+		enum class EReflectionContainerMode : uint32
+		{
+			Number = 1,
+			Bits = 2,
+			Text = 3,
+			Object = 4,
+		};
+
+		enum class EReflectionContainerOp : uint32
+		{
+			Length = 0,
+			Resize = 1,
+			Clear = 2,
+			AddMap = 3,
+			AddSet = 4,
+		};
 	}
 
-	double GetMapNumber(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, uint32 Kind, bool bKey)
+	bool ValueCodecReflectionContainerElementRead(
+		uint64 ObjectId,
+		const ANSICHAR* PropertyName,
+		int32 Index,
+		uint32 Access,
+		uint32 Kind,
+		uint32 Mode,
+		Rureal::Interop::ValueCodec::FRsValuePayload* Out,
+		Rureal::Interop::ValueCodec::FRsValueError* Error)
 	{
-		UObject* Object = ResolveObject(ObjectId);
-		FMapProperty* Map = FindMapProperty(Object, PropertyName);
-		if (!CanAccessContainerStorage() || Object == nullptr || Map == nullptr)
-		{
-			return GetValueNumber(nullptr, nullptr, Kind);
-		}
-
-		FScriptMapHelper Helper(Map, Map->ContainerPtrToValuePtr<void>(Object));
-		const int32 Internal = Helper.FindInternalIndex(Index);
-		FProperty* Property = bKey ? Helper.GetKeyProperty() : Helper.GetValueProperty();
-		const uint8* Data = Internal != INDEX_NONE
-			? (bKey ? Helper.GetKeyPtr(Internal) : Helper.GetValuePtr(Internal)) : nullptr;
-		return GetValueNumber(Property, Data, Kind);
-	}
-
-	double GetMapKeyNumber(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, uint32 Kind)
-	{
-		return GetMapNumber(ObjectId, PropertyName, Index, Kind, true);
-	}
-
-	double GetMapValueNumber(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, uint32 Kind)
-	{
-		return GetMapNumber(ObjectId, PropertyName, Index, Kind, false);
-	}
-
-	int32 GetMapString(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, ANSICHAR* Out, int32 Capacity, bool bKey)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FMapProperty* Map = FindMapProperty(Object, PropertyName);
-		if (!CanAccessContainerStorage() || Object == nullptr || Map == nullptr)
-		{
-			return -1;
-		}
-
-		FScriptMapHelper Helper(Map, Map->ContainerPtrToValuePtr<void>(Object));
-		const int32 Internal = Helper.FindInternalIndex(Index);
-		if (Internal == INDEX_NONE)
-		{
-			return -1;
-		}
-
-		FProperty* Property = bKey ? Helper.GetKeyProperty() : Helper.GetValueProperty();
-		uint8* Data = bKey ? Helper.GetKeyPtr(Internal) : Helper.GetValuePtr(Internal);
-		if (Property == nullptr || Data == nullptr)
-		{
-			return -1;
-		}
-
-		return GetValueString(Property, Data, Out, Capacity);
-	}
-
-	int32 GetMapKeyString(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, ANSICHAR* Out, int32 Capacity)
-	{
-		return GetMapString(ObjectId, PropertyName, Index, Out, Capacity, true);
-	}
-
-	int32 GetMapValueString(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, ANSICHAR* Out, int32 Capacity)
-	{
-		return GetMapString(ObjectId, PropertyName, Index, Out, Capacity, false);
-	}
-
-	uint64 GetMapObject(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, bool bKey)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FMapProperty* Map = FindMapProperty(Object, PropertyName);
-		if (!CanAccessContainerStorage() || Object == nullptr || Map == nullptr)
-		{
-			return 0;
-		}
-
-		FScriptMapHelper Helper(Map, Map->ContainerPtrToValuePtr<void>(Object));
-		const int32 Internal = Helper.FindInternalIndex(Index);
-		if (Internal == INDEX_NONE)
-		{
-			return 0;
-		}
-
-		FObjectPropertyBase* ObjectProperty = CastField<FObjectPropertyBase>(bKey ? Helper.GetKeyProperty() : Helper.GetValueProperty());
-		uint8* Data = bKey ? Helper.GetKeyPtr(Internal) : Helper.GetValuePtr(Internal);
-		if (ObjectProperty == nullptr || Data == nullptr)
-		{
-			return 0;
-		}
-
-		UObject* Value = ObjectProperty->GetObjectPropertyValue(Data);
-		return Value != nullptr ? Rureal::Interop::MakeObjectId(Value) : 0;
-	}
-
-	uint64 GetMapKeyObject(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index)
-	{
-		return GetMapObject(ObjectId, PropertyName, Index, true);
-	}
-
-	uint64 GetMapValueObject(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index)
-	{
-		return GetMapObject(ObjectId, PropertyName, Index, false);
-	}
-
-	int32 GetSetLength(uint64 ObjectId, const ANSICHAR* PropertyName)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FSetProperty* Set = FindSetProperty(Object, PropertyName);
-		if (!CanAccessContainerStorage() || Object == nullptr || Set == nullptr)
-		{
-			return -1;
-		}
-
-		FScriptSetHelper Helper(Set, Set->ContainerPtrToValuePtr<void>(Object));
-		return Helper.Num();
-	}
-
-	double GetSetElementNumber(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, uint32 Kind)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FSetProperty* Set = FindSetProperty(Object, PropertyName);
-		if (!CanAccessContainerStorage() || Object == nullptr || Set == nullptr)
-		{
-			return GetValueNumber(nullptr, nullptr, Kind);
-		}
-
-		FScriptSetHelper Helper(Set, Set->ContainerPtrToValuePtr<void>(Object));
-		const int32 Internal = Helper.FindInternalIndex(Index);
-		return GetValueNumber(Helper.GetElementProperty(), Internal == INDEX_NONE ? nullptr : Helper.GetElementPtr(Internal), Kind);
-	}
-
-	int32 GetSetElementString(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index, ANSICHAR* Out, int32 Capacity)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FSetProperty* Set = FindSetProperty(Object, PropertyName);
-		if (!CanAccessContainerStorage() || Object == nullptr || Set == nullptr)
-		{
-			return -1;
-		}
-
-		FScriptSetHelper Helper(Set, Set->ContainerPtrToValuePtr<void>(Object));
-		const int32 Internal = Helper.FindInternalIndex(Index);
-		if (Internal == INDEX_NONE)
-		{
-			return -1;
-		}
-
-		FProperty* Property = Helper.GetElementProperty();
-		uint8* Data = Helper.GetElementPtr(Internal);
-		if (Property == nullptr || Data == nullptr)
-		{
-			return -1;
-		}
-
-		return GetValueString(Property, Data, Out, Capacity);
-	}
-
-	uint64 GetSetElementObject(uint64 ObjectId, const ANSICHAR* PropertyName, int32 Index)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FSetProperty* Set = FindSetProperty(Object, PropertyName);
-		if (!CanAccessContainerStorage() || Object == nullptr || Set == nullptr)
-		{
-			return 0;
-		}
-
-		FScriptSetHelper Helper(Set, Set->ContainerPtrToValuePtr<void>(Object));
-		const int32 Internal = Helper.FindInternalIndex(Index);
-		if (Internal == INDEX_NONE)
-		{
-			return 0;
-		}
-
-		FObjectPropertyBase* ObjectProperty = CastField<FObjectPropertyBase>(Helper.GetElementProperty());
-		uint8* Data = Helper.GetElementPtr(Internal);
-		if (ObjectProperty == nullptr || Data == nullptr)
-		{
-			return 0;
-		}
-
-		UObject* Value = ObjectProperty->GetObjectPropertyValue(Data);
-		return Value != nullptr ? Rureal::Interop::MakeObjectId(Value) : 0;
-	}
-
-	bool ClearMap(uint64 ObjectId, const ANSICHAR* PropertyName)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FMapProperty* Map = FindMapProperty(Object, PropertyName, true);
-		if (!CanAccessContainerStorage() || Object == nullptr || Map == nullptr)
+		if (Error == nullptr || Out == nullptr)
 		{
 			return false;
 		}
+		Error->Clear();
+		ANSICHAR* OutText = Out->OutText;
+		const int32 Capacity = Out->Capacity;
+		Out->Clear();
+		Out->OutText = OutText;
+		Out->Capacity = Capacity;
 
-		FScriptMapHelper Helper(Map, Map->ContainerPtrToValuePtr<void>(Object));
-		Helper.EmptyValues();
-		return true;
-	}
-
-	bool ClearSet(uint64 ObjectId, const ANSICHAR* PropertyName)
-	{
 		UObject* Object = ResolveObject(ObjectId);
-		FSetProperty* Set = FindSetProperty(Object, PropertyName, true);
-		if (!CanAccessContainerStorage() || Object == nullptr || Set == nullptr)
+		const auto CellMode = static_cast<EReflectionContainerMode>(Mode);
+
+		if (Access == 1 || Access == 2)
 		{
-			return false;
+			FMapProperty* Map = FindMapProperty(Object, PropertyName, false);
+			if (!CanAccessContainerStorage() || Object == nullptr || Map == nullptr)
+			{
+				if (CellMode == EReflectionContainerMode::Number)
+				{
+					Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(nullptr, nullptr, Kind);
+					return false;
+				}
+				if (CellMode == EReflectionContainerMode::Text)
+				{
+					Out->TextLength = -1;
+				}
+				return false;
+			}
+			FScriptMapHelper Helper(Map, Map->ContainerPtrToValuePtr<void>(Object));
+			const int32 Internal = Helper.FindInternalIndex(Index);
+			FProperty* Property = Access == 1 ? Helper.GetKeyProperty() : Helper.GetValueProperty();
+			uint8* Data = Internal != INDEX_NONE
+				? (Access == 1 ? Helper.GetKeyPtr(Internal) : Helper.GetValuePtr(Internal)) : nullptr;
+			switch (CellMode)
+			{
+			case EReflectionContainerMode::Number:
+				Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(Property, Data, Kind);
+				return true;
+			case EReflectionContainerMode::Bits:
+				if (Internal == INDEX_NONE || Property == nullptr || Data == nullptr)
+				{
+					return false;
+				}
+				Out->Bits = ValueCodecNs::LegacyBridge::ReadBits(Property, Data, Kind);
+				return true;
+			case EReflectionContainerMode::Text:
+				if (Internal == INDEX_NONE || Property == nullptr || Data == nullptr)
+				{
+					Out->TextLength = -1;
+					return false;
+				}
+				Out->TextLength = ValueCodecNs::LegacyBridge::ReadString(Property, Data, Out->OutText, Out->Capacity);
+				return Out->TextLength >= 0;
+			case EReflectionContainerMode::Object:
+			{
+				if (Internal == INDEX_NONE)
+				{
+					Out->ObjectId = 0;
+					return false;
+				}
+				FObjectPropertyBase* ObjectProperty = CastField<FObjectPropertyBase>(Property);
+				if (ObjectProperty == nullptr || Data == nullptr)
+				{
+					Out->ObjectId = 0;
+					return false;
+				}
+				Out->ObjectId = ValueCodecNs::LegacyBridge::ReadObjectId(ObjectProperty, Data);
+				return true;
+			}
+			default:
+				return false;
+			}
 		}
 
-		FScriptSetHelper Helper(Set, Set->ContainerPtrToValuePtr<void>(Object));
-		Helper.EmptyElements();
-		return true;
+		if (Access == 3)
+		{
+			FSetProperty* Set = FindSetProperty(Object, PropertyName, false);
+			if (!CanAccessContainerStorage() || Object == nullptr || Set == nullptr)
+			{
+				if (CellMode == EReflectionContainerMode::Number)
+				{
+					Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(nullptr, nullptr, Kind);
+					return false;
+				}
+				if (CellMode == EReflectionContainerMode::Text)
+				{
+					Out->TextLength = -1;
+				}
+				return false;
+			}
+			FScriptSetHelper Helper(Set, Set->ContainerPtrToValuePtr<void>(Object));
+			const int32 Internal = Helper.FindInternalIndex(Index);
+			FProperty* Property = Helper.GetElementProperty();
+			uint8* Data = Internal == INDEX_NONE ? nullptr : Helper.GetElementPtr(Internal);
+			switch (CellMode)
+			{
+			case EReflectionContainerMode::Number:
+				Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(Property, Data, Kind);
+				return true;
+			case EReflectionContainerMode::Bits:
+				if (Internal == INDEX_NONE || Property == nullptr || Data == nullptr)
+				{
+					return false;
+				}
+				Out->Bits = ValueCodecNs::LegacyBridge::ReadBits(Property, Data, Kind);
+				return true;
+			case EReflectionContainerMode::Text:
+				if (Internal == INDEX_NONE || Property == nullptr || Data == nullptr)
+				{
+					Out->TextLength = -1;
+					return false;
+				}
+				Out->TextLength = ValueCodecNs::LegacyBridge::ReadString(Property, Data, Out->OutText, Out->Capacity);
+				return Out->TextLength >= 0;
+			case EReflectionContainerMode::Object:
+			{
+				if (Internal == INDEX_NONE)
+				{
+					Out->ObjectId = 0;
+					return false;
+				}
+				FObjectPropertyBase* ObjectProperty = CastField<FObjectPropertyBase>(Property);
+				if (ObjectProperty == nullptr || Data == nullptr)
+				{
+					Out->ObjectId = 0;
+					return false;
+				}
+				Out->ObjectId = ValueCodecNs::LegacyBridge::ReadObjectId(ObjectProperty, Data);
+				return true;
+			}
+			default:
+				return false;
+			}
+		}
+
+		return false;
 	}
 
-	bool AddMapValue(uint64 ObjectId, const ANSICHAR* PropertyName, const Rureal::Interop::FRsScriptValue* KeyValue, const Rureal::Interop::FRsScriptValue* ValueValue)
+	bool ValueCodecReflectionContainerOp(
+		uint64 ObjectId,
+		const ANSICHAR* PropertyName,
+		uint32 Op,
+		uint32 Access,
+		int32 Length,
+		const Rureal::Interop::FRsScriptValue* Key,
+		const Rureal::Interop::FRsScriptValue* Value,
+		int32* OutCount,
+		Rureal::Interop::ValueCodec::FRsValueError* Error)
 	{
+		if (Error == nullptr)
+		{
+			return false;
+		}
+		Error->Clear();
+		if (OutCount != nullptr)
+		{
+			*OutCount = Op == static_cast<uint32>(EReflectionContainerOp::Length) ? -1 : 0;
+		}
 		UObject* Object = ResolveObject(ObjectId);
-		FMapProperty* Map = FindMapProperty(Object, PropertyName, true);
-		if (!CanAccessContainerStorage() || Object == nullptr || Map == nullptr
-			|| KeyValue == nullptr || ValueValue == nullptr)
+		const auto ContainerOp = static_cast<EReflectionContainerOp>(Op);
+
+		if (ContainerOp == EReflectionContainerOp::Length)
 		{
+			if (Access == 1)
+			{
+				FMapProperty* Map = FindMapProperty(Object, PropertyName, false);
+				if (!CanAccessContainerStorage() || Object == nullptr || Map == nullptr)
+				{
+					if (OutCount != nullptr) *OutCount = -1;
+					return false;
+				}
+				int32 Count = 0;
+				const bool bOk = ValueCodecNs::LegacyBridge::ContainerLength(
+					Map, Map->ContainerPtrToValuePtr<uint8>(Object), Count);
+				if (OutCount != nullptr) *OutCount = bOk ? Count : -1;
+				return bOk;
+			}
+			if (Access == 3)
+			{
+				FSetProperty* Set = FindSetProperty(Object, PropertyName, false);
+				if (!CanAccessContainerStorage() || Object == nullptr || Set == nullptr)
+				{
+					if (OutCount != nullptr) *OutCount = -1;
+					return false;
+				}
+				int32 Count = 0;
+				const bool bOk = ValueCodecNs::LegacyBridge::ContainerLength(
+					Set, Set->ContainerPtrToValuePtr<uint8>(Object), Count);
+				if (OutCount != nullptr) *OutCount = bOk ? Count : -1;
+				return bOk;
+			}
 			return false;
 		}
 
-		FScriptMapHelper Helper(Map, Map->ContainerPtrToValuePtr<void>(Object));
-		FProperty* KeyProperty = Helper.GetKeyProperty();
-		FProperty* ValueProperty = Helper.GetValueProperty();
-		if (KeyProperty == nullptr || ValueProperty == nullptr)
+		if (ContainerOp == EReflectionContainerOp::Clear)
 		{
+			if (Access == 1)
+			{
+				FMapProperty* Map = FindMapProperty(Object, PropertyName, true);
+				if (!CanAccessContainerStorage() || Object == nullptr || Map == nullptr)
+				{
+					return false;
+				}
+				return ValueCodecNs::LegacyBridge::ContainerClear(
+					Map, Map->ContainerPtrToValuePtr<uint8>(Object));
+			}
+			if (Access == 3)
+			{
+				FSetProperty* Set = FindSetProperty(Object, PropertyName, true);
+				if (!CanAccessContainerStorage() || Object == nullptr || Set == nullptr)
+				{
+					return false;
+				}
+				return ValueCodecNs::LegacyBridge::ContainerClear(
+					Set, Set->ContainerPtrToValuePtr<uint8>(Object));
+			}
 			return false;
 		}
 
-		void* KeyData = KeyProperty->AllocateAndInitializeValue();
-		void* ValueData = ValueProperty->AllocateAndInitializeValue();
-		uint8* KeyBytes = static_cast<uint8*>(KeyData);
-		uint8* ValueBytes = static_cast<uint8*>(ValueData);
-
-		const bool bApplied = ApplyScriptValue(KeyProperty, KeyBytes, *KeyValue)
-			&& ApplyScriptValue(ValueProperty, ValueBytes, *ValueValue);
-		if (bApplied)
+		if (ContainerOp == EReflectionContainerOp::AddMap)
 		{
-			Helper.AddPair(KeyBytes, ValueBytes);
+			FMapProperty* Map = FindMapProperty(Object, PropertyName, true);
+			if (!CanAccessContainerStorage() || Object == nullptr || Map == nullptr
+				|| Key == nullptr || Value == nullptr)
+			{
+				return false;
+			}
+			FScriptMapHelper Helper(Map, Map->ContainerPtrToValuePtr<void>(Object));
+			FProperty* KeyProperty = Helper.GetKeyProperty();
+			FProperty* ValueProperty = Helper.GetValueProperty();
+			if (KeyProperty == nullptr || ValueProperty == nullptr)
+			{
+				return false;
+			}
+			void* KeyData = KeyProperty->AllocateAndInitializeValue();
+			void* ValueData = ValueProperty->AllocateAndInitializeValue();
+			uint8* KeyBytes = static_cast<uint8*>(KeyData);
+			uint8* ValueBytes = static_cast<uint8*>(ValueData);
+			const bool bApplied = ApplyScriptValue(KeyProperty, KeyBytes, *Key)
+				&& ApplyScriptValue(ValueProperty, ValueBytes, *Value);
+			if (bApplied)
+			{
+				Helper.AddPair(KeyBytes, ValueBytes);
+			}
+			KeyProperty->DestroyAndFreeValue(KeyData);
+			ValueProperty->DestroyAndFreeValue(ValueData);
+			return bApplied;
 		}
 
-		KeyProperty->DestroyAndFreeValue(KeyData);
-		ValueProperty->DestroyAndFreeValue(ValueData);
-		return bApplied;
+		if (ContainerOp == EReflectionContainerOp::AddSet)
+		{
+			FSetProperty* Set = FindSetProperty(Object, PropertyName, true);
+			if (!CanAccessContainerStorage() || Object == nullptr || Set == nullptr || Value == nullptr)
+			{
+				return false;
+			}
+			FScriptSetHelper Helper(Set, Set->ContainerPtrToValuePtr<void>(Object));
+			FProperty* ElementProperty = Helper.GetElementProperty();
+			if (ElementProperty == nullptr)
+			{
+				return false;
+			}
+			void* ElementData = ElementProperty->AllocateAndInitializeValue();
+			uint8* ElementBytes = static_cast<uint8*>(ElementData);
+			const bool bApplied = ApplyScriptValue(ElementProperty, ElementBytes, *Value);
+			if (bApplied)
+			{
+				Helper.AddElement(ElementBytes);
+			}
+			ElementProperty->DestroyAndFreeValue(ElementData);
+			return bApplied;
+		}
+
+		return false;
 	}
 
-	bool AddSetValue(uint64 ObjectId, const ANSICHAR* PropertyName, const Rureal::Interop::FRsScriptValue* Value)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FSetProperty* Set = FindSetProperty(Object, PropertyName, true);
-		if (!CanAccessContainerStorage() || Object == nullptr || Set == nullptr || Value == nullptr)
-		{
-			return false;
-		}
-
-		FScriptSetHelper Helper(Set, Set->ContainerPtrToValuePtr<void>(Object));
-		FProperty* ElementProperty = Helper.GetElementProperty();
-		if (ElementProperty == nullptr)
-		{
-			return false;
-		}
-
-		void* ElementData = ElementProperty->AllocateAndInitializeValue();
-		uint8* ElementBytes = static_cast<uint8*>(ElementData);
-
-		const bool bApplied = ApplyScriptValue(ElementProperty, ElementBytes, *Value);
-		if (bApplied)
-		{
-			Helper.AddElement(ElementBytes);
-		}
-
-		ElementProperty->DestroyAndFreeValue(ElementData);
-		return bApplied;
-	}
-#include "../../../../Rust/crates/rureal-core/keyed_bindings_rsscript_containers.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_rsscript_containercells.inl"
 }

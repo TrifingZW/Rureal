@@ -2,8 +2,10 @@
 
 #include "Binds/RsScriptAccess.h"
 #include "Internal/RsRuntimeInternal.h"
+#include "Runtime/RsDescriptorValidation.h"
 #include "Runtime/RsObjectId.h"
 #include "Types/RsFunction.h"
+#include "Types/RsHandleRegistry.h"
 #include "Rureal.h"
 
 #include "UObject/Class.h"
@@ -32,6 +34,12 @@ using Rureal::Internal::ScriptDelegateHandlerName;
 using Rureal::Internal::TypeTreeContainsContainer;
 using Rureal::Internal::ValidateBorrowedTable;
 using Rureal::Internal::ValidateScriptMetadataTable;
+using Rureal::Internal::ERsMemberHandleKind;
+using Rureal::Internal::ERsTypeHandleKind;
+using Rureal::Internal::FRsHandleRegistry;
+using Rureal::Internal::FRsMemberHandle;
+using Rureal::Internal::FRsTypeHandle;
+using Rureal::Internal::GetRsHandleRegistry;
 
 static_assert(
 	Rureal::Interop::TScriptPointerContracts<Rureal::Interop::FRsScriptExtension>::Num == 2,
@@ -65,12 +73,19 @@ namespace
 
 		const FString ObjectPath(UTF8_TO_TCHAR(Path));
 		int32 Separator = INDEX_NONE;
-		if (ObjectPath.IsEmpty() || !ObjectPath.FindLastChar(TEXT('.'), Separator))
+		if (ObjectPath.IsEmpty() || ObjectPath[0] != TEXT('/') || !ObjectPath.FindLastChar(TEXT('.'), Separator))
 		{
 			return false;
 		}
-
-		return ObjectPath.Mid(Separator + 1).Equals(Name, ESearchCase::CaseSensitive);
+		for (int32 Index = 0; Index < ObjectPath.Len(); ++Index)
+		{
+			if (FChar::IsControl(ObjectPath[Index]) || FChar::IsWhitespace(ObjectPath[Index]))
+			{
+				return false;
+			}
+		}
+		return Separator > 0 && !ObjectPath.Left(Separator).IsEmpty()
+			&& ObjectPath.Mid(Separator + 1).Equals(Name, ESearchCase::CaseSensitive);
 	}
 
 	/**
@@ -356,6 +371,12 @@ namespace
 				*Context, *PropertyName, Kind);
 			return false;
 		}
+		const FString MemberLabel = FString::Printf(TEXT("member '%s'"), *PropertyName);
+		if (!Rureal::Internal::DescriptorValidation::ValidateFlatTypeDescriptor(
+			Kind, TypePath, 0, nullptr, 0, nullptr, 0, nullptr, TypeTree, Context, *MemberLabel, false))
+		{
+			return false;
+		}
 
 		FProperty* Temp = TypeTree != nullptr
 			? CreateScriptPropertyFromType(GetTransientPackage(), FName(*PropertyName), TypeTree)
@@ -418,6 +439,7 @@ void FRurealRuntimeHost::RollbackEntryReflection(const FEntryReflection& Reflect
 		const FEntryReflection::FType& Entry = Reflection.Types[Index];
 		UField* Field = Entry.Field;
 		const FName Name = Entry.Name;
+		Rureal::Internal::GetRsHandleRegistry(this).RemoveTypesByReflectionObject(Field);
 		if (Entry.bReused)
 		{
 			// Hot reload rebuilds in place. Neither the old layout nor any loader
@@ -487,6 +509,18 @@ bool FRurealRuntimeHost::RegisterScriptEnum(const Rureal::Interop::FRsScriptEnum
 	}
 
 	const FString Context = FString::Printf(TEXT("Script enum '%s'"), *EnumName);
+	const FString CanonicalPath = Descriptor->Path != nullptr && Descriptor->Path[0] != '\0'
+		? FString(UTF8_TO_TCHAR(Descriptor->Path))
+		: FString::Printf(TEXT("/Script/RurealGenerated.%s"), *EnumName);
+	{
+		FRsTypeHandle ExistingHandle;
+		if (GetRsHandleRegistry(this).FindTypeByPath(CanonicalPath, ExistingHandle))
+		{
+			UE_LOG(LogRureal, Error, TEXT("Script enum '%s' rejected: duplicate canonical type path '%s' conflicts with '%s' (module '%s')."),
+				*EnumName, *CanonicalPath, *ExistingHandle.ShortName, *ExistingHandle.ModuleName);
+			return false;
+		}
+	}
 	if (!ValidateScriptMetadataTable(Descriptor->Metadata, Descriptor->MetadataCount, Context))
 	{
 		return false;
@@ -567,6 +601,27 @@ bool FRurealRuntimeHost::RegisterScriptEnum(const Rureal::Interop::FRsScriptEnum
 		FString::Printf(TEXT("Rust enum '%s'."), *EnumName),
 		true);
 	ApplyScriptMetadata(NewEnum, Descriptor->Metadata, Descriptor->MetadataCount);
+	FRsTypeHandle TypeHandle;
+	FString HandleError;
+	if (!GetRsHandleRegistry(this).RegisterType(CanonicalPath, EnumName, ERsTypeHandleKind::Enum, NewEnum, TypeHandle, HandleError))
+	{
+		UE_LOG(LogRureal, Error, TEXT("Script enum '%s' rejected: %s"), *EnumName, *HandleError);
+		QuarantineFailedType(NewEnum);
+		return false;
+	}
+	for (int32 Index = 0; Index < ValueCount; ++Index)
+	{
+		const ANSICHAR* ValueName = Descriptor->Values[Index].Name;
+		FRsMemberHandle MemberHandle;
+		if (!GetRsHandleRegistry(this).RegisterMember(TypeHandle.TypeId, FString(UTF8_TO_TCHAR(ValueName)),
+			ERsMemberHandleKind::Field, MemberHandle, HandleError))
+		{
+			UE_LOG(LogRureal, Error, TEXT("Script enum '%s' rejected: %s"), *EnumName, *HandleError);
+			GetRsHandleRegistry(this).RemoveType(TypeHandle.TypeId);
+			QuarantineFailedType(NewEnum);
+			return false;
+		}
+	}
 	NotifyAncillaryTypeRegistered(NewEnum, ENotifyRegistrationType::NRT_Enum);
 	NewEnum->AddToRoot();
 	ScriptEnums.Add(FName(*EnumName), NewEnum);
@@ -655,6 +710,19 @@ bool FRurealRuntimeHost::RegisterScriptStruct(const Rureal::Interop::FRsScriptSt
 			Field.Name, Field.Kind, Field.TypePath, Field.TypeTree,
 			FString::Printf(TEXT("Script struct '%s' field %d"), *StructName, Index)))
 		{
+			return false;
+		}
+	}
+
+	const FString CanonicalPath = Descriptor->Path != nullptr && Descriptor->Path[0] != '\0'
+		? FString(UTF8_TO_TCHAR(Descriptor->Path))
+		: FString::Printf(TEXT("/Script/RurealGenerated.%s"), *StructName);
+	{
+		FRsTypeHandle ExistingHandle;
+		if (GetRsHandleRegistry(this).FindTypeByPath(CanonicalPath, ExistingHandle))
+		{
+			UE_LOG(LogRureal, Error, TEXT("Script struct '%s' rejected: duplicate canonical type path '%s' conflicts with '%s' (module '%s')."),
+				*StructName, *CanonicalPath, *ExistingHandle.ShortName, *ExistingHandle.ModuleName);
 			return false;
 		}
 	}
@@ -853,6 +921,28 @@ bool FRurealRuntimeHost::RegisterScriptStruct(const Rureal::Interop::FRsScriptSt
 		FString::Printf(TEXT("Rust struct '%s'."), *StructName),
 		true);
 	ApplyScriptMetadata(NewStruct, Descriptor->Metadata, Descriptor->MetadataCount);
+	FRsTypeHandle TypeHandle;
+	FString HandleError;
+	if (!GetRsHandleRegistry(this).RegisterType(CanonicalPath, StructName, ERsTypeHandleKind::Struct, NewStruct, TypeHandle, HandleError))
+	{
+		UE_LOG(LogRureal, Error, TEXT("Script struct '%s' rejected: %s"), *StructName, *HandleError);
+		QuarantineFailedType(NewStruct);
+		return false;
+	}
+	for (int32 Index = 0; Index < FieldCount; ++Index)
+	{
+		const ANSICHAR* FieldName = Descriptor->Fields[Index].Name;
+		FRsMemberHandle MemberHandle;
+		if (FieldName == nullptr || FieldName[0] == '\0'
+			|| !GetRsHandleRegistry(this).RegisterMember(TypeHandle.TypeId, FString(UTF8_TO_TCHAR(FieldName)),
+				ERsMemberHandleKind::Field, MemberHandle, HandleError))
+		{
+			UE_LOG(LogRureal, Error, TEXT("Script struct '%s' rejected: %s"), *StructName, *HandleError);
+			GetRsHandleRegistry(this).RemoveType(TypeHandle.TypeId);
+			QuarantineFailedType(NewStruct);
+			return false;
+		}
+	}
 	NotifyAncillaryTypeRegistered(NewStruct, ENotifyRegistrationType::NRT_Struct);
 	NewStruct->AddToRoot();
 	ScriptStructs.Add(FName(*StructName), NewStruct);
@@ -900,7 +990,25 @@ bool FRurealRuntimeHost::RegisterScriptInterface(const Rureal::Interop::FRsScrip
 		return false;
 	}
 
+	if ((Descriptor->Flags & ~Rureal::Internal::DescriptorValidation::KnownInterfaceFlags) != 0)
+	{
+		UE_LOG(LogRureal, Error, TEXT("Script interface '%s': unknown interface flags 0x%x (expected mask 0x%x)."),
+			*InterfaceName, Descriptor->Flags, Rureal::Internal::DescriptorValidation::KnownInterfaceFlags);
+		return false;
+	}
 	const FString Context = FString::Printf(TEXT("Script interface '%s'"), *InterfaceName);
+	const FString CanonicalPath = Descriptor->Path != nullptr && Descriptor->Path[0] != '\0'
+		? FString(UTF8_TO_TCHAR(Descriptor->Path))
+		: FString::Printf(TEXT("/Script/RurealGenerated.%s"), *InterfaceName);
+	{
+		FRsTypeHandle ExistingHandle;
+		if (GetRsHandleRegistry(this).FindTypeByPath(CanonicalPath, ExistingHandle))
+		{
+			UE_LOG(LogRureal, Error, TEXT("Script interface '%s' rejected: duplicate canonical type path '%s' conflicts with '%s' (module '%s')."),
+				*InterfaceName, *CanonicalPath, *ExistingHandle.ShortName, *ExistingHandle.ModuleName);
+			return false;
+		}
+	}
 	if (!ValidateBorrowedTable(Descriptor->FunctionCount, Descriptor->Functions, Context, TEXT("function table"))
 		|| !ValidateScriptMetadataTable(Descriptor->Metadata, Descriptor->MetadataCount, Context))
 	{
@@ -921,9 +1029,23 @@ bool FRurealRuntimeHost::RegisterScriptInterface(const Rureal::Interop::FRsScrip
 		InterfaceFunctionNames.Add(FunctionKey);
 
 		const FString FunctionContext = FString::Printf(TEXT("%s function '%s'"), *Context, *FunctionName);
+		if ((Function.Flags & ~Rureal::Internal::DescriptorValidation::KnownFunctionFlags) != 0)
+		{
+			UE_LOG(LogRureal, Error, TEXT("%s: unknown function flags 0x%x (expected mask 0x%x)."),
+				*FunctionContext, Function.Flags, Rureal::Internal::DescriptorValidation::KnownFunctionFlags);
+			return false;
+		}
 		if (!ValidateBorrowedTable(Function.ParamCount, Function.Params, FunctionContext, TEXT("parameter table"))
 			|| !ValidateScriptMetadataTable(Function.Metadata, Function.MetadataCount, FunctionContext))
 		{
+			return false;
+		}
+		constexpr uint32 WithValidationFlag =
+			static_cast<uint32>(Rureal::Interop::EScriptFunctionFlags::WithValidation);
+		if (((Function.Flags & WithValidationFlag) != 0) != (Function.Validate != nullptr))
+		{
+			UE_LOG(LogRureal, Error, TEXT("%s: the validation callback must be present exactly when WithValidation is declared."),
+				*FunctionContext);
 			return false;
 		}
 
@@ -942,6 +1064,12 @@ bool FRurealRuntimeHost::RegisterScriptInterface(const Rureal::Interop::FRsScrip
 			const FString ParamName = Param.Name != nullptr ? FString(UTF8_TO_TCHAR(Param.Name)) : FString();
 			const FName ParamKey(*ParamName);
 			const bool bReturn = (Param.Flags & static_cast<uint32>(Rureal::Interop::EScriptParamFlags::Return)) != 0;
+			if (!Rureal::Internal::DescriptorValidation::IsValidParamDirectionFlags(Param.Flags))
+			{
+				UE_LOG(LogRureal, Error, TEXT("%s: invalid direction flags 0x%x at parameter index %d."),
+					*FunctionContext, Param.Flags, ParamIndex);
+				return false;
+			}
 			if (ParamName.IsEmpty() || ParamKey.IsNone() || ParamNames.Contains(ParamKey) || (bReturn && bHasReturn))
 			{
 				UE_LOG(LogRureal, Error, TEXT("Script interface '%s' function '%s': invalid or duplicate parameter at index %d."),
@@ -1081,6 +1209,30 @@ bool FRurealRuntimeHost::RegisterScriptInterface(const Rureal::Interop::FRsScrip
 		FString::Printf(TEXT("Rust interface '%s'."), *InterfaceName),
 		true);
 	ApplyScriptMetadata(NewInterface, Descriptor->Metadata, Descriptor->MetadataCount);
+	FRsTypeHandle TypeHandle;
+	FString HandleError;
+	if (!GetRsHandleRegistry(this).RegisterType(CanonicalPath, InterfaceName, ERsTypeHandleKind::Interface, NewInterface, TypeHandle, HandleError))
+	{
+		UE_LOG(LogRureal, Error, TEXT("Script interface '%s' rejected: %s"), *InterfaceName, *HandleError);
+		NewInterface->PurgeClass(true);
+		QuarantineFailedType(NewInterface);
+		return false;
+	}
+	for (int32 Index = 0; Index < FunctionCount; ++Index)
+	{
+		const ANSICHAR* FunctionName = Descriptor->Functions[Index].Name;
+		FRsMemberHandle MemberHandle;
+		if (FunctionName == nullptr || FunctionName[0] == '\0'
+			|| !GetRsHandleRegistry(this).RegisterMember(TypeHandle.TypeId, FString(UTF8_TO_TCHAR(FunctionName)),
+				ERsMemberHandleKind::Function, MemberHandle, HandleError))
+		{
+			UE_LOG(LogRureal, Error, TEXT("Script interface '%s' rejected: %s"), *InterfaceName, *HandleError);
+			GetRsHandleRegistry(this).RemoveType(TypeHandle.TypeId);
+			NewInterface->PurgeClass(true);
+			QuarantineFailedType(NewInterface);
+			return false;
+		}
+	}
 	NotifyAncillaryTypeRegistered(NewInterface, ENotifyRegistrationType::NRT_Class);
 	NewInterface->AddToRoot();
 	ScriptInterfaces.Add(FName(*InterfaceName), NewInterface);
@@ -1129,6 +1281,18 @@ bool FRurealRuntimeHost::RegisterScriptDelegate(const Rureal::Interop::FRsScript
 	}
 
 	const FString Context = FString::Printf(TEXT("Script delegate '%s'"), *DelegateName);
+	const FString CanonicalPath = Descriptor->Path != nullptr && Descriptor->Path[0] != '\0'
+		? FString(UTF8_TO_TCHAR(Descriptor->Path))
+		: FString::Printf(TEXT("/Script/RurealGenerated.%s"), *DelegateName);
+	{
+		FRsTypeHandle ExistingHandle;
+		if (GetRsHandleRegistry(this).FindTypeByPath(CanonicalPath, ExistingHandle))
+		{
+			UE_LOG(LogRureal, Error, TEXT("Script delegate '%s' rejected: duplicate canonical type path '%s' conflicts with '%s' (module '%s')."),
+				*DelegateName, *CanonicalPath, *ExistingHandle.ShortName, *ExistingHandle.ModuleName);
+			return false;
+		}
+	}
 	if (!ValidateBorrowedTable(Descriptor->ParamCount, Descriptor->Params, Context, TEXT("parameter table"))
 		|| !ValidateScriptMetadataTable(Descriptor->Metadata, Descriptor->MetadataCount, Context))
 	{
@@ -1256,6 +1420,14 @@ bool FRurealRuntimeHost::RegisterScriptDelegate(const Rureal::Interop::FRsScript
 		FString::Printf(TEXT("Rust delegate signature '%s'."), *DelegateName),
 		false);
 	ApplyScriptMetadata(Signature, Descriptor->Metadata, Descriptor->MetadataCount);
+	FRsTypeHandle TypeHandle;
+	FString HandleError;
+	if (!GetRsHandleRegistry(this).RegisterType(CanonicalPath, DelegateName, ERsTypeHandleKind::Delegate, Signature, TypeHandle, HandleError))
+	{
+		UE_LOG(LogRureal, Error, TEXT("Script delegate '%s' rejected: %s"), *DelegateName, *HandleError);
+		QuarantineFailedType(Signature);
+		return false;
+	}
 	NotifyAncillaryTypeRegistered(Signature, ENotifyRegistrationType::NRT_Struct);
 	Signature->AddToRoot();
 	ScriptDelegates.Add(FName(*DelegateName), Signature);
@@ -1360,7 +1532,8 @@ bool FRurealRuntimeHost::RegisterScriptExtensions(const Rureal::Interop::FRsScri
 			FRsModuleInfoExtension Info{};
 			std::memcpy(&Info, Extension.Data, sizeof(Info));
 			if (Info.SchemaVersion != 1
-				|| !Rureal::Interop::ValidateScriptPointerContracts(Info, Violation))
+				|| !Rureal::Interop::ValidateScriptPointerContracts(Info, Violation)
+				|| Info.ModuleName == nullptr || Info.ModuleName[0] == '\0')
 			{
 				UE_LOG(LogRureal, Error, TEXT("Script module-info extension rejected: unsupported schema or missing name."));
 				return false;

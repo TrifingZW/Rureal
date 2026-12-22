@@ -72,7 +72,9 @@ impl TimerHandle {
         }
 
         // SAFETY: 世界 id 由 `set_timer` 从存活对象取得；失效 id 由宿主拒绝。
-        unsafe { (reflection.clear_timer)(ObjectPtr::from_id(self.world_id).raw(), self.timer_id) }
+        unsafe {
+            (reflection.clear_timer)(ObjectPtr::from_id(self.world_id).raw_ptr(), self.timer_id)
+        }
     }
 }
 
@@ -95,7 +97,7 @@ fn schedule(
     // 转移给宿主，失败时由下方恢复。
     let timer_id = unsafe {
         (reflection.set_timer)(
-            world.raw(),
+            world.raw_ptr(),
             run_timer,
             destroy_timer,
             payload as *mut c_void,

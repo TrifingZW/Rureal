@@ -10,11 +10,106 @@ namespace RurealGlue.Exporter;
 /// <summary>Maps UHT property shapes to the shared reflection type rules.</summary>
 internal static class TypeMapping
 {
-    private const int UhtMirrorField = 64;
-    private const int PropertyReplacement = 256;
-    private const int PropertyReplacementHash = 512;
     private const int MaxReplacementDepth = 32;
+    private static readonly CapabilityManifest Capabilities = LoadCapabilities();
     private static readonly Dictionary<string, (string ReflectionName, int Traits)> Rules = LoadRules();
+
+    private sealed class CapabilityManifest
+    {
+        public Dictionary<string, int> Masks { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, int> KindTraits { get; } = new(StringComparer.Ordinal);
+
+        public int Mask(string Capability) => Masks.TryGetValue(Capability, out int Value)
+            ? Value
+            : throw new InvalidDataException($"Unknown type capability '{Capability}'");
+    }
+
+    private static CapabilityManifest LoadCapabilities()
+    {
+        const string Resource = "RurealGlue.TypeCapabilities";
+        const string CapabilityPrefix = "RUREAL_TYPE_CAPABILITY(";
+        const string KindPrefix = "RUREAL_TYPE_CAPABILITIES(";
+        using var Stream = typeof(TypeMapping).Assembly.GetManifestResourceStream(Resource)
+            ?? throw new InvalidOperationException($"Missing embedded type capabilities '{Resource}'");
+        using var Reader = new StreamReader(Stream);
+        var Result = new CapabilityManifest();
+        var SeenBits = new Dictionary<int, string>();
+        var KindCapabilities = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        while (Reader.ReadLine() is { } Line)
+        {
+            Line = Line.Trim();
+            if (Line.Length == 0 || Line.StartsWith("//", StringComparison.Ordinal))
+            {
+                continue;
+            }
+            if (Line.StartsWith(CapabilityPrefix, StringComparison.Ordinal) && Line.EndsWith(')'))
+            {
+                string[] Fields = Line[CapabilityPrefix.Length..^1].Split(',', StringSplitOptions.TrimEntries);
+                if (Fields.Length != 3
+                    || Fields[0].Length == 0
+                    || !int.TryParse(Fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out int Bit)
+                    || Bit >= 16
+                    || Fields[2].Length < 2 || Fields[2][0] != '"' || Fields[2][^1] != '"')
+                {
+                    throw new InvalidDataException($"Invalid type capability definition: {Line}");
+                }
+                if (Result.Masks.ContainsKey(Fields[0]))
+                {
+                    throw new InvalidDataException($"Duplicate type capability name: {Fields[0]}");
+                }
+                if (SeenBits.TryGetValue(Bit, out string? Other))
+                {
+                    throw new InvalidDataException(
+                        $"Type capability bit {Bit} is shared by '{Other}' and '{Fields[0]}'");
+                }
+                Result.Masks.Add(Fields[0], 1 << Bit);
+                SeenBits.Add(Bit, Fields[0]);
+                continue;
+            }
+            if (Line.StartsWith(KindPrefix, StringComparison.Ordinal) && Line.EndsWith(')'))
+            {
+                string[] Fields = Line[KindPrefix.Length..^1].Split(',', 2, StringSplitOptions.TrimEntries);
+                if (Fields.Length != 2 || Fields[0].Length == 0)
+                {
+                    throw new InvalidDataException($"Invalid type capability kind: {Line}");
+                }
+                if (KindCapabilities.ContainsKey(Fields[0]))
+                {
+                    throw new InvalidDataException($"Duplicate type capability kind: {Fields[0]}");
+                }
+                var Names = new List<string>();
+                if (Fields[1] != "0")
+                {
+                    foreach (string Name in Fields[1].Split('|', StringSplitOptions.TrimEntries))
+                    {
+                        if (Name.Length == 0 || Names.Contains(Name))
+                        {
+                            throw new InvalidDataException($"Invalid type capability kind: {Line}");
+                        }
+                        Names.Add(Name);
+                    }
+                }
+                KindCapabilities.Add(Fields[0], Names);
+                continue;
+            }
+            throw new InvalidDataException($"Invalid type capability row: {Line}");
+        }
+        foreach (var (Kind, Names) in KindCapabilities)
+        {
+            int Traits = 0;
+            foreach (string Name in Names)
+            {
+                if (!Result.Masks.TryGetValue(Name, out int Mask))
+                {
+                    throw new InvalidDataException(
+                        $"Type capability kind '{Kind}' references unknown capability '{Name}'");
+                }
+                Traits |= Mask;
+            }
+            Result.KindTraits.Add(Kind, Traits);
+        }
+        return Result;
+    }
 
     private static Dictionary<string, (string, int)> LoadRules()
     {
@@ -36,14 +131,31 @@ internal static class TypeMapping
                 throw new InvalidDataException($"Invalid script type rule: {Line}");
             }
             string[] Fields = Line[Prefix.Length..^1].Split(',', StringSplitOptions.TrimEntries);
-            if (Fields.Length != 6 || Fields[3].Length < 2 || Fields[3][0] != '"' || Fields[3][^1] != '"')
+            if (Fields.Length != 5 || Fields[3].Length < 2 || Fields[3][0] != '"' || Fields[3][^1] != '"')
             {
                 throw new InvalidDataException($"Invalid script type rule: {Line}");
             }
-            Result.Add(Fields[0], (Fields[3][1..^1], int.Parse(Fields[5], CultureInfo.InvariantCulture)));
+            if (!Capabilities.KindTraits.TryGetValue(Fields[0], out int Traits))
+            {
+                throw new InvalidDataException($"Missing type capability entry for kind '{Fields[0]}'");
+            }
+            if (!Result.TryAdd(Fields[0], (Fields[3][1..^1], Traits)))
+            {
+                throw new InvalidDataException($"Duplicate script type rule: {Fields[0]}");
+            }
+        }
+        foreach (string Kind in Capabilities.KindTraits.Keys)
+        {
+            if (!Result.ContainsKey(Kind))
+            {
+                throw new InvalidDataException($"Type capability entry for unknown kind '{Kind}'");
+            }
         }
         return Result;
     }
+
+    private static bool HasCapability(string TypeClass, string Capability)
+        => (Rules[TypeClass].Traits & Capabilities.Mask(Capability)) != 0;
 
     internal static string ReflectionName(string TypeClass) => Rules[TypeClass].ReflectionName;
 
@@ -73,7 +185,7 @@ internal static class TypeMapping
             return false;
         }
 
-        if ((Rules[TypeClass].Traits & UhtMirrorField) != 0)
+        if (HasCapability(TypeClass, "UhtMirrorField"))
         {
             return true;
         }
@@ -143,12 +255,10 @@ internal static class TypeMapping
     }
 
     private static bool HasReplacementTraits(string TypeClass, bool NeedsHash)
-    {
-        int Required = NeedsHash ? PropertyReplacement | PropertyReplacementHash : PropertyReplacement;
-        return (Rules[TypeClass].Traits & Required) == Required;
-    }
+        => HasCapability(TypeClass, "PropertyReplacement")
+            && (!NeedsHash || HasCapability(TypeClass, "PropertyReplacementHash"));
 
-    private static (string? TypeClass, UhtType? Named) Classify(UhtProperty Property) => Property switch
+    internal static (string? TypeClass, UhtType? Named) Classify(UhtProperty Property) => Property switch
     {
         UhtDoubleProperty => ("Double", null),
         // UE constructs FDoubleProperty for both codegen flags.
@@ -181,4 +291,43 @@ internal static class TypeMapping
         UhtObjectProperty Object => ("Object", Object.Class),
         _ => (null, null),
     };
+
+    internal static string EnumUnderlyingName(UhtEnum Enum) => Enum.UnderlyingType switch
+    {
+        UhtEnumUnderlyingType.Int8 => "Int8",
+        UhtEnumUnderlyingType.Uint8 => "UInt8",
+        UhtEnumUnderlyingType.Int16 => "Int16",
+        UhtEnumUnderlyingType.Uint16 => "UInt16",
+        UhtEnumUnderlyingType.Uint32 => "UInt32",
+        UhtEnumUnderlyingType.Int64 => "Int64",
+        UhtEnumUnderlyingType.Uint64 => "UInt64",
+        _ => "Int32",
+    };
+
+    internal static bool EnumIsFlags(UhtEnum Enum) => Enum.EnumFlags.HasAnyFlags(EEnumFlags.Flags);
+
+    internal static bool TryGetScalarLayout(string TypeClass, out uint Size, out uint Align)
+    {
+        (Size, Align) = TypeClass switch
+        {
+            "Bool" or "Int8" or "UInt8" => (1u, 1u),
+            "Int16" or "UInt16" => (2u, 2u),
+            "Int32" or "UInt32" or "Float" => (4u, 4u),
+            "Int64" or "UInt64" or "Double" => (8u, 8u),
+            _ => (0u, 0u),
+        };
+        return Size != 0;
+    }
+
+    internal static bool TryGetEnumLayout(UhtEnum Enum, out uint Size, out uint Align)
+    {
+        (Size, Align) = Enum.UnderlyingType switch
+        {
+            UhtEnumUnderlyingType.Int8 or UhtEnumUnderlyingType.Uint8 => (1u, 1u),
+            UhtEnumUnderlyingType.Int16 or UhtEnumUnderlyingType.Uint16 => (2u, 2u),
+            UhtEnumUnderlyingType.Int64 or UhtEnumUnderlyingType.Uint64 => (8u, 8u),
+            _ => (4u, 4u),
+        };
+        return true;
+    }
 }

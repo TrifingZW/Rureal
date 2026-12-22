@@ -11,8 +11,7 @@
 #include "Customization/RsBlueprintEditorCustomization.h"
 #include "Customization/RsSubobjectEditorCustomization.h"
 #include "Diagnostics/RsBenchmark.h"
-#include "Diagnostics/RsBlueprintSmoke.h"
-#include "Diagnostics/RsPIESmoke.h"
+
 #include "Extensions/RsSettingsRegistration.h"
 #include "HotReload/RsHotReload.h"
 #include "Navigation/RsSourceCodeNavigation.h"
@@ -171,20 +170,6 @@ void FRurealEditorModule::StartupModule()
 		TEXT("Rewrites /Game/BP_Test inherited SCS component keys to the current parent node identity and saves the asset."),
 		FConsoleCommandDelegate::CreateStatic(&RurealMigrateScsOverride)));
 
-	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
-		TEXT("rureal.TestBlueprintSubclass"),
-		TEXT("Creates, compiles and exercises a Blueprint subclass of the Rust test actor, then exits."),
-		FConsoleCommandDelegate::CreateStatic(&RurealRunBlueprintSubclassSmokeTest)));
-
-	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
-		TEXT("rureal.TestOwnedBlueprintCompiler"),
-		TEXT("Compiles the Rust class owner Blueprint and verifies the generated class survives intact, then exits."),
-		FConsoleCommandDelegate::CreateStatic(&RurealRunOwnedBlueprintCompilerSmokeTest)));
-
-	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
-		TEXT("rureal.TestMetadata"),
-		TEXT("Verifies default editor metadata on generated script types and members, then exits."),
-		FConsoleCommandDelegate::CreateStatic(&RurealRunMetadataSmokeTest)));
 
 	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
 		TEXT("rureal.HotReload"),
@@ -206,20 +191,6 @@ void FRurealEditorModule::StartupModule()
 		TEXT("Measures cold layout resolution and hot dispatch for available native, Rust, UnrealSharp and Blueprint fixtures. Writes Saved/Rureal/Benchmark.md (Markdown) and Saved/Rureal/Benchmark.tsv (TSV)."),
 		FConsoleCommandDelegate::CreateStatic(&RurealRunStackBenchmark)));
 
-	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
-		TEXT("rureal.TestPIE"),
-		TEXT("Dedicated -unattended -NoWrite -ExecCmds=\"rureal.TestPIE\" only: validates actor and subsystem dispatch through PIE shutdown, then exits."),
-		FConsoleCommandDelegate::CreateStatic(&RurealRunPIESmokeTest)));
-
-	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
-		TEXT("rureal.CreatePersistentBlueprint"),
-		TEXT("Creates and saves a Blueprint subclass asset for the persistence probe."),
-		FConsoleCommandDelegate::CreateStatic(&RurealCreatePersistentBlueprint)));
-
-	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
-		TEXT("rureal.VerifyPersistentBlueprint"),
-		TEXT("Loads the saved Blueprint subclass and validates its script parent."),
-		FConsoleCommandDelegate::CreateStatic(&RurealVerifyPersistentBlueprint)));
 
 	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
 		TEXT("rureal.GenerateBindings"),
@@ -356,7 +327,7 @@ void FRurealEditorModule::StartupModule()
 
 void FRurealEditorModule::ShutdownModule()
 {
-	RurealDetachPIESmokeTest();
+
 	Rureal::Settings::Shutdown();
 	if (PostEngineInitHandle.IsValid())
 	{

@@ -4,6 +4,8 @@
 
 #define LOCTEXT_NAMESPACE "FRsEditorCommands"
 
+UE_DEFINE_TCOMMANDS(FRsEditorCommands)
+
 FRsEditorCommands::FRsEditorCommands()
 	: TCommands<FRsEditorCommands>(
 		TEXT("RurealEditorCommands"),

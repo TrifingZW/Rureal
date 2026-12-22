@@ -10,8 +10,10 @@ use std::ffi::CString;
 use rureal_sys as sys;
 
 use crate::ObjectPtr;
+use crate::error::{ScriptError, ScriptErrorCode, ScriptResult};
 use crate::script::asset_path::FTopLevelAssetPath;
 use crate::script::class::StructSync;
+use crate::script::dynamic;
 use crate::script::structure::ScriptStructInfo;
 use crate::script::value::{OwnedScriptValue, Path, PropertyValueEncoder, RurealValue};
 
@@ -82,14 +84,38 @@ impl FSoftObjectPath {
         !self.is_null()
     }
 
-    /// 同步加载路径指向的对象。
+    /// 同步加载路径指向的对象；兼容包装，内部保留具体错误分类。
     pub fn resolve_object(&self) -> Option<ObjectPtr> {
-        (!self.is_null()).then(|| ObjectPtr::load(&self.to_string())).flatten()
+        self.try_resolve_object().ok()
     }
 
-    /// 同步加载路径指向的类。
+    /// 同步加载路径指向的对象，保留路径校验、绑定和解析错误。
+    pub(crate) fn try_resolve_object(&self) -> ScriptResult<ObjectPtr> {
+        let target = format!("soft object path '{self}'");
+        if self.is_null() {
+            return Err(ScriptError::new(ScriptErrorCode::InvalidArgument)
+                .with_context("soft object path is empty")
+                .with_target(target, "resolve_object"));
+        }
+        ObjectPtr::try_load(&self.to_string())
+            .map_err(|error| error.with_target(target, "resolve_object"))
+    }
+
+    /// 同步加载路径指向的类；兼容包装，内部保留具体错误分类。
     pub fn resolve_class(&self) -> Option<ObjectPtr> {
-        (!self.is_null()).then(|| ObjectPtr::load_class(&self.to_string())).flatten()
+        self.try_resolve_class().ok()
+    }
+
+    /// 同步加载路径指向的类，保留路径校验、绑定和解析错误。
+    pub(crate) fn try_resolve_class(&self) -> ScriptResult<ObjectPtr> {
+        let target = format!("soft class path '{self}'");
+        if self.is_null() {
+            return Err(ScriptError::new(ScriptErrorCode::InvalidArgument)
+                .with_context("soft class path is empty")
+                .with_target(target, "resolve_class"));
+        }
+        ObjectPtr::try_load_class(&self.to_string())
+            .map_err(|error| error.with_target(target, "resolve_class"))
     }
 }
 
@@ -121,16 +147,51 @@ impl From<&str> for FSoftObjectPath {
 
 impl StructSync for FSoftObjectPath {
     fn sync_from_host(&mut self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.asset_path =
-            FTopLevelAssetPath::read_property(object_id, &path.with_field("AssetPath"));
-        self.sub_path = String::read_property(object_id, &path.with_field("SubPathString"));
+        self.asset_path = dynamic::read_field(object_id, property_name, "AssetPath");
+        self.sub_path = dynamic::read_field(object_id, property_name, "SubPathString");
+    }
+
+    fn try_sync_from_host(&mut self, object_id: u64, property_name: &str) -> bool {
+        let Some(asset_path) =
+            dynamic::try_read_field::<FTopLevelAssetPath>(object_id, property_name, "AssetPath")
+        else {
+            return false;
+        };
+        let Some(sub_path) =
+            dynamic::try_read_field::<String>(object_id, property_name, "SubPathString")
+        else {
+            return false;
+        };
+        self.asset_path = asset_path;
+        self.sub_path = sub_path;
+        true
     }
 
     fn sync_to_host(&self, object_id: u64, property_name: &str) {
-        let path = Path::new(property_name);
-        self.asset_path.write_property(object_id, &path.with_field("AssetPath"));
-        self.sub_path.write_property(object_id, &path.with_field("SubPathString"));
+        dynamic::write_field(object_id, property_name, "AssetPath", &self.asset_path);
+        dynamic::write_field(object_id, property_name, "SubPathString", &self.sub_path);
+    }
+
+    fn try_sync_to_host(&self, object_id: u64, property_name: &str) -> bool {
+        dynamic::try_write_field_string(
+            object_id,
+            property_name,
+            "AssetPath.PackageName",
+            sys::SCRIPT_TYPE_NAME,
+            self.asset_path.package_name().as_str(),
+        ) && dynamic::try_write_field_string(
+            object_id,
+            property_name,
+            "AssetPath.AssetName",
+            sys::SCRIPT_TYPE_NAME,
+            self.asset_path.asset_name().as_str(),
+        ) && dynamic::try_write_field_string(
+            object_id,
+            property_name,
+            "SubPathString",
+            sys::SCRIPT_TYPE_STRING,
+            &self.sub_path,
+        )
     }
 }
 
@@ -142,6 +203,16 @@ impl RurealValue for FSoftObjectPath {
             asset_path: FTopLevelAssetPath::read_property(object_id, &path.with_field("AssetPath")),
             sub_path: String::read_property(object_id, &path.with_field("SubPathString")),
         }
+    }
+
+    fn try_read_property(object_id: u64, path: &Path) -> Option<Self> {
+        Some(Self {
+            asset_path: FTopLevelAssetPath::try_read_property(
+                object_id,
+                &path.with_field("AssetPath"),
+            )?,
+            sub_path: String::try_read_property(object_id, &path.with_field("SubPathString"))?,
+        })
     }
 
     fn write_property(&self, object_id: u64, path: &Path) {
@@ -172,6 +243,237 @@ impl ScriptStructInfo for FSoftObjectPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::Cell;
+    use core::ffi::c_void;
+    use std::ffi::CStr;
+    use std::sync::LazyLock;
+
+    use crate::binds::{ReflectionBinds, delegate_test_support::with_reflection};
+
+    thread_local! {
+        static LOADED_OBJECT: Cell<usize> = const { Cell::new(0) };
+        static LOADED_CLASS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    unsafe extern "C" fn mock_load_object(_: *const c_char) -> *mut c_void {
+        LOADED_OBJECT.with(|value| value.get() as *mut c_void)
+    }
+
+    unsafe extern "C" fn mock_load_class(_: *const c_char) -> *mut c_void {
+        LOADED_CLASS.with(|value| value.get() as *mut c_void)
+    }
+
+    unsafe extern "C" fn mock_object_id(raw: *const c_void) -> u64 {
+        raw as usize as u64
+    }
+
+    static REFLECTION: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+        let mut reflection = ReflectionBinds::unused_for_test();
+        reflection.load_object = mock_load_object;
+        reflection.load_class = mock_load_class;
+        reflection.get_object_id = mock_object_id;
+        reflection
+    });
+
+    unsafe extern "C" fn sync_path_read(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        out: *mut sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if out.is_null() || path.is_null() || mode != sys::VALUE_MODE_TEXT as u32 {
+            return false;
+        }
+        let text: &[u8] = {
+            // SAFETY: The host lends a live path and writes only into the provided payload.
+            unsafe {
+                let path = &*path;
+                let field = if path.field.is_null() {
+                    ""
+                } else {
+                    match CStr::from_ptr(path.field).to_str() {
+                        Ok(field) => field,
+                        Err(_) => return false,
+                    }
+                };
+                match (object_id, field, kind) {
+                    (1, "AssetPath.PackageName" | "AssetPath.AssetName", sys::SCRIPT_TYPE_NAME)
+                    | (1, "SubPathString", sys::SCRIPT_TYPE_STRING) => b"",
+                    (2, "AssetPath.PackageName", sys::SCRIPT_TYPE_NAME) => b"/Game/Hero",
+                    (2, "AssetPath.AssetName", sys::SCRIPT_TYPE_NAME) => b"Hero",
+                    (2, "SubPathString", sys::SCRIPT_TYPE_STRING) => b"Mesh",
+                    _ => return false,
+                }
+            }
+        };
+        // SAFETY: The host lends a writable payload whose out_text is backed by capacity bytes.
+        unsafe {
+            let out = &mut *out;
+            if !out.out_text.is_null() {
+                if out.capacity <= text.len() as i32 {
+                    return false;
+                }
+                core::ptr::copy_nonoverlapping(
+                    text.as_ptr(),
+                    out.out_text.cast::<u8>(),
+                    text.len(),
+                );
+            }
+            out.text_length = text.len() as i32;
+        }
+        true
+    }
+
+    unsafe extern "C" fn sync_path_write(
+        object_id: u64,
+        path: *const sys::RsScriptAccessPath,
+        _: i32,
+        kind: u32,
+        _: u32,
+        mode: u32,
+        payload: *const sys::RsValuePayload,
+        _: *mut sys::RsValueError,
+    ) -> bool {
+        if object_id != 2
+            || path.is_null()
+            || payload.is_null()
+            || mode != sys::VALUE_MODE_TEXT as u32
+        {
+            return false;
+        }
+        // SAFETY: The host lends a live path and reads only the provided payload.
+        unsafe {
+            let path = &*path;
+            let field = if path.field.is_null() {
+                ""
+            } else {
+                match CStr::from_ptr(path.field).to_str() {
+                    Ok(field) => field,
+                    Err(_) => return false,
+                }
+            };
+            match (field, kind) {
+                ("AssetPath.PackageName" | "AssetPath.AssetName", sys::SCRIPT_TYPE_NAME) => {
+                    !(*payload).text.is_null()
+                }
+                ("SubPathString", sys::SCRIPT_TYPE_STRING) => !(*payload).text.is_null(),
+                _ => false,
+            }
+        }
+    }
+
+    static SYNC_REFLECTION: LazyLock<ReflectionBinds> = LazyLock::new(|| {
+        let mut reflection = ReflectionBinds::unused_for_test();
+        reflection.value_codec_reflection_path_read = sync_path_read;
+        reflection.value_codec_reflection_path_write = sync_path_write;
+        reflection
+    });
+
+    #[test]
+    fn resolve_reports_empty_nul_and_missing_bindings() {
+        let empty = FSoftObjectPath::new();
+        let error = empty.try_resolve_object().unwrap_err();
+        assert_eq!(error.code(), ScriptErrorCode::InvalidArgument);
+        let context = error.context().expect("context");
+        assert_eq!(context.message, "soft object path is empty");
+        assert_eq!(context.target.as_deref(), Some("soft object path ''"));
+        assert_eq!(context.member.as_deref(), Some("resolve_object"));
+        assert!(empty.resolve_object().is_none());
+
+        let error = empty.try_resolve_class().unwrap_err();
+        assert_eq!(error.code(), ScriptErrorCode::InvalidArgument);
+        let context = error.context().expect("context");
+        assert_eq!(context.message, "soft class path is empty");
+        assert_eq!(context.target.as_deref(), Some("soft class path ''"));
+        assert_eq!(context.member.as_deref(), Some("resolve_class"));
+
+        let path = FSoftObjectPath::parse("/Game/Hero.Hero").unwrap();
+        let error = path.try_resolve_object().unwrap_err();
+        assert_eq!(error.code(), ScriptErrorCode::BindingsUnavailable);
+        let context = error.context().expect("context");
+        assert_eq!(context.message, "reflection bindings unavailable");
+        assert_eq!(context.target.as_deref(), Some("soft object path '/Game/Hero.Hero'"));
+        assert_eq!(context.member.as_deref(), Some("resolve_object"));
+
+        let error = path.try_resolve_class().unwrap_err();
+        assert_eq!(error.code(), ScriptErrorCode::BindingsUnavailable);
+        let context = error.context().expect("context");
+        assert_eq!(context.target.as_deref(), Some("soft class path '/Game/Hero.Hero'"));
+        assert_eq!(context.member.as_deref(), Some("resolve_class"));
+
+        let nul_path = FSoftObjectPath::from_asset_path(
+            FTopLevelAssetPath::new("/Game/Hero", "Hero"),
+            "bad\0sub",
+        );
+        let error = nul_path.try_resolve_object().unwrap_err();
+        assert_eq!(error.code(), ScriptErrorCode::InvalidUtf8);
+        assert_eq!(error.context().expect("context").message, "object path contains NUL");
+    }
+
+    #[test]
+    fn resolve_maps_missing_objects_and_returns_success() {
+        let path = FSoftObjectPath::parse("/Game/Hero.Hero").unwrap();
+        LOADED_OBJECT.with(|value| value.set(0));
+        LOADED_CLASS.with(|value| value.set(0));
+        let error = with_reflection(&REFLECTION, || path.try_resolve_object().unwrap_err());
+        assert_eq!(error.code(), ScriptErrorCode::NotFound);
+        let context = error.context().expect("context");
+        assert_eq!(context.message, "object path could not be resolved");
+        assert_eq!(context.target.as_deref(), Some("soft object path '/Game/Hero.Hero'"));
+        assert_eq!(context.member.as_deref(), Some("resolve_object"));
+        assert!(with_reflection(&REFLECTION, || path.resolve_object().is_none()));
+
+        let error = with_reflection(&REFLECTION, || path.try_resolve_class().unwrap_err());
+        assert_eq!(error.code(), ScriptErrorCode::NotFound);
+        let context = error.context().expect("context");
+        assert_eq!(context.message, "class path could not be resolved");
+        assert_eq!(context.member.as_deref(), Some("resolve_class"));
+
+        LOADED_OBJECT.with(|value| value.set(42));
+        LOADED_CLASS.with(|value| value.set(77));
+        with_reflection(&REFLECTION, || {
+            let object = path.try_resolve_object().expect("object");
+            assert_eq!(object.id(), 42);
+            assert_eq!(path.resolve_object().map(ObjectPtr::id), Some(42));
+            let class = path.try_resolve_class().expect("class");
+            assert_eq!(class.id(), 77);
+            assert_eq!(path.resolve_class().map(ObjectPtr::id), Some(77));
+        });
+        LOADED_OBJECT.with(|value| value.set(0));
+        LOADED_CLASS.with(|value| value.set(0));
+    }
+
+    #[test]
+    fn checked_sync_accepts_empty_paths_and_reports_host_failures() {
+        with_reflection(&SYNC_REFLECTION, || {
+            let mut path = FSoftObjectPath::parse("/Game/Old.Old:Old").unwrap();
+            assert!(path.try_sync_from_host(1, "Path"));
+            assert_eq!(path, FSoftObjectPath::new());
+            assert!(path.try_sync_from_host(2, "Path"));
+            assert_eq!(path, FSoftObjectPath::parse("/Game/Hero.Hero:Mesh").unwrap());
+            let before = path.clone();
+            assert!(!path.try_sync_from_host(3, "Path"));
+            assert_eq!(path, before);
+            assert!(path.try_sync_to_host(2, "Path"));
+            assert!(!path.try_sync_to_host(3, "Path"));
+            assert!(FSoftObjectPath::new().try_sync_to_host(2, "Path"));
+
+            let value_path = Path::new("Path");
+            assert_eq!(
+                FSoftObjectPath::try_read_property(1, &value_path),
+                Some(FSoftObjectPath::new())
+            );
+            assert_eq!(
+                FSoftObjectPath::try_read_property(2, &value_path),
+                Some(FSoftObjectPath::parse("/Game/Hero.Hero:Mesh").unwrap())
+            );
+            assert_eq!(FSoftObjectPath::try_read_property(3, &value_path), None);
+        });
+    }
 
     #[test]
     fn text_round_trip() {

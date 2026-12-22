@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::prelude::*;
+use crate::util::c_lit;
 
 thread_local! {
     /// 当前宏展开的显式枚举路径覆盖；键为 Rust 类型名。
@@ -42,10 +43,116 @@ fn enum_override(ident: &str) -> Option<String> {
 
 pub(crate) use rureal_sys::type_rules::TypeKind as ValueKind;
 
+/// 类型种类来源：语法已知或调用显式属性时已知，否则由 `ScriptTypeMeta` 提供。
+#[derive(Clone)]
+pub(crate) enum TypeRef {
+    Known(ValueKind),
+    /// 命名脚本类型；种类与路径来自 `<T as ScriptTypeMeta>`。
+    Meta(Type),
+}
+
+impl TypeRef {
+    pub(crate) fn known(&self) -> Option<ValueKind> {
+        match self {
+            Self::Known(kind) => Some(*kind),
+            Self::Meta(_) => None,
+        }
+    }
+
+    pub(crate) fn is_meta(&self) -> bool {
+        matches!(self, Self::Meta(_))
+    }
+
+    pub(crate) fn is_known(&self, kind: ValueKind) -> bool {
+        matches!(self, Self::Known(known) if *known == kind)
+    }
+
+    pub(crate) fn is_optional_payload(&self) -> bool {
+        match self {
+            Self::Known(kind) => kind.is_optional_payload(),
+            Self::Meta(_) => true,
+        }
+    }
+
+    pub(crate) fn needs_type_tree(&self) -> bool {
+        match self {
+            Self::Known(kind) => kind.needs_type_tree(),
+            Self::Meta(_) => false,
+        }
+    }
+
+    pub(crate) fn is_script_call_slot(&self) -> bool {
+        match self {
+            Self::Known(kind) => kind.is_script_call_slot(),
+            Self::Meta(_) => true,
+        }
+    }
+
+    pub(crate) fn is_flat_signature_slot(&self) -> bool {
+        match self {
+            Self::Known(kind) => kind.is_flat_signature_slot(),
+            Self::Meta(_) => true,
+        }
+    }
+
+    pub(crate) fn is_container(&self) -> bool {
+        matches!(self, Self::Known(ValueKind::Array | ValueKind::Map | ValueKind::Set))
+    }
+}
+
+/// 描述符路径来源。
+#[derive(Clone)]
+pub(crate) enum PathSource {
+    Literal(String),
+    /// `<T as ScriptTypeMeta>` 提供的路径。
+    Meta(Type),
+    /// 未指定具体类型的默认对象引用路径。
+    UntypedObject,
+}
+
+impl PathSource {
+    pub(crate) fn ptr_tokens(&self) -> TokenStream2 {
+        match self {
+            Self::Literal(path) => c_lit(path),
+            Self::Meta(ty) => quote! {
+                <#ty as ::rureal::core::script::types::ScriptTypeMeta>::PATH_PTR
+            },
+            Self::UntypedObject => quote! {
+                <::rureal::core::script::types::UntypedObject as
+                    ::rureal::core::script::types::ScriptTypeMeta>::PATH_PTR
+            },
+        }
+    }
+
+    pub(crate) fn str_tokens(&self) -> TokenStream2 {
+        match self {
+            Self::Literal(path) => {
+                let literal = syn::LitStr::new(path, Span::call_site());
+                quote! { #literal }
+            }
+            Self::Meta(ty) => quote! {
+                <#ty as ::rureal::core::script::types::ScriptTypeMeta>::PATH
+            },
+            Self::UntypedObject => quote! {
+                <::rureal::core::script::types::UntypedObject as
+                    ::rureal::core::script::types::ScriptTypeMeta>::PATH
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn literal(&self) -> Option<&str> {
+        match self {
+            Self::Literal(path) => Some(path),
+            Self::Meta(_) | Self::UntypedObject => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct TypeInfo {
-    pub(crate) kind: ValueKind,
-    pub(crate) type_path: Option<String>,
+    pub(crate) kind: TypeRef,
+    pub(crate) type_path: Option<PathSource>,
     pub(crate) object_inner: Option<Type>,
     pub(crate) is_reference: bool,
     pub(crate) is_mutable_reference: bool,
@@ -55,7 +162,7 @@ pub(crate) struct TypeInfo {
 }
 
 pub(crate) fn validate_optional_slot(info: &TypeInfo, span: proc_macro2::Span) -> syn::Result<()> {
-    if info.kind != ValueKind::Optional {
+    if !info.kind.is_known(ValueKind::Optional) {
         return Ok(());
     }
 
@@ -99,7 +206,7 @@ pub(crate) fn type_info(ty: &Type, explicit_path: Option<&str>) -> syn::Result<T
     let Type::Path(path) = inner else {
         return Err(syn::Error::new(
             ty.span(),
-            "unsupported script type; use a primitive, String, &str, UObj<T> or a named struct",
+            "unsupported script type; use a primitive, String, &str, UObj<T> or a reflected named type",
         ));
     };
 
@@ -111,17 +218,17 @@ pub(crate) fn type_info(ty: &Type, explicit_path: Option<&str>) -> syn::Result<T
     let ident = segment.ident.to_string();
 
     let explicit_enum = enum_override(&ident);
+    let known_kind = ValueKind::from_rust_name(&ident);
     let kind = if explicit_enum.is_some() {
-        ValueKind::Enum
+        TypeRef::Known(ValueKind::Enum)
+    } else if let Some(kind) = known_kind {
+        TypeRef::Known(kind)
+    } else if explicit_path.is_some() {
+        TypeRef::Known(ValueKind::Struct)
     } else {
-        ValueKind::from_rust_name(&ident).unwrap_or_else(|| {
-            if is_enum_ident(&ident) {
-                ValueKind::Enum
-            } else {
-                ValueKind::Struct
-            }
-        })
+        TypeRef::Meta(inner.clone())
     };
+    let known = kind.known();
 
     let generics: Vec<Type> = match &segment.arguments {
         syn::PathArguments::AngleBracketed(arguments) => arguments
@@ -136,67 +243,68 @@ pub(crate) fn type_info(ty: &Type, explicit_path: Option<&str>) -> syn::Result<T
     };
 
     let object_inner = matches!(
-        kind,
-        ValueKind::Object
-            | ValueKind::WeakObject
-            | ValueKind::LazyObject
-            | ValueKind::Interface
-            | ValueKind::Class
-            | ValueKind::SoftObject
-            | ValueKind::SoftClass
+        known,
+        Some(
+            ValueKind::Object
+                | ValueKind::WeakObject
+                | ValueKind::LazyObject
+                | ValueKind::Interface
+                | ValueKind::Class
+                | ValueKind::SoftObject
+                | ValueKind::SoftClass
+        )
     )
     .then(|| generics.first().cloned())
     .flatten();
-    let rust_type = match kind {
-        ValueKind::Optional => generics.first().cloned(),
-        ValueKind::Enum
-        | ValueKind::Struct
-        | ValueKind::Array
-        | ValueKind::Map
-        | ValueKind::Set => Some(inner.clone()),
-        _ => None,
+    let rust_type = match &kind {
+        TypeRef::Meta(_) => Some(inner.clone()),
+        TypeRef::Known(ValueKind::Optional) => generics.first().cloned(),
+        TypeRef::Known(
+            ValueKind::Enum
+            | ValueKind::Struct
+            | ValueKind::Array
+            | ValueKind::Map
+            | ValueKind::Set,
+        ) => Some(inner.clone()),
+        TypeRef::Known(_) => None,
     };
-    let inner = match kind {
-        ValueKind::Array | ValueKind::Set | ValueKind::Optional => {
+    let inner = match known {
+        Some(ValueKind::Array | ValueKind::Set | ValueKind::Optional) => {
             generics.first().map(|ty| type_info(ty, None).map(Box::new)).transpose()?
         }
-        ValueKind::Map => {
+        Some(ValueKind::Map) => {
             generics.get(1).map(|ty| type_info(ty, None).map(Box::new)).transpose()?
         }
         _ => None,
     };
-    let key = if kind == ValueKind::Map {
+    let key = if known == Some(ValueKind::Map) {
         generics.first().map(|ty| type_info(ty, None).map(Box::new)).transpose()?
     } else {
         None
     };
-    let inferred_path = match kind {
-        ValueKind::Object
-        | ValueKind::WeakObject
-        | ValueKind::LazyObject
-        | ValueKind::Interface
-        | ValueKind::Class
-        | ValueKind::SoftObject
-        | ValueKind::SoftClass => object_inner
-            .as_ref()
-            .and_then(object_type_path)
-            .or_else(|| Some("/Script/CoreUObject.Object".to_string())),
-        ValueKind::Enum => explicit_enum.or_else(|| {
-            engine_enum_path(&ident)
-                .map(str::to_string)
-                .or_else(|| Some(format!("/Script/RurealGenerated.{ident}")))
-        }),
-        ValueKind::Struct => Some(
-            engine_struct_path(&ident)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("/Script/Engine.{ident}")),
-        ),
-        _ => None,
+    let inferred_path = if let Some(path) = explicit_enum {
+        Some(PathSource::Literal(path))
+    } else {
+        match &kind {
+            TypeRef::Meta(ty) => Some(PathSource::Meta(ty.clone())),
+            TypeRef::Known(
+                ValueKind::Object
+                | ValueKind::WeakObject
+                | ValueKind::LazyObject
+                | ValueKind::Interface
+                | ValueKind::Class
+                | ValueKind::SoftObject
+                | ValueKind::SoftClass,
+            ) => Some(object_path_source(object_inner.as_ref())),
+            TypeRef::Known(_) => None,
+        }
     };
 
     Ok(TypeInfo {
         kind,
-        type_path: explicit_path.map(str::to_string).or(inferred_path),
+        type_path: explicit_path
+            .map(|path| PathSource::Literal(path.to_string()))
+            .or(inferred_path),
         object_inner,
         is_reference,
         is_mutable_reference,
@@ -206,94 +314,41 @@ pub(crate) fn type_info(ty: &Type, explicit_path: Option<&str>) -> syn::Result<T
     })
 }
 
-pub(crate) fn object_type_path(ty: &Type) -> Option<String> {
-    let Type::Path(path) = ty else {
-        return None;
-    };
-    let ident = path.path.segments.last()?.ident.to_string();
-    if ident == "Object" {
-        return Some("/Script/CoreUObject.Object".to_string());
-    }
-    if ident == "Actor" {
-        return Some("/Script/Engine.Actor".to_string());
-    }
-
-    let stripped = if ident.len() > 1 && matches!(ident.as_bytes()[0], b'U' | b'A' | b'I') {
-        &ident[1..]
-    } else {
-        ident.as_str()
-    };
-
-    Some(format!("/Script/Engine.{stripped}"))
-}
-
-/// 是否遵循 Unreal 枚举命名约定（`E` + 大写字母）。
-///
-/// 过程宏无法跨项解析 `#[uenum]`，因此按命名约定区分脚本枚举与结构体；
-/// 显式 `#[uproperty(enum_path = "...")]` 仍可覆盖推断。
-fn is_enum_ident(ident: &str) -> bool {
-    let mut chars = ident.chars();
-    matches!(chars.next(), Some('E'))
-        && chars.next().is_some_and(|next| next.is_ascii_uppercase())
-        && !engine_struct_path(ident).is_some()
-}
-
-/// 已知引擎枚举类型的反射路径。
-fn engine_enum_path(ident: &str) -> Option<&'static str> {
-    match ident {
-        "EInputEvent" => Some("/Script/Engine.EInputEvent"),
-        "ETriggerEvent" => Some("/Script/EnhancedInput.ETriggerEvent"),
-        "EMovementMode" => Some("/Script/Engine.EMovementMode"),
-        "ENetMode" => Some("/Script/Engine.ENetMode"),
-        "EEndPlayReason" => Some("/Script/Engine.EEndPlayReason"),
-        "ECollisionChannel" => Some("/Script/Engine.ECollisionChannel"),
-        "ETeleportType" => Some("/Script/Engine.ETeleportType"),
-        "EComponentMobility" => Some("/Script/Engine.EComponentMobility"),
-        "EAttachmentRule" => Some("/Script/Engine.EAttachmentRule"),
-        "EComponentCreationMethod" => Some("/Script/Engine.EComponentCreationMethod"),
-        _ => None,
+fn object_path_source(inner: Option<&Type>) -> PathSource {
+    match inner {
+        Some(inner) if !is_unit_type(inner) => PathSource::Meta(inner.clone()),
+        _ => PathSource::UntypedObject,
     }
 }
 
-/// 已知引擎结构体类型的反射路径。
-///
-/// Rust 类型名不足以推断非 `Engine` 模块中的结构体路径；这些类型在此映射到
-/// 其真实模块，使 `#[uproperty]` 可以省略 `struct_path`。
-fn engine_struct_path(ident: &str) -> Option<&'static str> {
-    match ident {
-        "GameplayTag" => Some("/Script/GameplayTags.GameplayTag"),
-        "GameplayTagContainer" => Some("/Script/GameplayTags.GameplayTagContainer"),
-        "FKey" => Some("/Script/InputCore.Key"),
-        "FPlane" => Some("/Script/CoreUObject.Plane"),
-        "FTransform" => Some("/Script/CoreUObject.Transform"),
-        "FGuid" => Some("/Script/CoreUObject.Guid"),
-        "FIntPoint" => Some("/Script/CoreUObject.IntPoint"),
-        "FIntVector" => Some("/Script/CoreUObject.IntVector"),
-        "FRandomStream" => Some("/Script/CoreUObject.RandomStream"),
-        "FPrimaryAssetId" => Some("/Script/CoreUObject.PrimaryAssetId"),
-        "FPrimaryAssetType" => Some("/Script/CoreUObject.PrimaryAssetType"),
-        "FTopLevelAssetPath" => Some("/Script/CoreUObject.TopLevelAssetPath"),
-        "FSoftObjectPath" => Some("/Script/CoreUObject.SoftObjectPath"),
-        "FVector2f" => Some("/Script/CoreUObject.Vector2f"),
-        "FVector3f" => Some("/Script/CoreUObject.Vector3f"),
-        "FVector4f" => Some("/Script/CoreUObject.Vector4f"),
-        "FVector4" => Some("/Script/CoreUObject.Vector4"),
-        "FMatrix" => Some("/Script/CoreUObject.Matrix"),
-        "FMatrix44f" => Some("/Script/CoreUObject.Matrix44f"),
-        "FInstancedStruct" => Some("/Script/CoreUObject.InstancedStruct"),
-        "FMargin" => Some("/Script/SlateCore.Margin"),
-        "FKeyEvent" => Some("/Script/SlateCore.KeyEvent"),
-        "FInputEvent" => Some("/Script/SlateCore.InputEvent"),
-        "FInputActionValue" => Some("/Script/EnhancedInput.InputActionValue"),
-        "FHitResult" => Some("/Script/Engine.HitResult"),
-        "FLatentActionInfo" => Some("/Script/Engine.LatentActionInfo"),
-        _ => None,
+fn is_unit_type(ty: &Type) -> bool {
+    matches!(ty, Type::Tuple(tuple) if tuple.elems.is_empty())
+}
+
+pub(crate) fn kind_const(kind: &TypeRef) -> TokenStream2 {
+    match kind {
+        TypeRef::Known(kind) => {
+            let constant = format_ident!("{}", kind.wire_constant());
+            quote! { ::rureal::sys::#constant }
+        }
+        TypeRef::Meta(ty) => quote! {
+            <#ty as ::rureal::core::script::types::ScriptTypeMeta>::KIND
+        },
     }
 }
 
-pub(crate) fn kind_const(kind: ValueKind) -> TokenStream2 {
-    let constant = format_ident!("{}", kind.wire_constant());
-    quote! { ::rureal::sys::#constant }
+/// 为具体 Rust 类型生成 `ScriptTypeMeta` 实现，供宏描述符和用户属性使用。
+pub(crate) fn script_type_meta_impl(ident: &Ident, kind: ValueKind, path: &str) -> TokenStream2 {
+    let kind = kind_const(&TypeRef::Known(kind));
+    let path_lit = syn::LitStr::new(path, Span::call_site());
+    let path_ptr = c_lit(path);
+    quote! {
+        impl ::rureal::core::script::types::ScriptTypeMeta for #ident {
+            const KIND: u32 = #kind;
+            const PATH: &'static str = #path_lit;
+            const PATH_PTR: *const ::core::ffi::c_char = #path_ptr;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -308,26 +363,61 @@ mod tests {
             "/Script/RurealGenerated.ETestRustColor".to_string(),
         )]);
         let info = type_info(&parse_quote!(TestRustColor), None).expect("type info");
-        assert_eq!(info.kind, ValueKind::Enum);
-        assert_eq!(info.type_path.as_deref(), Some("/Script/RurealGenerated.ETestRustColor"));
+        assert!(info.kind.is_known(ValueKind::Enum));
+        assert_eq!(
+            info.type_path.as_ref().and_then(PathSource::literal),
+            Some("/Script/RurealGenerated.ETestRustColor")
+        );
     }
 
     #[test]
-    fn unreal_enum_naming_is_inferred() {
-        let info = type_info(&parse_quote!(EInputEvent), None).expect("type info");
-        assert_eq!(info.kind, ValueKind::Enum);
-        assert_eq!(info.type_path.as_deref(), Some("/Script/Engine.EInputEvent"));
+    fn named_types_defer_kind_and_path_to_script_type_meta() {
+        for ty in [parse_quote!(EInputEvent), parse_quote!(TestRustPoint)] {
+            let info = type_info(&ty, None).expect("type info");
+            assert!(info.kind.is_meta(), "naming must not infer a kind");
+            assert!(matches!(info.type_path, Some(PathSource::Meta(_))));
+        }
+    }
+
+    #[test]
+    fn explicit_struct_path_marks_a_named_type_as_known_struct() {
+        let info =
+            type_info(&parse_quote!(MyPoint), Some("/Script/Project.MyPoint")).expect("type info");
+        assert!(info.kind.is_known(ValueKind::Struct));
+        assert_eq!(
+            info.type_path.as_ref().and_then(PathSource::literal),
+            Some("/Script/Project.MyPoint")
+        );
     }
 
     #[test]
     fn uint32_has_its_own_reflected_kind() {
         let info = type_info(&parse_quote!(u32), None).expect("type info");
-        assert_eq!(info.kind, ValueKind::UInt32);
+        assert!(info.kind.is_known(ValueKind::UInt32));
     }
 
     #[test]
-    fn user_struct_naming_is_not_an_enum() {
-        let info = type_info(&parse_quote!(TestRustPoint), None).expect("type info");
-        assert_eq!(info.kind, ValueKind::Struct);
+    fn primitives_and_known_wrappers_resolve_without_engine_tables() {
+        let name = type_info(&parse_quote!(FName), None).expect("name");
+        assert!(name.kind.is_known(ValueKind::Name));
+        assert!(name.type_path.is_none());
+
+        let object = type_info(&parse_quote!(UObj<AActor>), None).expect("object");
+        assert!(object.kind.is_known(ValueKind::Object));
+        assert!(
+            matches!(object.type_path, Some(PathSource::Meta(ref ty)) if matches!(ty, Type::Path(p) if p.path.is_ident("AActor")))
+        );
+
+        let array = type_info(&parse_quote!(RsArray<EMode>), None).expect("array");
+        assert!(array.kind.is_known(ValueKind::Array));
+        let inner = array.inner.expect("element");
+        assert!(inner.kind.is_meta());
+    }
+
+    #[test]
+    fn untyped_object_wrappers_use_the_core_metadata() {
+        let info = type_info(&parse_quote!(UObj), None).expect("object");
+        assert!(info.kind.is_known(ValueKind::Object));
+        assert!(matches!(info.type_path, Some(PathSource::UntypedObject)));
     }
 }

@@ -4,7 +4,9 @@
 //! 写入时由宿主在暂存值中解码 `Some` 或 `None`，不预先修改原属性。
 
 use crate::script::access;
-use crate::script::value::{Path, PropertyReadSchema, PropertyValueEncoder, RurealValue};
+use crate::script::value::{
+    Path, PropertyReadSchema, PropertyValueEncoder, RurealValue, warn_write_failure,
+};
 
 impl<T: RurealValue> RurealValue for Option<T> {
     const KIND: u32 = rureal_sys::SCRIPT_TYPE_OPTIONAL;
@@ -13,7 +15,7 @@ impl<T: RurealValue> RurealValue for Option<T> {
         PropertyReadSchema::container(Self::KIND, &T::PROPERTY_READ_SCHEMA, None);
 
     fn read_property(object_id: u64, path: &Path) -> Self {
-        if !access::is_optional_set(object_id, path) {
+        if !access::try_is_optional_set(object_id, path).unwrap_or(false) {
             return None;
         }
 
@@ -29,7 +31,9 @@ impl<T: RurealValue> RurealValue for Option<T> {
     }
 
     fn write_property(&self, object_id: u64, path: &Path) {
-        access::write_property_or_warn(object_id, path, self);
+        if !self.try_write_property(object_id, path) {
+            warn_write_failure::<Self>(object_id, path);
+        }
     }
 
     fn encode_property_value(&self, encoder: &mut PropertyValueEncoder) -> bool {

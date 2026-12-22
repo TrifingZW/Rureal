@@ -18,7 +18,7 @@ namespace
 #include "../../../Rust/crates/rureal-core/reflection_bindings_instance_table.inl"
 #include "../../../Rust/crates/rureal-core/reflection_bindings_path.inl"
 #include "../../../Rust/crates/rureal-core/reflection_bindings_reference_pool.inl"
-#include "../../../Rust/crates/rureal-core/reflection_bindings_structs.inl"
+
 #include "../../../Rust/crates/rureal-core/reflection_bindings_test.inl"
 #include "../../../Rust/crates/rureal-core/reflection_bindings_ureflection.inl"
 #undef RUREAL_PUBLISHED_BINDING

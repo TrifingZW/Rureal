@@ -1,6 +1,7 @@
 #include "Binds/RsScriptAccess.h"
 #include "Runtime/RsObjectId.h"
 #include "RsKeyedBinding.h"
+#include "Types/RsValueCodecBuilder.h"
 
 #include "Internal/RsRuntimeAccess.h"
 #include "Internal/RsRuntimeInternal.h"
@@ -28,6 +29,8 @@
 DECLARE_RUREAL_BINDER_CONTINUATION(Bind_RsScript)
 {
 using namespace Rureal::Script;
+namespace ValueCodecNs = Rureal::Interop::ValueCodec;
+// Legacy path exports keep their symbols/signatures and delegate to generic value codec primitives.
 
 	namespace
 	{
@@ -305,7 +308,7 @@ using namespace Rureal::Script;
 				return false;
 			}
 			uint64 Bits = 0;
-			return !TryGetValueBits(Property, Data, Value.Kind, Bits) || Bits == Value.Bits;
+			return !ValueCodecNs::LegacyBridge::TryReadBits(Property, Data, Value.Kind, Bits) || Bits == Value.Bits;
 		}
 
 		/** Seeds sparse structs from existing storage, including structs wrapped in a set Optional. */
@@ -482,7 +485,7 @@ using namespace Rureal::Script;
 		}
 	}
 
-	bool ReplacePathValue(uint64 ObjectId, const Rureal::Interop::FRsScriptAccessPath* Path,
+	RUREAL_API bool ReplacePathValue(uint64 ObjectId, const Rureal::Interop::FRsScriptAccessPath* Path,
 		const Rureal::Interop::FRsPropertyValueNode* Nodes, int32 NodeCount)
 	{
 		// The detached values are not traced, and neither the path nor the wire
@@ -505,102 +508,15 @@ using namespace Rureal::Script;
 
 	static int32 ReadContainerLength(FProperty* Property, uint8* Data)
 	{
-		if (FArrayProperty* Array = CastField<FArrayProperty>(Property))
-		{
-			return FScriptArrayHelper(Array, Data).Num();
-		}
-		if (FSetProperty* Set = CastField<FSetProperty>(Property))
-		{
-			return FScriptSetHelper(Set, Data).Num();
-		}
-		if (FMapProperty* Map = CastField<FMapProperty>(Property))
-		{
-			return FScriptMapHelper(Map, Data).Num();
-		}
-
-		return -1;
+		// Legacy length helper delegates to the generic ContainerOp primitive.
+		int32 Count = 0;
+		return ValueCodecNs::LegacyBridge::ContainerLength(Property, Data, Count) ? Count : -1;
 	}
 
-	int32 GetPathContainerLength(uint64 ObjectId, const Rureal::Interop::FRsScriptAccessPath* Path)
-	{
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		return ResolveAccessPath(ResolveObject(ObjectId), Path, Property, Data) ? ReadContainerLength(Property, Data) : -1;
-	}
 
 	// -1: unresolved or wrong schema, otherwise a length or Optional's 0/1 state.
-	int32 GetPathContainerStateChecked(uint64 ObjectId, const Rureal::Interop::FRsScriptAccessPath* Path,
-		const Rureal::Interop::FRsScriptTypeDescriptor* Expected)
-	{
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (!ResolveAccessPath(ResolveObject(ObjectId), Path, Property, Data, false, false)
-			|| !MatchesPropertyReadSchema(Property, Expected, 1))
-		{
-			return -1;
-		}
 
-		if (const auto* Optional = CastField<FOptionalProperty>(Property))
-		{
-			return Optional->IsSet(Data) ? 1 : 0;
-		}
-		return ReadContainerLength(Property, Data);
-	}
 
-	bool ResizePathArray(uint64 ObjectId, const Rureal::Interop::FRsScriptAccessPath* Path, int32 Length)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (Length < 0 || !ResolveAccessPath(Object, Path, Property, Data, true, /*bResolveOptional=*/false))
-		{
-			return false;
-		}
-
-		return MutatePathValue(Property, Data, [Length](FProperty* Leaf, uint8* LeafData)
-		{
-			FArrayProperty* Array = CastField<FArrayProperty>(Leaf);
-			if (Array == nullptr)
-			{
-				return false;
-			}
-
-			FScriptArrayHelper(Array, LeafData).Resize(Length);
-			return true;
-		});
-	}
-
-	bool ClearPathContainer(uint64 ObjectId, const Rureal::Interop::FRsScriptAccessPath* Path)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (!ResolveAccessPath(Object, Path, Property, Data, true, /*bResolveOptional=*/false))
-		{
-			return false;
-		}
-
-		return MutatePathValue(Property, Data, [](FProperty* Leaf, uint8* LeafData)
-		{
-			if (FArrayProperty* Array = CastField<FArrayProperty>(Leaf))
-			{
-				FScriptArrayHelper(Array, LeafData).EmptyValues();
-				return true;
-			}
-			if (FSetProperty* Set = CastField<FSetProperty>(Leaf))
-			{
-				FScriptSetHelper(Set, LeafData).EmptyElements();
-				return true;
-			}
-			if (FMapProperty* Map = CastField<FMapProperty>(Leaf))
-			{
-				FScriptMapHelper(Map, LeafData).EmptyValues();
-				return true;
-			}
-
-			return false;
-		});
-	}
 
 	bool SelectPathElement(
 		FProperty* ContainerProperty,
@@ -692,234 +608,7 @@ using namespace Rureal::Script;
 			&& CanAccessPropertyStorage(Property, bForWrite);
 	}
 
-	double GetPathElementNumber(
-		uint64 ObjectId,
-		const Rureal::Interop::FRsScriptAccessPath* Path,
-		int32 Index,
-		uint32 Kind,
-		uint32 Side)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		FScopedPropertyValue Scope;
-		if (!ResolveScalarPath(Object, Path, Index, Side, false, Scope, Property, Data, &Kind))
-		{
-			return GetValueNumber(Property, nullptr, Kind);
-		}
 
-		return GetValueNumber(Property, Data, Kind);
-	}
-
-	bool SetPathElementNumber(
-		uint64 ObjectId,
-		const Rureal::Interop::FRsScriptAccessPath* Path,
-		int32 Index,
-		uint32 Kind,
-		uint32 Side,
-		double Value)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		FScopedPropertyValue Scope;
-		if (!ResolveScalarPath(Object, Path, Index, Side, true, Scope, Property, Data, &Kind))
-		{
-			return false;
-		}
-		return Scope.Commit(SetValueNumber(Property, Data, Kind, Value));
-	}
-
-	uint64 GetPathElementBits(
-		uint64 ObjectId,
-		const Rureal::Interop::FRsScriptAccessPath* Path,
-		int32 Index,
-		uint32 Kind,
-		uint32 Side)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		FScopedPropertyValue Scope;
-		if (!ResolveScalarPath(Object, Path, Index, Side, false, Scope, Property, Data))
-		{
-			return 0;
-		}
-
-		return GetValueBits(Property, Data, Kind);
-	}
-
-	bool GetPathElementBitsChecked(
-		uint64 ObjectId,
-		const Rureal::Interop::FRsScriptAccessPath* Path,
-		int32 Index,
-		uint32 Kind,
-		uint32 Side,
-		uint64* OutValue)
-	{
-		if (OutValue == nullptr)
-		{
-			return false;
-		}
-
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		FScopedPropertyValue Scope;
-		if (!ResolveScalarPath(Object, Path, Index, Side, false, Scope, Property, Data))
-		{
-			return false;
-		}
-
-		return TryGetValueBits(Property, Data, Kind, *OutValue);
-	}
-
-	bool SetPathElementBits(
-		uint64 ObjectId,
-		const Rureal::Interop::FRsScriptAccessPath* Path,
-		int32 Index,
-		uint32 Kind,
-		uint32 Side,
-		uint64 Value)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		FScopedPropertyValue Scope;
-		if (!ResolveScalarPath(Object, Path, Index, Side, true, Scope, Property, Data))
-		{
-			return false;
-		}
-		return Scope.Commit(SetValueBits(Property, Data, Kind, Value));
-	}
-
-	int32 GetPathElementString(
-		uint64 ObjectId,
-		const Rureal::Interop::FRsScriptAccessPath* Path,
-		int32 Index,
-		uint32 Kind,
-		uint32 Side,
-		ANSICHAR* Out,
-		int32 Capacity)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		FScopedPropertyValue Scope;
-		if ((Kind != static_cast<uint32>(Rureal::Interop::EScriptTypeKind::String)
-				&& Kind != static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Name)
-				&& Kind != static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Text)
-				&& Kind != static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Utf8String)
-				&& Kind != static_cast<uint32>(Rureal::Interop::EScriptTypeKind::FieldPath)
-				&& Kind != static_cast<uint32>(Rureal::Interop::EScriptTypeKind::SoftObject)
-				&& Kind != static_cast<uint32>(Rureal::Interop::EScriptTypeKind::SoftClass))
-			|| !ResolveScalarPath(Object, Path, Index, Side, false, Scope, Property, Data))
-		{
-			return -1;
-		}
-
-		return GetValueString(Property, Data, Out, Capacity);
-	}
-
-	bool SetPathElementString(
-		uint64 ObjectId,
-		const Rureal::Interop::FRsScriptAccessPath* Path,
-		int32 Index,
-		uint32 Kind,
-		uint32 Side,
-		const ANSICHAR* Value)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		FScopedPropertyValue Scope;
-		if ((Kind != static_cast<uint32>(Rureal::Interop::EScriptTypeKind::String)
-				&& Kind != static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Name)
-				&& Kind != static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Text)
-				&& Kind != static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Utf8String)
-				&& Kind != static_cast<uint32>(Rureal::Interop::EScriptTypeKind::FieldPath)
-				&& Kind != static_cast<uint32>(Rureal::Interop::EScriptTypeKind::SoftObject)
-				&& Kind != static_cast<uint32>(Rureal::Interop::EScriptTypeKind::SoftClass))
-			|| !ResolveScalarPath(Object, Path, Index, Side, true, Scope, Property, Data))
-		{
-			return false;
-		}
-		return Scope.Commit(SetValueString(Property, Data, Value));
-	}
-
-	uint64 GetPathElementObject(
-		uint64 ObjectId,
-		const Rureal::Interop::FRsScriptAccessPath* Path,
-		int32 Index,
-		uint32 Side)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		FScopedPropertyValue Scope;
-		if (!ResolveScalarPath(Object, Path, Index, Side, false, Scope, Property, Data))
-		{
-			return 0;
-		}
-
-		UObject* Value = GetObjectFromValue(Property, Data);
-		return Value != nullptr ? Rureal::Interop::MakeObjectId(Value) : 0;
-	}
-
-	bool SetPathElementObject(
-		uint64 ObjectId,
-		const Rureal::Interop::FRsScriptAccessPath* Path,
-		int32 Index,
-		uint32 Side,
-		uint64 Value)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		FScopedPropertyValue Scope;
-		if (!ResolveScalarPath(Object, Path, Index, Side, true, Scope, Property, Data))
-		{
-			return false;
-		}
-		return Scope.Commit(SetObjectIdOnValue(Property, Data, Value));
-	}
-
-	bool IsPathOptionalSet(uint64 ObjectId, const Rureal::Interop::FRsScriptAccessPath* Path)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (!ResolveAccessPath(Object, Path, Property, Data, false, false))
-		{
-			return false;
-		}
-
-		if (FOptionalProperty* Optional = CastField<FOptionalProperty>(Property))
-		{
-			return Optional->IsSet(Data);
-		}
-
-		return false;
-	}
-
-	bool ClearPathOptional(uint64 ObjectId, const Rureal::Interop::FRsScriptAccessPath* Path)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (!ResolveAccessPath(Object, Path, Property, Data, true, false))
-		{
-			return false;
-		}
-
-		if (FOptionalProperty* Optional = CastField<FOptionalProperty>(Property))
-		{
-			Optional->MarkUnset(Data);
-			return true;
-		}
-
-		return false;
-	}
 
 	UFunction* FindInterfaceFunction(UObject* Object, const FName& FunctionName)
 	{
@@ -1050,127 +739,8 @@ using namespace Rureal::Script;
 		return true;
 	}
 
-	bool AddPathMapValue(
-		uint64 ObjectId,
-		const Rureal::Interop::FRsScriptAccessPath* Path,
-		const Rureal::Interop::FRsScriptValue* Key,
-		const Rureal::Interop::FRsScriptValue* Value)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (Key == nullptr || Value == nullptr
-			|| !ResolveAccessPath(Object, Path, Property, Data, true, /*bResolveOptional=*/false))
-		{
-			return false;
-		}
 
-		return MutatePathValue(Property, Data, [Key, Value](FProperty* Leaf, uint8* LeafData)
-		{
-			FMapProperty* Map = CastField<FMapProperty>(Leaf);
-			if (Map == nullptr || Map->KeyProp == nullptr || Map->ValueProp == nullptr)
-			{
-				return false;
-			}
 
-			void* KeyData = Map->KeyProp->AllocateAndInitializeValue();
-			void* ValueData = Map->ValueProp->AllocateAndInitializeValue();
-			const bool bApplied = ApplyScriptValue(Map->KeyProp, static_cast<uint8*>(KeyData), Key)
-				&& ApplyScriptValue(Map->ValueProp, static_cast<uint8*>(ValueData), Value);
-			if (bApplied)
-			{
-				FScriptMapHelper(Map, LeafData).AddPair(KeyData, ValueData);
-			}
-
-			Map->KeyProp->DestroyAndFreeValue(KeyData);
-			Map->ValueProp->DestroyAndFreeValue(ValueData);
-			return bApplied;
-		});
-	}
-
-	bool AddPathMapContainer(
-		uint64 ObjectId,
-		const Rureal::Interop::FRsScriptAccessPath* Path,
-		const Rureal::Interop::FRsScriptValue* Key,
-		uint32 ValueKind)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (Key == nullptr
-			|| !ResolveAccessPath(Object, Path, Property, Data, true, /*bResolveOptional=*/false))
-		{
-			return false;
-		}
-
-		return MutatePathValue(Property, Data, [Key, ValueKind](FProperty* Leaf, uint8* LeafData)
-		{
-			FMapProperty* Map = CastField<FMapProperty>(Leaf);
-			if (Map == nullptr || Map->KeyProp == nullptr || Map->ValueProp == nullptr)
-			{
-				return false;
-			}
-
-			const bool bExpectedKind = (ValueKind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Array)
-					&& CastField<FArrayProperty>(Map->ValueProp) != nullptr)
-				|| (ValueKind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Set)
-					&& CastField<FSetProperty>(Map->ValueProp) != nullptr)
-				|| (ValueKind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Map)
-					&& CastField<FMapProperty>(Map->ValueProp) != nullptr)
-				|| (ValueKind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Struct)
-					&& CastField<FStructProperty>(Map->ValueProp) != nullptr);
-			if (!bExpectedKind)
-			{
-				return false;
-			}
-
-			void* KeyData = Map->KeyProp->AllocateAndInitializeValue();
-			void* ValueData = Map->ValueProp->AllocateAndInitializeValue();
-			const bool bApplied = ApplyScriptValue(Map->KeyProp, static_cast<uint8*>(KeyData), Key);
-			if (bApplied)
-			{
-				FScriptMapHelper(Map, LeafData).AddPair(KeyData, ValueData);
-			}
-
-			Map->KeyProp->DestroyAndFreeValue(KeyData);
-			Map->ValueProp->DestroyAndFreeValue(ValueData);
-			return bApplied;
-		});
-	}
-
-	bool AddPathSetValue(
-		uint64 ObjectId,
-		const Rureal::Interop::FRsScriptAccessPath* Path,
-		const Rureal::Interop::FRsScriptValue* Value)
-	{
-		UObject* Object = ResolveObject(ObjectId);
-		FProperty* Property = nullptr;
-		uint8* Data = nullptr;
-		if (Value == nullptr
-			|| !ResolveAccessPath(Object, Path, Property, Data, true, /*bResolveOptional=*/false))
-		{
-			return false;
-		}
-
-		return MutatePathValue(Property, Data, [Value](FProperty* Leaf, uint8* LeafData)
-		{
-			FSetProperty* Set = CastField<FSetProperty>(Leaf);
-			if (Set == nullptr || Set->ElementProp == nullptr)
-			{
-				return false;
-			}
-
-			void* ElementData = Set->ElementProp->AllocateAndInitializeValue();
-			const bool bApplied = ApplyScriptValue(Set->ElementProp, static_cast<uint8*>(ElementData), Value);
-			if (bApplied)
-			{
-				FScriptSetHelper(Set, LeafData).AddElement(ElementData);
-			}
-
-			Set->ElementProp->DestroyAndFreeValue(ElementData);
-			return bApplied;
-		});
-	}
 #if WITH_DEV_AUTOMATION_TESTS
 	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRsReplacePathValueTest, "Rureal.Interop.ReplacePathValue",
 		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -1248,7 +818,7 @@ using namespace Rureal::Script;
 				FScriptArrayHelper Elements(Array, ArrayData);
 				if (Elements.Num() == 1)
 				{
-					return GetValueBits(Array->Inner, Elements.GetRawPtr(0), MapNodes[3].Value.Kind);
+					return ValueCodecNs::LegacyBridge::ReadBits(Array->Inner, Elements.GetRawPtr(0), MapNodes[3].Value.Kind);
 				}
 			}
 			return 0;
@@ -1372,6 +942,376 @@ using namespace Rureal::Script;
 	}
 #endif
 
+static bool IsPathTextKind(uint32 Kind)
+{
+	using Rureal::Interop::EScriptTypeKind;
+	switch (static_cast<EScriptTypeKind>(Kind))
+	{
+	case EScriptTypeKind::String:
+	case EScriptTypeKind::Name:
+	case EScriptTypeKind::Text:
+	case EScriptTypeKind::Utf8String:
+	case EScriptTypeKind::FieldPath:
+	case EScriptTypeKind::SoftObject:
+	case EScriptTypeKind::SoftClass:
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool ValueCodecReflectionPathRead(
+	uint64 ObjectId,
+	const Rureal::Interop::FRsScriptAccessPath* Path,
+	int32 Index,
+	uint32 Kind,
+	uint32 Side,
+	uint32 Mode,
+	Rureal::Interop::ValueCodec::FRsValuePayload* Out,
+	Rureal::Interop::ValueCodec::FRsValueError* Error)
+{
+	if (Error == nullptr || Out == nullptr)
+	{
+		return false;
+	}
+	Error->Clear();
+	ANSICHAR* const OutText = Out->OutText;
+	const int32 Capacity = Out->Capacity;
+	Out->Clear();
+	Out->OutText = OutText;
+	Out->Capacity = Capacity;
+
+	UObject* Object = ResolveObject(ObjectId);
+	FProperty* Property = nullptr;
+	uint8* Data = nullptr;
+	FScopedPropertyValue Scope;
+	const auto ModeEnum = static_cast<ValueCodecNs::EValueMode>(Mode);
+	switch (ModeEnum)
+	{
+	case ValueCodecNs::EValueMode::Number:
+		if (!ResolveScalarPath(Object, Path, Index, Side, false, Scope, Property, Data, &Kind))
+		{
+			Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(Property, nullptr, Kind);
+			return false;
+		}
+		Out->Number = ValueCodecNs::LegacyBridge::ReadNumber(Property, Data, Kind);
+		Out->bIsSet = true;
+		return true;
+	case ValueCodecNs::EValueMode::Bits:
+	{
+		if (!ResolveScalarPath(Object, Path, Index, Side, false, Scope, Property, Data))
+		{
+			return false;
+		}
+		uint64 Bits = 0;
+		const bool bRead = ValueCodecNs::LegacyBridge::TryReadBits(Property, Data, Kind, Bits);
+		Out->Bits = Bits;
+		Out->bIsSet = bRead;
+		return bRead;
+	}
+	case ValueCodecNs::EValueMode::Text:
+	{
+		if (!IsPathTextKind(Kind)
+			|| !ResolveScalarPath(Object, Path, Index, Side, false, Scope, Property, Data))
+		{
+			Out->TextLength = -1;
+			return false;
+		}
+		const int32 Length = ValueCodecNs::LegacyBridge::ReadString(Property, Data, Out->OutText, Out->Capacity);
+		Out->TextLength = Length;
+		Out->bIsSet = Length >= 0;
+		return Length >= 0;
+	}
+	case ValueCodecNs::EValueMode::Object:
+		if (!ResolveScalarPath(Object, Path, Index, Side, false, Scope, Property, Data))
+		{
+			Out->ObjectId = 0;
+			return false;
+		}
+		Out->ObjectId = ValueCodecNs::LegacyBridge::ReadObjectId(Property, Data);
+		Out->bIsSet = true;
+		return true;
+	case ValueCodecNs::EValueMode::Presence:
+	{
+		if (!ResolveAccessPath(Object, Path, Property, Data, false, false)
+			|| CastField<FOptionalProperty>(Property) == nullptr)
+		{
+			Out->bIsSet = false;
+			return false;
+		}
+		Out->bIsSet = ValueCodecNs::LegacyBridge::IsPresenceSet(Property, Data);
+		return true;
+	}
+	default:
+		return false;
+	}
+}
+
+bool ValueCodecReflectionPathWrite(
+	uint64 ObjectId,
+	const Rureal::Interop::FRsScriptAccessPath* Path,
+	int32 Index,
+	uint32 Kind,
+	uint32 Side,
+	uint32 Mode,
+	const Rureal::Interop::ValueCodec::FRsValuePayload* Value,
+	Rureal::Interop::ValueCodec::FRsValueError* Error)
+{
+	if (Error == nullptr || Value == nullptr)
+	{
+		return false;
+	}
+	Error->Clear();
+
+	UObject* Object = ResolveObject(ObjectId);
+	FProperty* Property = nullptr;
+	uint8* Data = nullptr;
+	FScopedPropertyValue Scope;
+	switch (static_cast<ValueCodecNs::EValueMode>(Mode))
+	{
+	case ValueCodecNs::EValueMode::Number:
+		if (!ResolveScalarPath(Object, Path, Index, Side, true, Scope, Property, Data, &Kind))
+		{
+			return false;
+		}
+		return Scope.Commit(ValueCodecNs::LegacyBridge::WriteNumber(Property, Data, Kind, Value->Number));
+	case ValueCodecNs::EValueMode::Bits:
+		if (!ResolveScalarPath(Object, Path, Index, Side, true, Scope, Property, Data))
+		{
+			return false;
+		}
+		return Scope.Commit(ValueCodecNs::LegacyBridge::WriteBits(Property, Data, Kind, Value->Bits));
+	case ValueCodecNs::EValueMode::Text:
+		if (!IsPathTextKind(Kind) || Value->Text == nullptr
+			|| !ResolveScalarPath(Object, Path, Index, Side, true, Scope, Property, Data))
+		{
+			return false;
+		}
+		return Scope.Commit(ValueCodecNs::LegacyBridge::WriteString(Property, Data, Value->Text));
+	case ValueCodecNs::EValueMode::Object:
+		if (!ResolveScalarPath(Object, Path, Index, Side, true, Scope, Property, Data))
+		{
+			return false;
+		}
+		return Scope.Commit(ValueCodecNs::LegacyBridge::WriteObjectId(Property, Data, Value->ObjectId));
+	case ValueCodecNs::EValueMode::Presence:
+		if (!ResolveAccessPath(Object, Path, Property, Data, true, false)
+			|| CastField<FOptionalProperty>(Property) == nullptr)
+		{
+			return false;
+		}
+		return ValueCodecNs::LegacyBridge::ClearPresence(Property, Data);
+	default:
+		return false;
+	}
+}
+
+	enum class EReflectionPathContainerOp : uint32
+	{
+		Length = 0,
+		CheckedState = 1,
+		Resize = 2,
+		Clear = 3,
+	};
+
+	enum class EReflectionPathInsertOp : uint32
+	{
+		InsertMapValue = 0,
+		InsertMapContainer = 1,
+		InsertSetValue = 2,
+	};
+
+	RUREAL_API bool ValueCodecReflectionPathContainerOp(
+		uint64 ObjectId,
+		const Rureal::Interop::FRsScriptAccessPath* Path,
+		uint32 Op,
+		int32 Length,
+		const Rureal::Interop::FRsScriptTypeDescriptor* Expected,
+		Rureal::Interop::ValueCodec::FRsValuePayload* Out,
+		Rureal::Interop::ValueCodec::FRsValueError* Error)
+	{
+		if (Error == nullptr || Out == nullptr)
+		{
+			return false;
+		}
+		Error->Clear();
+		Out->Clear();
+		Out->Count = -1;
+		const auto ContainerOp = static_cast<EReflectionPathContainerOp>(Op);
+		if (ContainerOp == EReflectionPathContainerOp::Length)
+		{
+			FProperty* Property = nullptr;
+			uint8* Data = nullptr;
+			if (!ResolveAccessPath(ResolveObject(ObjectId), Path, Property, Data))
+			{
+				Out->Count = -1;
+				return false;
+			}
+			const int32 Count = ReadContainerLength(Property, Data);
+			Out->Count = Count;
+			return Count >= 0;
+		}
+		if (ContainerOp == EReflectionPathContainerOp::CheckedState)
+		{
+			FProperty* Property = nullptr;
+			uint8* Data = nullptr;
+			if (!ResolveAccessPath(ResolveObject(ObjectId), Path, Property, Data, false, false)
+				|| !MatchesPropertyReadSchema(Property, Expected, 1))
+			{
+				Out->Count = -1;
+				return false;
+			}
+			if (CastField<FOptionalProperty>(Property) != nullptr)
+			{
+				Out->Count = ValueCodecNs::LegacyBridge::IsPresenceSet(Property, Data) ? 1 : 0;
+				return true;
+			}
+			const int32 Count = ReadContainerLength(Property, Data);
+			Out->Count = Count;
+			return Count >= 0;
+		}
+		if (ContainerOp == EReflectionPathContainerOp::Resize)
+		{
+			FProperty* Property = nullptr;
+			uint8* Data = nullptr;
+			if (Length < 0
+				|| !ResolveAccessPath(ResolveObject(ObjectId), Path, Property, Data, true, false))
+			{
+				return false;
+			}
+			return MutatePathValue(Property, Data, [Length](FProperty* Leaf, uint8* LeafData)
+			{
+				return ValueCodecNs::LegacyBridge::ContainerResize(Leaf, LeafData, Length);
+			});
+		}
+		if (ContainerOp == EReflectionPathContainerOp::Clear)
+		{
+			FProperty* Property = nullptr;
+			uint8* Data = nullptr;
+			if (!ResolveAccessPath(ResolveObject(ObjectId), Path, Property, Data, true, false))
+			{
+				return false;
+			}
+			return MutatePathValue(Property, Data, [](FProperty* Leaf, uint8* LeafData)
+			{
+				return ValueCodecNs::LegacyBridge::ContainerClear(Leaf, LeafData);
+			});
+		}
+		return false;
+	}
+
+	bool ValueCodecReflectionPathInsert(
+		uint64 ObjectId,
+		const Rureal::Interop::FRsScriptAccessPath* Path,
+		uint32 Op,
+		const Rureal::Interop::FRsScriptValue* Key,
+		const Rureal::Interop::FRsScriptValue* Value,
+		uint32 ValueKind,
+		Rureal::Interop::ValueCodec::FRsValueError* Error)
+	{
+		if (Error == nullptr)
+		{
+			return false;
+		}
+		Error->Clear();
+		const auto InsertOp = static_cast<EReflectionPathInsertOp>(Op);
+		UObject* Object = ResolveObject(ObjectId);
+		FProperty* Property = nullptr;
+		uint8* Data = nullptr;
+		if (InsertOp == EReflectionPathInsertOp::InsertMapValue)
+		{
+			if (Key == nullptr || Value == nullptr
+				|| !ResolveAccessPath(Object, Path, Property, Data, true, false))
+			{
+				return false;
+			}
+			return MutatePathValue(Property, Data, [Key, Value](FProperty* Leaf, uint8* LeafData)
+			{
+				FMapProperty* Map = CastField<FMapProperty>(Leaf);
+				if (Map == nullptr || Map->KeyProp == nullptr || Map->ValueProp == nullptr)
+				{
+					return false;
+				}
+				void* KeyData = Map->KeyProp->AllocateAndInitializeValue();
+				void* ValueData = Map->ValueProp->AllocateAndInitializeValue();
+				const bool bApplied = ApplyScriptValue(Map->KeyProp, static_cast<uint8*>(KeyData), Key)
+					&& ApplyScriptValue(Map->ValueProp, static_cast<uint8*>(ValueData), Value);
+				if (bApplied)
+				{
+					FScriptMapHelper(Map, LeafData).AddPair(KeyData, ValueData);
+				}
+				Map->KeyProp->DestroyAndFreeValue(KeyData);
+				Map->ValueProp->DestroyAndFreeValue(ValueData);
+				return bApplied;
+			});
+		}
+		if (InsertOp == EReflectionPathInsertOp::InsertMapContainer)
+		{
+			if (Key == nullptr
+				|| !ResolveAccessPath(Object, Path, Property, Data, true, false))
+			{
+				return false;
+			}
+			return MutatePathValue(Property, Data, [Key, ValueKind](FProperty* Leaf, uint8* LeafData)
+			{
+				FMapProperty* Map = CastField<FMapProperty>(Leaf);
+				if (Map == nullptr || Map->KeyProp == nullptr || Map->ValueProp == nullptr)
+				{
+					return false;
+				}
+				const bool bExpectedKind = (ValueKind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Array)
+						&& CastField<FArrayProperty>(Map->ValueProp) != nullptr)
+					|| (ValueKind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Set)
+						&& CastField<FSetProperty>(Map->ValueProp) != nullptr)
+					|| (ValueKind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Map)
+						&& CastField<FMapProperty>(Map->ValueProp) != nullptr)
+					|| (ValueKind == static_cast<uint32>(Rureal::Interop::EScriptTypeKind::Struct)
+						&& CastField<FStructProperty>(Map->ValueProp) != nullptr);
+				if (!bExpectedKind)
+				{
+					return false;
+				}
+				void* KeyData = Map->KeyProp->AllocateAndInitializeValue();
+				void* ValueData = Map->ValueProp->AllocateAndInitializeValue();
+				const bool bApplied = ApplyScriptValue(Map->KeyProp, static_cast<uint8*>(KeyData), Key);
+				if (bApplied)
+				{
+					FScriptMapHelper(Map, LeafData).AddPair(KeyData, ValueData);
+				}
+				Map->KeyProp->DestroyAndFreeValue(KeyData);
+				Map->ValueProp->DestroyAndFreeValue(ValueData);
+				return bApplied;
+			});
+		}
+		if (InsertOp == EReflectionPathInsertOp::InsertSetValue)
+		{
+			if (Value == nullptr
+				|| !ResolveAccessPath(Object, Path, Property, Data, true, false))
+			{
+				return false;
+			}
+			return MutatePathValue(Property, Data, [Value](FProperty* Leaf, uint8* LeafData)
+			{
+				FSetProperty* Set = CastField<FSetProperty>(Leaf);
+				if (Set == nullptr || Set->ElementProp == nullptr)
+				{
+					return false;
+				}
+				void* ElementData = Set->ElementProp->AllocateAndInitializeValue();
+				const bool bApplied = ApplyScriptValue(Set->ElementProp, static_cast<uint8*>(ElementData), Value);
+				if (bApplied)
+				{
+					FScriptSetHelper(Set, LeafData).AddElement(ElementData);
+				}
+				Set->ElementProp->DestroyAndFreeValue(ElementData);
+				return bApplied;
+			});
+		}
+		return false;
+	}
+
 #include "../../../../Rust/crates/rureal-core/keyed_bindings_rsscript_path.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_rsscript_pathcells.inl"
+#include "../../../../Rust/crates/rureal-core/keyed_bindings_rsscript_pathcontainercells.inl"
 #include "../../../../Rust/crates/rureal-core/reflection_bindings_path.inl"
 }

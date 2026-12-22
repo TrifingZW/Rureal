@@ -1,3 +1,4 @@
+using System;
 using System.IO;
 using UnrealBuildTool;
 
@@ -30,6 +31,7 @@ public class Rureal : ModuleRules
 		);
 
 		StageRustRuntime();
+		ConfigureGeneratedGlue();
 	}
 
 	private void StageRustRuntime()
@@ -57,5 +59,64 @@ public class Rureal : ModuleRules
 			(Target.Platform == UnrealTargetPlatform.Win64 || Target.Platform == UnrealTargetPlatform.Mac);
 		string Runtime = $"Binaries/Rust/{Target.Platform}" + (HasArmSubdirectory ? "/arm64" : "");
 		AdditionalPropertiesForReceipt.Add("RurealRuntime", Runtime);
+	}
+
+	private void ConfigureGeneratedGlue()
+	{
+		string ProjectDirectory = Target.ProjectFile?.Directory.FullName;
+		if (string.IsNullOrEmpty(ProjectDirectory) || string.IsNullOrEmpty(Target.Name))
+		{
+			return;
+		}
+
+		string GeneratedRoot = Path.Combine(ProjectDirectory, "Intermediate", "Rureal", "Generated");
+		if (!Directory.Exists(GeneratedRoot))
+		{
+			return;
+		}
+		PrivateIncludePaths.Add(GeneratedRoot);
+
+		string GeneratedTarget = Path.Combine(GeneratedRoot, EncodePathComponent(Target.Name));
+		if (!Directory.Exists(GeneratedTarget))
+		{
+			return;
+		}
+		PrivateIncludePaths.Add(GeneratedTarget);
+
+		string Aggregate = Path.Combine(GeneratedTarget, "RurealGeneratedGlue.inl");
+		if (File.Exists(Aggregate))
+		{
+			ExternalDependencies.Add(Aggregate);
+		}
+		foreach (string GlueFile in Directory.EnumerateFiles(
+			GeneratedTarget, "RurealGeneratedGlue.inl", SearchOption.AllDirectories))
+		{
+			if (!string.Equals(GlueFile, Aggregate, StringComparison.OrdinalIgnoreCase))
+			{
+				ExternalDependencies.Add(GlueFile);
+			}
+		}
+	}
+
+	/** 与 rureal-codegen 的路径组件编码保持一致，避免非安全字符影响包含路径。 */
+	private static string EncodePathComponent(string Component)
+	{
+		System.Text.StringBuilder Encoded = new(Component.Length);
+		foreach (byte Value in System.Text.Encoding.UTF8.GetBytes(Component))
+		{
+			char Character = (char)Value;
+			if ((Character >= 'A' && Character <= 'Z') ||
+				(Character >= 'a' && Character <= 'z') ||
+				(Character >= '0' && Character <= '9') ||
+				Character == '_' || Character == '-')
+			{
+				Encoded.Append(Character);
+			}
+			else
+			{
+				Encoded.Append('%').Append(Value.ToString("X2"));
+			}
+		}
+		return Encoded.ToString();
 	}
 }
