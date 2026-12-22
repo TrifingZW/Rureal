@@ -22,7 +22,7 @@ Rureal 以 [UnrealSharp](https://github.com/UnrealSharp/UnrealSharp)（Unreal �
 
 Rureal 以脚本类型为中心组织能力。
 
-**源码状态**：2026-12-14 当前工作树已重建 Win64 / UE 5.8 Development Editor，177 项自动化全部通过。这些改动仍未提交；任何后续编辑后都应重新运行全量队列。此前 M601 构建的 175 项为历史结果。项目当前只支持 Windows x64；Mac、Linux、LinuxArm64、Arm64 不在计划内。Win64 Client/Server 因安装版引擎不支持标为 `Unsupported`；其它 UE 版本仍为 `NotRun`。
+项目进度与排期统一以[路线图](Docs/Roadmap.zh-CN.md)为准。
 
 - **脚本类型**：支持从引擎类派生脚本类，并允许蓝图继续派生。Rust 类直接继承 Rust 类另有[限制](#限制)。脚本类可以声明属性、函数、默认组件、组件覆盖、复制规则、远程调用和生命周期行为，设计者可以在蓝图层调整默认值与组件配置。
 - **反射契约**：支持脚本结构体、枚举、接口和委托。结构体可用于字段级同步和按值调用；枚举可进入属性与函数签名；接口和委托可用于蓝图与 Rust 之间的契约表达。类型在编译期生成描述符，在模块加载时注册到引擎反射系统。
@@ -31,7 +31,7 @@ Rureal 以脚本类型为中心组织能力。
 - **调度与生命周期**：支持异步动作、延迟、计时器、静态变量和游戏线程调度。异步加载通过引擎流式加载系统完成，世界清理和模块卸载会回收相关回调与载荷，避免跨动态库边界悬挂。脚本任务由宿主跟踪；模块卸载会拒绝新任务、销毁排队载荷，并等待已开始的后台任务完成后再释放动态库。
 - **编辑器集成**：脚本类可参与蓝图编译，资产可打开对应脚本源码，类型和模块可通过向导创建，热重载可重新构建并加载脚本模块，诊断命令可转储脚本类型与宿主绑定。
 - **构建工具链**：引擎反射元数据导出、Rust 绑定生成、脚本模块构建与投放、按目标类型和构建配置选择运行档位。可选的编辑器快照可生成主资产、Gameplay Tags、资产型 String Tables 和碰撞通道及配置的 Rust 标识。Cargo 读取快照时无需启动引擎；生成的标识只描述快照内容，不保证任意内容已进入 Cook。生成结果不应进入源码版本库。
-- **验证体系**：Rust 单元测试、宏与类型系统测试、编辑器自动化、蓝图与 PIE 冒烟、调用栈基准。只读发布契约与三轮复核入口检查声明、已追踪产物和冻结证据，但不把目标提升为已认证。结论仅适用于实际执行的修订、目标和用例。
+- **验证体系**涵盖 Rust 单元测试、宏与类型系统测试、编辑器自动化、蓝图与 PIE 冒烟测试及调用栈基准。只读发布契约检查与三轮复核用于核验声明、已追踪产物和冻结证据。目标认证需单独进行。结论仅适用于实际测试的修订、目标和用例。[类型安全基准](Docs/Type-Safety-Benchmarks.zh-CN.md)记录了历史测量结果。
 
 ## 行为
 
@@ -50,7 +50,7 @@ Rureal 安装后会同时占用插件自身目录与项目级的脚本、构建�
 ├─ Plugins/Rureal/         插件本体
 ├─ Rust/                   项目级 Rust 脚本模块（每个模块一个独立 crate）
 ├─ Binaries/Rust/          按平台和架构投放的脚本动态库与加载清单
-├─ Intermediate/Rureal/    反射快照与可选内容快照
+├─ Intermediate/Rureal/    反射快照、生成 C++ 胶水与可选内容快照
 └─ Saved/                  日志、缓存与基准输出
 ```
 
@@ -74,12 +74,14 @@ Rureal 安装后会同时占用插件自身目录与项目级的脚本、构建�
 | `host-abi` | `6` | 宿主表与 DLL 握手 |
 | `class-abi` | `24` | 脚本类描述符 |
 | `type-abi` | `9` | 枚举、结构体、接口与委托描述符 |
-| `reflection-schema` | `2` | UHT JSON 的 `schemaVersion` |
-| `reflection-ir` | `1` | 每个分片必须独立携带的 `irVersion` |
+| `reflection-schema` | `3` | UHT JSON 的 `schemaVersion` |
+| `reflection-ir` | `2` | 每个分片必须独立携带的 `irVersion` |
+
+**生成 C++ 胶水与 ABI 指纹。** `rureal-codegen` 将模块胶水写到 `Intermediate/Rureal/Generated/<Target>/<Module>/RurealGeneratedGlue.inl`，并写出目标聚合文件 `Intermediate/Rureal/Generated/<Target>/RurealGeneratedGlue.inl`（非标准反射目录使用 `<reflectionDir>/Generated/`；`[A-Za-z0-9_-]` 之外的路径组件按 `%XX` 编码）。固定的 `Source/Rureal/Private/RsGeneratedGlue.cpp` 与 `Source/Rureal/Public/Interop/RsGeneratedGlue.h` 在生成物存在时包含聚合文件，并暴露 `Rureal::Generated::HasGeneratedGlue()` / `GetGeneratedAbiFingerprint()`。生成的 Rust 绑定嵌入 `RUREAL_ABI_FINGERPRINT` 以及 codegen、schema、IR、宿主 ABI 与描述符 ABI 版本常量，并导出 `rureal_generated_abi_fingerprint`（NUL 结尾的静态 `sha256:` 字符串）；C++ 胶水定义 `RurealGeneratedAbiFingerprint`、模块/聚合共享版本常量，并在提供 `RUREAL_EXPECTED_ABI_FINGERPRINT`、`RUREAL_EXPECTED_HOST_ABI_VERSION`、`RUREAL_EXPECTED_CLASS_ABI_VERSION`、`RUREAL_EXPECTED_DESCRIPTOR_ABI_VERSION` 时以 `static_assert` 校验。指纹是对规范化 schema/IR 版本、引擎身份、类型与布局证明、外部声明、能力清单、宿主/类型 ABI 及 codegen 版本计算的 `sha256:` 摘要；快照自带 `abiFingerprint` 不一致时以 `abi_fingerprint_mismatch` 拒绝，不支持的 schema/IR 版本（包括 schema v2 / IR v1）以 `incompatible_version` 拒绝并给出迁移提示，不再保留 legacy 转换回退。宿主加载模块时先校验 `rureal_abi_version`（ABI 6），随后在宿主自身含生成胶水时用 `Rureal::Generated::GetGeneratedAbiFingerprint()` 比较模块导出；缺失/空导出或不一致会在进入模块前拒绝加载，宿主无生成胶水时记录并走旧路径。描述符注册校验 ABI/尺寸，类型/成员句柄注册通过 `FRsHandleRegistry` 维护反射世代。
 
 **宿主、导出器和所有脚本 crate 必须一起升级。** 遇到 `ABI mismatch` 或 `descriptor ABI/size mismatch` 要重建并重新投放，不能只给 DLL 改名。遇到 `incompatible reflection snapshot` 要用同版 `RurealGlue` 重新导出；生产输入不接受 schema v1 或缺少当前 IR 的 v2。不要手改版本号。投放清单格式、绑定键版本和能力位均独立于上表。
 
-保留的过渡入口连同稳定键、当前状态、期限、所需证据与唯一替代入口列在 [ABI 契约的发布检查](Docs/Abi-Contract.zh-CN.md#发布检查)中；每项在证据到位前保持 `Present / Not removed`，预检会拒绝删行、重复或已移除的声明。它们在下一次宿主 ABI 破坏性发布前结束，不构成第二套版本声明。
+保留的过渡入口连同稳定键、当前状态、期限、所需证据与唯一替代入口列在 [ABI 契约的发布检查](Docs/Abi-Contract.zh-CN.md#发布检查)中；当前过渡表已为空，已完成的 `ir-legacy-schema-v2`、`core-legacy-conversion-api`、`objectptr-raw`、`path-hot-path` 与 `bind-rsscript-per-kind-exports` 不再列出，预检会拒绝重新引入任何已退役过渡行或 legacy per-kind 绑定。它们不构成第二套版本声明。
 
 1. **停用并备份。** 关闭编辑器、游戏、watch/热重载和构建进程。备份源码、Cargo 清单与锁文件、资产、配置和回滚集。**投放前**逐目标记录平台、架构、配置、feature、模块依赖和卸载策略；`stage` 可能继承清单元数据并移除同包无身份旧清单 `<module>.RurealLoad.json`。
 2. **隔离失效产物。** 首选全新工作副本和独立 Cargo 目标目录。原地迁移时，只将确认归属的产物移出构建和加载路径：项目 `Intermediate/Rureal/Reflection/` 下的 `*.rureal.json` 分片及配套的 `RurealSchema.json`（如有）、相关 UE 宿主/导出器中间物与收据、Cargo `OUT_DIR` 绑定及可能存在的 `target/rureal/generated.rs` 检视副本。核对 `RUREAL_REFLECTION_DIR`、`CARGO_TARGET_DIR` 覆盖值。将 `Binaries/Rust/<Platform>/` 中失效的清单、顺序文件、库与相关收据**成组隔离**；不要整目录清空，保留其它目标、用户文件及仍被引用的库。
@@ -95,11 +97,11 @@ Rureal 安装后会同时占用插件自身目录与项目级的脚本、构建�
 
 **逐目标重新投放。** `stage` 可从可解析的旧清单继承迁移设置，但宿主不会回退加载无身份清单。遇到旧清单、身份不全或目标不符，先隔离受影响的文件集，再按实际目标用 `stage --versioned` 重新投放模块及依赖。不要改名或复制其它目标的清单，也不要复用其加载顺序。目标名不同但配置和目标类型后缀相同时，应隔离投放目录。
 
-`Binaries/Rust/` 下，x64 使用 `Win64/`、`Mac/` 或 `Linux/`；ARM64 使用 `Win64/arm64/`、`Mac/arm64/` 或独立 UE 平台 `LinuxArm64/`。一次构建只选一种架构。这些是[投放路径约定](Build/Scripts/Win64ReleaseEvidence.md)，不是新增认证目标。
+`Binaries/Rust/` 下，x64 使用 `Win64/`、`Mac/` 或 `Linux/`；ARM64 使用 `Win64/arm64/`、`Mac/arm64/` 或独立 UE 平台 `LinuxArm64/`。一次构建只选一种架构。这些是[投放路径约定](Build/Scripts/Win64ReleasePipelineEvidence.md)，不是新增认证目标。
 
 在插件根目录运行 `pwsh -NoProfile -File Build/Scripts/Test-RurealReleaseContract.ps1` 仅做源码和 Git 索引的只读检查，**不等于发布验收**。成功时只输出一条 `Release declarations:` 摘要和 `Source/index precheck only` 提示；版本不符或缺少输入就直接失败。另见[发布检查](Docs/Abi-Contract.zh-CN.md#发布检查)与 [Win64 证据流水线](Build/Scripts/Win64ReleasePipelineEvidence.md)。
 
-发布复核是独立的证据步骤。[`Test-RurealReleaseReview.ps1`](Build/Scripts/Test-RurealReleaseReview.ps1) 从同一个冻结的 M5-05 流水线目录关联三轮：UHT 或宏声明到生成代码及宿主编组、真实 UE 行为失败到诊断与回滚、全清理构建到目标快照、ABI/描述符定义、Cargo 产物和打包清单。它还要求工作树只含预先批准的路径、每个对照差集条目有去向，并为已退役路径和临时开关提供移除证据。读取器只打开文件，不启动 Unreal、不运行 Cargo、不清理目录，也不执行报告里记录的命令。合成正反例与 `release-review.json` 的具体布局见[对齐快照](Docs/Interop-Alignment.zh-CN.md)。关联成立不等于 G3 或发布通过，不把目标提升为 `Passed`，也不更新路线图复选框。
+发布复核是独立的证据步骤。[`Test-RurealReleaseReview.ps1`](Build/Scripts/Test-RurealReleaseReview.ps1) 从同一个冻结的 M5-05 流水线目录关联三轮：UHT 或宏声明到生成代码及宿主编组、真实 UE 行为失败到诊断与回滚、全清理构建到目标快照、ABI/描述符定义、Cargo 产物和打包清单。它还要求预期工作树与实际工作树路径集合一致、三轮对照差集条目都有带哈希的去向文件，并为已退役路径和临时开关提供移除证据。读取器只打开文件，不启动 Unreal、不运行 Cargo、不清理目录，也不执行报告里记录的命令。合成正反例与 `release-review.json` 的具体布局见[对齐快照](Docs/Interop-Alignment.zh-CN.md)。关联成立不等于 G3 或发布通过，不把目标提升为 `Passed`，也不更新路线图复选框。
 
 ## 限制
 
@@ -114,7 +116,7 @@ Rureal 仍在成长阶段，当前不适合被描述为 UnrealSharp 或 C++ 的�
 - **FieldNotify**：动态类仍不能声明 `INotifyFieldValueChanged`，也不能把生成属性标为 `FieldNotify`。订阅的是独立的 `URsFieldNotifyAdapter`；每个适配器绑定一个蓝图可见、可写、非复制的脚本字段（`int32`、`int64`、`bool`、`FString` 或 `FName`）。只有 `int32` 另可走匹配的脚本 getter/setter 对。适配器写入并确认值变化后才通知，不拦截其它写入。
 - **结构体布局**：结构体镜像只覆盖经过验证的定长值类型。含引用、容器、位域或隐藏布局的结构体不会被按字节镜像，以避免内存错位；脚本结构体字段使用精确整数路径，不再经过 `f64` 中转。部分常用引擎能力仍需手写适配器。
 - **热重载**：没有托管运行时级别的原地补丁能力。PIE 进行中或存在存活脚本实例时，重载会被拒绝并列出阻塞对象；标记为不可卸载的模块会阻止热重载；后台任务必须在模块释放前排空。这是安全取舍，不是完整的即时热更新。
-- **平台支持**：项目当前只支持 Windows x64。既有 Win64 / UE 5.8 证据覆盖 Editor Development、Game Development 与 Shipping。Editor Shipping 因引擎不支持标为 `Unsupported`；Win64 Client/Server 因安装版引擎分发限制标为 `Unsupported`；Editor Cook/Package 为 `NotApplicable`；其它 UE 版本仍为 `NotRun`；Mac、Linux、LinuxArm64、Arm64 为 `OutOfScope`。
+- **平台支持**仅限 Windows x64。Mac、Linux、LinuxArm64 和 Arm64 均为 `OutOfScope`。Editor Shipping 因引擎限制标为 `Unsupported`。Win64 Client 和 Server 因安装版引擎分发限制标为 `Unsupported`。Editor Cook 和 Package 均为 `NotApplicable`。UE 5.8 的 Win64 历史验证记录覆盖 Editor Development、Game Development 和 Game Shipping。
 - **模块与打包**：运行时依赖在加载清单中声明，由宿主排序，不能直接从 Cargo 依赖推断。既有 Game 夹具覆盖构建、Cook、Package 及打包后冷启动；每次发布仍需重新取证。Editor 不是打包目标，其 Cook/Package 为 `NotApplicable`。
 - **帧复用**：默认关闭。启动前显式设置 `RUREAL_FRAME_REUSE=1` 才启用有界布局与计划缓存及符合条件的小帧存储复用。帧 ID 不复用。缓存命中不代表性能提升，见[采样说明](Build/Scripts/MeasureBenchmark.zh-CN.md)。
 - **Actor 读取**：生成调用不按方法名自动选快路。`fastpath::read_actor` 使用带序列号的 ID，默认走 `Reflected`。UE 5.8 可选直绑 v2 仅限位置、旋转、缩放和速度。`DirectOnly` 不回退；`PreferDirect` 仅在缺少直绑键或派发前明确不适用时，才可转到等价的受检反射入口。失败或代际变化不得重试。旧 ABI 6 指针键仅供存量 DLL 调用，地址不能证明此前未被复用。

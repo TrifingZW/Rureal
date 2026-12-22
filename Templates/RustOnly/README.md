@@ -9,8 +9,8 @@ Rureal 纯 Rust 脚本插件模板 / Rureal Rust-only script plugin template
 | `host-abi` | `6` | 宿主 / Host |
 | `class-abi` | `24` | 类 / Class |
 | `type-abi` | `9` | 类型 / Type |
-| `reflection-schema` | `2` | UHT `schemaVersion` |
-| `reflection-ir` | `1` | 独立必填 / Required `irVersion` |
+| `reflection-schema` | `3` | UHT `schemaVersion` |
+| `reflection-ir` | `2` | 独立必填 / Required `irVersion` |
 
 ## 构建与升级 / Build and upgrade
 
