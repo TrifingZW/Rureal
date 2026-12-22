@@ -22,6 +22,20 @@ pub use crate::manifest::MANIFEST_SCHEMA_VERSION;
 /// 遗留临时文件的清理阈值；远大于一次正常写入所需时间。
 const STALE_TEMP_AGE: Duration = Duration::from_secs(10 * 60);
 
+/// `--temporary-fixture` 允许的独立夹具 crate；项目模块不能通过该入口投放。
+const TEMPORARY_FIXTURE_PACKAGES: [&str; 6] = [
+    "rureal_test_fixtures",
+    "rureal_benchmark",
+    "rureal_fingerprint_missing",
+    "rureal_fingerprint_empty",
+    "rureal_fingerprint_mismatch",
+    "rureal_fingerprint_match",
+];
+
+fn is_temporary_fixture_package(package: &str) -> bool {
+    TEMPORARY_FIXTURE_PACKAGES.contains(&package)
+}
+
 /// 一次 `stage` 要处理的目标模块。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StageTarget {
@@ -36,9 +50,20 @@ pub fn resolve_stage_targets(
     options: &StageOptions,
     project_root: &Path,
 ) -> Result<Vec<StageTarget>, String> {
+    // 库调用者也可修改选项，必须在项目发现和清理前拒绝非法组合。
+    options.validate_temporary_fixture()?;
     if let Some(manifest) = &options.manifest {
         let package = modules::manifest_package_name(manifest)
             .ok_or_else(|| format!("could not read package name from {}", manifest.display()))?;
+        if options.temporary_fixture
+            && (!is_temporary_fixture_package(&package)
+                || !manifest.ends_with(format!("Tests/Fixtures/Rust/{package}/Cargo.toml")))
+        {
+            return Err(format!(
+                "--temporary-fixture requires a Rureal fixture manifest, got {}",
+                manifest.display()
+            ));
+        }
         return Ok(vec![StageTarget {
             name: package,
             manifest: manifest.clone(),
@@ -323,13 +348,18 @@ fn stage_target(
         })?;
     }
 
-    let receipts = receipt::update(&receipt::ReceiptUpdate {
-        project_root,
-        identity: &identity,
-        package,
-        manifest_file: &manifest_file_name,
-        library_file: &staged_name,
-    })?;
+    // 仅跳过发布，保留构建前后的收据绑定与身份校验。
+    let receipts = if options.temporary_fixture {
+        0
+    } else {
+        receipt::update(&receipt::ReceiptUpdate {
+            project_root,
+            identity: &identity,
+            package,
+            manifest_file: &manifest_file_name,
+            library_file: &staged_name,
+        })?
+    };
 
     println!("staged {package} -> {}", staged_library.display());
     println!("manifest -> {}", manifest_path.display());
@@ -347,6 +377,9 @@ fn stage_target(
 }
 
 pub fn watch(options: &StageOptions) -> Result<(), String> {
+    if options.temporary_fixture {
+        return Err("--temporary-fixture is only supported by stage".into());
+    }
     let project_root = resolve_project_root(options)?;
     let targets = resolve_stage_targets(options, &project_root)?;
     let label = if targets.is_empty() {

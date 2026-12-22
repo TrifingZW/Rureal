@@ -42,6 +42,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rureal-benchmarks"
+version = "0.1.0"
+dependencies = [
+ "rureal-core",
+]
+
+[[package]]
 name = "rureal-codegen"
 version = "0.1.0"
 dependencies = [

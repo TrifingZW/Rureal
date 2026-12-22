@@ -1,0 +1,11 @@
+[package]
+name = "rureal-benchmarks"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "Dependency-free host-independent microbenchmarks for Rureal type-safety paths."
+
+[dependencies]
+rureal-core = { workspace = true }

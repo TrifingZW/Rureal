@@ -1,7 +1,7 @@
 //! Rureal 脚本 crate 的构建编排。
 //!
 //! 用法：
-//!   cargo xtask stage [--package <name> | --module <name> ... | --manifest <path>] [--all] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--unloadable] [--target <name>] [--target-type <type>] [--configuration <config>] [--ue-build-id <id>] [--schema-hash <hash>] [--platform <platform>] [--architecture <arch>] [--target-triple <triple>] [--ubt-metadata <path>] [--load-order | --load-order-only] [--load-order-output <path>] [--project <path>] [--manifest <path>]
+//!   cargo xtask stage [--temporary-fixture] [--package <name> | --module <name> ... | --manifest <path>] [--all] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--unloadable] [--target <name>] [--target-type <type>] [--configuration <config>] [--ue-build-id <id>] [--schema-hash <hash>] [--platform <platform>] [--architecture <arch>] [--target-triple <triple>] [--ubt-metadata <path>] [--load-order | --load-order-only] [--load-order-output <path>] [--project <path>] [--manifest <path>]
 //!   cargo xtask watch [--package <name> | --module <name> ... | --manifest <path>] [--all] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--unloadable] [--target <name>] [--target-type <type>] [--configuration <config>] [--ue-build-id <id>] [--schema-hash <hash>] [--platform <platform>] [--architecture <arch>] [--target-triple <triple>] [--ubt-metadata <path>] [--load-order | --load-order-only] [--load-order-output <path>] [--project <path>] [--manifest <path>]
 //!   cargo xtask generate [--project <path>]
 //!   cargo xtask content <primary-assets.tsv> <primary-assets.rs>
@@ -102,7 +102,7 @@ fn print_help() {
         "[--target-triple <triple>] [--ubt-metadata <path>] [--load-order | --load-order-only] ",
         "[--load-order-output <path>] [--project <path>] [--manifest <path>]",
     );
-    println!("  cargo xtask stage {stage_options}");
+    println!("  cargo xtask stage {stage_options} [--temporary-fixture]");
     println!("  cargo xtask watch {stage_options}");
     println!("  cargo xtask generate [--project <path>]");
     println!("  {PRIMARY_ASSETS_USAGE}");
@@ -121,6 +121,12 @@ fn print_help() {
     println!("  --package <name>  Legacy single-package selection from the project workspace");
     println!("  --module <name>   Discovered module to stage; repeatable; defaults to all");
     println!("  --all             Stage every discovered project module");
+    println!(
+        "  --temporary-fixture  Stage a Rureal test, benchmark or fingerprint fixture --manifest without updating receipts"
+    );
+    println!(
+        "                       Requires --project, --target, --target-type Editor, --ubt-metadata and --versioned"
+    );
     println!("  --release         Select Shipping by default; Shipping and Test use release");
     println!("  --offline         Pass --offline to cargo");
     println!("  --versioned       Stage a content-addressed dylib and point the manifest at it");

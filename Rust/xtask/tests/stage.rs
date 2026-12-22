@@ -1,6 +1,6 @@
 //! `stage` 发布的集成测试。
 //!
-//! 这些测试不启动 Cargo，也不打开 Unreal Editor；它们直接验证构建身份、
+//! 使用临时目录验证投放，不打开 Unreal Editor。覆盖构建身份、
 //! 清单格式化、原子写入、产物选择与加载顺序等可复现契约。
 
 use std::fs;
@@ -688,4 +688,227 @@ fn schema_collection_is_deterministic_and_content_addressed() {
     write_shard(dir.path(), "A.rureal.json", 2);
     let changed = identity::collect_schema(dir.path()).expect("changed");
     assert_ne!(first.hash, changed.hash);
+}
+
+fn temporary_fixture_args() -> Vec<String> {
+    [
+        "--temporary-fixture",
+        "--versioned",
+        "--offline",
+        "--project",
+        ".",
+        "--manifest",
+        "Tests/Fixtures/Rust/rureal_test_fixtures/Cargo.toml",
+        "--target",
+        "RurealTemplateEditor",
+        "--target-type",
+        "Editor",
+        "--platform",
+        "Win64",
+        "--configuration",
+        "Development",
+        "--architecture",
+        "x86_64",
+        "--ubt-metadata",
+        "Intermediate/Build/Win64/x64/RurealTemplateEditor/Development/TargetMetadata.json",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+#[test]
+fn temporary_fixture_rejects_discovery_and_unsafe_modes() {
+    let args = temporary_fixture_args();
+    let options = StageOptions::parse(args.clone()).unwrap();
+    assert!(options.temporary_fixture);
+    assert!(stage::watch(&options).unwrap_err().contains("--temporary-fixture"));
+    for flag in
+        ["--manifest", "--project", "--target", "--target-type", "--ubt-metadata", "--versioned"]
+    {
+        let mut invalid = args.clone();
+        let i = invalid.iter().position(|s| s == flag).unwrap();
+        invalid.remove(i);
+        if flag != "--versioned" {
+            invalid.remove(i);
+        }
+        assert!(StageOptions::parse(invalid).is_err(), "missing {flag}");
+    }
+    for extra in [
+        "--all",
+        "--package game",
+        "--module game",
+        "--load-order",
+        "--load-order-only",
+        "--target-type Game --editor",
+        "--target-type Server",
+        "--target-type Client",
+    ] {
+        let mut invalid = args.clone();
+        invalid.extend(extra.split_whitespace().map(str::to_owned));
+        assert!(StageOptions::parse(invalid).is_err(), "{extra}");
+    }
+    let dir = TempDir::new("fixture-selection");
+    let mut options = options;
+    let accepted = [
+        "rureal_test_fixtures",
+        "rureal_benchmark",
+        "rureal_fingerprint_missing",
+        "rureal_fingerprint_empty",
+        "rureal_fingerprint_mismatch",
+        "rureal_fingerprint_match",
+    ];
+    for name in accepted.into_iter().chain(["my_module", "rureal_fingerprint_unknown"]) {
+        let path = dir.path().join("Tests/Fixtures/Rust").join(name).join("Cargo.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("[package]\nname = \"{name}\"\n")).unwrap();
+        options.manifest = Some(path);
+        assert_eq!(
+            stage::resolve_stage_targets(&options, dir.path()).is_ok(),
+            accepted.contains(&name),
+            "{name}"
+        );
+    }
+    // 指纹变体只能从对应目录的独立夹具清单位置读取。
+    let wrong_directory = dir.path().join("Tests/Fixtures/Rust/renamed/Cargo.toml");
+    fs::create_dir_all(wrong_directory.parent().unwrap()).unwrap();
+    fs::write(&wrong_directory, "[package]\nname = \"rureal_fingerprint_match\"\n").unwrap();
+    options.manifest = Some(wrong_directory);
+    assert!(stage::resolve_stage_targets(&options, dir.path()).is_err());
+    options.manifest = None;
+    options.all = true;
+    options.project_root = Some(dir.path().to_owned());
+    options.ubt_metadata = Some(dir.path().join("TargetMetadata.json"));
+    assert!(stage::resolve_stage_targets(&options, dir.path()).is_err());
+}
+
+#[test]
+fn fingerprint_fixture_crates_are_isolated_and_export_minimal_contract() {
+    let plugin_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fixtures = plugin_root.join("Tests/Fixtures/Rust");
+    let workspace = fs::read_to_string(plugin_root.join("Rust/Cargo.toml")).unwrap();
+    let cases = [
+        ("rureal_fingerprint_missing", false),
+        ("rureal_fingerprint_empty", true),
+        ("rureal_fingerprint_mismatch", true),
+        ("rureal_fingerprint_match", true),
+    ];
+    for (name, exports_fingerprint) in cases {
+        let directory = fixtures.join(name);
+        let manifest = fs::read_to_string(directory.join("Cargo.toml")).unwrap();
+        let source = fs::read_to_string(directory.join("src/lib.rs")).unwrap();
+        assert!(manifest.contains(&format!("name = \"{name}\"")), "{name}");
+        assert!(
+            manifest.lines().any(|line| line.trim() == "[workspace]"),
+            "{name} must be a standalone workspace"
+        );
+        assert!(source.contains("fn rureal_abi_version"), "{name}");
+        assert!(source.contains("fn rureal_entry"), "{name}");
+        assert!(source.contains("RUREAL_FINGERPRINT_MARKER_DIR"), "{name}");
+        assert_eq!(
+            source.contains("fn rureal_generated_abi_fingerprint"),
+            exports_fingerprint,
+            "{name}"
+        );
+        assert!(!workspace.contains(name), "{name} must stay out of the release workspace");
+    }
+    let matching = fs::read_to_string(fixtures.join("rureal_fingerprint_match/build.rs")).unwrap();
+    assert!(matching.contains("RurealGeneratedAbiFingerprint"));
+    assert!(matching.contains("RUREAL_FIXTURE_ABI_FINGERPRINT"));
+}
+
+// 用独立的无依赖 cdylib 走完整投放流程，避免依赖 UE、真实收据或交叉编译工具链。
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+#[test]
+fn temporary_fixture_validates_but_does_not_publish_either_receipt() {
+    let dir = TempDir::new("temporary");
+    let root = dir.path();
+    let mut args = temporary_fixture_args();
+    let options = StageOptions::parse(args.clone()).unwrap();
+    let manifest = root.join(options.manifest.unwrap());
+    let fixture = manifest.parent().unwrap();
+    fs::create_dir_all(fixture.join("src")).unwrap();
+    fs::write(&manifest, "[package]\nname = \"rureal_test_fixtures\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ncrate-type = [\"cdylib\"]\n[workspace]\n").unwrap();
+    fs::write(fixture.join("src/lib.rs"), "#[unsafe(no_mangle)] pub extern \"C\" fn probe() {}")
+        .unwrap();
+    let reflection = root.join("Intermediate/Rureal/Reflection");
+    fs::create_dir_all(&reflection).unwrap();
+    write_shard(&reflection, "Probe.rureal.json", 1);
+    let target = root.join("Binaries/Win64/RurealTemplateEditor.target");
+    let metadata = root.join(options.ubt_metadata.unwrap());
+    let other = target.with_file_name("OtherEditor.target");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+    fs::write(&other, b"unrelated").unwrap();
+    let runtime = root.join("Binaries/Rust/Win64");
+    let mut receipt = json!({
+        "TargetName":"RurealTemplateEditor", "TargetType":"Editor", "Configuration":"Development",
+        "Platform":"Win64", "Architecture":"x64", "Version":{"BuildId":"build-42"},
+        "RuntimeDependencies":[]
+    });
+    let mut nested = receipt.clone();
+    nested["TargetType"] = json!(1);
+    nested["Architectures"] = json!({"Architectures":["x64"]});
+    for name in ["my_module.dll", "rureal_test_fixtures-0123456789abcdef.dll"] {
+        receipt["RuntimeDependencies"].as_array_mut().unwrap().push(json!({
+            "Path":format!("$(ProjectDir)/Binaries/Rust/Win64/{name}"), "Type":"NonUFS"
+        }));
+        nested["RuntimeDependencies"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"Path":runtime.join(name), "Type":1}));
+    }
+    let meta = json!({"ReceiptFile":target, "Receipt":nested});
+    let run = |args: &[String], error: Option<&str>| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .current_dir(root)
+            .arg("stage")
+            .args(args)
+            .env_remove("RUREAL_REFLECTION_DIR")
+            .env_remove("RUREAL_UE_BUILD_ID")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), error.is_none(), "{stderr}");
+        if let Some(expected) = error {
+            assert!(stderr.contains(expected), "{stderr}");
+        }
+        assert_eq!(fs::read(&other).unwrap(), b"unrelated");
+    };
+    fs::write(&target, receipt.to_string()).unwrap();
+    let mut wrong = meta.clone();
+    wrong["ReceiptFile"] = json!(other);
+    fs::write(&metadata, wrong.to_string()).unwrap();
+    run(&args, Some("does not point to"));
+    fs::write(&metadata, meta.to_string()).unwrap();
+    let mut conflict = args.clone();
+    conflict.extend(["--ue-build-id".into(), "wrong".into()]);
+    run(&conflict, Some("UE build id conflicts"));
+    assert!(!runtime.exists());
+    run(&args, None);
+    assert_eq!(fs::read(&target).unwrap(), receipt.to_string().as_bytes());
+    assert_eq!(fs::read(&metadata).unwrap(), meta.to_string().as_bytes());
+    let load = runtime.join("rureal_test_fixtures.Development.Editor.RurealLoad.json");
+    let staged = manifest::parse_metadata(&fs::read_to_string(load).unwrap()).unwrap();
+    let library = staged.library.unwrap();
+    assert!(runtime.join(&library).is_file());
+    assert_eq!(staged.identity.unwrap().ue_build_id.as_deref(), Some("build-42"));
+
+    args.retain(|arg| arg != "--temporary-fixture");
+    run(&args, None);
+    for (path, pointer) in
+        [(target, "/RuntimeDependencies"), (metadata, "/Receipt/RuntimeDependencies")]
+    {
+        let data: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let entries = data.pointer(pointer).unwrap().as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(entries[0]["Path"].as_str().unwrap().ends_with("my_module.dll"));
+        assert!(
+            entries[1]["Path"]
+                .as_str()
+                .unwrap()
+                .ends_with("rureal_test_fixtures.Development.Editor.RurealLoad.json")
+        );
+        assert!(entries[2]["Path"].as_str().unwrap().ends_with(&library));
+    }
 }

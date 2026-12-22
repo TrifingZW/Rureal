@@ -1,0 +1,5 @@
+# Legacy per-kind Bind_RsScript export/binding baseline.
+# Read-only contract data for Build/Scripts/Test-RurealReleaseContract.ps1.
+# Review required before adding, removing or changing a row: new per-kind exports fail the precheck.
+# Format: Binder|Function|Key
+# All legacy per-kind rows have been retired by P4-3; only registrations and non-kind helpers remain, and they are exempt in the precheck.

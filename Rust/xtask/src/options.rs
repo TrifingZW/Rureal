@@ -13,6 +13,8 @@ pub struct StageOptions {
     pub release: bool,
     pub offline: bool,
     pub versioned: bool,
+    /// 临时 Editor 夹具仍绑定 UBT 收据，但不发布运行时依赖。
+    pub temporary_fixture: bool,
     pub editor: bool,
     pub features: Option<String>,
     pub target_name: Option<String>,
@@ -59,6 +61,7 @@ impl StageOptions {
             release: false,
             offline: false,
             versioned: false,
+            temporary_fixture: false,
             editor: false,
             features: None,
             target_name: None,
@@ -92,6 +95,7 @@ impl StageOptions {
                 "--release" => options.release = true,
                 "--offline" => options.offline = true,
                 "--versioned" => options.versioned = true,
+                "--temporary-fixture" => options.temporary_fixture = true,
                 "--editor" => options.editor = true,
                 "--features" => {
                     options.features = Some(take_value(&arguments, &mut index, "--features")?);
@@ -179,7 +183,33 @@ impl StageOptions {
         if options.load_order_output.is_some() && !options.load_order_only && !options.load_order {
             return Err("--load-order-output requires --load-order or --load-order-only".into());
         }
+        options.validate_temporary_fixture()?;
         Ok(options)
+    }
+
+    pub(crate) fn validate_temporary_fixture(&self) -> Result<(), String> {
+        if !self.temporary_fixture {
+            return Ok(());
+        }
+        if self.manifest.is_none()
+            || self.package.is_some()
+            || !self.modules.is_empty()
+            || self.all
+            || self.load_order
+            || self.load_order_only
+            || self.load_order_output.is_some()
+        {
+            return Err("--temporary-fixture requires a single --manifest without project selectors or load-order options".into());
+        }
+        if self.project_root.is_none()
+            || self.target_name.is_none()
+            || !self.target_type.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("Editor"))
+            || self.ubt_metadata.is_none()
+            || !self.versioned
+        {
+            return Err("--temporary-fixture requires --project, --target, --target-type Editor, --ubt-metadata and --versioned".into());
+        }
+        Ok(())
     }
 }
 
