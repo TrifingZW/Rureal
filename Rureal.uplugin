@@ -47,6 +47,11 @@
       "LoadingPhase": "Default",
     },
     {
+      "Name": "RurealTests",
+      "Type": "Editor",
+      "LoadingPhase": "Default",
+    },
+    {
       "Name": "RurealUtilities",
       "Type": "Runtime",
       "LoadingPhase": "Default",
