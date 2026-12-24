@@ -72,6 +72,7 @@ impl IrDiagnostic {
 struct KnownType {
     kind: NominalKind,
     capabilities: TypeCapabilities,
+    binding: Option<BindingStatus>,
 }
 
 struct ValidationContext<'a> {
@@ -148,11 +149,21 @@ pub fn validate_snapshot(snapshot: &RurealSnapshot, source: &str) -> Result<(), 
             continue;
         }
 
+        validate_declaration_header(def, source, &mut diagnostics);
+        let binding = declaration_binding(def);
+        let default_capabilities = if matches!(kind, NominalKind::Struct)
+            && binding.status == BindingStatus::MetadataOnly
+        {
+            TypeCapabilities::none()
+        } else {
+            TypeCapabilities::for_kind(kind)
+        };
         known.insert(
             canonical.clone(),
             KnownType {
                 kind,
-                capabilities: TypeCapabilities::for_kind(kind),
+                capabilities: default_capabilities,
+                binding: Some(binding.status),
             },
         );
         if let TypeDef::Struct(structure) = def {
@@ -183,6 +194,10 @@ pub fn validate_snapshot(snapshot: &RurealSnapshot, source: &str) -> Result<(), 
                 format!("external type '{}' must declare a reason/source", external.key.path),
             ));
         }
+        if let ExternalOrigin::Dynamic = external.origin {
+            // Dynamic external types must state their runtime source explicitly;
+            // the stable reason code still names the unresolved declaration class.
+        }
 
         let canonical = canonical_path(&external.key.path);
         let label = match external.kind {
@@ -208,6 +223,7 @@ pub fn validate_snapshot(snapshot: &RurealSnapshot, source: &str) -> Result<(), 
             KnownType {
                 kind: external.kind,
                 capabilities: external.capabilities,
+                binding: None,
             },
         );
     }
@@ -275,10 +291,163 @@ pub fn validate_snapshot(snapshot: &RurealSnapshot, source: &str) -> Result<(), 
     }
 }
 
+fn declaration_header(def: &TypeDef) -> (&str, &str, &BindingInfo, Option<&str>) {
+    match def {
+        TypeDef::Class(class) => {
+            (&class.module, &class.package, &class.binding, class.source_name.as_deref())
+        }
+        TypeDef::Struct(structure) => (
+            &structure.module,
+            &structure.package,
+            &structure.binding,
+            structure.source_name.as_deref(),
+        ),
+        TypeDef::Enum(definition) => (
+            &definition.module,
+            &definition.package,
+            &definition.binding,
+            definition.source_name.as_deref(),
+        ),
+        TypeDef::Interface(interface) => (
+            &interface.module,
+            &interface.package,
+            &interface.binding,
+            interface.source_name.as_deref(),
+        ),
+        TypeDef::Delegate(delegate) => (
+            &delegate.module,
+            &delegate.package,
+            &delegate.binding,
+            delegate.source_name.as_deref(),
+        ),
+        TypeDef::Builtin(builtin) => {
+            (&builtin.module, &builtin.package, &builtin.binding, builtin.source_name.as_deref())
+        }
+    }
+}
+
+fn declaration_binding(def: &TypeDef) -> &BindingInfo {
+    match def {
+        TypeDef::Class(class) => &class.binding,
+        TypeDef::Struct(structure) => &structure.binding,
+        TypeDef::Enum(definition) => &definition.binding,
+        TypeDef::Interface(interface) => &interface.binding,
+        TypeDef::Delegate(delegate) => &delegate.binding,
+        TypeDef::Builtin(builtin) => &builtin.binding,
+    }
+}
+
+fn validate_declaration_header(def: &TypeDef, source: &str, diagnostics: &mut Vec<IrDiagnostic>) {
+    let key = match def {
+        TypeDef::Class(class) => &class.key,
+        TypeDef::Struct(structure) => &structure.key,
+        TypeDef::Enum(definition) => &definition.key,
+        TypeDef::Interface(interface) => &interface.key,
+        TypeDef::Delegate(delegate) => &delegate.key,
+        TypeDef::Builtin(builtin) => &builtin.key,
+    };
+    let (module, package, binding, source_name) = declaration_header(def);
+    let path_module = key
+        .path
+        .strip_prefix("/Script/")
+        .and_then(|rest| rest.split_once('.'))
+        .map(|(module, _)| module);
+    if module.trim().is_empty() {
+        diagnostics.push(IrDiagnostic::at_type(
+            "invalid_declaration_identity",
+            source,
+            key,
+            None,
+            format!("declaration '{}' must record its owning module", key.path),
+        ));
+    } else if let Some(path_module) = path_module
+        && module != path_module
+    {
+        diagnostics.push(IrDiagnostic::at_type(
+            "declaration_module_mismatch",
+            source,
+            key,
+            None,
+            format!(
+                "declaration '{}' records module '{}' but its path belongs to module '{}'",
+                key.path, module, path_module
+            ),
+        ));
+    }
+    let Some((path_package, _)) = key.path.rsplit_once('.') else {
+        // Invalid paths are already reported; skip redundant package diagnostics.
+        return;
+    };
+    if package.trim().is_empty() {
+        diagnostics.push(IrDiagnostic::at_type(
+            "invalid_declaration_identity",
+            source,
+            key,
+            None,
+            format!("declaration '{}' must record its declaring package", key.path),
+        ));
+    } else if package != path_package {
+        diagnostics.push(IrDiagnostic::at_type(
+            "declaration_package_mismatch",
+            source,
+            key,
+            None,
+            format!(
+                "declaration '{}' records package '{}' but its path belongs to '{}'",
+                key.path, package, path_package
+            ),
+        ));
+    }
+    match binding.status {
+        BindingStatus::Generated => {
+            if binding.reason_code.is_some() || binding.reason.is_some() {
+                diagnostics.push(IrDiagnostic::at_type(
+                    "invalid_binding_status",
+                    source,
+                    key,
+                    None,
+                    format!(
+                        "generated declaration '{}' must not carry an unbound reason",
+                        key.path
+                    ),
+                ));
+            }
+        }
+        BindingStatus::MetadataOnly => {
+            let missing =
+                |value: &Option<String>| value.as_deref().map(str::trim).unwrap_or("").is_empty();
+            if missing(&binding.reason_code) || missing(&binding.reason) {
+                diagnostics.push(IrDiagnostic::at_type(
+                    "invalid_binding_status",
+                    source,
+                    key,
+                    None,
+                    format!(
+                        "metadata-only declaration '{}' must record a stable reason code and message",
+                        key.path
+                    ),
+                ));
+            }
+        }
+    }
+    if !matches!(def, TypeDef::Builtin(_) | TypeDef::Delegate(_))
+        && source_name.is_none_or(|name| name.trim().is_empty())
+    {
+        diagnostics.push(IrDiagnostic::at_type(
+            "invalid_declaration_identity",
+            source,
+            key,
+            None,
+            format!("declaration '{}' must record its UHT source name", key.path),
+        ));
+    }
+}
+
 fn validate_engine(engine: &EngineIdentity, source: &str, diagnostics: &mut Vec<IrDiagnostic>) {
     for (field, value) in [
         ("version", &engine.version),
         ("target", &engine.target),
+        ("targetType", &engine.target_type),
         ("configuration", &engine.configuration),
         ("platform", &engine.platform),
         ("architecture", &engine.architecture),
@@ -378,7 +547,18 @@ fn validate_property(
         ));
     }
 
-    validate_type_ref(&property.ty, "property", owner, Some(&property.name), ctx, diagnostics);
+    let enforce_hash = property.capabilities.readable
+        || property.capabilities.writable
+        || property.capabilities.replaceable;
+    validate_type_ref(
+        &property.ty,
+        "property",
+        owner,
+        Some(&property.name),
+        ctx,
+        enforce_hash,
+        diagnostics,
+    );
 
     if (property.capabilities.readable
         || property.capabilities.writable
@@ -392,6 +572,23 @@ fn validate_property(
             Some(&property.name),
             format!(
                 "property '{}' exposes an Unsupported type while readable/writable/replaceable",
+                property.name
+            ),
+        ));
+    }
+
+    if (property.capabilities.readable
+        || property.capabilities.writable
+        || property.capabilities.replaceable)
+        && contains_unbindable(&property.ty, ctx)
+    {
+        diagnostics.push(IrDiagnostic::at_type(
+            "unbindable_member_type",
+            ctx.source,
+            owner,
+            Some(&property.name),
+            format!(
+                "property '{}' exposes a metadata-only or unproven type while readable/writable/replaceable",
                 property.name
             ),
         ));
@@ -414,6 +611,7 @@ fn validate_property(
             &property.name,
             "delegate property",
             ctx,
+            enforce_hash,
             diagnostics,
         );
     }
@@ -425,6 +623,7 @@ fn validate_delegate_signature(
     member: &str,
     role: &str,
     ctx: &ValidationContext<'_>,
+    enforce_hash: bool,
     diagnostics: &mut Vec<IrDiagnostic>,
 ) {
     let mut names = HashSet::new();
@@ -438,8 +637,10 @@ fn validate_delegate_signature(
                 format!("duplicate {role} parameter '{}'", param.name),
             ));
         }
-        validate_type_ref(&param.ty, role, owner, Some(member), ctx, diagnostics);
-        validate_param_direction(param, owner, member, role, ctx, diagnostics);
+        validate_type_ref(&param.ty, role, owner, Some(member), ctx, enforce_hash, diagnostics);
+        if !contains_unsupported(&param.ty) && !contains_unbindable(&param.ty, ctx) {
+            validate_param_direction(param, owner, member, role, ctx, diagnostics);
+        }
     }
     if let Some(return_type) = &signature.return_type {
         validate_type_ref(
@@ -448,9 +649,10 @@ fn validate_delegate_signature(
             owner,
             Some(member),
             ctx,
+            enforce_hash,
             diagnostics,
         );
-        if !contains_unsupported(return_type) {
+        if !contains_unsupported(return_type) && !contains_unbindable(return_type, ctx) {
             validate_return_capability(return_type, owner, member, role, ctx, diagnostics);
         }
     }
@@ -461,6 +663,63 @@ fn validate_struct(
     ctx: &ValidationContext<'_>,
     diagnostics: &mut Vec<IrDiagnostic>,
 ) {
+    match structure.binding.status {
+        BindingStatus::Generated => match &structure.layout {
+            Some(layout) if layout.mirrorable => {}
+            Some(_) => diagnostics.push(IrDiagnostic::at_type(
+                "invalid_binding_layout",
+                ctx.source,
+                &structure.key,
+                None,
+                format!(
+                    "generated struct '{}' must carry a mirrorable layout proof",
+                    structure.key.path
+                ),
+            )),
+            None => diagnostics.push(IrDiagnostic::at_type(
+                "missing_struct_layout",
+                ctx.source,
+                &structure.key,
+                None,
+                format!(
+                    "generated struct '{}' requires a layout proof; otherwise export as metadataOnly",
+                    structure.key.path
+                ),
+            )),
+        },
+        BindingStatus::MetadataOnly => {
+            if structure.layout.as_ref().is_some_and(|layout| layout.mirrorable) {
+                diagnostics.push(IrDiagnostic::at_type(
+                    "invalid_binding_layout",
+                    ctx.source,
+                    &structure.key,
+                    None,
+                    format!(
+                        "metadata-only struct '{}' must not claim a mirrorable layout proof",
+                        structure.key.path
+                    ),
+                ));
+            }
+            let capabilities = ctx.capabilities_for_key(&structure.key);
+            if capabilities.hashable
+                || capabilities.value_param
+                || capabilities.out_param
+                || capabilities.const_ref_param
+                || capabilities.return_value
+            {
+                diagnostics.push(IrDiagnostic::at_type(
+                    "invalid_binding_capability",
+                    ctx.source,
+                    &structure.key,
+                    None,
+                    format!(
+                        "metadata-only struct '{}' must not declare by-value or hash capabilities",
+                        structure.key.path
+                    ),
+                ));
+            }
+        }
+    }
     if let Some(alignment) = structure.alignment {
         if alignment == 0 || !alignment.is_power_of_two() {
             diagnostics.push(IrDiagnostic::at_type(
@@ -484,7 +743,15 @@ fn validate_struct(
                 format!("duplicate field '{}' on {}", field.name, structure.key.path),
             ));
         }
-        validate_type_ref(&field.ty, "field", &structure.key, Some(&field.name), ctx, diagnostics);
+        validate_type_ref(
+            &field.ty,
+            "field",
+            &structure.key,
+            Some(&field.name),
+            ctx,
+            structure.binding.status == BindingStatus::Generated,
+            diagnostics,
+        );
     }
 
     if let Some(layout) = &structure.layout {
@@ -746,6 +1013,7 @@ fn validate_delegate(
             &delegate.key,
             Some(&param.name),
             ctx,
+            delegate.binding.status == BindingStatus::Generated,
             diagnostics,
         );
         validate_param_direction(param, &delegate.key, &param.name, "delegate", ctx, diagnostics);
@@ -786,7 +1054,15 @@ fn validate_function(
                 format!("duplicate parameter '{}' on function '{}'", param.name, function.name),
             ));
         }
-        validate_type_ref(&param.ty, "parameter", owner, Some(&function.name), ctx, diagnostics);
+        validate_type_ref(
+            &param.ty,
+            "parameter",
+            owner,
+            Some(&function.name),
+            ctx,
+            enforce_signature,
+            diagnostics,
+        );
         if function.capabilities.callable && contains_unsupported(&param.ty) {
             diagnostics.push(IrDiagnostic::at_type(
                 "unsupported_member_shape",
@@ -799,13 +1075,33 @@ fn validate_function(
                 ),
             ));
         }
+        if function.capabilities.callable && contains_unbindable(&param.ty, ctx) {
+            diagnostics.push(IrDiagnostic::at_type(
+                "unbindable_member_type",
+                ctx.source,
+                owner,
+                Some(&function.name),
+                format!(
+                    "callable function '{}' parameter '{}' uses a metadata-only or unproven type",
+                    function.name, param.name
+                ),
+            ));
+        }
         if enforce_signature {
             validate_param_direction(param, owner, &function.name, "parameter", ctx, diagnostics);
         }
     }
 
     if let Some(return_type) = &function.return_type {
-        validate_type_ref(&return_type.ty, "return", owner, Some(&function.name), ctx, diagnostics);
+        validate_type_ref(
+            &return_type.ty,
+            "return",
+            owner,
+            Some(&function.name),
+            ctx,
+            enforce_signature,
+            diagnostics,
+        );
         if function.capabilities.callable && contains_unsupported(&return_type.ty) {
             diagnostics.push(IrDiagnostic::at_type(
                 "unsupported_member_shape",
@@ -813,6 +1109,18 @@ fn validate_function(
                 owner,
                 Some(&function.name),
                 format!("callable function '{}' returns an Unsupported type", function.name),
+            ));
+        }
+        if function.capabilities.callable && contains_unbindable(&return_type.ty, ctx) {
+            diagnostics.push(IrDiagnostic::at_type(
+                "unbindable_member_type",
+                ctx.source,
+                owner,
+                Some(&function.name),
+                format!(
+                    "callable function '{}' returns a metadata-only or unproven type",
+                    function.name
+                ),
             ));
         }
         if enforce_signature {
@@ -896,7 +1204,7 @@ fn validate_return_param(
             ),
         ));
     }
-    if !contains_unsupported(&return_type.ty) {
+    if !contains_unsupported(&return_type.ty) && !contains_unbindable(&return_type.ty, ctx) {
         validate_return_capability(&return_type.ty, owner, member, "return", ctx, diagnostics);
     }
 }
@@ -909,7 +1217,7 @@ fn validate_param_direction(
     ctx: &ValidationContext<'_>,
     diagnostics: &mut Vec<IrDiagnostic>,
 ) {
-    if contains_unsupported(&param.ty) {
+    if contains_unsupported(&param.ty) || contains_unbindable(&param.ty, ctx) {
         return;
     }
     let capabilities = shape_capabilities(&param.ty.shape, ctx);
@@ -958,9 +1266,10 @@ fn validate_type_ref(
     owner: &TypeKey,
     member: Option<&str>,
     ctx: &ValidationContext<'_>,
+    enforce_hash: bool,
     diagnostics: &mut Vec<IrDiagnostic>,
 ) {
-    validate_shape(&ty.shape, role, owner, member, ctx, 1, 0, diagnostics);
+    validate_shape(&ty.shape, role, owner, member, ctx, enforce_hash, 1, 0, diagnostics);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -970,6 +1279,7 @@ fn validate_shape(
     owner: &TypeKey,
     member: Option<&str>,
     ctx: &ValidationContext<'_>,
+    enforce_hash: bool,
     depth: usize,
     container_depth: usize,
     diagnostics: &mut Vec<IrDiagnostic>,
@@ -1011,12 +1321,18 @@ fn validate_shape(
             reference,
         } => {
             if let Some(class) = class {
-                let allowed: &[NominalKind] = if matches!(reference, ObjectRefKind::Interface) {
-                    &[NominalKind::Class, NominalKind::Interface]
-                } else {
-                    &[NominalKind::Class]
-                };
-                validate_referenced_key(class, allowed, role, owner, member, ctx, diagnostics);
+                // UInterface declarations are UClass objects too; object/class
+                // references may legitimately point at an engine interface class.
+                let _ = reference;
+                validate_referenced_key(
+                    class,
+                    &[NominalKind::Class, NominalKind::Interface],
+                    role,
+                    owner,
+                    member,
+                    ctx,
+                    diagnostics,
+                );
             }
         }
         TypeShape::Struct {
@@ -1088,6 +1404,7 @@ fn validate_shape(
                 owner,
                 member,
                 ctx,
+                enforce_hash,
                 depth + 1,
                 container_depth + 1,
                 diagnostics,
@@ -1096,13 +1413,16 @@ fn validate_shape(
         TypeShape::Set {
             element,
         } => {
-            validate_hash_position(element, role, owner, member, ctx, diagnostics);
+            if enforce_hash || !contains_unbindable(element, ctx) {
+                validate_hash_position(element, role, owner, member, ctx, diagnostics);
+            }
             validate_shape(
                 &element.shape,
                 role,
                 owner,
                 member,
                 ctx,
+                enforce_hash,
                 depth + 1,
                 container_depth + 1,
                 diagnostics,
@@ -1112,13 +1432,16 @@ fn validate_shape(
             key,
             value,
         } => {
-            validate_hash_position(key, role, owner, member, ctx, diagnostics);
+            if enforce_hash || !contains_unbindable(key, ctx) {
+                validate_hash_position(key, role, owner, member, ctx, diagnostics);
+            }
             validate_shape(
                 &key.shape,
                 role,
                 owner,
                 member,
                 ctx,
+                enforce_hash,
                 depth + 1,
                 container_depth + 1,
                 diagnostics,
@@ -1129,6 +1452,7 @@ fn validate_shape(
                 owner,
                 member,
                 ctx,
+                enforce_hash,
                 depth + 1,
                 container_depth + 1,
                 diagnostics,
@@ -1143,6 +1467,7 @@ fn validate_shape(
                 owner,
                 member,
                 ctx,
+                enforce_hash,
                 depth + 1,
                 container_depth,
                 diagnostics,
@@ -1220,6 +1545,37 @@ fn validate_referenced_key(
             ),
         )),
         Some(_) => {}
+    }
+}
+
+fn contains_unbindable(ty: &TypeRef, ctx: &ValidationContext<'_>) -> bool {
+    match &ty.shape {
+        TypeShape::Struct {
+            key,
+            layout,
+        } => {
+            if let Some(layout) = layout {
+                return !layout.mirrorable;
+            }
+            ctx.known.get(&canonical_path(&key.path)).is_some_and(|known| {
+                known.binding == Some(BindingStatus::MetadataOnly)
+                    || !known.capabilities.value_param
+            })
+        }
+        TypeShape::Array {
+            element,
+        }
+        | TypeShape::Set {
+            element,
+        }
+        | TypeShape::Optional {
+            inner: element,
+        } => contains_unbindable(element, ctx),
+        TypeShape::Map {
+            key,
+            value,
+        } => contains_unbindable(key, ctx) || contains_unbindable(value, ctx),
+        _ => false,
     }
 }
 

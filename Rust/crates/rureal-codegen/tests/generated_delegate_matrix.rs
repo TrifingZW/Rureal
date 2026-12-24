@@ -6,7 +6,6 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rureal_codegen::compile_fixture::compile_module;
 use serde_json::Value;
 
 use common::{
@@ -32,17 +31,18 @@ fn schema_directory(shards: &[(&str, &str)]) -> PathBuf {
     for (name, contents) in shards {
         std::fs::write(directory.join(name), contents).expect("schema shard");
     }
+    common::write_manifest(&directory);
     directory
 }
 
-fn generate_module(types: Vec<Value>) -> String {
+fn generate_module(types: Vec<Value>) -> common::GeneratedTree {
     let input = schema_directory(&[("DelegateMatrix.rureal.json", &snapshot(types).to_string())]);
-    let output = input.join("generated.rs");
-    let report = rureal_codegen::generate(&input, &output).expect("generation succeeds");
+    let output = input.join("generated");
+    let (tree, report) =
+        common::generate_split_tree_with_report(&input, &output).expect("generation succeeds");
     assert!(report.changed);
-    let source = std::fs::read_to_string(&output).expect("generated source");
     let _ = std::fs::remove_dir_all(&input);
-    source
+    tree
 }
 
 fn generated_body(source: &str, header: &str) -> String {
@@ -117,7 +117,7 @@ fn single_cast_reference_directions_generate_slots() {
     ] {
         assert!(body.contains(slot), "missing reference slot {slot}");
     }
-    compile_module(&source).expect("reference delegate matrix compiles");
+    source.compile().expect("reference delegate matrix compiles");
 }
 
 #[test]
@@ -190,7 +190,7 @@ fn multicast_and_sparse_admitted_container_inputs_generate() {
             assert!(body.contains(kind), "missing container kind {kind}");
         }
     }
-    compile_module(&source).expect("multicast and sparse input matrix compiles");
+    source.compile().expect("multicast and sparse input matrix compiles");
 }
 
 #[test]
@@ -270,7 +270,7 @@ fn single_cast_container_slots_stage_reads_and_returns() {
             assert!(body.contains(kind), "missing {method} kind {kind}");
         }
     }
-    compile_module(&source).expect("single-cast container matrix compiles");
+    source.compile().expect("single-cast container matrix compiles");
 }
 
 #[test]
@@ -317,7 +317,7 @@ fn empty_container_inputs_emit_type_prechecks() {
             assert!(body.contains(kind), "missing type precheck {kind}");
         }
     }
-    compile_module(&source).expect("empty-container precheck fixture compiles");
+    source.compile().expect("empty-container precheck fixture compiles");
 }
 
 #[test]
@@ -407,7 +407,7 @@ fn rejected_delegate_shapes_generate_no_invoke_wrappers() {
             "unexpected broadcast_{name}"
         );
     }
-    compile_module(&source).expect("rejection fixture compiles");
+    source.compile().expect("rejection fixture compiles");
 }
 
 #[test]
@@ -488,7 +488,7 @@ fn delegate_binding_operations_follow_host_contract() {
         );
     }
 
-    compile_module(&source).expect("delegate binding matrix compiles");
+    source.compile().expect("delegate binding matrix compiles");
 }
 
 #[test]
@@ -538,5 +538,5 @@ fn single_cast_outputs_stage_reads_before_publication() {
     let result_publish = body.find("Ok(delegate_result)").expect("result publish");
     assert!(result_publish > body.find("*output = delegate_out_2;").expect("output publish"));
 
-    compile_module(&source).expect("single-cast output staging fixture compiles");
+    source.compile().expect("single-cast output staging fixture compiles");
 }

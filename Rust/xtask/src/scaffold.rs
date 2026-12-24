@@ -162,6 +162,9 @@ fn new_project_module(
     script: Option<&ScaffoldType>,
 ) -> Result<(), String> {
     validate_identifier(module)?;
+    if let Some(script) = script {
+        to_pascal(&script.name)?;
+    }
 
     let rust_root = project_root.join("Rust");
     let workspace_file = rust_root.join("Cargo.toml");
@@ -189,10 +192,10 @@ fn new_project_module(
         ""
     };
     let crate_toml = format!(
-        "[package]\nname = \"{module}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nrureal = {{ path = \"../../Plugins/Rureal/Rust/crates/rureal\" }}\nrureal-engine = {{ path = \"../../Plugins/Rureal/Rust/crates/rureal-engine\" }}\n\n# Panics are contained at the C ABI boundary.\n[profile.dev]\npanic = \"unwind\"\n\n[profile.release]\npanic = \"unwind\"\n{workspace_section}"
+        "[package]\nname = \"{module}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nrureal = {{ path = \"{PROJECT_SCRIPT_SDK_PATH}\" }}\nue = {{ package = \"rureal-bindings\", path = \"{PROJECT_SCRIPT_BINDINGS_PATH}\" }}\n\n# Panics are contained at the C ABI boundary.\n[profile.dev]\npanic = \"unwind\"\n\n[profile.release]\npanic = \"unwind\"\n{workspace_section}"
     );
     let lib_rs = format!(
-        "//! Rureal script module `{module}`.\n\nuse rureal::prelude::*;\n\n#[entry]\nfn on_load(context: &mut InitContext) {{\n    context.log_info(\"{module} online\");\n}}\n"
+        "//! Rureal script module `{module}`.\n\nuse rureal::prelude::*;\n\n#[entry(bindings = ue)]\nfn on_load(context: &mut InitContext) {{\n    context.log_info(\"{module} online\");\n}}\n"
     );
 
     write_module_files(&module_dir, &crate_toml, &lib_rs)?;
@@ -299,7 +302,15 @@ fn to_pascal(value: &str) -> Result<String, String> {
         return Err("class names must contain ASCII letters, digits or underscores".to_string());
     }
 
-    Ok(pascal_case(trimmed))
+    let pascal = pascal_case(trimmed);
+    if pascal.is_empty()
+        || !pascal.chars().next().is_some_and(|character| character.is_ascii_alphabetic())
+    {
+        return Err(format!(
+            "class names must produce a non-empty PascalCase identifier starting with an ASCII letter: '{value}'"
+        ));
+    }
+    Ok(pascal)
 }
 
 fn snake_case(name: &str) -> String {
@@ -317,6 +328,13 @@ fn snake_case(name: &str) -> String {
     output
 }
 
+/// 项目脚本 crate（`<Project>/Rust/<module>`）到 SDK 与生成绑定工作区的相对路径。
+const PROJECT_SCRIPT_SDK_PATH: &str = "../../Plugins/Rureal/Rust/crates/rureal";
+const PROJECT_SCRIPT_BINDINGS_PATH: &str = "../../Intermediate/Rureal/Bindings/bindings";
+/// 项目插件脚本 crate（`<Project>/Plugins/<Plugin>/Rust/<plugin>`）的相对路径。
+const PLUGIN_SCRIPT_SDK_PATH: &str = "../../../Rureal/Rust/crates/rureal";
+const PLUGIN_SCRIPT_BINDINGS_PATH: &str = "../../../../Intermediate/Rureal/Bindings/bindings";
+
 pub(crate) fn new_plugin(project_root: &Path, plugin: &str) -> Result<(), String> {
     validate_identifier(plugin)?;
 
@@ -328,10 +346,10 @@ pub(crate) fn new_plugin(project_root: &Path, plugin: &str) -> Result<(), String
 
     let crate_dir = plugin_root.join("Rust").join(plugin);
     let crate_toml = format!(
-        "[package]\nname = \"{plugin}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nrureal = {{ path = \"../../../Rureal/Rust/crates/rureal\" }}\nrureal-engine = {{ path = \"../../../Rureal/Rust/crates/rureal-engine\" }}\n"
+        "[package]\nname = \"{plugin}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nrureal = {{ path = \"{PLUGIN_SCRIPT_SDK_PATH}\" }}\nue = {{ package = \"rureal-bindings\", path = \"{PLUGIN_SCRIPT_BINDINGS_PATH}\" }}\n"
     );
     let lib_rs = format!(
-        "//! Rureal script module `{plugin}`.\n\nuse rureal::prelude::*;\n\n#[entry]\nfn on_load(context: &mut InitContext) {{\n    context.log_info(\"{plugin} online\");\n}}\n"
+        "//! Rureal script module `{plugin}`.\n\nuse rureal::prelude::*;\n\n#[entry(bindings = ue)]\nfn on_load(context: &mut InitContext) {{\n    context.log_info(\"{plugin} online\");\n}}\n"
     );
     let uplugin = format!(
         "{{\n\t\"FileVersion\": 3,\n\t\"Version\": 1,\n\t\"VersionName\": \"1.0\",\n\t\"FriendlyName\": \"{plugin_folder}\",\n\t\"Description\": \"Rureal script plugin\",\n\t\"Category\": \"Other\",\n\t\"CanContainContent\": true,\n\t\"IsBetaVersion\": true,\n\t\"Modules\": []\n}}\n"
@@ -345,7 +363,7 @@ pub(crate) fn new_plugin(project_root: &Path, plugin: &str) -> Result<(), String
 
     println!("created {}", plugin_root.display());
     println!(
-        "next: cargo xtask stage --package {plugin} --manifest {} --project {}",
+        "next: cargo xtask stage --manifest {} --project {}",
         crate_dir.join("Cargo.toml").display(),
         project_root.display()
     );

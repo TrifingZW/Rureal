@@ -6,8 +6,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rureal_codegen::compile_fixture::compile_module;
-use rureal_codegen::generate;
 use serde_json::Value;
 
 use common::{
@@ -35,12 +33,12 @@ impl Scratch {
         Self(directory)
     }
 
-    fn render(&self, types: Vec<Value>) -> String {
+    fn render(&self, types: Vec<Value>) -> common::GeneratedTree {
         let input = self.0.join("Handles.rureal.json");
         fs::write(&input, snapshot(types).to_string()).expect("write snapshot");
-        let output = self.0.join("generated.rs");
-        generate(&self.0, &output).expect("generate handles fixture");
-        fs::read_to_string(output).expect("read generated source")
+        common::write_manifest(&self.0);
+        let output = self.0.join("generated");
+        common::generate_split_tree(&self.0, &output).expect("generate handles fixture")
     }
 }
 
@@ -144,5 +142,5 @@ fn generated_source_has_no_legacy_property_or_function_paths() {
     assert!(source.contains("rureal_core::handle::encode_leaf_value(encoder, self)"));
     assert!(source.contains("handle.layout_with_directions("));
     assert!(!source.contains("std::sync::OnceLock"));
-    compile_module(&source).expect("migrated handle fixture compiles");
+    source.compile().expect("migrated handle fixture compiles");
 }

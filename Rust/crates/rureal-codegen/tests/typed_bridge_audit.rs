@@ -6,8 +6,6 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rureal_codegen::compile_fixture::compile_module;
-use rureal_codegen::generate;
 use serde_json::Value;
 
 use common::{
@@ -18,7 +16,7 @@ use common::{
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
-fn render_fixture(types: Vec<Value>) -> String {
+fn render_fixture(types: Vec<Value>) -> common::GeneratedTree {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("rureal-typed-bridge-audit")
@@ -26,11 +24,11 @@ fn render_fixture(types: Vec<Value>) -> String {
     fs::create_dir_all(&directory).expect("create scratch directory");
     let input = directory.join("Audit.rureal.json");
     fs::write(&input, snapshot(types).to_string()).expect("write shard");
-    let output = directory.join("generated.rs");
-    generate(&directory, &output).expect("generate audit fixture");
-    let source = fs::read_to_string(&output).expect("read generated source");
+    common::write_manifest(&directory);
+    let output = directory.join("generated");
+    let tree = common::generate_split_tree(&directory, &output).expect("generate audit fixture");
     let _ = fs::remove_dir_all(&directory);
-    source
+    tree
 }
 
 fn generated_body(source: &str, header: &str) -> String {
@@ -182,5 +180,5 @@ fn generated_source_uses_typed_bridge_without_static_owned_value_dependency() {
         "enum compatibility impl remains available for legacy container bounds"
     );
 
-    compile_module(&source).expect("typed bridge audit fixture compiles");
+    source.compile().expect("typed bridge audit fixture compiles");
 }

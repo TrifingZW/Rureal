@@ -6,13 +6,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rureal_codegen::generate;
-
 #[test]
 fn codegen_sources_do_not_spawn_an_external_formatter() {
     let process_command = concat!("Command::new(", "\"rustfmt\"", ")");
     let process_import = concat!("std::process::", "Command");
-    for source in [include_str!("../src/generator.rs"), include_str!("../src/format.rs")] {
+    for source in [include_str!("../src/workspace.rs"), include_str!("../src/format.rs")] {
         assert!(!source.contains(process_command));
         assert!(!source.contains(process_import));
     }
@@ -44,16 +42,23 @@ fn repeated_generation_formats_identically_without_external_process() {
         Vec::new(),
     )]);
     fs::write(scratch.0.join("Fixture.rureal.json"), shard.to_string()).expect("write shard");
-    let output = scratch.0.join("generated.rs");
+    common::write_manifest(&scratch.0);
+    let output = scratch.0.join("generated");
 
-    let first = generate(&scratch.0, &output).expect("first generation");
-    assert!(first.changed);
-    let first_source = fs::read_to_string(&output).expect("read first output");
-    assert!(first_source.ends_with('\n'));
-    assert!(!first_source.contains('\r'));
-    assert!(first_source.lines().all(|line| !line.ends_with([' ', '\t'])));
+    let (first, first_report) =
+        common::generate_split_tree_with_report(&scratch.0, &output).expect("first generation");
+    assert!(first_report.changed);
+    for (path, source) in &first.files {
+        assert!(source.ends_with('\n'), "{path} must end with newline");
+        assert!(!source.contains('\r'), "{path} must use LF line endings");
+        assert!(
+            source.lines().all(|line| !line.ends_with([' ', '\t'])),
+            "{path} must not have trailing whitespace"
+        );
+    }
 
-    let second = generate(&scratch.0, &output).expect("second generation");
-    assert!(!second.changed);
-    assert_eq!(first_source, fs::read_to_string(&output).expect("read second output"));
+    let (second, second_report) =
+        common::generate_split_tree_with_report(&scratch.0, &output).expect("second generation");
+    assert!(!second_report.changed);
+    assert_eq!(first.files, second.files);
 }

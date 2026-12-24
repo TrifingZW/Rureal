@@ -5,12 +5,14 @@
 
 pub mod artifact;
 pub mod atomic;
+pub mod bindings;
 pub mod check;
 pub mod content;
 pub mod generate;
 pub mod hash;
 pub mod identity;
 pub mod manifest;
+pub mod migrate;
 pub mod modules;
 pub mod options;
 pub mod project;

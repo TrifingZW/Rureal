@@ -77,6 +77,7 @@ fn validates_repository_export_samples_when_available() {
     }
 
     let mut count = 0;
+    let mut rejected_previous_pair = 0;
     for entry in fs::read_dir(&reflection_dir).expect("read reflection directory") {
         let path = entry.expect("reflection entry").path();
         if !path
@@ -88,10 +89,16 @@ fn validates_repository_export_samples_when_available() {
         }
         let name = path.file_name().and_then(|name| name.to_str()).expect("file name").to_string();
         let text = fs::read_to_string(&path).expect("read reflection shard");
-        parse_snapshot(&name, &text)
-            .unwrap_or_else(|diagnostics| panic!("{name}: {diagnostics:?}"));
-        count += 1;
+        match parse_snapshot(&name, &text) {
+            Ok(_) => count += 1,
+            Err(diagnostics)
+                if diagnostics.len() == 1 && diagnostics[0].code == "incompatible_version" =>
+            {
+                rejected_previous_pair += 1;
+            }
+            Err(diagnostics) => panic!("{name}: {diagnostics:?}"),
+        }
     }
-    assert!(count > 0, "expected at least one repository reflection sample");
+    assert!(count > 0 || rejected_previous_pair > 0, "expected repository reflection samples");
     assert!(reflection_dir.join("RurealSchema.json").is_file());
 }

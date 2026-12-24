@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use rureal_ir::{
-    ClassDef as IrClassDef, DefaultValue as IrDefaultValue, DelegateDef,
+    BindingStatus, ClassDef as IrClassDef, DefaultValue as IrDefaultValue, DelegateDef,
     DelegateKind as IrDelegateKind, DelegateSignatureDef, EnumDef as IrEnumDef,
     FunctionDef as IrFunctionDef, IntegerWidth, InterfaceDef, ParamDef as IrParamDef,
     ParamDirection as IrParamDirection, PropertyDef as IrPropertyDef, RurealSnapshot, ScalarKind,
@@ -66,7 +66,7 @@ fn adapt_class(
     class: &IrClassDef,
     delegates: &DelegateIndex<'_>,
 ) -> Result<ClassDef, String> {
-    let module = module_of(source, &class.key)?;
+    let module = declaration_module(source, &class.key, &class.module, &class.package)?;
     let mut properties = class
         .properties
         .iter()
@@ -101,7 +101,7 @@ fn adapt_interface(
     interface: &InterfaceDef,
     delegates: &DelegateIndex<'_>,
 ) -> Result<ClassDef, String> {
-    let module = module_of(source, &interface.key)?;
+    let module = declaration_module(source, &interface.key, &interface.module, &interface.package)?;
     let mut functions = interface
         .functions
         .iter()
@@ -125,7 +125,7 @@ fn adapt_interface(
 }
 
 fn adapt_struct(source: &str, structure: &IrStructDef) -> Result<StructDef, String> {
-    let module = module_of(source, &structure.key)?;
+    let module = declaration_module(source, &structure.key, &structure.module, &structure.package)?;
     let fields = structure
         .fields
         .iter()
@@ -140,6 +140,18 @@ fn adapt_struct(source: &str, structure: &IrStructDef) -> Result<StructDef, Stri
         })
         .collect::<Result<Vec<_>, String>>()?;
 
+    let mirrorable = structure.binding.status == BindingStatus::Generated
+        && structure.layout.as_ref().is_some_and(|layout| layout.mirrorable);
+    let binding_reason = match &structure.binding {
+        binding if binding.status == BindingStatus::Generated => None,
+        binding => match (&binding.reason_code, &binding.reason) {
+            (Some(code), Some(reason)) => Some(format!("{code}: {reason}")),
+            (Some(code), None) => Some(code.clone()),
+            (None, Some(reason)) => Some(reason.clone()),
+            (None, None) => Some("metadataOnly".to_string()),
+        },
+    };
+
     Ok(StructDef {
         name: display_name(&structure.key, structure.source_name.as_deref()),
         path: structure.key.path.clone(),
@@ -147,12 +159,15 @@ fn adapt_struct(source: &str, structure: &IrStructDef) -> Result<StructDef, Stri
         rust_name: None,
         fields,
         alignment: structure.alignment,
+        mirrorable,
+        binding_reason,
         metadata: structure.metadata.clone(),
     })
 }
 
 fn adapt_enum(source: &str, enumeration: &IrEnumDef) -> Result<EnumDef, String> {
-    let module = module_of(source, &enumeration.key)?;
+    let module =
+        declaration_module(source, &enumeration.key, &enumeration.module, &enumeration.package)?;
     Ok(EnumDef {
         name: display_name(&enumeration.key, enumeration.source_name.as_deref()),
         path: enumeration.key.path.clone(),
@@ -523,6 +538,34 @@ fn display_name(key: &TypeKey, source_name: Option<&str>) -> String {
         .map_or_else(|| key.short_name.clone(), str::to_string)
 }
 
+fn declaration_module(
+    source: &str,
+    key: &TypeKey,
+    module: &str,
+    package: &str,
+) -> Result<String, String> {
+    let path_module = module_of(source, key)?;
+    if module.trim().is_empty() || package.trim().is_empty() {
+        return Err(error(
+            source,
+            Some(key),
+            None,
+            "invalid_declaration_identity",
+            "declaration is missing module or package ownership",
+        ));
+    }
+    if module != path_module {
+        return Err(error(
+            source,
+            Some(key),
+            None,
+            "declaration_module_mismatch",
+            format!("declaration module '{module}' does not match path module '{path_module}'"),
+        ));
+    }
+    Ok(module.to_string())
+}
+
 fn module_of(source: &str, key: &TypeKey) -> Result<String, String> {
     let invalid = |message: String| error(source, Some(key), None, "invalid_type_path", message);
     let rest = key
@@ -587,10 +630,11 @@ mod tests {
         let value = json!({
             "schemaVersion": rureal_ir::SCHEMA_VERSION,
             "irVersion": rureal_ir::IR_VERSION,
-            "exporterVersion": "RurealGlue/0.1.0",
+            "exporterVersion": "RurealGlue/0.3.0",
             "engine": {
                 "version": "5.8.4",
                 "target": "Fixture",
+                "targetType": "Editor",
                 "configuration": "Development",
                 "platform": "Win64",
                 "architecture": "x64",
@@ -600,16 +644,25 @@ mod tests {
                 {
                     "kind": "Interface",
                     "key": {"path": "/Script/Test.IFace", "shortName": "IFace"},
+                    "module": "Test",
+                    "package": "/Script/Test",
+                    "binding": {"status": "Generated"},
                     "sourceName": "IIFace"
                 },
                 {
                     "kind": "Class",
                     "key": {"path": "/Script/Test.Base", "shortName": "Base"},
+                    "module": "Test",
+                    "package": "/Script/Test",
+                    "binding": {"status": "Generated"},
                     "sourceName": "UBase"
                 },
                 {
                     "kind": "Class",
                     "key": {"path": "/Script/Test.Test", "shortName": "Test"},
+                    "module": "Test",
+                    "package": "/Script/Test",
+                    "binding": {"status": "Generated"},
                     "sourceName": "UTest",
                     "super": {"path": "/Script/Test.Base", "shortName": "Base"},
                     "interfaces": [{"path": "/Script/Test.IFace", "shortName": "IFace"}],
@@ -740,16 +793,31 @@ mod tests {
                 {
                     "kind": "Struct",
                     "key": {"path": "/Script/Test.FStats", "shortName": "FStats"},
+                    "module": "Test",
+                    "package": "/Script/Test",
+                    "binding": {"status": "Generated"},
                     "sourceName": "FStats",
                     "alignment": 8,
                     "fields": [
                         {"name": "Count", "type": {"shape": {"kind": "Scalar", "scalar": "Int32"}}},
                         {"name": "Scale", "type": {"shape": {"kind": "Scalar", "scalar": "Float"}}, "readOnly": true}
-                    ]
+                    ],
+                    "layout": {
+                        "size": 8,
+                        "align": 8,
+                        "mirrorable": true,
+                        "fieldOffsets": [
+                            {"name": "Count", "offset": 0, "size": 4},
+                            {"name": "Scale", "offset": 4, "size": 4}
+                        ]
+                    }
                 },
                 {
                     "kind": "Enum",
                     "key": {"path": "/Script/Test.EKind", "shortName": "EKind"},
+                    "module": "Test",
+                    "package": "/Script/Test",
+                    "binding": {"status": "Generated"},
                     "sourceName": "EKind",
                     "underlying": "UInt8",
                     "flags": true,
@@ -761,6 +829,19 @@ mod tests {
             ]
         });
 
+        let mut value = value;
+        value["capabilities"] = json!({
+            "maxContainerDepth": 4,
+            "types": {
+                "/Script/Test.FStats": {
+                    "hashable": true,
+                    "valueParam": true,
+                    "outParam": true,
+                    "constRefParam": true,
+                    "returnValue": true
+                }
+            }
+        });
         let adapted = parse_and_adapt(value).expect("v3 snapshot adapts");
         assert_eq!(adapted.classes.len(), 3);
         assert_eq!(adapted.structs.len(), 1);
@@ -852,10 +933,11 @@ mod tests {
         let value = json!({
             "schemaVersion": rureal_ir::SCHEMA_VERSION,
             "irVersion": rureal_ir::IR_VERSION,
-            "exporterVersion": "RurealGlue/0.1.0",
+            "exporterVersion": "RurealGlue/0.3.0",
             "engine": {
                 "version": "5.8.4",
                 "target": "Fixture",
+                "targetType": "Editor",
                 "configuration": "Development",
                 "platform": "Win64",
                 "architecture": "x64",
@@ -864,6 +946,9 @@ mod tests {
             "types": [{
                 "kind": "Class",
                 "key": {"path": "/Script/Test.Test", "shortName": "Test"},
+                "module": "Test",
+                "package": "/Script/Test",
+                "binding": {"status": "Generated"},
                 "sourceName": "UTest",
                 "functions": [{
                     "name": "Broken",

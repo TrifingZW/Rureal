@@ -80,6 +80,8 @@ fn structure(name: &str, path: &str, fields: Vec<(&str, TypeRef)>) -> StructDef 
             })
             .collect(),
         alignment: None,
+        mirrorable: true,
+        binding_reason: None,
         metadata: BTreeMap::new(),
     }
 }
@@ -112,7 +114,185 @@ fn empty_context() -> TypeContext<'static> {
         enums: EnumIndex::new(&[]),
         structs: StructIndex::new(&[]),
         classes: ClassIndex::new(&[]),
+        scope: None,
     }
+}
+
+/// 把隔离的新布局结果转换为可编译夹具，验证每个类型独立文件。
+fn render_split_files(
+    classes: &[ClassDef],
+    structs: &[StructDef],
+    enums: &[EnumDef],
+) -> SplitRender {
+    render_split_with_stats(classes, structs, enums, TEST_ABI_FINGERPRINT, "Editor", &[])
+        .expect("split render succeeds")
+}
+
+fn split_files_as_fixture(render: &SplitRender) -> Vec<(String, String)> {
+    render
+        .files
+        .iter()
+        .map(|file| (file.path.to_string_lossy().replace('\\', "/"), file.content.clone()))
+        .collect()
+}
+
+/// 断言视图：文件树内所有内容；保留既有断言名称，同时支持真实多文件编译。
+struct Generated {
+    files: Vec<(String, String)>,
+    view: String,
+}
+
+impl Generated {
+    fn from_split(split: SplitRender) -> Self {
+        let files = split_files_as_fixture(&split);
+        let mut view = String::new();
+        for (_, content) in &files {
+            view.push_str(content);
+            view.push('\n');
+        }
+        Self {
+            files,
+            view,
+        }
+    }
+
+    fn contains(&self, pattern: &str) -> bool {
+        self.view.contains(pattern)
+    }
+
+    fn find(&self, pattern: &str) -> Option<usize> {
+        self.view.find(pattern)
+    }
+
+    fn matches(&self, pattern: &str) -> MatchCount {
+        MatchCount(self.view.matches(pattern).count())
+    }
+
+    fn split_once<'a>(&'a self, pattern: &str) -> Option<(&'a str, &'a str)> {
+        self.view.split_once(pattern)
+    }
+
+    fn compile(&self) -> Result<(), String> {
+        crate::compile_fixture::compile_files(&self.files)
+    }
+}
+
+impl std::fmt::Display for Generated {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.view)
+    }
+}
+
+struct MatchCount(usize);
+
+impl MatchCount {
+    fn count(self) -> usize {
+        self.0
+    }
+}
+
+/// 测试统一走隔离文件布局。
+fn render(
+    classes: &[ClassDef],
+    structs: &[StructDef],
+    enums: &[EnumDef],
+) -> Result<Generated, String> {
+    render_split_with_stats(classes, structs, enums, TEST_ABI_FINGERPRINT, "Editor", &[])
+        .map(Generated::from_split)
+}
+
+fn render_with_stats_split(
+    classes: &[ClassDef],
+    structs: &[StructDef],
+    enums: &[EnumDef],
+) -> Result<(Generated, super::RenderStats), String> {
+    let split =
+        render_split_with_stats(classes, structs, enums, TEST_ABI_FINGERPRINT, "Editor", &[])?;
+    let stats = super::RenderStats {
+        structs: split.stats.structs,
+        enums: split.stats.enums,
+        functions: split.stats.functions,
+        typed_thunk_adapters: split.stats.typed_thunk_adapters.clone(),
+        rpc_exclusions: split.stats.rpc_exclusions.clone(),
+    };
+    Ok((Generated::from_split(split), stats))
+}
+
+/// 隔离文件布局测试：按模块/类型文件断言并真实编译。
+#[test]
+fn split_layout_assertions_are_file_scoped_and_compile() {
+    let mut fixture = class("UTest", "/Script/Test.UTest");
+    fixture.properties = vec![property("Count", TypeRef::Uint32)];
+    fixture.functions = vec![FunctionDef {
+        params: vec![param("Value", TypeRef::Uint32, ParamDirection::In)],
+        output: Some(TypeRef::Uint32),
+        ..function("Echo", FunctionKind::Normal, Vec::new())
+    }];
+    let structure = structure(
+        "FPlane",
+        "/Script/CoreUObject.Plane",
+        vec![("X", TypeRef::Double), ("Y", TypeRef::Double)],
+    );
+    let enumeration = enumeration("EFlag", "/Script/Test.EFlag", EnumUnderlying::Uint8, true);
+
+    let split = render_split_files(
+        std::slice::from_ref(&fixture),
+        std::slice::from_ref(&structure),
+        std::slice::from_ref(&enumeration),
+    );
+
+    let file_paths: Vec<_> =
+        split.files.iter().map(|file| file.path.to_string_lossy().replace('\\', "/")).collect();
+    assert!(file_paths.contains(&"lib.rs".to_string()));
+    assert!(file_paths.contains(&"test.rs".to_string()));
+    assert!(file_paths.contains(&"test/test.rs".to_string()));
+    assert!(file_paths.contains(&"core_uobject/plane.rs".to_string()));
+    assert!(file_paths.contains(&"test/flag.rs".to_string()));
+    assert!(file_paths.iter().all(|path| !path.ends_with("mod.rs")));
+
+    let file = |path: &str| {
+        split
+            .files
+            .iter()
+            .find(|file| file.path.to_string_lossy().replace('\\', "/") == path)
+            .map(|file| file.content.as_str())
+            .unwrap_or_else(|| panic!("missing split file {path}"))
+    };
+    let class_file = file("test/test.rs");
+    for expected in [
+        "pub fn count(&self) -> u32",
+        "pub fn set_count(&self, value: u32)",
+        "pub fn try_echo(&self, value: u32) -> rureal_core::ScriptResult<u32>",
+        "pub fn echo(&self, value: u32) -> Option<u32>",
+        "frame.write_arg(0, &value)?;",
+        "__RUREAL_CALL_PLAN_",
+        "PropertyHandle",
+        "ScriptTypeMeta for UTest",
+        "RurealValue for UTest",
+    ] {
+        assert!(class_file.contains(expected), "class file missing {expected}");
+    }
+    assert!(class_file.contains("__rureal_warm_up"));
+    let plane_file = file("core_uobject/plane.rs");
+    assert!(plane_file.contains("pub struct FPlane"));
+    assert!(plane_file.contains("__rureal_assert_layout"));
+    assert!(!plane_file.contains("pub struct UTest"));
+    let flag_file = file("test/flag.rs");
+    assert!(flag_file.contains("pub struct EFlag(pub u8);"));
+    assert!(flag_file.contains("ScriptEnum for EFlag"));
+    let module = file("test.rs");
+    assert!(module.contains("pub use test::UTest;"));
+    assert!(module.contains("pub use flag::EFlag;"));
+    assert!(module.contains("pub fn warm_up() -> usize"));
+    assert!(!module.contains("pub fn echo"));
+    let lib = file("lib.rs");
+    assert!(lib.contains("pub mod test;"));
+    assert!(lib.contains("pub mod core_uobject;"));
+    assert!(lib.contains("RUREAL_ABI_FINGERPRINT"));
+    assert!(!lib.contains("pub struct UTest"));
+
+    crate::compile_fixture::compile_files(&split_files_as_fixture(&split))
+        .expect("split layout compiled from file-scoped assertions");
 }
 
 #[test]
@@ -275,7 +455,7 @@ fn property_handles_map_scalars_and_object_ids() {
     );
     assert!(!generated.contains(".unwrap("));
     assert!(!generated.contains(".expect("));
-    crate::compile_fixture::compile_module(&generated).expect("handle-backed properties compile");
+    generated.compile().expect("handle-backed properties compile");
 }
 
 #[test]
@@ -310,7 +490,7 @@ fn function_layouts_resolve_through_handles() {
     assert!(ping_body.contains("handle.layout_with_directions(&[], &[])"));
     assert!(!generated.contains(".unwrap("));
     assert!(!generated.contains(".expect("));
-    crate::compile_fixture::compile_module(&generated).expect("function handle layouts compile");
+    generated.compile().expect("function handle layouts compile");
 }
 
 #[test]
@@ -595,7 +775,7 @@ fn atomic_setters_use_shared_kind_rules_and_negative_exporter_hint() {
         let expected_try_set = reason.is_none() && (atomic || accessor == "label");
         assert_eq!(generated.contains(&format!("pub fn try_set_{accessor}(")), expected_try_set);
     }
-    crate::compile_fixture::compile_module(&generated).expect("replacement fixture compiles");
+    generated.compile().expect("replacement fixture compiles");
 }
 
 #[test]
@@ -780,7 +960,7 @@ fn renders_single_cast_object_parameters_with_checked_writes() {
         "let delegate_out = AActor::from_object(frame.try_out_reference(1 as i32, ",
         "rureal_core::script::delegate::SlotType::Object(\"/Script/Engine.Actor\"))?);"
     )));
-    crate::compile_fixture::compile_module(&generated).expect("typed object delegate compiles");
+    generated.compile().expect("typed object delegate compiles");
 }
 
 #[test]
@@ -818,7 +998,7 @@ fn renders_single_cast_interface_parameters_with_checked_writes() {
             "UMyInterface::from_object(frame.try_out_reference(1 as i32, rureal_core::script::delegate::SlotType::Interface(\"/Script/Test.MyInterface\"))?)"
         )
     );
-    crate::compile_fixture::compile_module(&generated).expect("typed interface delegate compiles");
+    generated.compile().expect("typed interface delegate compiles");
 }
 
 #[test]
@@ -851,7 +1031,7 @@ fn renders_delegate_class_slots_with_metaclass_expectations() {
         assert!(first < publish && second < publish, "all reads precede {target}");
     }
 
-    crate::compile_fixture::compile_module(&generated).expect("class delegate compiles");
+    generated.compile().expect("class delegate compiles");
 }
 
 #[test]
@@ -1344,6 +1524,7 @@ fn omits_unsupported_owned_frame_slots_with_their_exact_position() {
         enums: EnumIndex::new(&enums),
         structs: StructIndex::new(&structs),
         classes: ClassIndex::new(&[]),
+        scope: None,
     };
     let actor = TypeName::from_short("AActor");
     let cases = [
@@ -1589,7 +1770,7 @@ fn forward_frame_rejects_fname_hash_positions_only() {
     });
     assert_eq!(validate_function(fixture.functions.last().unwrap(), &ctx), Ok(()));
     let (generated, stats) =
-        render_with_stats(&[fixture], &[], &[], TEST_ABI_FINGERPRINT).expect("render succeeds");
+        render_with_stats_split(&[fixture], &[], &[]).expect("render succeeds");
     assert_eq!(stats.functions, 1);
     for name in rejected {
         assert!(!generated.contains(&format!("\"{name}\"")), "unexpected layout for {name}");
@@ -1915,8 +2096,7 @@ fn rpc_targets_must_match_the_declared_callspace() {
             callspace,
             ..function("Send", FunctionKind::Rpc, Vec::new())
         }];
-        let (generated, stats) =
-            render_with_stats(&[fixture], &[], &[], TEST_ABI_FINGERPRINT).unwrap();
+        let (generated, stats) = render_with_stats_split(&[fixture], &[], &[]).unwrap();
         assert_eq!(stats.functions, 0);
         assert!(stats.typed_thunk_adapters.is_empty());
         assert_eq!(stats.rpc_exclusions.len(), 1);
@@ -2026,7 +2206,7 @@ fn a_default_does_not_bypass_typed_thunk_validation() {
     });
     fixture.functions.push(function("Keep", FunctionKind::Normal, vec![]));
 
-    let (generated, stats) = render_with_stats(&[fixture], &[], &[], TEST_ABI_FINGERPRINT).unwrap();
+    let (generated, stats) = render_with_stats_split(&[fixture], &[], &[]).unwrap();
     assert_eq!(stats.functions, 1);
     assert!(stats.typed_thunk_adapters.is_empty());
     assert!(generated.contains("pub fn keep(&self)"));

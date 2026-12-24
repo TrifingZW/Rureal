@@ -17,6 +17,14 @@ static ERROR_CALLS: AtomicUsize = AtomicUsize::new(0);
 static LOOKUP_CALLS: AtomicUsize = AtomicUsize::new(0);
 static USER_INIT_CALLED: AtomicBool = AtomicBool::new(false);
 
+// P5 默认 `#[entry]` 解析到 `ue` 门面；此集成测试不依赖生成工作区，
+// 仅提供最小 `abi` 静态指纹以满足入口宏的符号契约。
+mod ue {
+    pub mod abi {
+        pub static RUREAL_ABI_FINGERPRINT_NUL: &[u8] = b"sha256:entry-handshake-test\0";
+    }
+}
+
 #[rureal::entry]
 fn on_load(_context: &mut InitContext) {
     USER_INIT_CALLED.store(true, Ordering::Relaxed);

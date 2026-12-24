@@ -1,5 +1,16 @@
 [workspace]
 resolver = "3"
+# SDK tooling startup only needs generator/IR/sys/xtask. The default members
+# keep tool builds independent of runtime crates and project-generated
+# reflection directories. `crates/rureal-engine` holds retained handwritten
+# extension sources referenced by generated workspaces via `#[path]`, not a
+# Cargo package.
+default-members = [
+    "crates/rureal-sys",
+    "crates/rureal-ir",
+    "crates/rureal-codegen",
+    "xtask",
+]
 members = [
     "crates/rureal",
     "crates/rureal-sys",
@@ -8,7 +19,6 @@ members = [
     "crates/rureal-ir",
     "crates/rureal-codegen",
     "crates/rureal-benchmarks",
-    "crates/rureal-engine",
     "xtask",
 ]
 

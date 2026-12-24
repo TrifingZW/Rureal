@@ -11,7 +11,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rureal_codegen::generate;
 use serde_json::json;
 
 use common::{
@@ -210,10 +209,12 @@ fn custom_thunks_and_wildcards_are_rejected_without_hiding_ordinary_frames() {
         ],
     )]);
     fs::write(directory.0.join("Adapter.rureal.json"), shard.to_string())
-        .expect("write thunk/wildcard shard");
-    let output = directory.0.join("generated.rs");
-    let report = generate(&directory.0, &output).expect("generate thunk/wildcard bindings");
-    let source = fs::read_to_string(output).expect("read generated thunk/wildcard bindings");
+        .expect("write adapter shard");
+    common::write_manifest(&directory.0);
+    let output = directory.0.join("generated");
+    let (generated, report) = common::generate_split_tree_with_report(&directory.0, &output)
+        .expect("generate thunk/wildcard bindings");
+    let source = &generated.source;
 
     // Every ordinary entry keeps its typed signature and its normal dispatch path.
     let ordinary = [

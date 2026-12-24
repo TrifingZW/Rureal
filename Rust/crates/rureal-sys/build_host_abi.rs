@@ -219,6 +219,11 @@ pub fn generate_exports(out: &Path) {
         let arguments = arguments.join(", ");
         let binding = super::upper_snake(name).to_ascii_lowercase();
         writeln!(aliases, "/// C ABI signature of `{symbol}`.\npub type {alias} = {safety}extern \"{cc}\" fn({signature}){ret};").unwrap();
+        if name == "Fingerprint" {
+            // `#[entry]` emits the single cdylib fingerprint export; the module
+            // export macro must not define a second one.
+            continue;
+        }
         writeln!(matcher, "        {name} = ${binding}:expr;").unwrap();
         writeln!(definitions, "{docs}        #[unsafe(no_mangle)]\n        pub {safety}extern \"{cc}\" fn {symbol}({macro_signature}){macro_ret} {{\n            (${binding})({arguments})\n        }}\n        const _: $crate::{alias} = {symbol};").unwrap();
     }

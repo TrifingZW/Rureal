@@ -1,10 +1,11 @@
 {
-  "schemaVersion": 3,
-  "irVersion": 2,
-  "exporterVersion": "RurealGlue/0.1.0",
+  "schemaVersion": 5,
+  "irVersion": 4,
+  "exporterVersion": "RurealGlue/0.3.0",
   "engine": {
     "version": "5.8.4",
     "target": "RurealExampleEditor",
+    "targetType": "Editor",
     "configuration": "Development",
     "platform": "Win64",
     "architecture": "x64",
@@ -48,12 +49,18 @@
     {
       "kind": "Interface",
       "key": { "path": "/Script/Fixture.IFixture", "shortName": "IFixture" },
+      "module": "Fixture",
+      "package": "/Script/Fixture",
+      "binding": { "status": "Generated" },
       "sourceName": "IFixture",
       "functions": []
     },
     {
       "kind": "Struct",
       "key": { "path": "/Script/Fixture.FStats", "shortName": "FStats" },
+      "module": "Fixture",
+      "package": "/Script/Fixture",
+      "binding": { "status": "Generated" },
       "sourceName": "FStats",
       "alignment": 8,
       "fields": [
@@ -73,6 +80,9 @@
     {
       "kind": "Enum",
       "key": { "path": "/Script/Fixture.EKind", "shortName": "EKind" },
+      "module": "Fixture",
+      "package": "/Script/Fixture",
+      "binding": { "status": "Generated" },
       "sourceName": "EKind",
       "underlying": "UInt8",
       "flags": false,
@@ -84,6 +94,9 @@
     {
       "kind": "Class",
       "key": { "path": "/Script/Fixture.ActorFixture", "shortName": "ActorFixture" },
+      "module": "Fixture",
+      "package": "/Script/Fixture",
+      "binding": { "status": "Generated" },
       "sourceName": "UActorFixture",
       "super": { "path": "/Script/Engine.Actor", "shortName": "Actor" },
       "interfaces": [{ "path": "/Script/Fixture.IFixture", "shortName": "IFixture" }],
@@ -166,6 +179,7 @@
       "key": { "path": "/Script/Engine.Actor", "shortName": "Actor" },
       "kind": "Class",
       "origin": "EngineNotExported",
+      "reasonCode": "NotInUhtSession",
       "reason": "referenced by this module but exported by another shard or not mirrored",
       "capabilities": {
         "hashable": true,

@@ -1,13 +1,13 @@
 //! 投放（stage）与监视（watch）命令。
 
 use std::collections::BTreeSet;
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::artifact::{self, ArtifactExpectation};
 use crate::atomic::{self, WriteOutcome};
+use crate::bindings;
 use crate::hash;
 use crate::identity;
 use crate::manifest::{self, LoadOrderEntry, Manifest, ManifestMetadata};
@@ -123,6 +123,36 @@ pub fn stage(options: &StageOptions) -> Result<(), String> {
     let project_root = resolve_project_root(options)?;
     let mut options = options.clone();
     receipt::bind_ubt_architecture(&mut options)?;
+    let workspace_mode = bindings::workspace_dir(&options, &project_root)?.is_some();
+    let needs_prepare =
+        workspace_mode || options.preflight || options.expected_abi_fingerprint.is_some();
+    let mut prepared = None;
+    if needs_prepare {
+        // 工作区模式和部署前校验必须在发现/解析脚本 Cargo 图之前完成。
+        let selection = bindings::prepare(&options, &project_root)?;
+        if options.target_name.is_none() {
+            options.target_name = selection.identity.target_name.clone();
+        }
+        if let Some(workspace) = &selection.workspace_dir {
+            options.bindings_workspace = Some(workspace.clone());
+        }
+        if options.preflight {
+            println!(
+                "preflight ok: target={} targetType={} configuration={} platform={} arch={} fingerprint={}",
+                selection.identity.target_name.as_deref().unwrap_or("<unspecified>"),
+                selection.identity.target_type.as_deref().unwrap_or("<unspecified>"),
+                selection.identity.configuration,
+                selection.identity.platform,
+                selection.identity.arch,
+                selection.fingerprint
+            );
+            if let Some(workspace) = &selection.workspace_dir {
+                println!("bindings workspace -> {}", workspace.display());
+            }
+            return Ok(());
+        }
+        prepared = Some(selection);
+    }
     let targets = resolve_stage_targets(&options, &project_root)?;
     let full_project_stage =
         options.manifest.is_none() && options.package.is_none() && options.modules.is_empty();
@@ -184,17 +214,34 @@ pub fn stage(options: &StageOptions) -> Result<(), String> {
     }
     let runtime_dir = project_root.join(base_identity.runtime_relative());
     receipt::bind_receipts(&project_root, &mut base_identity, options.ubt_metadata.as_deref())?;
-    let reflection_dir = resolve_reflection_dir(&project_root, &base_identity)?;
-    let schema = identity::collect_schema(&reflection_dir)?;
-    identity::verify_corpus_identity(&reflection_dir, &base_identity, &schema)?;
-    if let Some(expected) = &options.schema_hash {
-        identity::verify_schema_hash(expected, &schema.hash)?;
-    }
+    let reflection_dir = match prepared.as_ref() {
+        Some(selection) => selection.reflection_dir.clone(),
+        None => bindings::resolve_reflection_dir(&project_root, &base_identity)?,
+    };
+    let schema = match prepared.as_ref() {
+        Some(selection) => selection.schema.clone(),
+        None => {
+            let schema = identity::collect_schema(&reflection_dir)?;
+            identity::verify_corpus_identity(&reflection_dir, &base_identity, &schema)?;
+            if let Some(expected) = &options.schema_hash {
+                identity::verify_schema_hash(expected, &schema.hash)?;
+            }
+            schema
+        }
+    };
+    let expected_fingerprint = prepared.as_ref().map(|selection| selection.fingerprint.as_str());
 
     let mut last_identity = None;
     for target in &targets {
-        let (identity, receipts) =
-            stage_target(&options, &project_root, &runtime_dir, &reflection_dir, &schema, target)?;
+        let (identity, receipts) = stage_target(
+            &options,
+            &project_root,
+            &runtime_dir,
+            &reflection_dir,
+            &schema,
+            expected_fingerprint,
+            target,
+        )?;
         if receipts > 0 {
             println!("target receipts -> {receipts} updated");
         }
@@ -231,6 +278,7 @@ fn stage_target(
     runtime_dir: &Path,
     reflection_dir: &Path,
     schema: &identity::SchemaInfo,
+    expected_fingerprint: Option<&str>,
     target: &StageTarget,
 ) -> Result<(identity::BuildIdentity, usize), String> {
     let package = &target.name;
@@ -312,6 +360,9 @@ fn stage_target(
         format!("failed to read built library {}: {error}", artifact.library_path.display())
     })?;
     artifact::verify_library(&library_bytes, &identity)?;
+    if let Some(expected) = expected_fingerprint {
+        artifact::verify_embedded_fingerprint(&library_bytes, expected)?;
+    }
     let library_hash = format!("sha256:{}", hash::digest_hex(&library_bytes));
 
     let staged_name = if options.versioned || options.ubt_metadata.is_some() {
@@ -381,6 +432,14 @@ pub fn watch(options: &StageOptions) -> Result<(), String> {
         return Err("--temporary-fixture is only supported by stage".into());
     }
     let project_root = resolve_project_root(options)?;
+    if bindings::workspace_dir(options, &project_root)?.is_some() {
+        // watch 与 stage 共用同一目标选择/准备校验；未准备好时不启动监听。
+        let selection = bindings::prepare(options, &project_root)?;
+        println!(
+            "bindings workspace -> {}",
+            selection.workspace_dir.as_deref().unwrap_or(&project_root).display()
+        );
+    }
     let targets = resolve_stage_targets(options, &project_root)?;
     let label = if targets.is_empty() {
         "no modules".to_string()
@@ -531,46 +590,6 @@ fn resolve_project_root(options: &StageOptions) -> Result<PathBuf, String> {
                 .to_string()
         }),
     }
-}
-
-fn resolve_reflection_dir(
-    project_root: &Path,
-    identity: &identity::BuildIdentity,
-) -> Result<PathBuf, String> {
-    if let Some(value) = env::var_os("RUREAL_REFLECTION_DIR").filter(|value| !value.is_empty()) {
-        let directory = std::path::absolute(value).map_err(|error| error.to_string())?;
-        if !directory.is_dir() {
-            return Err(format!(
-                "RUREAL_REFLECTION_DIR is set to a missing directory: {}; refusing to fall back to another corpus",
-                directory.display()
-            ));
-        }
-        return Ok(directory);
-    }
-
-    let directory = project_root.join("Intermediate/Rureal/Reflection");
-    let targets = directory.join("Targets");
-    // 目标级发布一旦启用，缺当前目标不能退回共享目录。旧 Exporter 仍写共享目录，
-    // 只能串行使用；可通过 RUREAL_REFLECTION_DIR 显式绑定外部发布的语料。
-    if targets.try_exists().map_err(|error| error.to_string())? {
-        let corpus = targets
-            .join(&identity.platform)
-            .join(&identity.arch)
-            .join(identity.target_name.as_deref().ok_or("missing UE target name")?)
-            .join(&identity.configuration)
-            .join(identity.target_type.as_deref().ok_or("missing UE target type")?);
-        if !corpus.join(identity::SCHEMA_IDENTITY_FILE).is_file() {
-            return Err(format!("missing target-specific UHT identity under {}", corpus.display()));
-        }
-        return Ok(corpus);
-    }
-    if !directory.is_dir() {
-        return Err(format!(
-            "UHT reflection corpus not found: {}; build the Unreal target first",
-            directory.display()
-        ));
-    }
-    Ok(directory)
 }
 
 fn resolve_dependencies(

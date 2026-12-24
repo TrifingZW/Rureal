@@ -1,3 +1,5 @@
+mod support;
+
 use rureal_ir::{
     AbiFingerprintInputs, DiagnosticSeverity, ExportDiagnostic, RurealSnapshot, TypeDef,
     abi_fingerprint, content_fingerprint, parse_snapshot,
@@ -5,13 +7,14 @@ use rureal_ir::{
 use serde_json::json;
 
 fn baseline_json() -> serde_json::Value {
-    json!({
+    let mut value = json!({
         "schemaVersion": rureal_ir::SCHEMA_VERSION,
         "irVersion": rureal_ir::IR_VERSION,
         "exporterVersion": "test",
         "engine": {
             "version": "5.8",
             "target": "RurealExampleEditor",
+            "targetType": "Editor",
             "configuration": "Development",
             "platform": "Win64",
             "architecture": "x64",
@@ -34,6 +37,7 @@ fn baseline_json() -> serde_json::Value {
             "key": { "path": "/Script/Engine.Actor", "shortName": "Actor" },
             "kind": "Class",
             "origin": "EngineNotExported",
+            "reasonCode": "NotInUhtSession",
             "reason": "engine fixture",
             "capabilities": {
                 "hashable": true,
@@ -47,6 +51,10 @@ fn baseline_json() -> serde_json::Value {
             {
                 "kind": "Struct",
                 "key": { "path": "/Script/Fixture.Point", "shortName": "Point" },
+                "sourceName": "Point",
+                "module": "Fixture",
+                "package": "/Script/Fixture",
+                "binding": { "status": "Generated" },
                 "fields": [{ "name": "X", "type": { "shape": { "kind": "Scalar", "scalar": "Int32" } } }],
                 "layout": {
                     "size": 4,
@@ -58,6 +66,10 @@ fn baseline_json() -> serde_json::Value {
             {
                 "kind": "Class",
                 "key": { "path": "/Script/Fixture.Actor", "shortName": "Actor" },
+                "sourceName": "Actor",
+                "module": "Fixture",
+                "package": "/Script/Fixture",
+                "binding": { "status": "Generated" },
                 "super": { "path": "/Script/Engine.Actor", "shortName": "Actor" },
                 "properties": [{
                     "name": "Point",
@@ -65,7 +77,9 @@ fn baseline_json() -> serde_json::Value {
                 }]
             }
         ]
-    })
+    });
+    support::normalize_snapshot(&mut value);
+    value
 }
 
 fn baseline() -> RurealSnapshot {
@@ -110,6 +124,10 @@ fn fingerprints_are_stable_and_sensitive_to_protected_inputs() {
 
     let mut changed = baseline();
     changed.engine.version = "5.9".to_string();
+    assert_ne!(base, abi_fingerprint(&changed, &input).unwrap());
+
+    let mut changed = baseline();
+    changed.engine.target_type = "Game".to_string();
     assert_ne!(base, abi_fingerprint(&changed, &input).unwrap());
 
     let mut changed = baseline();

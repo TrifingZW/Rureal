@@ -10,6 +10,7 @@ use std::process::{Child, Command, Stdio};
 
 use serde_json::Value;
 
+use crate::bindings;
 use crate::identity::{self, BuildIdentity};
 use crate::options::StageOptions;
 
@@ -66,22 +67,11 @@ pub fn build(
         command.arg("--offline");
     }
     let triple = expectation.target_triple.ok_or("stage requires a resolved target triple")?;
-    let target = identity.target_name.as_deref().ok_or("stage requires a UE target name")?;
-    let kind = identity.target_type.as_deref().ok_or("stage requires a UE target type")?;
-    // 相同 triple/profile 下 Editor 与 Game/Client/Server 也不能互相覆盖 Cargo 输出。
-    let output = project_root
-        .join("Intermediate/Rureal/Cargo")
-        .join(target)
-        .join(kind)
-        .join(&identity.configuration);
+    let output = bindings::cargo_target_dir(project_root, identity)?;
     command.arg("--target").arg(triple).arg("--target-dir").arg(output);
-    command.env("RUREAL_TARGET_NAME", target);
-    command.env("RUREAL_TARGET_TYPE", kind);
-    command.env("RUREAL_TARGET_CONFIGURATION", &identity.configuration);
-    command.env("RUREAL_TARGET_PLATFORM", &identity.platform);
-    command.env("RUREAL_TARGET_ARCH", &identity.arch);
-    if let Some(build_id) = &identity.ue_build_id {
-        command.env("RUREAL_UE_BUILD_ID", build_id);
+    bindings::apply_build_env(&mut command, identity, reflection_dir, project_root)?;
+    if let Some(workspace) = bindings::workspace_dir(options, project_root)? {
+        command.env(bindings::BINDINGS_WORKSPACE_ENV, workspace);
     }
     if let Some(features) = &options.features {
         command.arg("--features").arg(features);
@@ -97,9 +87,6 @@ pub fn build(
             "0"
         },
     );
-    // 让构建脚本与本次发布哈希使用同一份 UHT 语料。
-    command.env("RUREAL_REFLECTION_DIR", reflection_dir);
-    command.env("RUREAL_PROJECT_ROOT", project_root);
 
     run_and_select(command, expectation)
 }
@@ -312,6 +299,23 @@ fn is_dynamic_library(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| matches!(extension, "dll" | "dylib" | "so"))
+}
+
+/// 在投放前确认构建产物确实包含当前反射语料的 ABI 指纹（NUL 结尾）。
+pub fn verify_embedded_fingerprint(bytes: &[u8], expected_fingerprint: &str) -> Result<(), String> {
+    let expected = expected_fingerprint.trim();
+    if expected.is_empty() {
+        return Err("expected ABI fingerprint must not be empty".into());
+    }
+    let mut needle = expected.as_bytes().to_vec();
+    needle.push(0);
+    if bytes.windows(needle.len()).any(|window| window == needle.as_slice()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "built dynamic library does not embed ABI fingerprint {expected}; refusing to deploy a stale or mismatched bindings artifact"
+        ))
+    }
 }
 
 /// 检查即将哈希、投放的同一份字节，而非仅相信扩展名或 Cargo 输出目录。

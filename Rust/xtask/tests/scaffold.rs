@@ -57,9 +57,10 @@ fn module_creation_writes_a_standalone_crate_without_root_workspace() {
     assert!(crate_toml.contains("crate-type = [\"cdylib\"]"));
     assert!(!crate_toml.contains("[workspace]"));
     assert!(crate_toml.contains("path = \"../../Plugins/Rureal/Rust/crates/rureal\""));
-    assert!(crate_toml.contains("path = \"../../Plugins/Rureal/Rust/crates/rureal-engine\""));
+    assert!(crate_toml.contains("ue = { package = \"rureal-bindings\", path = \"../../Intermediate/Rureal/Bindings/bindings\" }"));
+    assert!(!crate_toml.contains("rureal-engine"));
     let lib_rs = fs::read_to_string(project.join("Rust/my-module/src/lib.rs")).unwrap();
-    assert!(lib_rs.contains("#[entry]"));
+    assert!(lib_rs.contains("#[entry(bindings = ue)]"));
 
     let modules = discover_project_modules(&project).unwrap();
     assert_eq!(modules.len(), 1);
@@ -129,5 +130,11 @@ fn plugin_creation_uses_kebab_case_crate_and_pascal_case_folder() {
     assert!(plugin_root.join("MyPlugin.uplugin").is_file());
     let crate_toml = fs::read_to_string(plugin_root.join("Rust/my-plugin/Cargo.toml")).unwrap();
     assert!(crate_toml.contains("name = \"my-plugin\""));
-    assert!(crate_toml.contains("path = \"../../../Rureal/Rust/crates/rureal-engine\""));
+    assert!(crate_toml.contains("path = \"../../../Rureal/Rust/crates/rureal\""));
+    assert!(crate_toml.contains("ue = { package = \"rureal-bindings\", path = \"../../../../Intermediate/Rureal/Bindings/bindings\" }"));
+    assert!(!crate_toml.contains("rureal-engine"));
+    let lib_rs = fs::read_to_string(plugin_root.join("Rust/my-plugin/src/lib.rs")).unwrap();
+    assert!(lib_rs.contains("#[entry(bindings = ue)]"));
+    let project_toml = fs::read_to_string(project.join("Rust/my-module/Cargo.toml"));
+    assert!(project_toml.is_err(), "plugin creation must not create a project module");
 }

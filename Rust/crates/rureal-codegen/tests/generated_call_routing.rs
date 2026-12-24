@@ -6,7 +6,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rureal_codegen::generate;
 use serde_json::json;
 
 use common::{
@@ -86,9 +85,11 @@ fn routes_flagged_functions_without_exposing_explicit_custom_thunks() {
     )]);
     fs::write(directory.0.join("Routing.rureal.json"), shard.to_string())
         .expect("write routing shard");
-    let output = directory.0.join("generated.rs");
-    let report = generate(&directory.0, &output).expect("generate routing bindings");
-    let source = fs::read_to_string(output).expect("read generated routing bindings");
+    common::write_manifest(&directory.0);
+    let output = directory.0.join("generated");
+    let (generated, report) = common::generate_split_tree_with_report(&directory.0, &output)
+        .expect("generate routing bindings");
+    let source = &generated.source;
 
     let routes = [
         (

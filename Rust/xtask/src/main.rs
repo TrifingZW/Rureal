@@ -3,7 +3,7 @@
 //! 用法：
 //!   cargo xtask stage [--temporary-fixture] [--package <name> | --module <name> ... | --manifest <path>] [--all] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--unloadable] [--target <name>] [--target-type <type>] [--configuration <config>] [--ue-build-id <id>] [--schema-hash <hash>] [--platform <platform>] [--architecture <arch>] [--target-triple <triple>] [--ubt-metadata <path>] [--load-order | --load-order-only] [--load-order-output <path>] [--project <path>] [--manifest <path>]
 //!   cargo xtask watch [--package <name> | --module <name> ... | --manifest <path>] [--all] [--release] [--offline] [--versioned] [--editor] [--features <list>] [--dependency <name>] [--not-unloadable] [--unloadable] [--target <name>] [--target-type <type>] [--configuration <config>] [--ue-build-id <id>] [--schema-hash <hash>] [--platform <platform>] [--architecture <arch>] [--target-triple <triple>] [--ubt-metadata <path>] [--load-order | --load-order-only] [--load-order-output <path>] [--project <path>] [--manifest <path>]
-//!   cargo xtask generate [--project <path>]
+//!   cargo xtask generate [--project <path>] [--output <dir>]
 //!   cargo xtask content <primary-assets.tsv> <primary-assets.rs>
 //!   cargo xtask content gameplay-tags <gameplay-tags.tsv> <gameplay-tags.rs>
 //!   cargo xtask content string-tables <string-tables.tsv> <string-tables.rs>
@@ -12,6 +12,7 @@
 //!   cargo xtask new --module <name> [--class <name> --kind actor|component|object|struct|enum|interface|subsystem] [--project <path>]
 //!   cargo xtask new --module <name> --list-kinds
 //!   cargo xtask new --plugin <name> [--project <path>]
+//!   cargo xtask migrate [--project <path>] [--manifest <path>] [--diff]
 //!
 //! `stage` 构建项目脚本 crate，并将动态库及其 `*.RurealLoad.json` 清单投放到
 //! `<project>/Binaries/Rust/<Platform>/`。Win64、Mac 的 ARM64 使用 `arm64/` 子目录，
@@ -27,6 +28,7 @@ use xtask::content::{
     STRING_TABLES_USAGE, content,
 };
 use xtask::generate::generate;
+use xtask::migrate::migrate;
 use xtask::options::StageOptions;
 use xtask::scaffold::new_module;
 use xtask::stage::{stage, watch};
@@ -74,6 +76,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("migrate") => {
+            if let Err(error) = migrate(arguments.collect()) {
+                eprintln!("error: {error}");
+                std::process::exit(1);
+            }
+        }
         Some("check") => {
             if let Err(error) = check(arguments.collect()) {
                 eprintln!("error: {error}");
@@ -100,11 +108,12 @@ fn print_help() {
         "[--target-type <type>] [--configuration <config>] [--ue-build-id <id>] ",
         "[--schema-hash <hash>] [--platform <platform>] [--architecture <arch>] ",
         "[--target-triple <triple>] [--ubt-metadata <path>] [--load-order | --load-order-only] ",
-        "[--load-order-output <path>] [--project <path>] [--manifest <path>]",
+        "[--load-order-output <path>] [--project <path>] [--manifest <path>] ",
+        "[--bindings-workspace <path>] [--expected-abi-fingerprint <hash>] [--preflight]",
     );
     println!("  cargo xtask stage {stage_options} [--temporary-fixture]");
     println!("  cargo xtask watch {stage_options}");
-    println!("  cargo xtask generate [--project <path>]");
+    println!("  cargo xtask generate [--project <path>] [--output <dir>]");
     println!("  {PRIMARY_ASSETS_USAGE}");
     println!("  {GAMEPLAY_TAGS_USAGE}");
     println!("  {STRING_TABLES_USAGE}");
@@ -116,6 +125,7 @@ fn print_help() {
     println!("  cargo xtask new --module <name> --list-kinds");
     println!("  cargo xtask new --plugin <name> [--project <path>]");
     println!("  cargo xtask check [--project <path>]");
+    println!("  cargo xtask migrate [--project <path>] [--manifest <path>] [--diff]");
     println!();
     println!("Options:");
     println!("  --package <name>  Legacy single-package selection from the project workspace");
@@ -157,7 +167,17 @@ fn print_help() {
         "  --load-order-output <path>  Override the output of --load-order or --load-order-only"
     );
     println!("  --project <path>  Project root or .uproject file");
+
     println!("  --manifest <path> Build a standalone plugin crate manifest");
+    println!(
+        "  --bindings-workspace <path>  Validate and build against an already generated bindings workspace"
+    );
+    println!(
+        "  --expected-abi-fingerprint <hash>  Reject stale host/script ABI combinations before deployment"
+    );
+    println!(
+        "  --preflight       Validate target, corpus and bindings workspace without building or deploying"
+    );
     println!("  --class <name>    Add a script type to a newly created module");
     println!("  --kind <kind>     Script type kind for --class (default: actor)");
 }

@@ -382,6 +382,204 @@ impl ETraceTypeQuery {
     pub const fn index(self) -> i32 {
         self.0
     }
+
+    /// 与生成枚举调用约定兼容的原始值构造；保持开放值往返。
+    pub const fn from_raw(raw: i32) -> Self {
+        Self(raw)
+    }
+
+    /// 与生成枚举调用约定兼容的原始值读取。
+    pub const fn raw(self) -> i32 {
+        self.0
+    }
+}
+
+impl rureal_core::script::types::__generated::Sealed for ETraceTypeQuery {}
+impl rureal_core::script::types::__generated::ShapeProvider for ETraceTypeQuery {
+    const SHAPE: rureal_core::script::types::ScriptShape =
+        rureal_core::script::types::ScriptShape::enumeration(
+            "/Script/Engine.ETraceTypeQuery",
+            rureal_core::script::types::ScalarKind::Int32,
+            false,
+        );
+}
+
+impl rureal_core::script::types::ScriptType for ETraceTypeQuery {
+    const PATH: &'static str = "/Script/Engine.ETraceTypeQuery";
+    type Ffi = ETraceTypeQuery;
+}
+
+// SAFETY: the handwritten wrapper is `#[repr(transparent)]` over the reflected `i32`
+// and delegates slot writes to `i32`; open values round-trip unchanged.
+unsafe impl rureal_core::script::types::ScriptFfi for ETraceTypeQuery {
+    fn ffi_type() -> rureal_core::script::types::FfiType {
+        <i32 as rureal_core::script::types::ScriptFfi>::ffi_type()
+    }
+
+    fn encoded_size(&self) -> usize {
+        <i32 as rureal_core::script::types::ScriptFfi>::encoded_size(&self.0)
+    }
+
+    unsafe fn from_ptr(
+        ptr: *const core::ffi::c_void,
+        ctx: &rureal_core::script::types::CallContext,
+    ) -> rureal_core::ScriptResult<Self> {
+        let raw = unsafe { <i32 as rureal_core::script::types::ScriptFfi>::from_ptr(ptr, ctx)? };
+        Ok(Self::from_raw(raw))
+    }
+
+    unsafe fn into_ptr(
+        self,
+        ptr: *mut core::ffi::c_void,
+        ctx: &rureal_core::script::types::CallContext,
+    ) -> rureal_core::ScriptResult<()> {
+        unsafe { <i32 as rureal_core::script::types::ScriptFfi>::into_ptr(self.0, ptr, ctx) }
+    }
+
+    unsafe fn clone_to_ptr(
+        &self,
+        ptr: *mut core::ffi::c_void,
+        ctx: &rureal_core::script::types::CallContext,
+    ) -> rureal_core::ScriptResult<()> {
+        unsafe { <i32 as rureal_core::script::types::ScriptFfi>::clone_to_ptr(&self.0, ptr, ctx) }
+    }
+}
+
+impl rureal_core::script::types::ToScript for ETraceTypeQuery {
+    fn to_script(&self) -> rureal_core::ScriptResult<Self::Ffi> {
+        Ok(*self)
+    }
+}
+
+impl rureal_core::script::types::FromScript for ETraceTypeQuery {
+    fn from_script(ffi: Self::Ffi) -> rureal_core::ScriptResult<Self> {
+        Ok(ffi)
+    }
+}
+
+impl rureal_core::script::types::ScriptArg for ETraceTypeQuery {
+    type Repr<'a> = ETraceTypeQuery where Self: 'a;
+
+    fn as_arg<'a>(&'a self) -> rureal_core::ScriptResult<Self::Repr<'a>> {
+        Ok(*self)
+    }
+}
+
+impl rureal_core::script::types::ScriptReturn for ETraceTypeQuery {
+    fn into_return(self) -> rureal_core::ScriptResult<Self::Ffi> {
+        Ok(self)
+    }
+}
+
+impl rureal_core::script::types::ScriptFrameValue for ETraceTypeQuery {
+    fn check_frame_shape(
+        shape: &rureal_core::script::types::ScriptShape,
+    ) -> rureal_core::ScriptResult<()> {
+        rureal_core::script::types::expect_enum_shape::<Self>(shape)
+    }
+
+    fn write_frame_arg(
+        &self,
+        call: &mut rureal_core::engine::CallBuffer,
+        _index: usize,
+        offset: i32,
+        shape: &rureal_core::script::types::ScriptShape,
+        _direction: u8,
+    ) -> rureal_core::ScriptResult<()> {
+        let ffi = <Self as rureal_core::script::types::ScriptArg>::as_arg(self)?;
+        rureal_core::script::types::validate_ffi_shape(&ffi, shape)?;
+        rureal_core::script::types::write_enum_host_slot(call, offset, ffi.raw() as i64, shape)
+    }
+
+    fn read_frame_out(
+        call: &rureal_core::engine::CallBuffer,
+        _index: usize,
+        offset: i32,
+        shape: &rureal_core::script::types::ScriptShape,
+    ) -> rureal_core::ScriptResult<Self> {
+        let raw = rureal_core::script::types::read_enum_host_slot(call, offset, shape)?;
+        <Self as rureal_core::script::types::FromScript>::from_script(Self::from_raw(raw as i32))
+    }
+
+    fn read_frame_return(
+        call: &rureal_core::engine::CallBuffer,
+        layout: &rureal_core::engine::FunctionLayout,
+        shape: &rureal_core::script::types::ScriptShape,
+    ) -> rureal_core::ScriptResult<Self> {
+        let raw =
+            rureal_core::script::types::read_enum_return_host_slot(call, layout, shape)?;
+        <Self as rureal_core::script::types::FromScript>::from_script(Self::from_raw(raw as i32))
+    }
+
+    fn to_frame_raw_value(
+        &self,
+        shape: &rureal_core::script::types::ScriptShape,
+    ) -> rureal_core::ScriptResult<rureal_core::script::types::ScriptFrameRawValue> {
+        rureal_core::script::types::enum_frame_raw_value(self.raw() as i64, shape)
+    }
+}
+
+impl rureal_core::script::value::ScriptEnum for ETraceTypeQuery {
+    fn from_i64(value: i64) -> Option<Self> {
+        i32::try_from(value).ok().map(Self::from_raw)
+    }
+
+    fn as_i64(&self) -> i64 {
+        i64::from(self.0)
+    }
+
+    fn default_value() -> Self {
+        Self(0)
+    }
+}
+
+impl rureal_core::script::value::RurealValue for ETraceTypeQuery {
+    const KIND: u32 = sys::SCRIPT_TYPE_ENUM;
+
+    fn read_property(
+        object_id: u64,
+        path: &rureal_core::script::value::Path,
+    ) -> Self {
+        let bits = rureal_core::handle::get_element_bits_path(object_id, path, Self::KIND);
+        Self::from_raw(bits as i32)
+    }
+
+    fn try_read_property(
+        object_id: u64,
+        path: &rureal_core::script::value::Path,
+    ) -> Option<Self> {
+        let bits = rureal_core::handle::try_get_element_bits_path(object_id, path, Self::KIND)?;
+        Some(Self::from_raw(bits as i32))
+    }
+
+    fn write_property(
+        &self,
+        object_id: u64,
+        path: &rureal_core::script::value::Path,
+    ) {
+        let _ = rureal_core::handle::set_element_bits_path(
+            object_id,
+            path,
+            Self::KIND,
+            self.0 as i64 as u64,
+        );
+    }
+
+    fn encode_property_value(
+        &self,
+        encoder: &mut rureal_core::script::value::PropertyValueEncoder,
+    ) -> bool {
+        rureal_core::handle::encode_leaf_value(encoder, self)
+    }
+}
+
+impl rureal_core::script::value::ToOwnedScriptValue for ETraceTypeQuery {
+    fn to_owned_script_value(&self) -> rureal_core::script::value::OwnedScriptValue {
+        rureal_core::script::value::OwnedScriptValue::number_bits(
+            sys::SCRIPT_TYPE_ENUM,
+            self.0 as i64 as u64,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -529,6 +727,21 @@ mod tests {
         assert_eq!(ETraceTypeQuery::VISIBILITY.index(), 0);
         assert_eq!(ETraceTypeQuery::CAMERA.index(), 1);
         assert_eq!(ETraceTypeQuery::new(5).index(), 5);
+    }
+
+    #[test]
+    fn trace_type_raw_round_trips_open_values() {
+        use rureal_core::script::value::ScriptEnum;
+
+        assert_eq!(ETraceTypeQuery::from_raw(7), ETraceTypeQuery::new(7));
+        assert_eq!(ETraceTypeQuery::from_raw(-3).raw(), -3);
+        assert_eq!(ETraceTypeQuery::from_raw(i32::MAX).index(), i32::MAX);
+        assert_eq!(
+            <ETraceTypeQuery as ScriptEnum>::from_i64(19),
+            Some(ETraceTypeQuery::new(19))
+        );
+        assert_eq!(<ETraceTypeQuery as ScriptEnum>::from_i64(i64::MAX), None);
+        assert_eq!(<ETraceTypeQuery as ScriptEnum>::as_i64(&ETraceTypeQuery::CAMERA), 1);
     }
 
     #[test]

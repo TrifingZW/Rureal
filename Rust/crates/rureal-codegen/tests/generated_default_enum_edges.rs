@@ -13,7 +13,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rureal_codegen::generate;
 use serde_json::json;
 
 use common::{
@@ -119,9 +118,11 @@ fn enum_defaults_only_generate_unambiguous_convenience_entries() {
     ]);
     fs::write(directory.0.join("EnumDefaults.rureal.json"), shard.to_string())
         .expect("write enum default shard");
-    let output = directory.0.join("generated.rs");
-    let report = generate(&directory.0, &output).expect("generate enum default bindings");
-    let source = fs::read_to_string(output).expect("read generated enum default bindings");
+    common::write_manifest(&directory.0);
+    let output = directory.0.join("generated");
+    let (generated, report) = common::generate_split_tree_with_report(&directory.0, &output)
+        .expect("generate enum default bindings");
+    let source = &generated.source;
 
     // The full entry always keeps the declared parameter.
     for signature in [

@@ -7,8 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rureal_codegen::compile_fixture::compile_module;
-use rureal_codegen::{GenerateReport, generate};
+use rureal_codegen::{SplitGenerateReport, generate_split_files};
 use serde_json::{Value, json};
 
 use common::{
@@ -38,14 +37,16 @@ impl Scratch {
         Self(path)
     }
 
-    fn render(&self, classes: Value) -> (GenerateReport, String) {
+    fn render(&self, classes: Value) -> (SplitGenerateReport, common::GeneratedTree) {
         let types: Vec<Value> =
             classes.as_array().expect("class fixture array").iter().cloned().collect();
         let shard = snapshot(types);
         fs::write(self.0.join("Typed.rureal.json"), shard.to_string()).unwrap();
-        let output = self.0.join("generated.rs");
-        let report = generate(&self.0, &output).expect("generate production bindings");
-        (report, fs::read_to_string(output).unwrap())
+        common::write_manifest(&self.0);
+        let output = self.0.join("generated");
+        let (tree, report) = common::generate_split_tree_with_report(&self.0, &output)
+            .expect("generate production bindings");
+        (report, tree)
     }
 }
 
@@ -126,7 +127,7 @@ fn adapters() -> Value {
     )
 }
 
-fn assert_coverage(report: &GenerateReport) {
+fn assert_coverage(report: &SplitGenerateReport) {
     let expected = [
         ("ArrayAddInt", "array_add_int", ADD),
         ("ArrayAddUniqueInt", "array_add_unique_int", UNIQUE),
@@ -206,7 +207,7 @@ const _: fn(&mut RsArray<i32>, i32) -> Option<bool> = URsTypedThunkLibrary::arra
 const _: fn(&RsMap<i32, String>, i32, &mut String) -> Option<bool> = URsTypedThunkLibrary::map_find_int_string;
 const _: fn(&RsSet<i32>, i32) -> Option<bool> = URsTypedThunkLibrary::set_contains_int;
 "#);
-    compile_module(&source).expect("type-check the concrete public surface against rureal-core");
+    source.compile().expect("type-check the concrete public surface against rureal-core");
 }
 
 #[test]
@@ -282,6 +283,14 @@ fn only_the_exact_uht_library_can_declare_adapters() {
         let mut library = adapters();
         library["key"]["path"] = json!(path);
         library["key"]["shortName"] = json!(path.rsplit('.').next().unwrap_or(path));
+        library["module"] = json!(
+            path.strip_prefix("/Script/")
+                .and_then(|rest| rest.split_once('.'))
+                .map(|(module, _)| module)
+                .unwrap_or("Rureal")
+        );
+        library["package"] =
+            json!(path.rsplit_once('.').map(|(package, _)| package).unwrap_or(path));
         library["sourceName"] = json!(name);
         assert_no_frames(library);
     }
@@ -376,14 +385,18 @@ fn bare_ue_placeholders_are_isolated_by_owner_and_name_even_with_concrete_slots(
 fn production_uht_typed_adapters_and_player_controller_rpc() {
     let input = PathBuf::from(std::env::var_os("RUREAL_REFLECTION_DIR").expect("UE shards"));
     let scratch = Scratch::new();
-    let output = scratch.0.join("generated.rs");
-    let report = generate(&input, &output).expect("generate from UE 5.8 UHT");
+    let output = scratch.0.join("generated");
+    let report = generate_split_files(&input, &output, &[]).expect("generate from UE 5.8 UHT");
     let engine: Value = serde_json::from_slice(
         &fs::read(input.join("Engine.rureal.json")).expect("real Engine shard"),
     )
     .unwrap();
     assert_coverage(&report);
-    let source = fs::read_to_string(output).unwrap();
+    let source = common::read_tree(&output)
+        .into_iter()
+        .map(|(_, content)| content)
+        .collect::<Vec<_>>()
+        .join("\n");
     let layouts: Vec<_> = source
         .split("rureal_core::handle::FunctionHandle::resolve(")
         .skip(1)

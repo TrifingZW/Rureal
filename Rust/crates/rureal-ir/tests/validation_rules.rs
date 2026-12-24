@@ -1,3 +1,5 @@
+mod support;
+
 use rureal_ir::{IR_VERSION, IrDiagnostic, SCHEMA_VERSION, parse_snapshot};
 use serde_json::{Value, json};
 
@@ -21,7 +23,16 @@ fn type_caps(hashable: bool, value: bool, out: bool, const_ref: bool, return_val
     })
 }
 
-fn snapshot(types: Value, capabilities: Option<Value>, external_types: Option<Value>) -> Value {
+fn snapshot(mut types: Value, capabilities: Option<Value>, external_types: Option<Value>) -> Value {
+    support::normalize_types(&mut types);
+    let mut external_types = external_types;
+    if let Some(entries) = external_types.as_mut().and_then(Value::as_array_mut) {
+        for entry in entries {
+            if let Some(object) = entry.as_object_mut() {
+                object.entry("reasonCode".to_string()).or_insert(json!("NotInUhtSession"));
+            }
+        }
+    }
     let mut value = json!({
         "schemaVersion": SCHEMA_VERSION,
         "irVersion": IR_VERSION,
@@ -29,6 +40,7 @@ fn snapshot(types: Value, capabilities: Option<Value>, external_types: Option<Va
         "engine": {
             "version": "5.8",
             "target": "RurealExampleEditor",
+            "targetType": "Editor",
             "configuration": "Development",
             "platform": "Win64",
             "architecture": "x64",
@@ -473,6 +485,92 @@ fn rejects_incomplete_mirrorable_layout_proofs() {
             assert!(diagnostic.type_key.is_some());
         }
     }
+}
+
+#[test]
+fn metadata_only_structs_default_to_no_binding_capabilities() {
+    let metadata = json!({
+        "kind": "Struct",
+        "key": key("/Script/Fixture.Meta", "Meta"),
+        "binding": {
+            "status": "MetadataOnly",
+            "reasonCode": "struct_mirror_evidence_missing",
+            "reason": "fixture struct without evidence"
+        },
+        "fields": [{ "name": "X", "type": scalar("Int32") }]
+    });
+    let class = json!({
+        "kind": "Class",
+        "key": key("/Script/Fixture.Actor", "Actor"),
+        "properties": [{
+            "name": "Meta",
+            "type": { "shape": { "kind": "Struct", "key": key("/Script/Fixture.Meta", "Meta") } },
+            "capabilities": {
+                "readable": false,
+                "writable": false,
+                "replaceable": false,
+                "hashable": false,
+                "frameSlot": false,
+                "containerElement": false
+            }
+        }]
+    });
+    let mut value = snapshot(json!([metadata, class]), None, None);
+    // Normalization above would add a mirror proof to structs without layout;
+    // keep this declaration explicitly metadata-only for this contract test.
+    value["types"][0].as_object_mut().unwrap().remove("layout");
+    value["types"][0]["binding"] = json!({
+        "status": "MetadataOnly",
+        "reasonCode": "struct_mirror_evidence_missing",
+        "reason": "fixture struct without evidence"
+    });
+    let parsed = parse_snapshot(SOURCE, &value.to_string()).expect("metadata-only struct is valid");
+    let structure = parsed
+        .types
+        .iter()
+        .find_map(|def| match def {
+            rureal_ir::TypeDef::Struct(structure) => Some(structure),
+            _ => None,
+        })
+        .expect("struct");
+    assert!(structure.layout.is_none());
+    assert_eq!(structure.binding.status, rureal_ir::BindingStatus::MetadataOnly);
+
+    let bad_capabilities = json!({
+        "types": {
+            "/Script/Fixture.Meta": type_caps(false, true, false, false, false)
+        }
+    });
+    let mut bad = value.clone();
+    bad["capabilities"] = bad_capabilities;
+    let diagnostics = parse_snapshot(SOURCE, &bad.to_string())
+        .expect_err("metadata-only struct cannot enable value binding");
+    assert!(diagnostics.iter().any(|item| item.code == "invalid_binding_capability"));
+
+    let mut readable = value;
+    readable["types"][1]["properties"][0]["capabilities"]["readable"] = json!(true);
+    let diagnostics = parse_snapshot(SOURCE, &readable.to_string())
+        .expect_err("readable property referencing metadata-only struct must fail");
+    assert!(diagnostics.iter().any(|item| item.code == "unbindable_member_type"));
+}
+
+#[test]
+fn generated_structs_require_a_mirror_layout_proof() {
+    let mut value = snapshot(
+        json!([{
+            "kind": "Struct",
+            "key": key("/Script/Fixture.Missing", "Missing"),
+            "binding": { "status": "Generated" },
+            "fields": [{ "name": "X", "type": scalar("Int32") }]
+        }]),
+        None,
+        None,
+    );
+    value["types"][0].as_object_mut().unwrap().remove("layout");
+    value["types"][0]["binding"] = json!({ "status": "Generated" });
+    let diagnostics = parse_snapshot(SOURCE, &value.to_string())
+        .expect_err("generated struct without layout proof must fail");
+    assert!(diagnostics.iter().any(|item| item.code == "missing_struct_layout"));
 }
 
 #[test]

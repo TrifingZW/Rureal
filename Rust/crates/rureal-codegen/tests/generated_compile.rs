@@ -5,7 +5,6 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rureal_codegen::compile_fixture::compile_module;
 use serde_json::{Value, json};
 
 use common::{
@@ -31,24 +30,25 @@ fn schema_directory(shards: &[(&str, &str)]) -> PathBuf {
     for (name, contents) in shards {
         std::fs::write(directory.join(name), contents).expect("schema shard");
     }
+    common::write_manifest(&directory);
     directory
 }
 
-fn generate_types(types: Vec<Value>) -> String {
+fn generate_types(types: Vec<Value>) -> common::GeneratedTree {
     generate_with_external(types, Vec::new())
 }
 
-fn generate_with_external(types: Vec<Value>, external: Vec<Value>) -> String {
+fn generate_with_external(types: Vec<Value>, external: Vec<Value>) -> common::GeneratedTree {
     let input = schema_directory(&[(
         "Fixture.rureal.json",
         &snapshot_with_external(types, external).to_string(),
     )]);
-    let output = input.join("generated.rs");
-    let report = rureal_codegen::generate(&input, &output).expect("generation succeeds");
+    let output = input.join("generated");
+    let (tree, report) =
+        common::generate_split_tree_with_report(&input, &output).expect("generation succeeds");
     assert!(report.changed);
-    let source = std::fs::read_to_string(&output).expect("generated source");
     let _ = std::fs::remove_dir_all(&input);
-    source
+    tree
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn mirror_write_capabilities_generated_module_compiles() {
     assert!(source.contains("if !Self::try_write_property(self, object_id, path)"));
     assert!(source.contains("rureal_core::log_warn"));
     assert!(!source.contains("::write_property(&self."));
-    compile_module(&source).expect("mixed mirror write capabilities compile");
+    source.compile().expect("mixed mirror write capabilities compile");
 }
 
 #[test]
@@ -199,15 +199,16 @@ fn enum_mirror_getters_use_checked_option_reads() {
          const _: fn(&UEnumReadFixture) -> i32 = UEnumReadFixture::count;\n\
          const _: fn(u64, &rureal_core::script::value::Path) -> Option<FState> = <FState as rureal_core::script::value::RurealValue>::try_read_property;\n",
     );
-    compile_module(&source).expect("checked enum mirror getters compile");
+    source.compile().expect("checked enum mirror getters compile");
 }
 
 #[test]
 fn stale_snapshots_require_regeneration() {
     for stale in [r#"{"schemaVersion":1}"#, r#"{"schemaVersion":2}"#] {
         let input = schema_directory(&[("Stale.rureal.json", stale)]);
-        let output = input.join("generated.rs");
-        let error = rureal_codegen::generate(&input, &output).expect_err("reject stale snapshot");
+        let output = input.join("generated");
+        let error = rureal_codegen::generate_split_files(&input, &output, &[])
+            .expect_err("reject stale snapshot");
         assert!(error.contains("Stale.rureal.json") && error.contains("regenerate the bindings"));
         assert!(!output.exists());
         let _ = std::fs::remove_dir_all(&input);
@@ -343,7 +344,7 @@ fn basic_schema_generated_module_compiles() {
         "\nconst _: fn(&UCompileFixture, rureal_core::RsArray<i32>, rureal_core::RsMap<String, String>, rureal_core::RsSet<String>)\n\
              -> Option<()> = UCompileFixture::containers;\n",
     );
-    compile_module(&source).expect("basic generated module compiles");
+    source.compile().expect("basic generated module compiles");
 }
 
 #[test]
@@ -400,7 +401,7 @@ fn byte_backed_enum_call_slot_uses_byte_codec() {
     ));
     assert!(source.contains("rureal_core::script::types::write_enum_host_slot("));
     assert!(!source.contains("\"EnumArray\""));
-    compile_module(&source).expect("byte-backed enum call fixture compiles");
+    source.compile().expect("byte-backed enum call fixture compiles");
 }
 
 /// Existing method names must not collide with allocator suffixes or helpers.
@@ -436,7 +437,7 @@ fn colliding_names_generated_module_compiles() {
          const _: fn(&UTest_Sub, rureal_core::RsArray<i32>) -> bool = UTest_Sub::try_set_items_3;\n",
     );
     assert!(source.contains("if !self.try_set_items_3(value)"));
-    compile_module(&source).expect("collision fixture compiles");
+    source.compile().expect("collision fixture compiles");
 }
 
 /// Type-check the full single-cast Map wrapper, including writes and staged reads.
@@ -463,7 +464,7 @@ fn single_cast_map_delegate_generated_module_compiles() {
          const _: fn(&UMapDelegateFixture, &FixtureMap, &mut FixtureMap, &mut FixtureMap)\n\
              -> Option<FixtureMap> = UMapDelegateFixture::execute_on_map;\n",
     );
-    compile_module(&source).expect("single-cast Map delegate generated module compiles");
+    source.compile().expect("single-cast Map delegate generated module compiles");
 }
 
 /// Type-check admitted Array and Set delegate directions and isolate rejected signatures.
@@ -578,7 +579,7 @@ fn array_and_set_delegate_generated_module_compiles() {
          const _: fn(&USequenceDelegateFixture, FixtureArray, &FixtureSet) -> bool =\n\
              USequenceDelegateFixture::broadcast_on_sparse;\n",
     );
-    compile_module(&source).expect("Array and Set delegate generated module compiles");
+    source.compile().expect("Array and Set delegate generated module compiles");
 }
 
 /// reference positions without admitting reference returns or reference containers.
@@ -751,7 +752,7 @@ fn reference_delegate_generated_module_compiles() {
         "URefInterface, URefInterface) -> bool = ",
         "UReferenceDelegateFixture::broadcast_on_sparse;\n",
     ));
-    compile_module(&source).expect("reference delegate generated module compiles");
+    source.compile().expect("reference delegate generated module compiles");
 }
 
 /// Type-check Map inputs in multicast and sparse delegates alongside the single-cast
@@ -826,7 +827,7 @@ fn map_delegate_inputs_in_multicast_and_sparse_compile() {
         "const _: fn(&UMapListenerFixture, FixtureMap) -> Option<FixtureMap> = ",
         "UMapListenerFixture::execute_on_single;\n",
     ));
-    compile_module(&source).expect("Map multicast and sparse delegate generated module compiles");
+    source.compile().expect("Map multicast and sparse delegate generated module compiles");
 }
 
 /// v3 enums, flags, properties, nested containers, delegates, defaults, typed
@@ -1135,7 +1136,7 @@ fn extended_schema_generated_module_compiles() {
          const _: unsafe fn(i32) -> Option<FPoint> = UFixture::read_point;\n\
          const _: unsafe fn() -> Option<FPoint> = UFixture::read_point_with_defaults;\n",
     );
-    compile_module(&source).expect("extended generated module compiles");
+    source.compile().expect("extended generated module compiles");
     for wrapper in ["EKind", "AActor", "UFixInterface"] {
         let header = format!("impl rureal_core::script::value::RurealValue for {wrapper} {{");
         let (value_impl, _) = source

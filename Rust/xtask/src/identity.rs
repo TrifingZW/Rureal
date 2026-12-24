@@ -277,69 +277,191 @@ pub fn verify_schema_hash(expected: &str, actual: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 如果语料目录带身份清单，校验请求身份与分片完整性；缺失的文件不会回退。
+/// 严格校验语料清单、请求身份、分片摘要与所有分片的共同身份。
+/// 清单缺失、损坏、摘要不符、分片缺失/多余或身份混用都拒绝。
 pub fn verify_corpus_identity(
     directory: &Path,
     requested: &BuildIdentity,
     schema: &SchemaInfo,
 ) -> Result<(), String> {
     let path = directory.join(SCHEMA_IDENTITY_FILE);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
-    };
-
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|error| format!("{}: invalid JSON: {error}", path.display()))?;
-
-    if let Some(identity) = value.get("identity") {
-        verify_field(identity, "platform", Some(&requested.platform))?;
-        let arch = identity
-            .get("arch")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("{}: schema identity is missing 'arch'", path.display()))?;
-        if normalize_arch(arch)? != requested.arch {
-            return Err(format!("schema identity mismatch for arch: {arch} vs {}", requested.arch));
+    let text = fs::read_to_string(&path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "missing schema identity {}; rebuild the Unreal target with the current RurealGlue exporter",
+                path.display()
+            )
+        } else {
+            format!("cannot read {}: {error}", path.display())
         }
-        verify_field(identity, "configuration", Some(&requested.configuration))?;
-        verify_field(identity, "targetName", requested.target_name.as_deref())?;
-        verify_field(identity, "targetType", requested.target_type.as_deref())?;
-        verify_field(identity, "targetTriple", requested.target_triple.as_deref())?;
-        verify_field(identity, "ueBuildId", requested.ue_build_id.as_deref())?;
+    })?;
+    let source = path.display().to_string();
+    let value: Value =
+        serde_json::from_str(&text).map_err(|error| format!("{source}: invalid JSON: {error}"))?;
+
+    let schema_version = value.get("schemaVersion").and_then(Value::as_u64);
+    let ir_version = value.get("irVersion").and_then(Value::as_u64);
+    if schema_version != Some(rureal_codegen::SCHEMA_VERSION)
+        || ir_version != Some(rureal_codegen::IR_VERSION)
+    {
+        return Err(format!(
+            "{source}: [incompatible_version] incompatible reflection snapshot (expected schemaVersion {}, irVersion {}; got schemaVersion {}, irVersion {})",
+            rureal_codegen::SCHEMA_VERSION,
+            rureal_codegen::IR_VERSION,
+            schema_version.map_or_else(|| "missing".to_string(), |value| value.to_string()),
+            ir_version.map_or_else(|| "missing".to_string(), |value| value.to_string())
+        ));
     }
 
-    if let Some(shards) = value.get("shards").and_then(Value::as_array) {
-        let mut expected: BTreeMap<&str, &str> =
-            schema.shards.iter().map(|shard| (shard.name.as_str(), shard.hash.as_str())).collect();
-        for shard in shards {
-            let name = shard
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("{}: shard entry missing 'name'", path.display()))?;
-            let hash = shard
-                .get("hash")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("{}: shard '{name}' missing 'hash'", path.display()))?;
-            match expected.remove(name) {
-                Some(actual) if actual == hash => {}
-                Some(actual) => {
-                    return Err(format!(
-                        "schema shard '{name}' hash mismatch: corpus has {actual}, identity expects {hash}"
-                    ));
-                }
-                None => {
-                    return Err(format!(
-                        "{}: identity lists '{name}', but the corpus does not contain it",
-                        path.display()
-                    ));
-                }
+    let identity = value
+        .get("identity")
+        .ok_or_else(|| format!("{source}: missing 'identity'; rebuild the Unreal target"))?;
+    let identity_object =
+        identity.as_object().ok_or_else(|| format!("{source}: identity must be a JSON object"))?;
+    let identity_field = |name: &str| -> Result<&str, String> {
+        identity_object
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("{source}: schema identity is missing '{name}'"))
+    };
+    let version = identity_field("version")?;
+    let target = identity_field("target")?;
+    let target_type = identity_field("targetType")?;
+    let configuration = identity_field("configuration")?;
+    let platform = identity_field("platform")?;
+    let architecture = identity_field("architecture")?;
+
+    if let Some(expected) = requested.target_name.as_deref()
+        && expected != target
+    {
+        return Err(format!(
+            "schema identity mismatch for target: corpus has '{target}', build requested '{expected}'"
+        ));
+    }
+    if let Some(expected) = requested.target_type.as_deref()
+        && expected != target_type
+    {
+        return Err(format!(
+            "schema identity mismatch for targetType: corpus has '{target_type}', build requested '{expected}'"
+        ));
+    }
+    if requested.configuration != configuration {
+        return Err(format!(
+            "schema identity mismatch for configuration: corpus has '{configuration}', build requested '{}'",
+            requested.configuration
+        ));
+    }
+    if requested.platform != platform {
+        return Err(format!(
+            "schema identity mismatch for platform: corpus has '{platform}', build requested '{}'",
+            requested.platform
+        ));
+    }
+    if normalize_arch(architecture)? != requested.arch {
+        return Err(format!(
+            "schema identity mismatch for arch: {architecture} vs {}",
+            requested.arch
+        ));
+    }
+    verify_optional_field(identity, "targetTriple", requested.target_triple.as_deref())?;
+    verify_optional_field(identity, "ueBuildId", requested.ue_build_id.as_deref())?;
+
+    let shards = value
+        .get("shards")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{source}: missing 'shards'"))?;
+    let mut expected: BTreeMap<&str, &str> =
+        schema.shards.iter().map(|shard| (shard.name.as_str(), shard.hash.as_str())).collect();
+    let mut listed = 0usize;
+    for shard in shards {
+        let name = shard
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{source}: shard entry missing 'name'"))?;
+        let hash = shard
+            .get("hash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{source}: shard '{name}' missing 'hash'"))?;
+        listed += 1;
+        match expected.remove(name) {
+            Some(actual) if actual == hash => {}
+            Some(actual) => {
+                return Err(format!(
+                    "schema shard '{name}' hash mismatch: corpus has {actual}, identity expects {hash}"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "{source}: identity lists '{name}', but the corpus does not contain it"
+                ));
             }
         }
-        if let Some((name, _)) = expected.iter().next() {
-            return Err(format!(
-                "schema shard '{name}' is present in the corpus but missing from the published identity"
-            ));
+    }
+    if let Some((name, _)) = expected.iter().next() {
+        return Err(format!(
+            "schema shard '{name}' is present in the corpus but missing from the published identity"
+        ));
+    }
+    if listed != schema.shards.len() {
+        return Err(format!(
+            "{source}: shard list length {} does not match corpus {} (duplicate or missing entries)",
+            listed,
+            schema.shards.len()
+        ));
+    }
+    let aggregate = value
+        .get("hash")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{source}: missing 'hash'"))?;
+    if !normalize_hash(aggregate).eq_ignore_ascii_case(&normalize_hash(&schema.hash)) {
+        return Err(format!(
+            "{source}: manifest hash {aggregate} does not match computed aggregate {}",
+            schema.hash
+        ));
+    }
+
+    for shard in &schema.shards {
+        let shard_path = directory.join(&shard.name);
+        let shard_text = fs::read_to_string(&shard_path)
+            .map_err(|error| format!("cannot read {}: {error}", shard_path.display()))?;
+        let shard_source = shard_path.display().to_string();
+        let shard_value: Value = serde_json::from_str(&shard_text)
+            .map_err(|error| format!("{shard_source}: invalid reflection JSON: {error}"))?;
+        let engine = shard_value
+            .get("engine")
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("{shard_source}: missing 'engine' identity"))?;
+        let engine_field = |name: &str| -> Result<&str, String> {
+            engine
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("{shard_source}: engine identity is missing '{name}'"))
+        };
+        let checks = [
+            ("version", version, engine_field("version")?),
+            ("target", target, engine_field("target")?),
+            ("targetType", target_type, engine_field("targetType")?),
+            ("configuration", configuration, engine_field("configuration")?),
+            ("platform", platform, engine_field("platform")?),
+            ("architecture", architecture, engine_field("architecture")?),
+        ];
+        for (name, expected, actual) in checks {
+            let matches = if name == "architecture" {
+                normalize_arch(actual)? == normalize_arch(expected)?
+            } else {
+                expected == actual
+            };
+            if !matches {
+                return Err(format!(
+                    "{shard_source}: mixed reflection snapshot identity for '{name}': corpus has '{expected}', shard has '{actual}'; rebuild the Unreal target with the current RurealGlue exporter"
+                ));
+            }
         }
     }
 
@@ -466,12 +588,16 @@ pub fn normalize_features(features: Option<&str>) -> Vec<String> {
     values
 }
 
-fn verify_field(identity: &Value, key: &str, requested: Option<&str>) -> Result<(), String> {
+fn verify_optional_field(
+    identity: &Value,
+    key: &str,
+    requested: Option<&str>,
+) -> Result<(), String> {
     let Some(expected) = requested else {
         return Ok(());
     };
     let Some(actual) = identity.get(key).and_then(Value::as_str) else {
-        return Err(format!("schema identity is missing '{key}' (build requested '{expected}')"));
+        return Ok(());
     };
     if expected != actual {
         return Err(format!(

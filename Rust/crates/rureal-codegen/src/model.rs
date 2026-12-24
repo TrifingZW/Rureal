@@ -24,33 +24,6 @@ pub struct ShardAbiFingerprint {
     pub fingerprint: String,
 }
 
-/// 一次生成运行的摘要。
-#[derive(Clone, Debug)]
-pub struct GenerateReport {
-    /// 参与本次生成的输入文件。
-    pub inputs: Vec<String>,
-    /// 完整输入集的 ABI 指纹（嵌入生成代码）。
-    pub abi_fingerprint: String,
-    /// 各输入分片的 ABI 指纹与来源，按输入文件排序顺序保留。
-    pub shard_fingerprints: Vec<ShardAbiFingerprint>,
-    /// 解析到的类数量。
-    pub classes: usize,
-    /// 解析到的结构体数量。
-    pub structs: usize,
-    /// 解析到的枚举数量。
-    pub enums: usize,
-    /// 实际生成的函数数量（含具体适配入口，不含被隔离的原节点）。
-    pub functions: usize,
-    /// `functions` 中的类型安全适配器子集，按实际入口逐项追踪，不重复累计。
-    pub typed_thunk_adapters: Vec<TypedThunkAdapter>,
-    /// 被网络语义隔离的函数及原因；包含完整 UE 身份，不计为可调用入口。
-    pub rpc_exclusions: Vec<String>,
-    /// 本次生成对应的 C++ 胶水文件路径（模块 `.inl` 与目标聚合 `.inl`，按路径排序）。
-    pub generated_cpp_glue: Vec<String>,
-    /// 本次生成是否改写了 Rust 输出文件。
-    pub changed: bool,
-}
-
 /// 反射类型的完整身份：可选 UE 路径与短名。
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct TypeName {
@@ -506,6 +479,10 @@ pub(crate) struct StructDef {
     pub(crate) rust_name: Option<String>,
     pub(crate) fields: Vec<StructFieldDef>,
     pub(crate) alignment: Option<u32>,
+    /// True only when the exporter provided a verified mirror layout proof.
+    pub(crate) mirrorable: bool,
+    /// Stable exporter reason when this declaration is metadata-only.
+    pub(crate) binding_reason: Option<String>,
     pub(crate) metadata: BTreeMap<String, String>,
 }
 
@@ -518,6 +495,8 @@ impl Clone for StructDef {
             rust_name: self.rust_name.clone(),
             fields: self.fields.clone(),
             alignment: self.alignment,
+            mirrorable: self.mirrorable,
+            binding_reason: self.binding_reason.clone(),
             metadata: self.metadata.clone(),
         }
     }

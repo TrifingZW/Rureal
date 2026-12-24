@@ -36,6 +36,12 @@ pub struct StageOptions {
     /// 仅从该 UE 目标的现有清单导出顺序，不启动脚本 crate 构建。
     pub load_order_only: bool,
     pub load_order_output: Option<PathBuf>,
+    /// 显式指定的目标绑定工作区根；P6 起工作区是唯一受支持的生成链。
+    pub bindings_workspace: Option<PathBuf>,
+    /// 宿主当前指纹；用于部署前拒绝过期的宿主/脚本组合。
+    pub expected_abi_fingerprint: Option<String>,
+    /// 只校验目标、语料与工作区准备状态，不构建或投放。
+    pub preflight: bool,
 }
 
 impl StageOptions {
@@ -80,6 +86,9 @@ impl StageOptions {
             load_order: false,
             load_order_only: false,
             load_order_output: None,
+            bindings_workspace: None,
+            expected_abi_fingerprint: None,
+            preflight: false,
         };
 
         let mut index = 0;
@@ -156,6 +165,18 @@ impl StageOptions {
                         "--load-order-output",
                     )?));
                 }
+                "--bindings-workspace" => {
+                    options.bindings_workspace = Some(PathBuf::from(take_value(
+                        &arguments,
+                        &mut index,
+                        "--bindings-workspace",
+                    )?));
+                }
+                "--expected-abi-fingerprint" => {
+                    options.expected_abi_fingerprint =
+                        Some(take_value(&arguments, &mut index, "--expected-abi-fingerprint")?);
+                }
+                "--preflight" => options.preflight = true,
                 other => return Err(format!("unknown stage argument '{other}'")),
             }
             index += 1;
@@ -198,6 +219,7 @@ impl StageOptions {
             || self.load_order
             || self.load_order_only
             || self.load_order_output.is_some()
+            || self.preflight
         {
             return Err("--temporary-fixture requires a single --manifest without project selectors or load-order options".into());
         }

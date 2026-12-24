@@ -16,7 +16,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rureal_codegen::generate;
 use serde_json::json;
 
 use common::{class, ordinary_function_with_metadata, param, scalar, snapshot};
@@ -78,9 +77,11 @@ fn integral_cpp_defaults_never_round_into_float_parameters() {
     )]);
     fs::write(directory.0.join("FloatDefaults.rureal.json"), shard.to_string())
         .expect("write float defaults shard");
-    let output = directory.0.join("generated.rs");
-    let report = generate(&directory.0, &output).expect("generate float defaults bindings");
-    let source = fs::read_to_string(output).expect("read generated float defaults bindings");
+    common::write_manifest(&directory.0);
+    let output = directory.0.join("generated");
+    let (generated, report) = common::generate_split_tree_with_report(&directory.0, &output)
+        .expect("generate float defaults bindings");
+    let source = &generated.source;
 
     // Every member keeps its full, explicit entry regardless of whether the
     // default could be interpreted.

@@ -1,10 +1,13 @@
+mod support;
+
 use rureal_ir::{
     IR_VERSION, IrDiagnostic, RurealSnapshot, SCHEMA_VERSION, canonical_json, content_fingerprint,
     parse_snapshot,
 };
 use serde_json::{Value, json};
 
-fn base_types(types: Value) -> Value {
+fn base_types(mut types: Value) -> Value {
+    support::normalize_types(&mut types);
     json!({
         "schemaVersion": SCHEMA_VERSION,
         "irVersion": IR_VERSION,
@@ -12,6 +15,7 @@ fn base_types(types: Value) -> Value {
         "engine": {
             "version": "5.8",
             "target": "RurealExampleEditor",
+            "targetType": "Editor",
             "configuration": "Development",
             "platform": "Win64",
             "architecture": "x64",

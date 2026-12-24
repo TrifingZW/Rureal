@@ -391,9 +391,51 @@ fn write_shard(dir: &Path, name: &str, revision: u32) {
     let shard = json!({
         "schemaVersion": rureal_codegen::SCHEMA_VERSION,
         "irVersion": rureal_codegen::IR_VERSION,
+        "exporterVersion": "RurealGlue/0.2.0",
+        "engine": {
+            "version": "5.8.4",
+            "target": "RurealTemplateEditor",
+            "targetType": "Editor",
+            "configuration": "Development",
+            "platform": "Win64",
+            "architecture": "x64",
+            "module": "Fixture"
+        },
         "classes": [], "structs": [], "enums": [], "fixtureRevision": revision,
     });
     fs::write(dir.join(name), shard.to_string()).expect("shard");
+}
+
+fn manifest_identity() -> serde_json::Value {
+    json!({
+        "version": "5.8.4",
+        "target": "RurealTemplateEditor",
+        "targetType": "Editor",
+        "configuration": "Development",
+        "platform": "Win64",
+        "architecture": "x64"
+    })
+}
+
+fn write_manifest(dir: &Path, schema: &SchemaInfo, identity: serde_json::Value) {
+    let shards = schema
+        .shards
+        .iter()
+        .map(|shard| json!({ "name": shard.name, "hash": shard.hash }))
+        .collect::<Vec<_>>();
+    fs::write(
+        dir.join(identity::SCHEMA_IDENTITY_FILE),
+        json!({
+            "schemaVersion": rureal_codegen::SCHEMA_VERSION,
+            "irVersion": rureal_codegen::IR_VERSION,
+            "exporterVersion": "RurealGlue/0.2.0",
+            "identity": identity,
+            "hash": schema.hash,
+            "shards": shards
+        })
+        .to_string(),
+    )
+    .expect("identity file");
 }
 
 #[test]
@@ -410,11 +452,9 @@ fn corpus_identity_mismatch_is_rejected() {
     let dir = TempDir::new("corpus-identity");
     write_shard(dir.path(), "A.rureal.json", 1);
     let schema = identity::collect_schema(dir.path()).expect("schema");
-    fs::write(
-        dir.path().join(identity::SCHEMA_IDENTITY_FILE),
-        json!({ "identity": { "platform": "Linux" } }).to_string(),
-    )
-    .expect("identity file");
+    let mut identity = manifest_identity();
+    identity["platform"] = json!("Linux");
+    write_manifest(dir.path(), &schema, identity);
 
     let error = identity::verify_corpus_identity(dir.path(), &sample_identity(), &schema)
         .expect_err("platform mismatch");
@@ -426,15 +466,13 @@ fn corpus_identity_missing_field_is_rejected() {
     let dir = TempDir::new("corpus-identity-missing");
     write_shard(dir.path(), "A.rureal.json", 1);
     let schema = identity::collect_schema(dir.path()).expect("schema");
-    fs::write(
-        dir.path().join(identity::SCHEMA_IDENTITY_FILE),
-        json!({ "identity": { "platform": "Win64" } }).to_string(),
-    )
-    .expect("identity file");
+    let mut identity = manifest_identity();
+    identity.as_object_mut().expect("identity object").remove("architecture");
+    write_manifest(dir.path(), &schema, identity);
 
     let error = identity::verify_corpus_identity(dir.path(), &sample_identity(), &schema)
         .expect_err("missing arch");
-    assert!(error.contains("missing 'arch'"), "{error}");
+    assert!(error.contains("missing 'architecture'"), "{error}");
 }
 
 #[test]
@@ -448,15 +486,11 @@ fn corpus_shard_missing_from_identity_is_rejected() {
     fs::write(
         dir.path().join(identity::SCHEMA_IDENTITY_FILE),
         json!({
-            "identity": {
-                "platform": "Win64",
-                "arch": "x86_64",
-                "configuration": "Development",
-                "targetName": "RurealTemplateEditor",
-                "targetType": "Editor",
-                "targetTriple": "x86_64-pc-windows-msvc",
-                "ueBuildId": "build-42"
-            },
+            "schemaVersion": rureal_codegen::SCHEMA_VERSION,
+            "irVersion": rureal_codegen::IR_VERSION,
+            "exporterVersion": "RurealGlue/0.2.0",
+            "identity": manifest_identity(),
+            "hash": schema.hash,
             "shards": [ { "name": a.name, "hash": a.hash } ]
         })
         .to_string(),
@@ -466,6 +500,52 @@ fn corpus_shard_missing_from_identity_is_rejected() {
     let error = identity::verify_corpus_identity(dir.path(), &sample_identity(), &schema)
         .expect_err("missing shard");
     assert!(error.contains("missing from the published identity"), "{error}");
+}
+
+#[test]
+fn corpus_missing_corrupt_or_mixed_snapshot_is_rejected() {
+    let dir = TempDir::new("corpus-missing-manifest");
+    write_shard(dir.path(), "A.rureal.json", 1);
+    let schema = identity::collect_schema(dir.path()).expect("schema");
+    let error = identity::verify_corpus_identity(dir.path(), &sample_identity(), &schema)
+        .expect_err("missing manifest");
+    assert!(error.contains("missing schema identity"), "{error}");
+
+    let dir = TempDir::new("corpus-corrupt-manifest");
+    write_shard(dir.path(), "A.rureal.json", 1);
+    let schema = identity::collect_schema(dir.path()).expect("schema");
+    fs::write(dir.path().join(identity::SCHEMA_IDENTITY_FILE), b"{not json")
+        .expect("corrupt manifest");
+    let error = identity::verify_corpus_identity(dir.path(), &sample_identity(), &schema)
+        .expect_err("corrupt manifest");
+    assert!(error.contains("invalid JSON"), "{error}");
+
+    let dir = TempDir::new("corpus-mixed");
+    write_shard(dir.path(), "A.rureal.json", 1);
+    let mut mixed = json!({
+        "schemaVersion": rureal_codegen::SCHEMA_VERSION,
+        "irVersion": rureal_codegen::IR_VERSION,
+        "exporterVersion": "RurealGlue/0.2.0",
+        "engine": {
+            "version": "5.8.4",
+            "target": "RurealTemplateEditor",
+            "targetType": "Game",
+            "configuration": "Development",
+            "platform": "Win64",
+            "architecture": "x64",
+            "module": "Fixture"
+        },
+        "classes": [], "structs": [], "enums": []
+    });
+    fs::write(dir.path().join("B.rureal.json"), mixed.to_string()).expect("mixed shard");
+    let schema = identity::collect_schema(dir.path()).expect("schema");
+    write_manifest(dir.path(), &schema, manifest_identity());
+    let error = identity::verify_corpus_identity(dir.path(), &sample_identity(), &schema)
+        .expect_err("mixed identity");
+    assert!(error.contains("mixed reflection snapshot identity"), "{error}");
+    assert!(error.contains("targetType"), "{error}");
+    mixed = json!({});
+    let _ = mixed;
 }
 
 #[test]
@@ -834,6 +914,8 @@ fn temporary_fixture_validates_but_does_not_publish_either_receipt() {
     let reflection = root.join("Intermediate/Rureal/Reflection");
     fs::create_dir_all(&reflection).unwrap();
     write_shard(&reflection, "Probe.rureal.json", 1);
+    let schema = identity::collect_schema(&reflection).unwrap();
+    write_manifest(&reflection, &schema, manifest_identity());
     let target = root.join("Binaries/Win64/RurealTemplateEditor.target");
     let metadata = root.join(options.ubt_metadata.unwrap());
     let other = target.with_file_name("OtherEditor.target");

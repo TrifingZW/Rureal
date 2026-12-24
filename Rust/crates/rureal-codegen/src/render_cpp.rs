@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rureal_ir::{
     IR_VERSION, NominalKind, RurealSnapshot, SCHEMA_VERSION, TypeCapabilities, TypeDef, TypeKey,
@@ -15,6 +15,7 @@ use rureal_sys::SCRIPT_ABI_VERSION;
 use crate::fingerprint::{
     CODEGEN_VERSION, DESCRIPTOR_ABI_VERSION, HOST_ABI_VERSION, artifact_abi_fingerprint,
 };
+use crate::output::write_if_changed;
 
 /// 生成的目标级聚合文件与模块胶水文件共用的文件名。
 pub(crate) const GENERATED_GLUE_FILE: &str = "RurealGeneratedGlue.inl";
@@ -34,6 +35,7 @@ pub(crate) struct GlueShard {
     pub(crate) source: String,
     pub(crate) fingerprint: String,
     pub(crate) target: String,
+    pub(crate) target_type: String,
     pub(crate) module: String,
     pub(crate) types: Vec<GlueType>,
     pub(crate) external_paths: BTreeSet<String>,
@@ -46,6 +48,51 @@ pub(crate) struct RenderedGlueFile {
     pub(crate) content: String,
 }
 
+/// 标准导出布局 `.../Intermediate/Rureal/Reflection` 的胶水落到同级
+/// `.../Intermediate/Rureal/Generated`；其它布局（测试或自定义反射目录）落到
+/// `<reflection_dir>/Generated`，避免不同反射输入共享同一输出目录。
+pub(crate) fn generated_root(reflection_dir: &Path) -> PathBuf {
+    let standard_layout = reflection_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("Reflection"))
+        && reflection_dir
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("Rureal"))
+        && reflection_dir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("Intermediate"));
+    if standard_layout {
+        if let Some(parent) = reflection_dir.parent() {
+            return parent.join("Generated");
+        }
+    }
+    reflection_dir.join("Generated")
+}
+
+/// 写出目标聚合胶水与模块胶水；返回是否改写以及按路径排序的文件列表。
+pub(crate) fn write_outputs(
+    reflection_dir: &Path,
+    shards: &[GlueShard],
+    artifact_fingerprint: &str,
+) -> Result<(bool, Vec<String>), String> {
+    let glue_outputs = render_outputs(shards, artifact_fingerprint)?;
+    let generated_root = generated_root(reflection_dir);
+    let mut changed = false;
+    let mut generated_cpp_glue = Vec::with_capacity(glue_outputs.len());
+    for glue in &glue_outputs {
+        let path = generated_root.join(&glue.relative_path);
+        changed |= write_if_changed(&path, &glue.content)?;
+        generated_cpp_glue.push(path.display().to_string());
+    }
+    Ok((changed, generated_cpp_glue))
+}
+
 /// 从已验证快照提取 C++ 胶水数据；空引擎身份字段返回带来源的错误。
 pub(crate) fn extract_shard(
     source: &str,
@@ -53,6 +100,7 @@ pub(crate) fn extract_shard(
     snapshot: &RurealSnapshot,
 ) -> Result<GlueShard, String> {
     validate_engine_component(source, "target", &snapshot.engine.target)?;
+    validate_engine_component(source, "targetType", &snapshot.engine.target_type)?;
     validate_engine_component(source, "module", &snapshot.engine.module)?;
 
     let mut overrides = BTreeMap::new();
@@ -87,6 +135,7 @@ pub(crate) fn extract_shard(
         source: source.to_owned(),
         fingerprint: fingerprint.to_owned(),
         target: snapshot.engine.target.clone(),
+        target_type: snapshot.engine.target_type.clone(),
         module: snapshot.engine.module.clone(),
         types,
         external_paths,
@@ -103,8 +152,10 @@ pub(crate) fn render_outputs(
     let mut groups: BTreeMap<(String, String), GlueGroup> = BTreeMap::new();
     for shard in shards {
         validate_engine_component(&shard.source, "target", &shard.target)?;
+        validate_engine_component(&shard.source, "targetType", &shard.target_type)?;
         validate_engine_component(&shard.source, "module", &shard.module)?;
         let group = groups.entry((shard.target.clone(), shard.module.clone())).or_default();
+        group.target_type = shard.target_type.clone();
         group.shard_fingerprints.push(shard.fingerprint.clone());
         group.types.extend(shard.types.iter().cloned());
         group.external_paths.extend(shard.external_paths.iter().cloned());
@@ -116,8 +167,10 @@ pub(crate) fn render_outputs(
 
     let mut outputs = BTreeMap::<PathBuf, String>::new();
     let mut targets = BTreeMap::<String, Vec<(String, String)>>::new();
+    let mut target_types = BTreeMap::<String, String>::new();
 
     for ((target, module), mut group) in groups {
+        target_types.insert(target.clone(), group.target_type.clone());
         group.types.sort_by(|left, right| {
             left.path
                 .cmp(&right.path)
@@ -133,6 +186,7 @@ pub(crate) fn render_outputs(
         let content = render_module_file(
             &target,
             &module,
+            &group.target_type,
             artifact_fingerprint,
             &module_fingerprint,
             &group.types,
@@ -147,8 +201,9 @@ pub(crate) fn render_outputs(
 
     for (target, mut modules) in targets {
         modules.sort_by(|left, right| left.0.cmp(&right.0));
+        let target_type = target_types.get(&target).map(String::as_str).unwrap_or_default();
         let safe_target = encode_path_component(&target);
-        let content = render_target_aggregate(&target, artifact_fingerprint, &modules);
+        let content = render_target_aggregate(&target, target_type, artifact_fingerprint, &modules);
         outputs.insert(PathBuf::from(&safe_target).join(GENERATED_GLUE_FILE), content);
     }
 
@@ -164,6 +219,7 @@ pub(crate) fn render_outputs(
 #[derive(Default)]
 struct GlueGroup {
     shard_fingerprints: Vec<String>,
+    target_type: String,
     types: Vec<GlueType>,
     external_paths: BTreeSet<String>,
 }
@@ -171,6 +227,7 @@ struct GlueGroup {
 fn render_module_file(
     target: &str,
     module: &str,
+    target_type: &str,
     artifact_fingerprint: &str,
     module_fingerprint: &str,
     types: &[GlueType],
@@ -208,6 +265,12 @@ fn render_module_file(
         output,
         "    inline constexpr const char* TargetName = {};",
         cpp_string_literal(target)
+    )
+    .expect("write to String");
+    writeln!(
+        output,
+        "    inline constexpr const char* TargetType = {};",
+        cpp_string_literal(target_type)
     )
     .expect("write to String");
     writeln!(
@@ -419,6 +482,7 @@ fn render_module_file(
 
 fn render_target_aggregate(
     target: &str,
+    target_type: &str,
     artifact_fingerprint: &str,
     modules: &[(String, String)],
 ) -> String {
@@ -444,6 +508,12 @@ fn render_target_aggregate(
         output,
         "    inline constexpr const char* TargetName = {};",
         cpp_string_literal(target)
+    )
+    .expect("write to String");
+    writeln!(
+        output,
+        "    inline constexpr const char* TargetType = {};",
+        cpp_string_literal(target_type)
     )
     .expect("write to String");
     writeln!(
@@ -520,7 +590,7 @@ fn capability_bits(capabilities: TypeCapabilities) -> u32 {
 }
 
 /// 文件系统路径组件编码：保留 ASCII 字母数字、`_`、`-`，其余字节转 `%XX`。
-fn encode_path_component(component: &str) -> String {
+pub(crate) fn encode_path_component(component: &str) -> String {
     let mut encoded = String::with_capacity(component.len());
     for &byte in component.as_bytes() {
         if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' {
@@ -560,6 +630,27 @@ fn encode_preprocessor_hex(component: &str) -> String {
 }
 
 /// 生成双引号包裹的 C++ 字符串字面量，非可打印 ASCII 使用三位八进制转义。
+#[cfg(test)]
+mod tests {
+    use super::encode_path_component;
+
+    #[test]
+    fn path_component_encoding_matches_csharp_vectors() {
+        for (input, expected) in [
+            ("RurealExampleEditor", "RurealExampleEditor"),
+            ("My Target", "My%20Target"),
+            ("Módulo/名前", "M%C3%B3dulo%2F%E5%90%8D%E5%89%8D"),
+            ("a%b", "a%25b"),
+            ("", "%00"),
+            ("A_B-c9", "A_B-c9"),
+            ("x.y", "x%2Ey"),
+            ("😀", "%F0%9F%98%80"),
+        ] {
+            assert_eq!(encode_path_component(input), expected, "{input:?}");
+        }
+    }
+}
+
 fn cpp_string_literal(value: &str) -> String {
     let mut literal = String::with_capacity(value.len() + 2);
     literal.push('"');

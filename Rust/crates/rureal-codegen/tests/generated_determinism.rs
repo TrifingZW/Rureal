@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rureal_codegen::{IR_VERSION, SCHEMA_VERSION, generate};
+use rureal_codegen::{IR_VERSION, SCHEMA_VERSION, generate_split_files};
 use serde_json::{Value, json};
 
 use common::{
@@ -91,10 +91,13 @@ fn generation_is_byte_deterministic_and_order_independent() {
     let first = ScratchDirectory::new("first");
     fs::write(first.path().join("Fixture.rureal.json"), representative_shard(false).to_string())
         .expect("write first shard");
-    let first_output = first.path().join("generated.rs");
-    let report = generate(first.path(), &first_output).expect("first generation");
+    common::write_manifest(first.path());
+    let first_output = first.path().join("generated");
+    let (first_generated, report) =
+        common::generate_split_tree_with_report(first.path(), &first_output)
+            .expect("first generation");
     assert!(report.changed);
-    let first_source = fs::read_to_string(&first_output).expect("read first output");
+    let first_source = &first_generated.source;
     assert!(first_source.contains("pub struct UActorFixture"));
     assert!(first_source.contains("pub struct FItem"));
     assert!(first_source.contains("pub struct EKind"));
@@ -102,14 +105,18 @@ fn generation_is_byte_deterministic_and_order_independent() {
     let second = ScratchDirectory::new("second");
     fs::write(second.path().join("Fixture.rureal.json"), representative_shard(true).to_string())
         .expect("write second shard");
-    let second_output = second.path().join("generated.rs");
-    generate(second.path(), &second_output).expect("second generation");
-    let second_source = fs::read_to_string(&second_output).expect("read second output");
+    common::write_manifest(second.path());
+    let second_output = second.path().join("generated");
+    let (second_generated, _) =
+        common::generate_split_tree_with_report(second.path(), &second_output)
+            .expect("second generation");
+    let second_source = &second_generated.source;
     assert_eq!(first_source, second_source);
 
-    let repeat = generate(first.path(), &first_output).expect("repeat generation");
+    let (repeated, repeat) = common::generate_split_tree_with_report(first.path(), &first_output)
+        .expect("repeat generation");
     assert!(!repeat.changed);
-    assert_eq!(first_source, fs::read_to_string(&first_output).expect("read repeated output"));
+    assert_eq!(first_generated.files, repeated.files);
 }
 
 #[test]
@@ -123,9 +130,11 @@ fn rejects_incompatible_schema_version_without_writing_output() {
         shard["irVersion"] = json!(ir);
         fs::write(directory.path().join("Fixture.rureal.json"), shard.to_string())
             .expect("write incompatible shard");
-        let output = directory.path().join("generated.rs");
+        common::write_manifest(directory.path());
+        let output = directory.path().join("generated");
 
-        let error = generate(directory.path(), &output).expect_err("version mismatch must fail");
+        let error = generate_split_files(directory.path(), &output, &[])
+            .expect_err("version mismatch must fail");
         assert!(error.contains("incompatible reflection snapshot"), "{error}");
         assert!(error.contains("Fixture.rureal.json"), "{error}");
         assert!(!output.exists());
@@ -178,9 +187,11 @@ fn legacy_v2_snapshot_is_rejected() {
     });
     fs::write(directory.path().join("Legacy.rureal.json"), shard.to_string())
         .expect("write legacy shard");
-    let output = directory.path().join("generated.rs");
+    common::write_manifest(directory.path());
+    let output = directory.path().join("generated");
 
-    let error = generate(directory.path(), &output).expect_err("schema v2 must be rejected");
+    let error = generate_split_files(directory.path(), &output, &[])
+        .expect_err("schema v2 must be rejected");
     assert!(error.contains("Legacy.rureal.json"), "{error}");
     assert!(error.contains("[incompatible_version]"), "{error}");
     assert!(
@@ -204,8 +215,10 @@ fn validation_failures_report_source_type_member_and_code() {
     )]);
     fs::write(directory.path().join("Broken.rureal.json"), shard.to_string())
         .expect("write broken shard");
-    let output = directory.path().join("generated.rs");
-    let error = generate(directory.path(), &output).expect_err("unknown type reference must fail");
+    common::write_manifest(directory.path());
+    let output = directory.path().join("generated");
+    let error = generate_split_files(directory.path(), &output, &[])
+        .expect_err("unknown type reference must fail");
     assert!(error.contains("Broken.rureal.json"), "{error}");
     assert!(error.contains("unknown_type_reference"), "{error}");
     assert!(error.contains("/Script/Fixture.BrokenFixture"), "{error}");
@@ -217,8 +230,10 @@ fn validation_failures_report_source_type_member_and_code() {
     let shard = snapshot(vec![duplicate.clone(), duplicate]);
     fs::write(directory.path().join("Duplicate.rureal.json"), shard.to_string())
         .expect("write duplicate shard");
-    let output = directory.path().join("generated.rs");
-    let error = generate(directory.path(), &output).expect_err("duplicate path must fail");
+    common::write_manifest(directory.path());
+    let output = directory.path().join("generated");
+    let error =
+        generate_split_files(directory.path(), &output, &[]).expect_err("duplicate path must fail");
     assert!(error.contains("Duplicate.rureal.json"), "{error}");
     assert!(error.contains("duplicate_type_path"), "{error}");
     assert!(error.contains("/Script/Fixture.Duplicate"), "{error}");

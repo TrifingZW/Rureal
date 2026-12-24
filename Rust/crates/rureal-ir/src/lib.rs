@@ -7,18 +7,23 @@
 
 mod fingerprint;
 mod model;
+mod module_manifest;
 mod sha256;
 mod validate;
 
 pub use fingerprint::*;
 pub use model::*;
+pub use module_manifest::*;
 pub use validate::*;
 
 /// UHT exporter schema version understood by this crate.
-pub const SCHEMA_VERSION: u64 = 3;
+pub const SCHEMA_VERSION: u64 = 5;
 
 /// Semantic IR version carried by every snapshot.
-pub const IR_VERSION: u64 = 2;
+pub const IR_VERSION: u64 = 4;
+
+/// File name of the module ownership manifest emitted by the exporter.
+pub const MODULE_MANIFEST_FILE: &str = "RurealModules.json";
 
 /// Parse and validate a snapshot from JSON text.
 ///

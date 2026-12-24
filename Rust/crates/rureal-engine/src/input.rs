@@ -46,6 +46,216 @@ impl EInputActionValueType {
             _ => None,
         }
     }
+
+    /// 由底层字节解析；未知判别值返回 `None`。
+    pub const fn try_from_raw(raw: u8) -> Option<Self> {
+        Self::from_i32(raw as i32)
+    }
+
+    /// 底层判别值；与生成调用约定的 `raw()` 对齐。
+    pub const fn raw(self) -> u8 {
+        self as u8
+    }
+}
+
+fn unknown_value_type(raw: i64) -> rureal_core::ScriptError {
+    rureal_core::ScriptError::new(rureal_core::ScriptErrorCode::ConversionFailed)
+        .with_context("unknown EInputActionValueType discriminant")
+        .with_types("/Script/EnhancedInput.EInputActionValueType", raw.to_string())
+}
+
+impl rureal_core::script::types::__generated::Sealed for EInputActionValueType {}
+impl rureal_core::script::types::__generated::ShapeProvider for EInputActionValueType {
+    const SHAPE: rureal_core::script::types::ScriptShape =
+        rureal_core::script::types::ScriptShape::enumeration(
+            "/Script/EnhancedInput.EInputActionValueType",
+            rureal_core::script::types::ScalarKind::Uint8,
+            false,
+        );
+}
+
+impl rureal_core::script::types::ScriptType for EInputActionValueType {
+    const PATH: &'static str = "/Script/EnhancedInput.EInputActionValueType";
+    type Ffi = EInputActionValueType;
+}
+
+// SAFETY: the handwritten enum is a `repr(u8)` closed set; slot writes delegate to `u8`
+// and unknown discriminants are rejected instead of being coerced into a variant.
+unsafe impl rureal_core::script::types::ScriptFfi for EInputActionValueType {
+    fn ffi_type() -> rureal_core::script::types::FfiType {
+        <u8 as rureal_core::script::types::ScriptFfi>::ffi_type()
+    }
+
+    fn encoded_size(&self) -> usize {
+        <u8 as rureal_core::script::types::ScriptFfi>::encoded_size(&self.raw())
+    }
+
+    unsafe fn from_ptr(
+        ptr: *const core::ffi::c_void,
+        ctx: &rureal_core::script::types::CallContext,
+    ) -> rureal_core::ScriptResult<Self> {
+        let raw = unsafe { <u8 as rureal_core::script::types::ScriptFfi>::from_ptr(ptr, ctx)? };
+        Self::try_from_raw(raw).ok_or_else(|| unknown_value_type(raw as i64))
+    }
+
+    unsafe fn into_ptr(
+        self,
+        ptr: *mut core::ffi::c_void,
+        ctx: &rureal_core::script::types::CallContext,
+    ) -> rureal_core::ScriptResult<()> {
+        unsafe {
+            <u8 as rureal_core::script::types::ScriptFfi>::into_ptr(self.raw(), ptr, ctx)
+        }
+    }
+
+    unsafe fn clone_to_ptr(
+        &self,
+        ptr: *mut core::ffi::c_void,
+        ctx: &rureal_core::script::types::CallContext,
+    ) -> rureal_core::ScriptResult<()> {
+        unsafe {
+            <u8 as rureal_core::script::types::ScriptFfi>::clone_to_ptr(&self.raw(), ptr, ctx)
+        }
+    }
+}
+
+impl rureal_core::script::types::ToScript for EInputActionValueType {
+    fn to_script(&self) -> rureal_core::ScriptResult<Self::Ffi> {
+        Ok(*self)
+    }
+}
+
+impl rureal_core::script::types::FromScript for EInputActionValueType {
+    fn from_script(ffi: Self::Ffi) -> rureal_core::ScriptResult<Self> {
+        Ok(ffi)
+    }
+}
+
+impl rureal_core::script::types::ScriptArg for EInputActionValueType {
+    type Repr<'a> = EInputActionValueType where Self: 'a;
+
+    fn as_arg<'a>(&'a self) -> rureal_core::ScriptResult<Self::Repr<'a>> {
+        Ok(*self)
+    }
+}
+
+impl rureal_core::script::types::ScriptReturn for EInputActionValueType {
+    fn into_return(self) -> rureal_core::ScriptResult<Self::Ffi> {
+        Ok(self)
+    }
+}
+
+impl rureal_core::script::types::ScriptFrameValue for EInputActionValueType {
+    fn check_frame_shape(
+        shape: &rureal_core::script::types::ScriptShape,
+    ) -> rureal_core::ScriptResult<()> {
+        rureal_core::script::types::expect_enum_shape::<Self>(shape)
+    }
+
+    fn write_frame_arg(
+        &self,
+        call: &mut rureal_core::engine::CallBuffer,
+        _index: usize,
+        offset: i32,
+        shape: &rureal_core::script::types::ScriptShape,
+        _direction: u8,
+    ) -> rureal_core::ScriptResult<()> {
+        let ffi = <Self as rureal_core::script::types::ScriptArg>::as_arg(self)?;
+        rureal_core::script::types::validate_ffi_shape(&ffi, shape)?;
+        rureal_core::script::types::write_enum_host_slot(call, offset, ffi.raw() as i64, shape)
+    }
+
+    fn read_frame_out(
+        call: &rureal_core::engine::CallBuffer,
+        _index: usize,
+        offset: i32,
+        shape: &rureal_core::script::types::ScriptShape,
+    ) -> rureal_core::ScriptResult<Self> {
+        let raw = rureal_core::script::types::read_enum_host_slot(call, offset, shape)?;
+        let value = Self::from_i32(raw as i32).ok_or_else(|| unknown_value_type(raw))?;
+        <Self as rureal_core::script::types::FromScript>::from_script(value)
+    }
+
+    fn read_frame_return(
+        call: &rureal_core::engine::CallBuffer,
+        layout: &rureal_core::engine::FunctionLayout,
+        shape: &rureal_core::script::types::ScriptShape,
+    ) -> rureal_core::ScriptResult<Self> {
+        let raw =
+            rureal_core::script::types::read_enum_return_host_slot(call, layout, shape)?;
+        let value = Self::from_i32(raw as i32).ok_or_else(|| unknown_value_type(raw))?;
+        <Self as rureal_core::script::types::FromScript>::from_script(value)
+    }
+
+    fn to_frame_raw_value(
+        &self,
+        shape: &rureal_core::script::types::ScriptShape,
+    ) -> rureal_core::ScriptResult<rureal_core::script::types::ScriptFrameRawValue> {
+        rureal_core::script::types::enum_frame_raw_value(self.raw() as i64, shape)
+    }
+}
+
+impl rureal_core::script::value::ScriptEnum for EInputActionValueType {
+    fn from_i64(value: i64) -> Option<Self> {
+        i32::try_from(value).ok().and_then(Self::from_i32)
+    }
+
+    fn as_i64(&self) -> i64 {
+        self.raw() as i64
+    }
+
+    fn default_value() -> Self {
+        Self::Boolean
+    }
+}
+
+impl rureal_core::script::value::RurealValue for EInputActionValueType {
+    const KIND: u32 = sys::SCRIPT_TYPE_ENUM;
+
+    fn read_property(
+        object_id: u64,
+        path: &rureal_core::script::value::Path,
+    ) -> Self {
+        let bits = rureal_core::handle::get_element_bits_path(object_id, path, Self::KIND);
+        Self::try_from_raw(bits as u8).unwrap_or_default()
+    }
+
+    fn try_read_property(
+        object_id: u64,
+        path: &rureal_core::script::value::Path,
+    ) -> Option<Self> {
+        let bits = rureal_core::handle::try_get_element_bits_path(object_id, path, Self::KIND)?;
+        Self::try_from_raw(bits as u8)
+    }
+
+    fn write_property(
+        &self,
+        object_id: u64,
+        path: &rureal_core::script::value::Path,
+    ) {
+        let _ = rureal_core::handle::set_element_bits_path(
+            object_id,
+            path,
+            Self::KIND,
+            self.raw() as i64 as u64,
+        );
+    }
+
+    fn encode_property_value(
+        &self,
+        encoder: &mut rureal_core::script::value::PropertyValueEncoder,
+    ) -> bool {
+        rureal_core::handle::encode_leaf_value(encoder, self)
+    }
+}
+
+impl rureal_core::script::value::ToOwnedScriptValue for EInputActionValueType {
+    fn to_owned_script_value(&self) -> rureal_core::script::value::OwnedScriptValue {
+        rureal_core::script::value::OwnedScriptValue::number_bits(
+            sys::SCRIPT_TYPE_ENUM,
+            self.raw() as i64 as u64,
+        )
+    }
 }
 
 /// 反射的 Unreal `FInputActionValue`。
@@ -361,6 +571,31 @@ mod tests {
         assert_eq!(value.magnitude_squared(), 25.0);
         assert_eq!((value + value).as_axis2d(), (6.0, 8.0));
         assert_eq!((value * 2.0).as_axis2d(), (6.0, 8.0));
+    }
+
+    #[test]
+    fn enum_conversion_rejects_unknown_and_round_trips_known_values() {
+        use rureal_core::script::value::ScriptEnum;
+
+        assert_eq!(EInputActionValueType::from_i32(0), Some(EInputActionValueType::Boolean));
+        assert_eq!(EInputActionValueType::from_i32(3), Some(EInputActionValueType::Axis3D));
+        assert_eq!(EInputActionValueType::from_i32(-1), None);
+        assert_eq!(EInputActionValueType::from_i32(4), None);
+        assert_eq!(EInputActionValueType::try_from_raw(9), None);
+        assert_eq!(EInputActionValueType::Axis2D.raw(), 2);
+
+        assert_eq!(
+            <EInputActionValueType as ScriptEnum>::from_i64(1),
+            Some(EInputActionValueType::Axis1D)
+        );
+        assert_eq!(<EInputActionValueType as ScriptEnum>::from_i64(4), None);
+        assert_eq!(<EInputActionValueType as ScriptEnum>::from_i64(i64::from(u8::MAX) + 1), None);
+        assert_eq!(<EInputActionValueType as ScriptEnum>::from_i64(-1), None);
+        assert_eq!(<EInputActionValueType as ScriptEnum>::as_i64(&EInputActionValueType::Axis3D), 3);
+        assert_eq!(
+            <EInputActionValueType as ScriptEnum>::default_value(),
+            EInputActionValueType::Boolean
+        );
     }
 
     #[test]

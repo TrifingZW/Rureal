@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rureal_codegen::{
     CODEGEN_VERSION, DESCRIPTOR_ABI_VERSION, HOST_ABI_VERSION, IR_VERSION, SCHEMA_VERSION,
-    abi_fingerprint_inputs, artifact_abi_fingerprint, generate, snapshot_abi_fingerprint,
+    abi_fingerprint_inputs, artifact_abi_fingerprint, generate_split_files,
+    snapshot_abi_fingerprint,
 };
 use rureal_ir::{AbiFingerprintInputs, TypeDef, parse_snapshot};
 use serde_json::{Value, json};
@@ -139,15 +140,17 @@ fn matching_snapshot_fingerprint_succeeds_and_is_embedded() {
     let directory = ScratchDirectory::new("matching");
     fs::write(directory.path().join("Fixture.rureal.json"), accepted.to_string())
         .expect("write matching shard");
-    let output = directory.path().join("generated.rs");
-    let report = generate(directory.path(), &output).expect("matching fingerprint succeeds");
+    common::write_manifest(directory.path());
+    let output = directory.path().join("generated");
+    let (generated, report) = common::generate_split_tree_with_report(directory.path(), &output)
+        .expect("matching fingerprint succeeds");
 
     assert_eq!(report.abi_fingerprint, computed);
     assert_eq!(report.shard_fingerprints.len(), 1);
     assert_eq!(report.shard_fingerprints[0].fingerprint, computed);
     assert!(report.shard_fingerprints[0].source.ends_with("Fixture.rureal.json"));
 
-    let source = fs::read_to_string(&output).expect("read output");
+    let source = &generated.source;
     assert_eq!(extract_fingerprint(&source), computed);
     for expected in [
         format!("pub const RUREAL_CODEGEN_VERSION: &str = {CODEGEN_VERSION:?};"),
@@ -168,12 +171,14 @@ fn missing_snapshot_fingerprint_is_computed_and_embedded() {
     let directory = ScratchDirectory::new("missing");
     fs::write(directory.path().join("Fixture.rureal.json"), base.to_string())
         .expect("write shard without fingerprint");
-    let output = directory.path().join("generated.rs");
-    let report = generate(directory.path(), &output).expect("missing fingerprint succeeds");
+    common::write_manifest(directory.path());
+    let output = directory.path().join("generated");
+    let (generated, report) = common::generate_split_tree_with_report(directory.path(), &output)
+        .expect("missing fingerprint succeeds");
 
     assert_eq!(report.abi_fingerprint, computed);
     assert!(computed.starts_with("sha256:"));
-    let source = fs::read_to_string(&output).expect("read output");
+    let source = &generated.source;
     assert_eq!(extract_fingerprint(&source), computed);
 }
 
@@ -188,8 +193,10 @@ fn mismatched_snapshot_fingerprint_is_rejected_without_writing_output() {
     let directory = ScratchDirectory::new("mismatch");
     fs::write(directory.path().join("Fixture.rureal.json"), rejected.to_string())
         .expect("write mismatched shard");
-    let output = directory.path().join("generated.rs");
-    let error = generate(directory.path(), &output).expect_err("mismatch must fail");
+    common::write_manifest(directory.path());
+    let output = directory.path().join("generated");
+    let error =
+        generate_split_files(directory.path(), &output, &[]).expect_err("mismatch must fail");
 
     assert!(error.contains("Fixture.rureal.json"), "{error}");
     assert!(error.contains("[abi_fingerprint_mismatch]"), "{error}");
@@ -205,38 +212,47 @@ fn generated_artifact_fingerprint_is_deterministic_and_tracks_input_changes() {
     let first_directory = ScratchDirectory::new("artifact-first");
     fs::write(first_directory.path().join("Fixture.rureal.json"), shard(Vec::new()).to_string())
         .expect("write first shard");
-    let first_output = first_directory.path().join("generated.rs");
-    let first_report = generate(first_directory.path(), &first_output).expect("first generation");
-    let first_source = fs::read_to_string(&first_output).expect("read first output");
+    common::write_manifest(first_directory.path());
+    let first_output = first_directory.path().join("generated");
+    let (first_generated, first_report) =
+        common::generate_split_tree_with_report(first_directory.path(), &first_output)
+            .expect("first generation");
+    let first_source = &first_generated.source;
 
-    let repeat = generate(first_directory.path(), &first_output).expect("repeat generation");
+    let (repeated, repeat) =
+        common::generate_split_tree_with_report(first_directory.path(), &first_output)
+            .expect("repeat generation");
     assert!(!repeat.changed);
     assert_eq!(first_report.abi_fingerprint, repeat.abi_fingerprint);
-    assert_eq!(first_source, fs::read_to_string(&first_output).expect("read repeated output"));
+    assert_eq!(first_generated.files, repeated.files);
 
     let mut changed = shard(Vec::new());
     changed["types"][0]["properties"][0]["name"] = json!("Mana");
     let second_directory = ScratchDirectory::new("artifact-second");
     fs::write(second_directory.path().join("Fixture.rureal.json"), changed.to_string())
         .expect("write changed shard");
-    let second_output = second_directory.path().join("generated.rs");
-    let second_report =
-        generate(second_directory.path(), &second_output).expect("second generation");
-    let second_source = fs::read_to_string(&second_output).expect("read second output");
+    common::write_manifest(second_directory.path());
+    let second_output = second_directory.path().join("generated");
+    let (second_generated, second_report) =
+        common::generate_split_tree_with_report(second_directory.path(), &second_output)
+            .expect("second generation");
+    let second_source = &second_generated.source;
 
     assert_ne!(first_report.abi_fingerprint, second_report.abi_fingerprint);
-    assert_ne!(extract_fingerprint(&first_source), extract_fingerprint(&second_source));
+    assert_ne!(extract_fingerprint(first_source), extract_fingerprint(second_source));
 }
 
 #[test]
 fn multiple_shards_validate_per_source_and_combine_artifact_fingerprint() {
     let first = shard(Vec::new());
-    let second = snapshot(vec![class(
+    let mut second = snapshot(vec![class(
         "UOtherFixture",
         "/Script/Other.UOtherFixture",
         vec![property("Value", scalar("Int32"))],
         Vec::new(),
     )]);
+    second["engine"]["module"] = json!("Other");
+    let _ = &second;
     let first_fingerprint = snapshot_abi_fingerprint(&parse("A.rureal.json", &first)).unwrap();
     let second_fingerprint = snapshot_abi_fingerprint(&parse("B.rureal.json", &second)).unwrap();
     assert_eq!(
@@ -251,8 +267,10 @@ fn multiple_shards_validate_per_source_and_combine_artifact_fingerprint() {
         .expect("write first shard");
     fs::write(directory.path().join("B.rureal.json"), second.to_string())
         .expect("write second shard");
-    let output = directory.path().join("generated.rs");
-    let report = generate(directory.path(), &output).expect("multi-shard generation");
+    common::write_manifest(directory.path());
+    let output = directory.path().join("generated");
+    let (generated, report) = common::generate_split_tree_with_report(directory.path(), &output)
+        .expect("multi-shard generation");
 
     assert_eq!(report.shard_fingerprints.len(), 2);
     assert!(report.shard_fingerprints[0].source.ends_with("A.rureal.json"));
@@ -261,8 +279,8 @@ fn multiple_shards_validate_per_source_and_combine_artifact_fingerprint() {
     assert_eq!(report.shard_fingerprints[1].fingerprint, second_fingerprint);
     assert_eq!(report.abi_fingerprint, expected_artifact);
     assert_ne!(report.abi_fingerprint, first_fingerprint);
-    let source = fs::read_to_string(&output).expect("read output");
-    assert_eq!(extract_fingerprint(&source), expected_artifact);
+    let source = &generated.source;
+    assert_eq!(extract_fingerprint(source), expected_artifact);
 
     let mismatch_directory = ScratchDirectory::new("multi-mismatch");
     fs::write(mismatch_directory.path().join("A.rureal.json"), first.to_string())
@@ -271,9 +289,10 @@ fn multiple_shards_validate_per_source_and_combine_artifact_fingerprint() {
     bad_second["abiFingerprint"] = json!("sha256:deadbeef");
     fs::write(mismatch_directory.path().join("B.rureal.json"), bad_second.to_string())
         .expect("write mismatched second shard");
-    let mismatch_output = mismatch_directory.path().join("generated.rs");
-    let error =
-        generate(mismatch_directory.path(), &mismatch_output).expect_err("mismatched shard fails");
+    common::write_manifest(mismatch_directory.path());
+    let mismatch_output = mismatch_directory.path().join("generated");
+    let error = generate_split_files(mismatch_directory.path(), &mismatch_output, &[])
+        .expect_err("mismatched shard fails");
     assert!(error.contains("B.rureal.json"), "{error}");
     assert!(error.contains("expected sha256:deadbeef"), "{error}");
     assert!(error.contains(&second_fingerprint), "{error}");
@@ -304,9 +323,11 @@ fn legacy_v2_snapshot_is_rejected_without_writing_output() {
     });
     fs::write(directory.path().join("Legacy.rureal.json"), legacy.to_string())
         .expect("write legacy shard");
-    let output = directory.path().join("generated.rs");
+    common::write_manifest(directory.path());
+    let output = directory.path().join("generated");
 
-    let error = generate(directory.path(), &output).expect_err("schema v2 must be rejected");
+    let error = generate_split_files(directory.path(), &output, &[])
+        .expect_err("schema v2 must be rejected");
     assert!(error.contains("Legacy.rureal.json"), "{error}");
     assert!(error.contains("[incompatible_version]"), "{error}");
     assert!(

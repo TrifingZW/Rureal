@@ -42,6 +42,7 @@ pub struct RurealSnapshot {
 pub struct EngineIdentity {
     pub version: String,
     pub target: String,
+    pub target_type: String,
     pub configuration: String,
     pub platform: String,
     pub architecture: String,
@@ -78,6 +79,17 @@ pub enum ExternalOrigin {
     Dynamic,
 }
 
+/// Stable reason why a referenced type is not defined inside this snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExternalReasonCode {
+    /// The type is declared by another module that was exported in the same session.
+    ExportedInOtherModule,
+    /// The referenced UHT declaration was not part of this export session.
+    NotInUhtSession,
+    /// The referenced UHT type has no engine reflection name to export under.
+    UnnamedDeclaration,
+}
+
 /// Explicit declaration of a type referenced by this snapshot but not defined inside it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -85,8 +97,49 @@ pub struct ExternalTypeDef {
     pub key: TypeKey,
     pub kind: NominalKind,
     pub origin: ExternalOrigin,
+    pub reason_code: ExternalReasonCode,
     pub reason: String,
     pub capabilities: TypeCapabilities,
+}
+
+/// Binding outcome assigned by the exporter's safety analysis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BindingStatus {
+    /// The declaration can participate in generated bindings.
+    Generated,
+    /// The declaration is retained as metadata only and must not be bound by value.
+    MetadataOnly,
+}
+
+/// Binding status and stable reason for a declaration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BindingInfo {
+    pub status: BindingStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl BindingInfo {
+    /// Generated declarations carry no unbound reason.
+    pub fn generated() -> Self {
+        Self {
+            status: BindingStatus::Generated,
+            reason_code: None,
+            reason: None,
+        }
+    }
+
+    /// Metadata-only declarations must explain why binding is unavailable.
+    pub fn metadata_only(code: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            status: BindingStatus::MetadataOnly,
+            reason_code: Some(code.into()),
+            reason: Some(reason.into()),
+        }
+    }
 }
 
 /// Explicit capabilities of a nominal type.
@@ -126,6 +179,8 @@ impl TypeCapabilities {
     /// Default capabilities derived from a nominal type kind when no manifest override exists.
     pub const fn for_kind(kind: NominalKind) -> Self {
         match kind {
+            // Explicit layout proof decides struct by-value capability; callers
+            // with a metadata-only binding must use `none()` instead.
             NominalKind::Struct => Self {
                 hashable: false,
                 value_param: true,
@@ -186,6 +241,12 @@ pub enum TypeDef {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ClassDef {
     pub key: TypeKey,
+    /// Owning UHT module short name; must match the snapshot engine module.
+    pub module: String,
+    /// UHT package source name that declared this type.
+    pub package: String,
+    /// Export and binding outcome of this declaration.
+    pub binding: BindingInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_name: Option<String>,
     #[serde(default, rename = "super", skip_serializing_if = "Option::is_none")]
@@ -207,6 +268,12 @@ pub struct ClassDef {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StructDef {
     pub key: TypeKey,
+    /// Owning UHT module short name; must match the snapshot engine module.
+    pub module: String,
+    /// UHT package source name that declared this type.
+    pub package: String,
+    /// Export and binding outcome of this declaration.
+    pub binding: BindingInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -224,6 +291,12 @@ pub struct StructDef {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnumDef {
     pub key: TypeKey,
+    /// Owning UHT module short name; must match the snapshot engine module.
+    pub module: String,
+    /// UHT package source name that declared this type.
+    pub package: String,
+    /// Export and binding outcome of this declaration.
+    pub binding: BindingInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_name: Option<String>,
     pub underlying: IntegerWidth,
@@ -240,6 +313,12 @@ pub struct EnumDef {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InterfaceDef {
     pub key: TypeKey,
+    /// Owning UHT module short name; must match the snapshot engine module.
+    pub module: String,
+    /// UHT package source name that declared this type.
+    pub package: String,
+    /// Export and binding outcome of this declaration.
+    pub binding: BindingInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -253,6 +332,12 @@ pub struct InterfaceDef {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DelegateDef {
     pub key: TypeKey,
+    /// Owning UHT module short name; must match the snapshot engine module.
+    pub module: String,
+    /// UHT package source name that declared this type.
+    pub package: String,
+    /// Export and binding outcome of this declaration.
+    pub binding: BindingInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_name: Option<String>,
     #[serde(rename = "delegateKind")]
@@ -270,6 +355,12 @@ pub struct DelegateDef {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BuiltinDef {
     pub key: TypeKey,
+    /// Owning UHT module short name; must match the snapshot engine module.
+    pub module: String,
+    /// UHT package source name that declared this type.
+    pub package: String,
+    /// Export and binding outcome of this declaration.
+    pub binding: BindingInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_name: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -657,6 +748,58 @@ pub enum DiagnosticSeverity {
     Error,
     Warning,
     Info,
+}
+
+/// UHT module classification, matching EpicGames.Core `UHTModuleType`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ModuleType {
+    Program,
+    EngineRuntime,
+    EngineUncooked,
+    EngineDeveloper,
+    EngineEditor,
+    EngineThirdParty,
+    GameRuntime,
+    GameUncooked,
+    GameDeveloper,
+    GameEditor,
+    GameThirdParty,
+}
+
+/// Engine and target identity shared by all exports in one session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CorpusIdentity {
+    pub version: String,
+    pub target: String,
+    pub target_type: String,
+    pub configuration: String,
+    pub platform: String,
+    pub architecture: String,
+}
+
+/// One UHT module recorded in `RurealModules.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModuleDeclaration {
+    pub name: String,
+    pub module_type: ModuleType,
+    pub is_part_of_engine: bool,
+    pub packages: Vec<String>,
+    pub empty: bool,
+    pub shard: String,
+    pub hash: String,
+}
+
+/// Complete module ownership manifest emitted alongside the schema manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModuleManifest {
+    pub schema_version: u64,
+    pub ir_version: u64,
+    pub exporter_version: String,
+    pub identity: CorpusIdentity,
+    pub modules: Vec<ModuleDeclaration>,
 }
 
 const fn is_zero(value: &u32) -> bool {

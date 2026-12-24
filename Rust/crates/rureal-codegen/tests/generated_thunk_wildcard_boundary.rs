@@ -16,7 +16,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rureal_codegen::generate;
 use serde_json::json;
 
 use common::{
@@ -231,9 +230,11 @@ fn concrete_thunk_and_wildcard_signatures_stay_out_of_generated_frames() {
     ]);
     fs::write(directory.0.join("ThunkBoundary.rureal.json"), shard.to_string())
         .expect("write thunk boundary shard");
-    let output = directory.0.join("generated.rs");
-    let report = generate(&directory.0, &output).expect("generate thunk boundary bindings");
-    let source = fs::read_to_string(output).expect("read generated thunk boundary bindings");
+    common::write_manifest(&directory.0);
+    let output = directory.0.join("generated");
+    let (generated, report) = common::generate_split_tree_with_report(&directory.0, &output)
+        .expect("generate thunk boundary bindings");
+    let source = &generated.source;
 
     // Ordinary entries keep exactly one typed dispatch and their Option wrapper.
     let ordinary = [

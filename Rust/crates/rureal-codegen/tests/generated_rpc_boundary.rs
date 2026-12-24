@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rureal_codegen::generate;
+use rureal_codegen::generate_split_files;
 use serde_json::json;
 
 use common::{
@@ -199,9 +199,11 @@ fn rpc_returns_and_out_parameters_never_become_local_calls() {
     )]);
     fs::write(directory.0.join("RpcBoundary.rureal.json"), shard.to_string())
         .expect("write RPC boundary shard");
-    let output = directory.0.join("generated.rs");
-    let report = generate(&directory.0, &output).expect("generate RPC boundary bindings");
-    let source = fs::read_to_string(output).expect("read generated RPC boundary bindings");
+    common::write_manifest(&directory.0);
+    let output = directory.0.join("generated");
+    let (generated, report) = common::generate_split_tree_with_report(&directory.0, &output)
+        .expect("generate RPC boundary bindings");
+    let source = &generated.source;
 
     // Every accepted entry keeps its typed signature and the RPC dispatch path.
     // `SendValidated` is the control for `RejectsValidate_Validate`: the same
@@ -367,8 +369,10 @@ fn invalid_rpc_signatures_are_rejected_by_ir_validation() {
     )]);
     fs::write(directory.0.join("InvalidRpc.rureal.json"), shard.to_string())
         .expect("write invalid RPC shard");
-    let output = directory.0.join("generated.rs");
-    let error = generate(&directory.0, &output).expect_err("invalid RPC signatures must fail");
+    common::write_manifest(&directory.0);
+    let output = directory.0.join("generated");
+    let error = generate_split_files(&directory.0, &output, &[])
+        .expect_err("invalid RPC signatures must fail");
     assert!(error.contains("InvalidRpc.rureal.json"), "{error}");
     assert!(error.contains("/Script/RurealFixture.InvalidRpcBoundary"), "{error}");
     assert!(error.contains("rpc_return_conflict"), "{error}");

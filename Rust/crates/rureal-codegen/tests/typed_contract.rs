@@ -6,8 +6,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rureal_codegen::compile_fixture::compile_module;
-use rureal_codegen::generate;
 use serde_json::Value;
 
 use common::{
@@ -34,12 +32,12 @@ impl Scratch {
         Self(directory)
     }
 
-    fn render(&self, types: Vec<Value>) -> String {
+    fn render(&self, types: Vec<Value>) -> common::GeneratedTree {
         let input = self.0.join("Contract.rureal.json");
         fs::write(&input, snapshot(types).to_string()).expect("write snapshot");
-        let output = self.0.join("generated.rs");
-        generate(&self.0, &output).expect("generate contract fixture");
-        fs::read_to_string(output).expect("read generated source")
+        common::write_manifest(&self.0);
+        let output = self.0.join("generated");
+        common::generate_split_tree(&self.0, &output).expect("generate contract fixture")
     }
 }
 
@@ -221,5 +219,5 @@ pub fn __rureal_contract_runtime_checks() {
 }
 "#,
     );
-    compile_module(&checked).expect("typed contract fixture compiles");
+    checked.compile().expect("typed contract fixture compiles");
 }

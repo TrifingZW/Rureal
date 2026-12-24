@@ -65,15 +65,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rureal-engine"
-version = "0.1.0"
-dependencies = [
- "rureal-codegen",
- "rureal-core",
- "rureal-sys",
-]
-
-[[package]]
 name = "rureal-ir"
 version = "0.1.0"
 dependencies = [
