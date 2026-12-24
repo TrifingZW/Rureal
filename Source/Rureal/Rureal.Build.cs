@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
-using System.Text.Json;
+using EpicGames.Core;
 using UnrealBuildTool;
 
 /// <summary>Rureal 运行时模块的构建规则。</summary>
@@ -97,7 +97,7 @@ public class Rureal : ModuleRules
 	        Request["bindingsWorkspace"] = Path.IsPathRooted(BindingsWorkspace)
 	            ? Path.GetFullPath(BindingsWorkspace)
 	            : Path.Combine(ProjectDirectory, BindingsWorkspace);
-	        string Json = JsonSerializer.Serialize(Request, new JsonSerializerOptions { WriteIndented = true }) + "\n";
+	        string Json = SerializeRequest(Request);
 	        byte[] Content = Encoding.UTF8.GetBytes(Json);
 	        if (File.Exists(RequestPath) && File.ReadAllBytes(RequestPath).AsSpan().SequenceEqual(Content))
 	        {
@@ -122,6 +122,27 @@ public class Rureal : ModuleRules
 	            }
 	        }
 	        ExternalDependencies.Add(RequestPath);
+	    }
+
+	    // 规则程序集是在 UBT 进程内动态编译并加载的：直接引用 System.Text.Json 会
+	    // 把编译时解析到的程序集版本（例如本机全局 .NET 11 提供的 11.0.0.0）写进规则
+	    // 程序集，而 UBT 运行在自带的 .NET 10 运行时上，加载时找不到该版本。
+	    // 这里改用 UBT 自带、与运行时同版本的 EpicGames.Core.JsonWriter。
+	    private static string SerializeRequest(Dictionary<string, string> Request)
+	    {
+	        using StringWriter Buffer = new();
+	        Buffer.NewLine = "\n";
+	        using (JsonWriter Writer = new(Buffer, leaveOpen: true))
+	        {
+	            Writer.WriteObjectStart();
+	            foreach (KeyValuePair<string, string> Entry in Request)
+	            {
+	                Writer.WriteValue(Entry.Key, Entry.Value);
+	            }
+	            Writer.WriteObjectEnd();
+	        }
+	        Buffer.Write('\n');
+	        return Buffer.ToString();
 	    }
 
 	    private const string GeneratedMarkerFileName = ".rureal-generated";
