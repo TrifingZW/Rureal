@@ -145,6 +145,12 @@ namespace Rureal::Internal
 		{
 			Field->SetMetaData(TEXT("ToolTip"), *ToolTip);
 		}
+#else
+		(void)Field;
+		(void)DisplayName;
+		(void)Category;
+		(void)ToolTip;
+		(void)bBlueprintType;
 #endif
 	}
 
@@ -164,6 +170,10 @@ namespace Rureal::Internal
 		{
 			Field->SetMetaData(TEXT("ToolTip"), *ToolTip);
 		}
+#else
+		(void)Field;
+		(void)Category;
+		(void)ToolTip;
 #endif
 	}
 
@@ -1071,85 +1081,6 @@ namespace Rureal::Internal
 			return true;
 		default:
 			return TypeTreeContainsContainer(Type->Inner) || TypeTreeContainsContainer(Type->Key);
-		}
-	}
-
-	/** 向一个已初始化的属性存储槽应用标量或字符串默认值。 */
-	void ApplyScriptDefault(
-		FProperty* Property,
-		uint8* Data,
-		double DefaultValue,
-		const ANSICHAR* DefaultString)
-	{
-		if (Property == nullptr || Data == nullptr)
-		{
-			return;
-		}
-
-		if (FIntProperty* IntProperty = CastField<FIntProperty>(Property))
-		{
-			IntProperty->SetPropertyValue(Data, static_cast<int32>(DefaultValue));
-		}
-		else if (FUInt32Property* UInt32Property = CastField<FUInt32Property>(Property))
-		{
-			UInt32Property->SetPropertyValue(Data, static_cast<uint32>(DefaultValue));
-		}
-		else if (FFloatProperty* FloatProperty = CastField<FFloatProperty>(Property))
-		{
-			FloatProperty->SetPropertyValue(Data, static_cast<float>(DefaultValue));
-		}
-		else if (FDoubleProperty* DoubleProperty = CastField<FDoubleProperty>(Property))
-		{
-			DoubleProperty->SetPropertyValue(Data, DefaultValue);
-		}
-		else if (FBoolProperty* BoolProperty = CastField<FBoolProperty>(Property))
-		{
-			BoolProperty->SetPropertyValue(Data, DefaultValue != 0.0);
-		}
-		else if (FByteProperty* ByteProperty = CastField<FByteProperty>(Property))
-		{
-			ByteProperty->SetPropertyValue(Data, static_cast<uint8>(DefaultValue));
-		}
-		else if (FInt64Property* Int64Property = CastField<FInt64Property>(Property))
-		{
-			Int64Property->SetPropertyValue(Data, static_cast<int64>(DefaultValue));
-		}
-		else if (FUInt64Property* UInt64Property = CastField<FUInt64Property>(Property))
-		{
-			UInt64Property->SetPropertyValue(Data, static_cast<uint64>(DefaultValue));
-		}
-		else if (FInt16Property* Int16Property = CastField<FInt16Property>(Property))
-		{
-			Int16Property->SetPropertyValue(Data, static_cast<int16>(DefaultValue));
-		}
-		else if (FUInt16Property* UInt16Property = CastField<FUInt16Property>(Property))
-		{
-			UInt16Property->SetPropertyValue(Data, static_cast<uint16>(DefaultValue));
-		}
-		else if (FInt8Property* Int8Property = CastField<FInt8Property>(Property))
-		{
-			Int8Property->SetPropertyValue(Data, static_cast<int8>(DefaultValue));
-		}
-		else if (FEnumProperty* EnumProperty = CastField<FEnumProperty>(Property))
-		{
-			if (FNumericProperty* Underlying = EnumProperty->GetUnderlyingProperty())
-			{
-				Underlying->SetIntPropertyValue(Data, static_cast<int64>(DefaultValue));
-			}
-		}
-		else if (FStrProperty* StringProperty = CastField<FStrProperty>(Property))
-		{
-			if (DefaultString != nullptr)
-			{
-				StringProperty->SetPropertyValue(Data, FString(UTF8_TO_TCHAR(DefaultString)));
-			}
-		}
-		else if (FUtf8StrProperty* Utf8Property = CastField<FUtf8StrProperty>(Property))
-		{
-			if (DefaultString != nullptr)
-			{
-				Utf8Property->SetPropertyValue(Data, FUtf8String(reinterpret_cast<const UTF8CHAR*>(DefaultString)));
-			}
 		}
 	}
 }

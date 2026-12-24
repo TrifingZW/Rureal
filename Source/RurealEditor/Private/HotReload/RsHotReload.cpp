@@ -1,6 +1,7 @@
 #include "HotReload/RsHotReload.h"
 
 #include "Rureal.h"
+#include "Interop/RsGeneratedGlue.h"
 #include "Navigation/RsSourceCodeNavigation.h"
 #include "RsPaths.h"
 #include "Runtime/RsRuntimeHost.h"
@@ -15,6 +16,7 @@
 #include "IPlacementModeModule.h"
 #include "Modules/ModuleManager.h"
 #include "HAL/FileManager.h"
+#include "HAL/PlatformMisc.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
 #include "Internationalization/Regex.h"
@@ -44,6 +46,8 @@ namespace
 		FSlateNotificationManager::Get().AddNotification(Info);
 	}
 
+	constexpr int32 MaxLoggedCargoCharacters = 4000;
+
 	bool RunCargoCommand(const FString& XTaskArguments, FString& OutMessage)
 	{
 		const FRsToolchainStatus& Toolchain = RsToolchain::Detect();
@@ -66,7 +70,10 @@ namespace
 #if PLATFORM_WINDOWS
 		// 从 GUI 编辑器进程启动时管道句柄不可靠，
 		// 因此改为将 cargo 输出写入临时日志。
-		const FString CargoLogPath = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Logs"), TEXT("RurealCargo.log"));
+		// ProjectSavedDir 在同盘工程下可能是相对引擎可执行目录的路径；
+		// cmd.exe 的工作目录已切到插件 Rust 目录，必须传绝对日志路径。
+		const FString CargoLogPath = FPaths::ConvertRelativePathToFull(
+			FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Logs"), TEXT("RurealCargo.log")));
 		IFileManager::Get().MakeDirectory(*FPaths::GetPath(CargoLogPath), true);
 		const FString CommandLine = FString::Printf(
 			TEXT("/c \"\"%s\" xtask %s --project \"%s\" > \"%s\" 2>&1\""),
@@ -90,9 +97,10 @@ namespace
 		FFileHelper::LoadFileToString(OutMessage, *CargoLogPath);
 		if (ReturnCode != 0)
 		{
-			if (OutMessage.Len() > 4000)
+			if (OutMessage.IsEmpty())
 			{
-				OutMessage.RightInline(4000);
+				OutMessage = FString::Printf(
+					TEXT("cargo exited with code %d and wrote no output to %s"), ReturnCode, *CargoLogPath);
 			}
 			return false;
 		}
@@ -110,27 +118,146 @@ namespace
 			&StdErr,
 			*WorkingDir);
 
+		FString CombinedOutput = StdOut;
+		if (!StdErr.IsEmpty())
+		{
+			if (!CombinedOutput.IsEmpty() && !CombinedOutput.EndsWith(TEXT("\n")))
+			{
+				CombinedOutput += TEXT("\n");
+			}
+			CombinedOutput += StdErr;
+		}
 		if (!bLaunched || ReturnCode != 0)
 		{
-			OutMessage = StdErr.IsEmpty() ? StdOut : StdErr;
-			if (OutMessage.Len() > 4000)
+			if (!bLaunched && CombinedOutput.IsEmpty())
 			{
-				OutMessage.RightInline(4000);
+				OutMessage = TEXT("failed to launch cargo");
+			}
+			else if (ReturnCode != 0 && CombinedOutput.IsEmpty())
+			{
+				OutMessage = FString::Printf(TEXT("cargo exited with code %d and produced no output"), ReturnCode);
+			}
+			else
+			{
+				OutMessage = CombinedOutput;
 			}
 			return false;
 		}
 
-		OutMessage = StdOut;
+		OutMessage = CombinedOutput;
 		return true;
 #endif
 	}
 
+	/** RiderLink 等编辑器日志器会逐行处理每条 UE_LOG；cargo 输出可能有数十 MB。 */
+	FString BoundCargoMessageForLog(const FString& Message)
+	{
+		if (Message.Len() <= MaxLoggedCargoCharacters)
+		{
+			return Message;
+		}
+		const int32 Omitted = Message.Len() - MaxLoggedCargoCharacters;
+#if PLATFORM_WINDOWS
+		return FString::Printf(
+			TEXT("[cargo output truncated: %d character(s) omitted; full output is in Saved/Logs/RurealCargo.log]\n%s"),
+			Omitted, *Message.Right(MaxLoggedCargoCharacters));
+#else
+		return FString::Printf(
+			TEXT("[cargo output truncated: %d character(s) omitted; full output was not persisted]\n%s"),
+			Omitted, *Message.Right(MaxLoggedCargoCharacters));
+#endif
+	}
+
+	FString GetRunningHostFingerprint()
+	{
+		if (!Rureal::Generated::HasGeneratedGlue())
+		{
+			return FString();
+		}
+		const char* Fingerprint = Rureal::Generated::GetGeneratedAbiFingerprint();
+		return Fingerprint != nullptr ? FString(UTF8_TO_TCHAR(Fingerprint)).TrimStartAndEnd() : FString();
+	}
+
+	FString GetRunningHostTargetName(const FString& TargetType)
+	{
+		const FString EngineTarget = FString(TEXT("Unreal")) + TargetType;
+		const FString Registered = FPlatformMisc::GetUBTTargetName();
+		if (!Registered.IsEmpty() && Registered != EngineTarget)
+		{
+			return Registered;
+		}
+#if defined(UE_TARGET_NAME) && defined(UE_PROJECT_NAME)
+		if (FCString::Stricmp(FApp::GetProjectName(), TEXT(UE_STRINGIZE(UE_PROJECT_NAME))) == 0)
+		{
+			return TEXT(UE_STRINGIZE(UE_TARGET_NAME));
+		}
+#endif
+		FString Name = FApp::GetProjectName();
+		if (!Name.IsEmpty() && TargetType != TEXT("Game"))
+		{
+			Name += TargetType;
+		}
+		return Name;
+	}
+
+	FString GetRunningHostBindingsWorkspace()
+	{
+		FString Workspace = FPlatformMisc::GetEnvironmentVariable(TEXT("RUREAL_BINDINGS_WORKSPACE")).TrimStartAndEnd();
+		if (Workspace.IsEmpty())
+		{
+			Workspace = FPaths::Combine(TEXT("Intermediate"), TEXT("Rureal"), TEXT("Bindings"));
+		}
+		if (FPaths::IsRelative(Workspace))
+		{
+			Workspace = FPaths::Combine(FPaths::ProjectDir(), Workspace);
+		}
+		return FPaths::ConvertRelativePathToFull(Workspace);
+	}
+
+	FString BuildStageArguments()
+	{
+		const FString TargetType = RsPaths::GetRuntimeTargetTypeName();
+		return FString::Printf(
+			TEXT("stage --all --versioned --editor --target \"%s\" --target-type \"%s\" --configuration \"%s\" --platform \"%s\" --architecture \"%s\" --bindings-workspace \"%s\""),
+			*GetRunningHostTargetName(TargetType),
+			*TargetType,
+			*RsPaths::GetRuntimeConfigurationName(),
+			*RsPaths::GetRuntimePlatformName(),
+			*RsPaths::GetRuntimeArchitectureName(),
+			*GetRunningHostBindingsWorkspace());
+	}
+
 	bool RunCargoStage(FString& OutMessage)
 	{
-		const FString Arguments = FString::Printf(
-			TEXT("stage --all --versioned --editor --configuration \"%s\""),
-			*RsPaths::GetRuntimeConfigurationName());
+		const FString Fingerprint = GetRunningHostFingerprint();
+		if (Fingerprint.IsEmpty())
+		{
+			OutMessage = TEXT("host generated ABI glue fingerprint is unavailable; rebuild the UE target before staging scripts");
+			return false;
+		}
+		const FString Arguments = BuildStageArguments() + FString::Printf(
+			TEXT(" --expected-abi-fingerprint \"%s\""), *Fingerprint);
 		return RunCargoCommand(Arguments, OutMessage);
+	}
+
+	bool VerifyHostFingerprintForHotReload(FString& OutMessage)
+	{
+		const FString Fingerprint = GetRunningHostFingerprint();
+		if (Fingerprint.IsEmpty())
+		{
+			OutMessage = TEXT("host generated ABI glue fingerprint is unavailable; rebuild the UE target before hot reloading Rust modules");
+			return false;
+		}
+		const FString Arguments = BuildStageArguments() + FString::Printf(
+			TEXT(" --preflight --expected-abi-fingerprint \"%s\""), *Fingerprint);
+		if (RunCargoCommand(Arguments, OutMessage))
+		{
+			return true;
+		}
+		OutMessage = FString::Printf(
+			TEXT("hot reload preflight failed for the running host fingerprint '%s'; if the fingerprint is stale against the current UHT reflection snapshot or target identity, rebuild the UE target instead of only restaging scripts.\n%s"),
+			*Fingerprint, *BoundCargoMessageForLog(OutMessage));
+		return false;
 	}
 
 	TArray<FString> ListModuleCrateDirectories()
@@ -171,6 +298,12 @@ namespace
 		{
 			Candidates.Add(FPaths::ConvertRelativePathToFull(FPaths::Combine(ModuleDir, Path)));
 		}
+		const FString BindingsSubdir = FPaths::Combine(TEXT("Intermediate"), TEXT("Rureal"), TEXT("Bindings"));
+		Candidates.Add(FPaths::ConvertRelativePathToFull(
+			FPaths::Combine(FPaths::ProjectDir(), BindingsSubdir, Path)));
+		const FString PluginDir = FPaths::GetPath(RsPaths::GetPluginRustDir());
+		Candidates.Add(FPaths::ConvertRelativePathToFull(
+			FPaths::Combine(PluginDir, BindingsSubdir, Path)));
 
 		for (const FString& Candidate : Candidates)
 		{
@@ -280,7 +413,7 @@ namespace
 
 		void ReportCargoDiagnostics(const FString& Output, const FString& WorkingDirectory)
 	{
-		static const FRegexPattern Pattern(TEXT("([^\\s]+\\.rs):(\\d+)(?::(\\d+))?"));
+		static const FRegexPattern Pattern(TEXT("^(?:\\s*-->\\s*(.+?\\.rs)|\\s*([^\\s]+\\.rs)):(\\d+)(?::(\\d+))?"));
 		const FName LogName(TEXT("Rureal"));
 		FMessageLog MessageLog(LogName);
 		MessageLog.NewPage(FText::FromString(TEXT("Rust Build")));
@@ -293,8 +426,9 @@ namespace
 			FRegexMatcher Matcher(Pattern, Line);
 			if (Matcher.FindNext())
 			{
-				const FString Path = Matcher.GetCaptureGroup(1);
-				const int32 LineNumber = FCString::Atoi(*Matcher.GetCaptureGroup(2));
+				const FString Path = !Matcher.GetCaptureGroup(1).IsEmpty()
+					? Matcher.GetCaptureGroup(1) : Matcher.GetCaptureGroup(2);
+				const int32 LineNumber = FCString::Atoi(*Matcher.GetCaptureGroup(3));
 				const FString AbsolutePath = ResolveDiagnosticPath(Path, WorkingDirectory);
 
 				const EMessageSeverity::Type Severity = SeverityFromLine(Line);
@@ -528,6 +662,30 @@ bool RurealRunHotReload()
 	}
 
 	FRurealRuntimeHost& Host = FRurealModule::Get().GetRuntimeHost();
+	const int32 LiveInstances = Host.GetNumLiveScriptInstances();
+	if (LiveInstances > 0)
+	{
+		const TArray<FString> Names = Host.GetLiveScriptInstanceNames();
+		const FString Detail = Names.IsEmpty()
+			? FString()
+			: FString::Printf(TEXT(" (%s)"), *FString::Join(Names, TEXT(", ")));
+		UE_LOG(LogRurealHotReload, Warning,
+			TEXT("Hot reload refused: %d live script instance(s) remain%s. Close Blueprint editor previews or remove placed script actors, then reload again."),
+			LiveInstances, *Detail);
+		NotifyHotReloadBlocked(FString::Printf(
+			TEXT("Rust hot reload refused: %d live script instance(s) remain. Close Blueprint editor previews or remove placed script actors, then reload again."),
+			LiveInstances));
+		return false;
+	}
+
+	FString FingerprintMessage;
+	if (!VerifyHostFingerprintForHotReload(FingerprintMessage))
+	{
+		UE_LOG(LogRurealHotReload, Error, TEXT("Hot reload refused: %s"), *FingerprintMessage);
+		NotifyHotReloadBlocked(FingerprintMessage);
+		return false;
+	}
+
 	const FString RuntimeDir = RsPaths::GetRuntimeRootDir();
 	const FString BackupDir = GetRuntimeBackupDir();
 	if (!RurealHotReloadFiles::BackupRuntime(RuntimeDir, BackupDir))
@@ -545,7 +703,7 @@ bool RurealRunHotReload()
 	const bool bBuilt = RunCargoStage(CargoMessage);
 	if (!bBuilt)
 	{
-		UE_LOG(LogRurealHotReload, Error, TEXT("cargo xtask stage failed:\n%s"), *CargoMessage);
+		UE_LOG(LogRurealHotReload, Error, TEXT("cargo xtask stage failed:\n%s"), *BoundCargoMessageForLog(CargoMessage));
 		ReportCargoDiagnostics(CargoMessage, RsPaths::GetPluginRustDir());
 
 		if (RurealHotReloadFiles::RestoreRuntime(RuntimeDir, BackupDir))
@@ -567,7 +725,7 @@ bool RurealRunHotReload()
 
 	if (!CargoMessage.IsEmpty())
 	{
-		UE_LOG(LogRurealHotReload, Log, TEXT("cargo xtask stage:\n%s"), *CargoMessage);
+		UE_LOG(LogRurealHotReload, Log, TEXT("cargo xtask stage:\n%s"), *BoundCargoMessageForLog(CargoMessage));
 	}
 
 	const bool bAllLoaded = Host.Initialize();
@@ -665,11 +823,11 @@ bool RurealGenerateBindings()
 	FString Message;
 	if (!RunCargoCommand(TEXT("generate"), Message))
 	{
-		UE_LOG(LogRurealHotReload, Error, TEXT("cargo xtask generate failed:\n%s"), *Message);
+		UE_LOG(LogRurealHotReload, Error, TEXT("cargo xtask generate failed:\n%s"), *BoundCargoMessageForLog(Message));
 		return false;
 	}
 
-	UE_LOG(LogRurealHotReload, Log, TEXT("cargo xtask generate completed.\n%s"), *Message);
+	UE_LOG(LogRurealHotReload, Log, TEXT("cargo xtask generate completed.\n%s"), *BoundCargoMessageForLog(Message));
 	return true;
 }
 

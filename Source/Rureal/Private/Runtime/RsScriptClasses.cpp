@@ -2788,13 +2788,16 @@ void FRurealRuntimeHost::RollbackModuleScriptClasses(const TSet<FRsCompiledScrip
 	void FRurealRuntimeHost::ShutdownScriptClasses()
 	{
 		Rureal::Script::ResetScriptPropertyCache();
-		for (const TPair<UClass*, FRsCompiledScriptClass*>& Pair : CompiledClasses)
+		if (UObjectInitialized() && !IsEngineExitRequested())
 		{
-			if (Pair.Key != nullptr)
+			for (const TPair<UClass*, FRsCompiledScriptClass*>& Pair : CompiledClasses)
 			{
-				for (TFieldIterator<URsFunction> It(Pair.Key, EFieldIteratorFlags::ExcludeSuper); It; ++It)
+				if (Pair.Key != nullptr)
 				{
-					It->RustBinding = nullptr;
+					for (TFieldIterator<URsFunction> It(Pair.Key, EFieldIteratorFlags::ExcludeSuper); It; ++It)
+					{
+						It->RustBinding = nullptr;
+					}
 				}
 			}
 		}

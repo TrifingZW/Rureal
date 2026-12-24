@@ -29,7 +29,6 @@
 #include "Misc/Parse.h"
 #include "Misc/CoreDelegates.h"
 #include "Misc/EngineVersion.h"
-#include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
 #include "Serialization/JsonReader.h"
@@ -625,7 +624,6 @@ bool FRurealRuntimeHost::ScanManifests(const FString& Directory)
 
 		Entry.Priority = static_cast<int32>(Priority);
 		Entry.bUnloadable = bUnloadable;
-		Entry.bHasIdentity = true;
 		Entry.ManifestPath = ManifestPath;
 
 		const TArray<TSharedPtr<FJsonValue>>* Dependencies = nullptr;
@@ -681,12 +679,15 @@ void FRurealRuntimeHost::AppendRuntimeStatus(const FString& Text) const
 	const FString Directory = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Rureal"));
 	IFileManager::Get().MakeDirectory(*Directory, true);
 	const FString Path = FPaths::Combine(Directory, TEXT("Startup.txt"));
-	FFileHelper::SaveStringToFile(
+	if (!FFileHelper::SaveStringToFile(
 		Text + LINE_TERMINATOR,
 		*Path,
 		FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,
 		&IFileManager::Get(),
-		FILEWRITE_Append);
+		FILEWRITE_Append))
+	{
+		UE_LOG(LogRureal, Warning, TEXT("Failed to append Rureal startup status: %s"), *Path);
+	}
 }
 
 TArray<FRsManifestEntry> FRurealRuntimeHost::BuildLoadOrder() const

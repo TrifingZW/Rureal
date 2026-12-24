@@ -85,10 +85,10 @@ bool FRsModuleExportsTest::RunTest(const FString& Parameters)
 		{TEXT("rureal_entry"), TEXT("rureal_shutdown"), TEXT("rureal_module_token")});
 
 	TestNull(TEXT("post-entry exports are all optional"), Exports.Resolve<EModuleExportPhase::AfterEntry>(Lookup));
-	TestTrue(TEXT("missing diagnostic and active-call hooks stay null"), !Exports.SelfTestPanic && !Exports.ActiveCalls);
+	TestTrue(TEXT("missing diagnostic and active-call hooks stay null"), !Exports.SelfTestPanic && !Exports.ActiveCalls && !Exports.Fingerprint);
 	TestEqual(TEXT("self-test passes a full-width argument"), Exports.SelfTest ? Exports.SelfTest(7, 0x100000002ull) : -1, 42);
 	TestLookups(TEXT("diagnostic and active-call hooks are looked up after entry"),
-		{TEXT("rureal_self_test_panic"), TEXT("rureal_self_test"), TEXT("rureal_active_calls")});
+		{TEXT("rureal_generated_abi_fingerprint"), TEXT("rureal_self_test_panic"), TEXT("rureal_self_test"), TEXT("rureal_active_calls")});
 	return true;
 }
 

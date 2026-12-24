@@ -128,6 +128,13 @@ void URurealWorldSubsystem::OnWorldComponentsUpdated(UWorld& World)
 	ReceiveWorldComponentsUpdated();
 }
 
+bool URurealWorldSubsystem::DoesSupportWorldType(const EWorldType::Type WorldType) const
+{
+	// 脚本世界子系统只随玩法世界（Game/PIE）激活；编辑器世界没有玩法生命周期，
+	// 保持其实例存活会阻止模块卸载与热重载。
+	return WorldType == EWorldType::Game || WorldType == EWorldType::PIE;
+}
+
 void URurealWorldSubsystem::Tick(float DeltaTime)
 {
 	ReceiveTick(DeltaTime);

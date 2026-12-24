@@ -168,11 +168,4 @@ namespace Rureal::Internal
 		// The descriptor has no presence bit: omitted and explicit numeric zero look the same.
 		return bIsWideInteger && (DefaultValue != 0.0 || DefaultString != nullptr);
 	}
-
-	/** 向已初始化的属性存储槽应用标量或字符串默认值。 */
-	void ApplyScriptDefault(
-		FProperty* Property,
-		uint8* Data,
-		double DefaultValue,
-		const ANSICHAR* DefaultString);
 }

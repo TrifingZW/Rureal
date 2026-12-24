@@ -27,6 +27,9 @@ namespace Rureal.Automation.BuildCommands;
 [Help("All", "Stage every discovered project module (default when no selector is supplied).")]
 [Help("Manifest=<Path>", "Optional standalone plugin crate manifest.")]
 [Help("LoadOrder", "Emit the matching load order after staging.")]
+[Help("BindingsWorkspace=<Path>", "Generated bindings workspace to validate; the plugin PostBuild default is Intermediate/Rureal/Bindings.")]
+[Help("ExpectedAbiFingerprint=<Fingerprint>", "Refuse staging when the reflection target/fingerprint does not match the running host.")]
+[Help("Preflight", "Validate target identity, reflection corpus and workspace without building or deploying.")]
 public class StageRureal : BuildCommand
 {
     protected virtual bool LoadOrderOnly => false;
@@ -74,6 +77,9 @@ public class StageRureal : BuildCommand
             Option("UeBuildId", "--ue-build-id");
             Option("SchemaHash", "--schema-hash");
             if (ParseParam("Offline")) Arguments.Add("--offline");
+            Option("BindingsWorkspace", "--bindings-workspace", true);
+            Option("ExpectedAbiFingerprint", "--expected-abi-fingerprint");
+            if (ParseParam("Preflight")) Arguments.Add("--preflight");
             if (ParseParam("LoadOrder")) Arguments.Add("--load-order");
             if (ParseParam("NotUnloadable") && ParseParam("Unloadable"))
             {

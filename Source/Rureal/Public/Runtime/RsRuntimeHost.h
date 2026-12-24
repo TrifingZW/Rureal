@@ -77,7 +77,6 @@ struct FRsManifestEntry
 	FString Library;
 	int32 Priority = 0;
 	bool bUnloadable = true;
-	bool bHasIdentity = false;
 	TArray<FString> Dependencies;
 };
 
@@ -156,9 +155,6 @@ public:
 
 	/** 记录生成的接口属性所使用的接口类。 */
 	void RememberInterfaceProperty(class FInterfaceProperty* Property, UClass* InterfaceClass);
-
-	/** 解析生成的接口属性所使用的接口类。 */
-	UClass* FindInterfacePropertyClass(const class FInterfaceProperty* Property) const;
 
 	/** 由受管类构造函数调用，用于创建对应的 Rust 部分。 */
 	void OnScriptInstanceCreated(UObject* Object);

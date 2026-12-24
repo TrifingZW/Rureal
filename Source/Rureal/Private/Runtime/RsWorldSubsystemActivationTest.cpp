@@ -242,10 +242,9 @@ bool FRsWorldSubsystemActivationTest::RunTest(const FString& Parameters)
 		!WorldProbe.DeinitializedIds.Contains(Rureal::Interop::MakeObjectId(FirstInstance)));
 
 	// External deactivation removes and deinitializes the remaining live instance.
-	// The editor world also owns a world subsystem collection, so external
-	// deactivation may release more than the two test worlds. Assert that the
-	// first world's instance is deinitialized and that every activation is
-	// eventually balanced, rather than assuming a collection count.
+	// Script world subsystems are limited to Game/PIE worlds, so only the
+	// remaining test world owns an instance; assert the first world's instance is
+	// deinitialized and that every activation is eventually balanced.
 	const int32 DeinitializesBeforeExternal = WorldProbe.DeinitializeCalls;
 	FSubsystemCollectionBase::DeactivateExternalSubsystem(WorldScriptClass);
 	TestTrue(TEXT("External deactivation dispatched ReceiveDeinitialize for the remaining instance"),
@@ -453,12 +452,10 @@ bool FRsPieSubsystemActivationTest::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
-	// Publication may already have activated the class in the editor world; baseline it so
-	// only the PIE world contributions are asserted.
 	const int32 WorldInitializeBaseline = WorldProbe.InitializeCalls;
 
-	// 编辑器世界也持有独立子系统集合。记录它的实例，确保 PIE 生命周期只影响
-	// PIE World，并确认外部反激活仍覆盖编辑器世界。
+	// 编辑器世界也持有独立子系统集合，但脚本世界子系统只支持 Game/PIE 世界；
+	// 注册与外部激活不得在编辑器世界留下实例（否则会阻塞模块卸载/热重载）。
 	UWorld* EditorWorld = nullptr;
 	for (const FWorldContext& Context : GEngine->GetWorldContexts())
 	{
@@ -473,6 +470,10 @@ bool FRsPieSubsystemActivationTest::RunTest(const FString& Parameters)
 		: nullptr;
 	const uint64 EditorInstanceId = EditorInstance != nullptr
 		? Rureal::Interop::MakeObjectId(EditorInstance) : 0;
+	if (EditorWorld != nullptr)
+	{
+		TestNull(TEXT("The editor world does not activate script world subsystems"), EditorInstance);
+	}
 
 	if (!First.Create(*this, 0, TEXT("first")) || !Second.Create(*this, 1, TEXT("second")))
 	{
@@ -568,14 +569,14 @@ bool FRsPieSubsystemActivationTest::RunTest(const FString& Parameters)
 		TestFalse(TEXT("Destroying every PIE world did not deinitialize the editor world's subsystem"),
 			WorldProbe.DeinitializedIds.Contains(EditorInstanceId));
 	}
-	// Deactivate the editor-world baseline too, then require a fully balanced lifecycle.
+	// External deactivation releases any remaining baseline, then require a fully balanced lifecycle.
 	FSubsystemCollectionBase::DeactivateExternalSubsystem(WorldScriptClass);
 	TestEqual(TEXT("PIE world subsystem activation and deactivation stayed balanced"),
 		WorldProbe.InitializeCalls, WorldProbe.DeinitializeCalls);
-	if (EditorInstance != nullptr)
+	if (EditorWorld != nullptr)
 	{
-		TestTrue(TEXT("External deactivation released the editor world's subsystem after the PIE session"),
-			WorldProbe.DeinitializedIds.Contains(EditorInstanceId));
+		TestNull(TEXT("The editor world still has no script world subsystem after external deactivation"),
+			EditorWorld->GetSubsystemBase(TSubclassOf<UWorldSubsystem>(WorldScriptClass)));
 	}
 	TestEqual(TEXT("The engine subsystem remains initialized across the PIE lifecycle"),
 		EngineProbe.InitializeCalls, EngineInitializeCalls);

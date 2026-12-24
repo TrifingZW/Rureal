@@ -1697,12 +1697,6 @@ void FRurealRuntimeHost::RememberInterfaceProperty(FInterfaceProperty* Property,
 	}
 }
 
-UClass* FRurealRuntimeHost::FindInterfacePropertyClass(const FInterfaceProperty* Property) const
-{
-	const TWeakObjectPtr<UClass>* Found = InterfaceProperties.Find(const_cast<FInterfaceProperty*>(Property));
-	return Found != nullptr ? Found->Get() : nullptr;
-}
-
 UEnum* FRurealRuntimeHost::FindScriptEnum(const FName& EnumName) const
 {
 	UEnum* const* Found = ScriptEnums.Find(EnumName);
