@@ -555,7 +555,11 @@ fn render_struct_layout(output: &mut String, structure: &StructDef, ctx: &TypeCo
 fn render_class_warm_up(output: &mut String, layout_functions: &[String]) {
     output.push_str("/// 预解析该类型生成的引擎函数布局。\n");
     output.push_str("pub(crate) fn __rureal_warm_up() -> usize {\n");
-    output.push_str("    let mut resolved = 0usize;\n");
+    output.push_str(if layout_functions.is_empty() {
+        "    let resolved = 0usize;\n"
+    } else {
+        "    let mut resolved = 0usize;\n"
+    });
     for layout in layout_functions {
         let _ = writeln!(output, "    if {layout}().is_ok() {{ resolved += 1; }}");
     }
@@ -738,7 +742,12 @@ fn render_module_entry(module_types: &[&WorkspaceType], extensions: &[&Extension
 
     output.push_str("/// 汇总该模块所有结构体镜像的布局检查。\n");
     output.push_str("pub fn assert_layouts() -> bool {\n");
-    output.push_str("    let mut ok = true;\n");
+    let has_layout = children.iter().any(|child| child.layout_fn);
+    output.push_str(if has_layout {
+        "    let mut ok = true;\n"
+    } else {
+        "    let ok = true;\n"
+    });
     for child in children.iter().filter(|child| child.layout_fn) {
         let _ = writeln!(output, "    ok &= {}::__rureal_assert_layout();", child.ident);
     }
@@ -746,7 +755,12 @@ fn render_module_entry(module_types: &[&WorkspaceType], extensions: &[&Extension
 
     output.push_str("/// 汇总该模块所有类型的布局预热。\n");
     output.push_str("pub fn warm_up() -> usize {\n");
-    output.push_str("    let mut resolved = 0usize;\n");
+    let has_warm_up = children.iter().any(|child| child.warm_up);
+    output.push_str(if has_warm_up {
+        "    let mut resolved = 0usize;\n"
+    } else {
+        "    let resolved = 0usize;\n"
+    });
     for child in children.iter().filter(|child| child.warm_up) {
         let _ = writeln!(output, "    resolved += {}::__rureal_warm_up();", child.ident);
     }
@@ -823,7 +837,11 @@ fn render_package_lib(
 
     output.push_str("/// 校验该包所有生成结构体镜像的布局；逐个执行，避免短路遗漏。\n");
     output.push_str("pub fn assert_layouts() -> bool {\n");
-    output.push_str("    let mut ok = true;\n");
+    output.push_str(if package_modules.is_empty() {
+        "    let ok = true;\n"
+    } else {
+        "    let mut ok = true;\n"
+    });
     for module in package_modules {
         let _ = writeln!(output, "    ok &= {}::assert_layouts();", module.ident);
     }
@@ -831,7 +849,11 @@ fn render_package_lib(
 
     output.push_str("/// 预解析该包所有生成的引擎函数布局。\n");
     output.push_str("pub fn warm_up() -> usize {\n");
-    output.push_str("    let mut resolved = 0usize;\n");
+    output.push_str(if package_modules.is_empty() {
+        "    let resolved = 0usize;\n"
+    } else {
+        "    let mut resolved = 0usize;\n"
+    });
     for module in package_modules {
         let _ = writeln!(output, "    resolved += {}::warm_up();", module.ident);
     }
@@ -1013,7 +1035,11 @@ fn render_facade_lib(
 
     output.push_str("/// 校验整个 Target 所有生成结构体镜像的布局；逐个执行，避免短路遗漏。\n");
     output.push_str("pub fn assert_layouts() -> bool {\n");
-    output.push_str("    let mut ok = true;\n");
+    output.push_str(if plan.packages.is_empty() {
+        "    let ok = true;\n"
+    } else {
+        "    let mut ok = true;\n"
+    });
     for package in &plan.packages {
         let _ = writeln!(output, "    ok &= {}::assert_layouts();", package.crate_ident);
     }
@@ -1021,7 +1047,11 @@ fn render_facade_lib(
 
     output.push_str("/// 预解析整个 Target 所有生成的引擎函数布局。\n");
     output.push_str("pub fn warm_up() -> usize {\n");
-    output.push_str("    let mut resolved = 0usize;\n");
+    output.push_str(if plan.packages.is_empty() {
+        "    let resolved = 0usize;\n"
+    } else {
+        "    let mut resolved = 0usize;\n"
+    });
     for package in &plan.packages {
         let _ = writeln!(output, "    resolved += {}::warm_up();", package.crate_ident);
     }
