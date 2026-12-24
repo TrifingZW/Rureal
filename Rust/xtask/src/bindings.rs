@@ -125,14 +125,32 @@ pub fn cargo_target_dir(project_root: &Path, identity: &BuildIdentity) -> Result
         .join(target)
         .join(kind)
         .join(&identity.configuration);
-    if !configured.exists() {
-        return Ok(configured);
+    if configured.exists() {
+        let resolved = fs::canonicalize(&configured).map_err(|error| {
+            format!("cannot resolve Cargo target directory {}: {error}", configured.display())
+        })?;
+        let resolved = strip_windows_verbatim_prefix(resolved);
+        let short = shorten_windows_target_dir(resolved.clone());
+        if short != resolved || resolved.as_os_str().len() <= 80 {
+            return Ok(short);
+        }
     }
-    let resolved = fs::canonicalize(&configured).map_err(|error| {
-        format!("cannot resolve Cargo target directory {}: {error}", configured.display())
-    })?;
-    let resolved = strip_windows_verbatim_prefix(resolved);
-    Ok(shorten_windows_target_dir(resolved))
+    if configured.as_os_str().len() > 80 {
+        let key = format!(
+            "{}|{}|{}|{}|{}|{}",
+            target,
+            kind,
+            identity.configuration,
+            identity.platform,
+            identity.arch,
+            identity.profile
+        );
+        let digest = crate::hash::digest_hex(key.as_bytes());
+        return Ok(project_root
+            .join("Intermediate/Rureal/Cargo")
+            .join(format!("t-{}", &digest[..12])));
+    }
+    Ok(configured)
 }
 
 fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
