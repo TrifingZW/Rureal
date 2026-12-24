@@ -56,6 +56,8 @@ Rureal 安装后会同时占用插件自身目录与项目级的脚本、构建�
 
 每个模块是位于 `<Project>/Rust/<Module>/Cargo.toml` 的独立 crate 目录；发现时以 `[package] name` 作为运行时模块名。模块名与目录使用 `my-module` 这样的 kebab-case（Cargo 会将 Rust crate 标识符与动态库文件名规范化为 `my_module`；已有的下划线名称仍然兼容）。模块可以是独立 package，可以属于可选 workspace，也可以通过 `[package.metadata.rureal]` 声明运行时 `dependencies`、`unloadable` 与 `priority`。由模块发现投放的清单会标记为项目受管：全量项目投放（`--all` 或默认选择）会清理已从 `<Project>/Rust/` 消失的受管模块清单、无引用动态库及收据条目，同时保留以 `--manifest` 投放的独立/插件 crate 以及其他目标身份的产物。
 
+目标绑定工作区记录在 `<Project>/Intermediate/Rureal/Bindings/`，其中 `RurealBindings.json` 保存完整目标身份、快照哈希（`snapshotHash`）、ABI 指纹（`abiFingerprint`）以及全部受管文件（含 `bindings/src/abi.rs`）的 SHA-256 清单。迁移后的脚本清单显式依赖门面：`ue = { package = "rureal-bindings", path = "../../Intermediate/Rureal/Bindings/bindings" }`，入口使用 `#[entry(bindings = ue)]`；`stage` 在投放前校验已准备工作区的文件清单、目标身份与期望 ABI 指纹。仍指向插件 `rureal-engine` 的旧清单必须显式迁移依赖；仅添加 `pub use` 重导出无法修复 Cargo 路径。`cargo xtask migrate` 提供只读迁移检查，`--diff` 打印可审阅差异且默认不改写用户文件。门面重导出版本常量、`ue::fastpath`（`ActorHandle` 与 Actor 读取函数）和模块；类型通过规范路径 `ue::<module>::<Type>` 访问。P6 在确认生产、模板、夹具与示例均无迁移依赖后移除了过渡期根级别名；`RurealBindings.json` 继续记录根级名称冲突诊断（`rootAliases.conflicts`）与迁移路径，不做猜测。默认且唯一受支持的构建链生成并校验目标工作区、写出 C++ 胶水；P6 移除了 `cargo xtask generate --legacy`、单文件 `generated.rs` 渲染入口、`OUT_DIR/generated.rs` 引入与 `target/rureal/generated.rs` 检查副本。无参数 `#[entry]` 默认使用 `ue` 门面。
+
 插件本体内部按职责划分：
 
 - 宿主与运行时：对象生命周期、反射注册、参数编组、模块加载。
@@ -74,8 +76,10 @@ Rureal 安装后会同时占用插件自身目录与项目级的脚本、构建�
 | `host-abi` | `6` | 宿主表与 DLL 握手 |
 | `class-abi` | `24` | 脚本类描述符 |
 | `type-abi` | `9` | 枚举、结构体、接口与委托描述符 |
-| `reflection-schema` | `3` | UHT JSON 的 `schemaVersion` |
-| `reflection-ir` | `2` | 每个分片必须独立携带的 `irVersion` |
+| `reflection-schema` | `5` | UHT JSON 的 `schemaVersion` |
+| `reflection-ir` | `4` | 每个反射分片独立必填的 `irVersion` |
+
+**绑定工作区契约。** 目标工作区在 `RurealBindings.json` 中记录完整身份、快照哈希（`snapshotHash`）、ABI 指纹（`abiFingerprint`）与受管文件摘要；`bindings/src/abi.rs` 保存版本常量与 NUL 结尾的指纹字节，脚本入口宏在每个 cdylib 中恰好导出一次 `rureal_generated_abi_fingerprint`，`ue::fastpath` 提供 `ActorHandle` 与 Actor 读取函数的门面重导出。投放与自动化检查在投放前校验工作区文件清单、目标身份与 `bindings/src/abi.rs`；索引中的 `rootAliases.conflicts` 记录根级名称冲突诊断与迁移路径，根级类型别名已在 P6 移除。
 
 **生成 C++ 胶水与 ABI 指纹。** `rureal-codegen` 将模块胶水写到 `Intermediate/Rureal/Generated/<Target>/<Module>/RurealGeneratedGlue.inl`，并写出目标聚合文件 `Intermediate/Rureal/Generated/<Target>/RurealGeneratedGlue.inl`（非标准反射目录使用 `<reflectionDir>/Generated/`；`[A-Za-z0-9_-]` 之外的路径组件按 `%XX` 编码）。固定的 `Source/Rureal/Private/RsGeneratedGlue.cpp` 与 `Source/Rureal/Public/Interop/RsGeneratedGlue.h` 在生成物存在时包含聚合文件，并暴露 `Rureal::Generated::HasGeneratedGlue()` / `GetGeneratedAbiFingerprint()`。生成的 Rust 绑定嵌入 `RUREAL_ABI_FINGERPRINT` 以及 codegen、schema、IR、宿主 ABI 与描述符 ABI 版本常量，并导出 `rureal_generated_abi_fingerprint`（NUL 结尾的静态 `sha256:` 字符串）；C++ 胶水定义 `RurealGeneratedAbiFingerprint`、模块/聚合共享版本常量，并在提供 `RUREAL_EXPECTED_ABI_FINGERPRINT`、`RUREAL_EXPECTED_HOST_ABI_VERSION`、`RUREAL_EXPECTED_CLASS_ABI_VERSION`、`RUREAL_EXPECTED_DESCRIPTOR_ABI_VERSION` 时以 `static_assert` 校验。指纹是对规范化 schema/IR 版本、引擎身份、类型与布局证明、外部声明、能力清单、宿主/类型 ABI 及 codegen 版本计算的 `sha256:` 摘要；快照自带 `abiFingerprint` 不一致时以 `abi_fingerprint_mismatch` 拒绝，不支持的 schema/IR 版本（包括 schema v2 / IR v1）以 `incompatible_version` 拒绝并给出迁移提示，不再保留 legacy 转换回退。宿主加载模块时先校验 `rureal_abi_version`（ABI 6），随后在宿主自身含生成胶水时用 `Rureal::Generated::GetGeneratedAbiFingerprint()` 比较模块导出；缺失/空导出或不一致会在进入模块前拒绝加载，宿主无生成胶水时记录并走旧路径。描述符注册校验 ABI/尺寸，类型/成员句柄注册通过 `FRsHandleRegistry` 维护反射世代。
 
@@ -84,9 +88,9 @@ Rureal 安装后会同时占用插件自身目录与项目级的脚本、构建�
 保留的过渡入口连同稳定键、当前状态、期限、所需证据与唯一替代入口列在 [ABI 契约的发布检查](Docs/Abi-Contract.zh-CN.md#发布检查)中；当前过渡表已为空，已完成的 `ir-legacy-schema-v2`、`core-legacy-conversion-api`、`objectptr-raw`、`path-hot-path` 与 `bind-rsscript-per-kind-exports` 不再列出，预检会拒绝重新引入任何已退役过渡行或 legacy per-kind 绑定。它们不构成第二套版本声明。
 
 1. **停用并备份。** 关闭编辑器、游戏、watch/热重载和构建进程。备份源码、Cargo 清单与锁文件、资产、配置和回滚集。**投放前**逐目标记录平台、架构、配置、feature、模块依赖和卸载策略；`stage` 可能继承清单元数据并移除同包无身份旧清单 `<module>.RurealLoad.json`。
-2. **隔离失效产物。** 首选全新工作副本和独立 Cargo 目标目录。原地迁移时，只将确认归属的产物移出构建和加载路径：项目 `Intermediate/Rureal/Reflection/` 下的 `*.rureal.json` 分片及配套的 `RurealSchema.json`（如有）、相关 UE 宿主/导出器中间物与收据、Cargo `OUT_DIR` 绑定及可能存在的 `target/rureal/generated.rs` 检视副本。核对 `RUREAL_REFLECTION_DIR`、`CARGO_TARGET_DIR` 覆盖值。将 `Binaries/Rust/<Platform>/` 中失效的清单、顺序文件、库与相关收据**成组隔离**；不要整目录清空，保留其它目标、用户文件及仍被引用的库。
+2. **隔离失效产物。** 首选全新工作副本和独立 Cargo 目标目录。原地迁移时，只将确认归属的产物移出构建和加载路径：项目 `Intermediate/Rureal/Reflection/` 下的 `*.rureal.json` 分片及配套的 `RurealSchema.json`（如有）、相关 UE 宿主/导出器中间物与收据，以及 `Intermediate/Rureal/Bindings/` 中本目标的受管文件。旧 `OUT_DIR/generated.rs` 绑定与 `target/rureal/generated.rs` 检视副本已在 P6 移除、不再产生。核对 `RUREAL_REFLECTION_DIR`、`CARGO_TARGET_DIR` 覆盖值。将 `Binaries/Rust/<Platform>/` 中失效的清单、顺序文件、库与相关收据**成组隔离**；不要整目录清空，保留其它目标、用户文件及仍被引用的库。
 3. **逐个重建 UE 目标。** 用 UBT/UHT 重建插件和目标，确保 Cargo 消费前确实发生了本轮导出。共享目录时本目标完成投放后再切换，或使用隔离工作区。`stage` 优先使用显式的 `RUREAL_REFLECTION_DIR`；否则若存在 `Reflection/Targets/`，必须提供其中对应目标的 `RurealSchema.json`，不能退回共享根目录的散片。例如先重建 `MyGameEditor` / Editor / Development，再分别重建 `MyGame` / Game 的 Development 和 Shipping。不能把 Editor 分片或库用于发行包。用到可选内容快照时另行重新导出。
-4. **生成、构建、投放。** `<Project>/Rust/` 下存在脚本模块时，插件构建后步骤调用 `cargo xtask stage --all` 发现并投放全部模块（可用 `--module <name>` 或 `--package <name>` 选择子集）。`rureal-engine/build.rs` 在 Cargo `OUT_DIR` 内生成绑定；`cargo xtask generate` 只写检视副本。未被该步骤投放的独立 crate 在导出后从**插件的 `Rust/` 目录**执行下例，路径和全部目标参数替换为本次实际构建身份：
+4. **生成、构建、投放。** `<Project>/Rust/` 下存在脚本模块时，插件构建后步骤调用 `cargo xtask stage --all` 发现并投放全部模块（可用 `--module <name>` 或 `--package <name>` 选择子集）。UHT 调用 `cargo xtask generate` 生成并校验 `Intermediate/Rureal/Bindings/` 下的目标绑定工作区和 C++ 胶水；不再存在单文件 `generated.rs` 或 `OUT_DIR` 生成路径。未被该步骤投放的独立 crate 在导出后从**插件的 `Rust/` 目录**执行下例，路径和全部目标参数替换为本次实际构建身份：
 
    ```text
    cargo xtask stage --project "D:/Projects/MyGame" --manifest "D:/Projects/MyGame/Plugins/MyScripts/Rust/MyScripts/Cargo.toml" --versioned --target MyGameEditor --target-type Editor --configuration Development --platform Win64 --architecture x64
