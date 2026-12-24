@@ -2,7 +2,7 @@
 
 use rureal::prelude::*;
 
-#[entry]
+#[entry(bindings = ue)]
 fn on_load(context: &mut InitContext) {
     context.log_info("Rureal ProcessEvent benchmark fixture online");
 }
@@ -56,8 +56,3 @@ impl ARurealBenchmarkActor {
         }
     }
 }
-
-// Keep the generated ABI-fingerprint export from rureal-engine linked into this cdylib.
-#[used]
-static _RUREAL_BENCHMARK_FINGERPRINT_LINK: extern "C" fn() -> *const ::core::ffi::c_char =
-    rureal_engine::rureal_generated_abi_fingerprint;

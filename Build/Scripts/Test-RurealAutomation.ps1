@@ -81,10 +81,128 @@ if (-not $SkipBenchmarkFixture) {
 }
 
 $Binaries = [System.IO.Path]::Combine($ProjectDir, 'Binaries', 'Rust', 'Win64')
+$BindingsWorkspace = [System.IO.Path]::Combine($ProjectDir, 'Intermediate', 'Rureal', 'Bindings')
 $Staged = [System.Collections.Generic.List[string]]::new()
 
+function Get-Sha256Prefixed {
+    param([Parameter(Mandatory)][byte[]]$Bytes)
+    $digest = [System.Security.Cryptography.SHA256]::HashData($Bytes)
+    return 'sha256:' + [System.Convert]::ToHexString($digest).ToLowerInvariant()
+}
+
+function Assert-BindingsWorkspacePrepared {
+    param(
+        [Parameter(Mandatory)][string]$Workspace,
+        [Parameter(Mandatory)][string]$TargetName,
+        [Parameter(Mandatory)][string]$ConfigurationName
+    )
+    $indexPath = [System.IO.Path]::Combine($Workspace, 'RurealBindings.json')
+    if (-not (Test-Path -LiteralPath $indexPath -PathType Leaf)) {
+        throw "Prepared bindings workspace not found: $indexPath; run cargo xtask generate for target $TargetName first."
+    }
+    $index = [System.IO.File]::ReadAllText($indexPath) | ConvertFrom-Json -AsHashtable
+    foreach ($field in 'schemaVersion', 'snapshotHash', 'abiFingerprint', 'identity', 'files') {
+        if (-not $index.ContainsKey($field)) {
+            throw "Bindings workspace index is missing '$field': $indexPath"
+        }
+    }
+    if ($index['identity'] -isnot [hashtable]) {
+        throw "Bindings workspace index has no target identity block: $indexPath"
+    }
+    $identity = $index['identity']
+    $expectedArchitecture = if ($Architecture -eq 'x86_64') { 'x64' } else { $Architecture }
+    $expected = @{
+        target = $Target
+        targetType = 'Editor'
+        configuration = $ConfigurationName
+        platform = $Platform
+        architecture = $expectedArchitecture
+    }
+    foreach ($field in $expected.Keys) {
+        $actual = [string]$identity[$field]
+        if (-not [string]::Equals($actual, [string]$expected[$field], [System.StringComparison]::Ordinal)) {
+            throw "Bindings workspace target mismatch for ${field}: expected '$($expected[$field])', workspace has '$actual' ($indexPath)"
+        }
+    }
+    $fingerprint = [string]$index['abiFingerprint']
+    if ($fingerprint -notmatch '^sha256:[0-9a-f]{64}$') {
+        throw "Bindings workspace index has an invalid abiFingerprint '$fingerprint': $indexPath"
+    }
+    $files = $index['files']
+    if ($files -isnot [hashtable] -or -not $files.ContainsKey('bindings/src/abi.rs')) {
+        throw "Bindings workspace file manifest does not list bindings/src/abi.rs: $indexPath"
+    }
+    foreach ($relative in $files.Keys) {
+        $path = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($Workspace, [string]$relative))
+        if (-not $path.StartsWith(([System.IO.Path]::GetFullPath($Workspace)).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Bindings workspace file manifest path escapes the workspace: $relative"
+        }
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw "Bindings workspace managed file is missing: $relative"
+        }
+        $actual = Get-Sha256Prefixed ([System.IO.File]::ReadAllBytes($path))
+        $expectedHash = [string]$files[$relative]
+        if (-not [string]::Equals($actual, $expectedHash, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Bindings workspace managed file digest mismatch for ${relative}: expected $expectedHash, got $actual"
+        }
+    }
+    $abiPath = [System.IO.Path]::Combine($Workspace, 'bindings', 'src', 'abi.rs')
+    $abiText = [System.IO.File]::ReadAllText($abiPath)
+    if (-not $abiText.Contains('RUREAL_ABI_FINGERPRINT_NUL') -or
+        $abiText.Contains('fn rureal_generated_abi_fingerprint') -or $abiText.Contains('no_mangle')) {
+        throw "Bindings workspace abi.rs does not match the workspace fingerprint contract: $abiPath"
+    }
+    $requiredHandwritten = @{
+        '/Script/Engine.HitResult' = 'handwritten:Engine:hit_result'
+        '/Script/Engine.LatentActionInfo' = 'handwritten:Engine:hit_result'
+        '/Script/Engine.ETraceTypeQuery' = 'handwritten:Engine:hit_result'
+        '/Script/EnhancedInput.EInputActionValueType' = 'handwritten:EnhancedInput:input'
+        '/Script/EnhancedInput.InputActionValue' = 'handwritten:EnhancedInput:input'
+        '/Script/CoreUObject.Transform' = 'handwritten:CoreUObject:transform'
+    }
+    $indexTypes = @($index['types'])
+    foreach ($typePath in $requiredHandwritten.Keys) {
+        $entry = $indexTypes | Where-Object { $_.path -eq $typePath } | Select-Object -First 1
+        if ($null -eq $entry) {
+            throw "Bindings workspace index is missing handwritten type '$typePath': $indexPath"
+        }
+        if ([string]$entry.owner -ne [string]$requiredHandwritten[$typePath]) {
+            throw "Bindings workspace type '$typePath' owner mismatch: expected '$($requiredHandwritten[$typePath])', got '$($entry.owner)' ($indexPath)"
+        }
+        if ($null -ne $entry.file) {
+            throw "Bindings workspace type '$typePath' must not generate a duplicate definition file: '$($entry.file)'"
+        }
+    }
+    foreach ($forbidden in @('engine/src/engine/hit_result.rs',
+        'engine/src/engine/latent_action_info.rs', 'engine/src/engine/trace_type_query.rs',
+        'engine/src/enhanced_input/input_action_value_type.rs',
+        'engine/src/enhanced_input/input_action_value.rs',
+        'engine/src/core_uobject/transform.rs')) {
+        if ($files.ContainsKey($forbidden)) {
+            throw "Bindings workspace generated a duplicate handwritten definition file: $forbidden"
+        }
+    }
+    $enginePackage = @($index['packages']) | Where-Object { $_.name -eq 'rureal-engine' } | Select-Object -First 1
+    if ($null -ne $enginePackage) {
+        $engineLib = [System.IO.Path]::Combine(
+            $Workspace, [string]$enginePackage.directory, 'src', 'lib.rs')
+        if (Test-Path -LiteralPath $engineLib -PathType Leaf) {
+            $engineLibText = [System.IO.File]::ReadAllText($engineLib)
+            if (-not ($engineLibText.Contains("#[cfg(test)]`n#[path = ") -or
+                $engineLibText.Contains("#[cfg(test)]`r`n#[path = ")) -or
+                -not $engineLibText.Contains('mod test_support;')) {
+                throw "Bindings workspace test_support must be declared cfg(test) at the crate root: $engineLib"
+            }
+        }
+    }
+    return $fingerprint
+}
+
 function Invoke-StageFixture {
-    param([Parameter(Mandatory)][string]$ManifestPath)
+    param(
+        [Parameter(Mandatory)][string]$ManifestPath,
+        [Parameter(Mandatory)][string]$ExpectedAbiFingerprint
+    )
     if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
         throw "Fixture manifest not found: $ManifestPath"
     }
@@ -96,7 +214,9 @@ function Invoke-StageFixture {
     try {
         & cargo xtask stage --manifest $ManifestPath --project $Project --target $Target `
             --target-type Editor --configuration $Configuration --platform $Platform `
-            --architecture $Architecture --ubt-metadata $Metadata --versioned --offline @stageOptions
+            --architecture $Architecture --ubt-metadata $Metadata --versioned --offline `
+            --bindings-workspace $BindingsWorkspace `
+            --expected-abi-fingerprint $ExpectedAbiFingerprint @stageOptions
         if ($LASTEXITCODE -ne 0) {
             throw "Fixture staging failed ($LASTEXITCODE): $ManifestPath"
         }
@@ -128,8 +248,10 @@ function Remove-StagedFixture {
 }
 
 try {
+    $ExpectedAbiFingerprint = Assert-BindingsWorkspacePrepared `
+        -Workspace $BindingsWorkspace -TargetName $Target -ConfigurationName $Configuration
     foreach ($fixture in $Fixtures) {
-        Invoke-StageFixture -ManifestPath $fixture.Manifest
+        Invoke-StageFixture -ManifestPath $fixture.Manifest -ExpectedAbiFingerprint $ExpectedAbiFingerprint
         $Staged.Add($fixture.Name)
     }
 

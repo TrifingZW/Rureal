@@ -1,20 +1,21 @@
 //! Project script fixture used by the Rureal automation suite.
 #![allow(non_snake_case)]
 
-use rureal_engine::URsDelegateTestListener;
 use std::ffi::CString;
+use ue::rureal_tests::URsDelegateTestListener;
 
 use rureal::core::script::delegate::{self, CheckedSignature, SlotType};
 use rureal::prelude::*;
 use rureal::sys::{
     RsScriptValue as ScriptValue, SCRIPT_TYPE_INT32, SCRIPT_TYPE_MAP, SCRIPT_TYPE_STRING,
 };
-use rureal_engine::{
-    AActor, URsReferenceDelegateInterface, URsReferenceDelegateTestOwner,
+use ue::rureal_tests::{
+    URsReferenceDelegateInterface, URsReferenceDelegateTestOwner,
     URsReferenceMulticastTestOwner, URsReferenceSparseTestOwner,
 };
+use ue::engine::AActor;
 
-#[entry]
+#[entry(bindings = ue)]
 fn on_load(context: &mut InitContext) {
     context.log_info("rureal_test_fixtures online");
 }

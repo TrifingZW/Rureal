@@ -23,7 +23,7 @@
 
 1. `RurealGlue`（`Source/RurealGlue/`）通过 UBT/UHT 为每个模块导出 `Intermediate/Rureal/Reflection/<Module>.rureal.json` 与 `Intermediate/Rureal/Reflection/RurealSchema.json`。`RurealSchema.json` 记录 `schemaVersion`、`irVersion`、`exporterVersion`、聚合 `hash` 与分片列表。
 2. `Rureal` 模块的构建后步骤（`Rureal.uplugin` 的 `PostBuildSteps`）在存在项目 `Rust/` 或 `Binaries/Rust/<Platform>` 时，从 `Plugins/Rureal/Rust` 运行 `cargo xtask stage --project <Project> --all --versioned ...`，并传入当前 UBT 的 target、configuration、platform 与 `TargetMetadata.json`。
-3. `rureal-engine/build.rs` 读取反射目录（优先 `RUREAL_REFLECTION_DIR`，否则 `<Project>/Intermediate/Rureal/Reflection`），由 `rureal-codegen` 生成 Rust 绑定到 Cargo `OUT_DIR/generated.rs`，同时写出 C++ 胶水到 `Intermediate/Rureal/Generated/`。`Source/Rureal/Rureal.Build.cs` 将生成根目录与目标目录加入 `PrivateIncludePaths` 并登记聚合/模块 `.inl` 为外部依赖。
+3. 导出器同步调用 `cargo xtask generate`，由 `rureal-codegen::generate_workspace` 读取反射目录（优先 `RUREAL_REFLECTION_DIR`，否则 `<Project>/Intermediate/Rureal/Reflection`），生成并校验目标级 Cargo 工作区到 `Intermediate/Rureal/Bindings/`，同时写出 C++ 胶水到 `Intermediate/Rureal/Generated/`。`Source/Rureal/Rureal.Build.cs` 将生成根目录与目标目录加入 `PrivateIncludePaths` 并登记聚合/模块 `.inl` 为外部依赖。原有单文件 `generated.rs`、`OUT_DIR/generated.rs` 与 `rureal-engine/build.rs` 已在 P6 移除。
 4. 固定源码 `Source/Rureal/Private/RsGeneratedGlue.cpp` 通过 `__has_include("RurealGeneratedGlue.inl")` 包含目标聚合文件；聚合文件再包含各模块的 `RurealGeneratedGlue.inl`。若生成物不存在，模块仍可编译，`HasGeneratedGlue()` 返回 false，`GetGeneratedAbiFingerprint()` 返回空串。
 
 ## 投放身份与命令
@@ -66,4 +66,4 @@ pwsh -NoProfile -File Build/Scripts/Test-RurealReleaseContract.ps1
 pwsh -NoProfile -File Build/Scripts/Test-RurealReleaseReview.ps1 -PipelineDirectory <冻结流水线目录>
 ```
 
-两个脚本只读取源码、Git 索引或冻结证据；不构建、不运行 Cargo、不启动 Unreal、不清理目录、不执行报告中的命令，也不把目标标记为 `Passed` 或认证发布。本次文档变更未执行新的 Win64 UBT/UE 构建与打包；实际目标证据仍需重新采集。
+两个脚本只读取源码、Git 索引、本地生成物（存在时）或冻结证据；不构建、不运行 Cargo、不启动 Unreal、不清理目录、不执行报告中的命令，也不把目标标记为 `Passed` 或认证发布。本次文档变更未执行新的 Win64 UBT/UE 构建与打包；实际目标证据仍需重新采集。

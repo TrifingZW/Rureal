@@ -368,6 +368,19 @@ function Assert-ReflectionIdentity {
     if ($aggregateHash -notmatch '^sha256:[0-9a-f]{64}$') {
         Fail "$SchemaIdentityFile hash '$aggregateHash' is not a sha256 digest."
     }
+    if (-not $identity.ContainsKey('identity') -or $identity['identity'] -isnot [hashtable]) {
+        Fail "$SchemaIdentityFile is missing the full target identity block."
+    }
+    $schemaIdentity = $identity['identity']
+    foreach ($field in 'version', 'target', 'targetType', 'configuration', 'platform', 'architecture') {
+        $value = [string]$schemaIdentity[$field]
+        if ([string]::IsNullOrWhiteSpace($value)) {
+            Fail "$SchemaIdentityFile identity is missing '$field'."
+        }
+    }
+    if ($schemaIdentity['targetType'] -notin @('Editor', 'Game', 'Client', 'Server', 'Program')) {
+        Fail "$SchemaIdentityFile identity has unsupported targetType '$($schemaIdentity['targetType'])'."
+    }
 
     $shardList = @($identity['shards'])
     if ($shardList.Count -eq 0) {
@@ -687,16 +700,97 @@ function Assert-LegacyPerKindBaseline {
     }
 }
 
+function Assert-BindingsWorkspaceManifest {
+    param([Parameter(Mandatory)][string]$Root)
+    $directory = [System.IO.Path]::Combine($Root, 'Intermediate', 'Rureal', 'Bindings')
+    $indexPath = [System.IO.Path]::Combine($directory, 'RurealBindings.json')
+    if (-not (Test-Path -LiteralPath $indexPath -PathType Leaf)) {
+        return
+    }
+    try {
+        $index = [System.IO.File]::ReadAllText($indexPath) | ConvertFrom-Json -AsHashtable
+    }
+    catch {
+        Fail "Invalid JSON in ${indexPath}: $($_.Exception.Message)"
+    }
+    foreach ($field in 'schemaVersion', 'generatorVersion', 'reflectionSchemaVersion', 'irVersion',
+        'exporterVersion', 'snapshotHash', 'abiFingerprint', 'identity', 'files') {
+        if (-not $index.ContainsKey($field)) {
+            Fail "${indexPath} is missing '$field'."
+        }
+    }
+    if ([int64]$index['schemaVersion'] -ne 1) {
+        Fail "${indexPath} schemaVersion must be 1; found $($index['schemaVersion'])."
+    }
+    foreach ($field in 'snapshotHash', 'abiFingerprint') {
+        if ([string]$index[$field] -notmatch '^sha256:[0-9a-f]{64}$') {
+            Fail "${indexPath} $field is not a sha256 digest."
+        }
+    }
+    if ($index['identity'] -isnot [hashtable]) {
+        Fail "${indexPath} is missing the full target identity block."
+    }
+    $identity = $index['identity']
+    foreach ($field in 'version', 'target', 'targetType', 'configuration', 'platform', 'architecture') {
+        if ([string]::IsNullOrWhiteSpace([string]$identity[$field])) {
+            Fail "${indexPath} identity is missing '$field'."
+        }
+    }
+    if ($identity['targetType'] -notin @('Editor', 'Game', 'Client', 'Server', 'Program')) {
+        Fail "${indexPath} identity has unsupported targetType '$($identity['targetType'])'."
+    }
+    $files = $index['files']
+    if ($files -isnot [hashtable] -or $files.Count -eq 0) {
+        Fail "${indexPath} has no managed workspace file manifest."
+    }
+    foreach ($relative in @('Cargo.toml', 'RurealBindings.json', 'bindings/Cargo.toml',
+        'bindings/src/lib.rs', 'bindings/src/abi.rs')) {
+        if ($relative -ne 'RurealBindings.json' -and -not $files.ContainsKey($relative)) {
+            Fail "${indexPath} file manifest does not list '$relative'."
+        }
+    }
+    $rootPath = [System.IO.Path]::GetFullPath($directory).TrimEnd('\', '/')
+    foreach ($relative in $files.Keys) {
+        if (([string]$relative) -match '(^[\\/]|:|\.\.)') {
+            Fail "${indexPath} lists an unsafe managed path '$relative'."
+        }
+        $path = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($directory, [string]$relative))
+        if (-not $path.StartsWith($rootPath + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Fail "${indexPath} managed path '$relative' escapes the workspace."
+        }
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            Fail "${indexPath} managed file '$relative' is missing."
+        }
+        $actual = Get-Sha256Text ([System.IO.File]::ReadAllBytes($path))
+        if (-not [string]::Equals($actual, [string]$files[$relative], [System.StringComparison]::OrdinalIgnoreCase)) {
+            Fail "${indexPath} managed file '$relative' digest mismatch (expected $($files[$relative]), got $actual)."
+        }
+    }
+    $abiPath = [System.IO.Path]::Combine($directory, 'bindings', 'src', 'abi.rs')
+    $abiText = [System.IO.File]::ReadAllText($abiPath)
+    if (-not $abiText.Contains('RUREAL_ABI_FINGERPRINT_NUL') -or
+        $abiText.Contains('fn rureal_generated_abi_fingerprint') -or $abiText.Contains('no_mangle')) {
+        Fail "${abiPath} does not match the workspace fingerprint contract."
+    }
+}
+
 function Assert-GeneratedGlueContract {
     param([Parameter(Mandatory)][string]$Root)
     $required = @(
         'Rust/crates/rureal-codegen/src/render.rs',
+        'Rust/crates/rureal-codegen/src/render/stats.rs',
+        'Rust/crates/rureal-codegen/src/render/module.rs',
+        'Rust/crates/rureal-codegen/src/render/types.rs',
         'Rust/crates/rureal-codegen/src/render_cpp.rs',
-        'Rust/crates/rureal-codegen/src/generator.rs',
+        'Rust/crates/rureal-codegen/src/workspace.rs',
+        'Rust/crates/rureal-codegen/src/planning.rs',
+        'Rust/crates/rureal-codegen/src/render/workspace.rs',
+        'Rust/xtask/src/bindings.rs',
+        'Rust/xtask/src/migrate.rs',
         'Rust/crates/rureal-codegen/src/model.rs',
         'Rust/crates/rureal-codegen/src/fingerprint.rs',
-        'Rust/crates/rureal-codegen/src/lib.rs',
-        'Rust/crates/rureal-engine/build.rs',
+        'Rust/crates/rureal-ir/src/lib.rs',
+        'Rust/crates/rureal-ir/src/module_manifest.rs',
         'Source/Rureal/Private/RsGeneratedGlue.cpp',
         'Source/Rureal/Public/Interop/RsGeneratedGlue.h',
         'Source/Rureal/Private/Runtime/RsModuleFingerprint.cpp',
@@ -723,18 +817,22 @@ function Assert-GeneratedGlueContract {
     Assert-RequiredFiles $Root $required
 
     $sourceChecks = @(
-        @{ Path = 'Rust/crates/rureal-codegen/src/render.rs'; Needles = @(
-            'RUREAL_ABI_FINGERPRINT', 'RUREAL_CODEGEN_VERSION', 'RUREAL_SCHEMA_VERSION',
+        @{ Path = 'Rust/crates/rureal-codegen/src/render/stats.rs'; Needles = @(
+            'RUREAL_ABI_FINGERPRINT', 'RUREAL_TARGET_TYPE', 'RUREAL_CODEGEN_VERSION', 'RUREAL_SCHEMA_VERSION',
             'RUREAL_IR_VERSION', 'RUREAL_HOST_ABI_VERSION', 'RUREAL_DESCRIPTOR_ABI_VERSION',
             'rureal_generated_abi_fingerprint') },
+        @{ Path = 'Rust/crates/rureal-codegen/src/render/module.rs'; Needles = @(
+            'RUREAL_ABI_FINGERPRINT', 'RUREAL_TARGET_TYPE', 'RUREAL_CODEGEN_VERSION', 'RUREAL_SCHEMA_VERSION',
+            'RUREAL_IR_VERSION', 'RUREAL_HOST_ABI_VERSION', 'RUREAL_DESCRIPTOR_ABI_VERSION',
+            'rureal_generated_abi_fingerprint') },
+        @{ Path = 'Rust/crates/rureal-ir/src/module_manifest.rs'; Needles = @(
+            'parse_module_manifest', 'duplicate_module_declaration', 'duplicate_package_owner') },
+        @{ Path = 'Rust/crates/rureal-ir/src/lib.rs'; Needles = @('MODULE_MANIFEST_FILE') },
         @{ Path = 'Rust/crates/rureal-codegen/src/render_cpp.rs'; Needles = @(
             'RurealGeneratedGlue.inl', 'RurealGeneratedAbiFingerprint',
             'RurealGeneratedModuleAbiFingerprint', 'RUREAL_EXPECTED_ABI_FINGERPRINT',
             'RUREAL_EXPECTED_HOST_ABI_VERSION', 'RUREAL_EXPECTED_CLASS_ABI_VERSION',
-            'RUREAL_EXPECTED_DESCRIPTOR_ABI_VERSION') },
-        @{ Path = 'Rust/crates/rureal-codegen/src/generator.rs'; Needles = @(
-            'generated_root', 'generated_cpp_glue') },
-        @{ Path = 'Rust/crates/rureal-codegen/src/model.rs'; Needles = @('generated_cpp_glue') },
+            'RUREAL_EXPECTED_DESCRIPTOR_ABI_VERSION', 'write_outputs', 'generated_root') },
         @{ Path = 'Rust/crates/rureal-codegen/src/fingerprint.rs'; Needles = @(
             'snapshot_abi_fingerprint', 'artifact_abi_fingerprint',
             'HOST_ABI_VERSION', 'DESCRIPTOR_ABI_VERSION') },
@@ -755,15 +853,34 @@ function Assert-GeneratedGlueContract {
         @{ Path = 'Rust/crates/rureal-sys/capabilities.inl'; Needles = @(
             'TypedHandles', 'DataCodecV2', 'ReflectionEpoch', 'GeneratedAbiFingerprint') },
         @{ Path = 'Source/Rureal/Rureal.Build.cs'; Needles = @(
-            'Intermediate', 'Rureal', 'Generated', 'RurealGeneratedGlue.inl', 'PrivateIncludePaths') },
+            'Intermediate', 'Rureal', 'Generated', 'RurealGeneratedGlue.inl', 'PrivateIncludePaths',
+            'Directory.CreateDirectory', '.rureal-generated') },
         @{ Path = 'Source/RurealTests/Public/RsTestFixture.h'; Needles = @(
             'FRsTestFixture', 'ERsTestProbe', 'ResolveTestFixtures', 'RequireTestFixtures') },
         @{ Path = 'Source/RurealTests/Private/RsTestFixture.cpp'; Needles = @(
             'rureal_test_fixtures', 'ATestRustActor', 'ERsTestProbe::ReceiveTick') },
         @{ Path = 'Rureal.uplugin'; Needles = @('"Name": "RurealTests"', '"Type": "Editor"') },
         @{ Path = 'Source/RurealTests/RurealTests.Build.cs'; Needles = @('RurealTests', 'RurealEditor', 'Rureal') },
+        @{ Path = 'Rust/crates/rureal-codegen/src/workspace.rs'; Needles = @(
+            'RurealBindings.json', 'rootAliases', 'explicit dependency migration',
+            'WorkspaceExtension', 'facade_reexport', 'generate_workspace', 'generated_cpp_glue',
+            'write_outputs', 'test_only', 'crate_root', 'validate_owned_enum_contracts',
+            'handwritten_enum_conversion_missing') },
+        @{ Path = 'Rust/crates/rureal-codegen/src/render/workspace.rs'; Needles = @(
+            'bindings/src/lib.rs', 'bindings/src/abi.rs', 'RUREAL_ABI_FINGERPRINT',
+            'RootAliasPlan', 'plan_root_aliases', 'facade_reexport', 'pub use',
+            'assert_layouts', 'warm_up', 'cfg(test)', 'test_only', 'crate_root') },
+        @{ Path = 'Rust/xtask/src/generate.rs'; Needles = @(
+            '--workspace', 'sdk_workspace_extensions', 'fastpath', 'math.rs',
+            'hit_result.rs', 'input.rs', 'transform.rs', 'test_support.rs', 'test_only',
+            'crate_root', 'generate_workspace', 'removed in P6') },
+        @{ Path = 'Rust/xtask/src/migrate.rs'; Needles = @(
+            'RurealBindings.json', 'rureal-engine', '--diff',
+            'pub use aliases cannot fix Cargo paths') },
         @{ Path = 'Build/Scripts/Test-RurealAutomation.ps1'; Needles = @(
-            'rureal_test_fixtures', 'rureal_benchmark', 'Remove-StagedFixture', '--versioned') },
+            'rureal_test_fixtures', 'rureal_benchmark', 'Remove-StagedFixture', '--versioned',
+            'RurealBindings.json', '--bindings-workspace', '--expected-abi-fingerprint',
+            'abiFingerprint', 'Assert-BindingsWorkspacePrepared', 'bindings/src/abi.rs') },
         @{ Path = 'Tests/Fixtures/Rust/rureal_test_fixtures/src/lib.rs'; Needles = @(
             'ATestRustActor', 'ITestRustProbe', 'FTestRustPoint', 'FTestRustPointAlt',
             'ATestRustNativeEventProbe', 'ATestRustComponentOverride', 'UEnumPropertyFixture') }
@@ -782,13 +899,25 @@ function Assert-GeneratedGlueContract {
         'Source/Rureal/Private/Extensions/Replication/RsReplicationTestObject.h',
         'Source/Rureal/Private/Extensions/Replication/RsReplicationTestObject.cpp',
         'Source/Rureal/Private/Extensions/Replication/RsReplicationNetworkFixture.cpp',
-        'Source/RurealEditor/Private/Diagnostics/RsScsFixture.h'
+        'Source/RurealEditor/Private/Diagnostics/RsScsFixture.h',
+        'Rust/crates/rureal-codegen/src/generator.rs',
+        'Rust/crates/rureal-codegen/src/render/summary.rs',
+        'Rust/crates/rureal-engine/build.rs',
+        'Rust/crates/rureal-engine/Cargo.toml',
+        'Rust/crates/rureal-engine/src/lib.rs',
+        'Rust/target/rureal/generated.rs'
     )
     $forbiddenChecks = @(
         @{ Path = 'Rust/crates/rureal-ir/src/lib.rs'; Forbidden = @('pub mod legacy') },
         @{ Path = 'Rust/crates/rureal-ir/src/model.rs'; Forbidden = @('LegacySchema') },
-        @{ Path = 'Rust/crates/rureal-codegen/src/generator.rs'; Forbidden = @(
-            'convert_snapshot', 'rureal_ir::legacy', 'LEGACY_SCHEMA_VERSION', 'LEGACY_IR_VERSION') },
+        @{ Path = 'Rust/crates/rureal-codegen/src/lib.rs'; Forbidden = @(
+            'pub use generator', 'model::GenerateReport') },
+        @{ Path = 'Rust/crates/rureal-codegen/src/workspace.rs'; Forbidden = @(
+            'root-write', 'aliases.exported') },
+        @{ Path = 'Rust/crates/rureal-codegen/src/render/workspace.rs'; Forbidden = @(
+            '过渡期根级别名', 'aliases.exported') },
+        @{ Path = 'Rust/xtask/src/generate.rs'; Forbidden = @(
+            'legacy_mode', 'rureal_codegen::generate(') },
         @{ Path = 'Rust/crates/rureal-core/src/script.rs'; Forbidden = @('pub mod array') },
         @{ Path = 'Rust/crates/rureal-core/src/script/access.rs'; Forbidden = @('mod legacy', '#[deprecated') },
         @{ Path = 'Rust/crates/rureal-core/src/script/convert.rs'; Forbidden = @('mod legacy', '#[deprecated') },
@@ -803,8 +932,8 @@ function Assert-GeneratedGlueContract {
         @{ Path = 'Tests/Fixtures/Rust/rureal_test_fixtures/src/lib.rs'; Forbidden = @('ARurealBenchmarkActor') },
         @{ Path = 'Rureal.uplugin'; Forbidden = @('rureal_test_fixtures', 'rureal_benchmark', 'Tests/Fixtures') },
         @{ Path = 'Build/Scripts/Test-RurealAutomation.ps1'; Forbidden = @('Saved/BenchmarkFixture', 'Saved\\BenchmarkFixture') },
-        @{ Path = 'Tests/Fixtures/Rust/rureal_test_fixtures/Cargo.toml'; Forbidden = @('Saved/BenchmarkFixture', 'Saved\\BenchmarkFixture') },
-        @{ Path = 'Tests/Fixtures/Rust/rureal_benchmark/Cargo.toml'; Forbidden = @('Saved/BenchmarkFixture', 'Saved\\BenchmarkFixture') },
+        @{ Path = 'Tests/Fixtures/Rust/rureal_test_fixtures/Cargo.toml'; Forbidden = @('Saved/BenchmarkFixture', 'Saved\\BenchmarkFixture', 'rureal-engine') },
+        @{ Path = 'Tests/Fixtures/Rust/rureal_benchmark/Cargo.toml'; Forbidden = @('Saved/BenchmarkFixture', 'Saved\\BenchmarkFixture', 'rureal-engine') },
         @{ Path = 'Tests/Fixtures/Rust/rureal_test_fixtures/src/lib.rs'; Forbidden = @('Saved/BenchmarkFixture', 'Saved\\BenchmarkFixture') },
         @{ Path = 'Tests/Fixtures/Rust/rureal_benchmark/lib.rs'; Forbidden = @('Saved/BenchmarkFixture', 'Saved\\BenchmarkFixture') }
     )
@@ -893,6 +1022,27 @@ function Assert-GeneratedGlueContract {
             if (-not $text.Contains($needle, [System.StringComparison]::Ordinal)) {
                 $problems.Add("$doc is missing generated-glue/fingerprint contract text '$needle'")
             }
+        }
+        foreach ($needle in 'RurealBindings.json', 'bindings/src/abi.rs',
+            'ue = { package = "rureal-bindings"', '#[entry(bindings = ue)]', 'ue::fastpath',
+            'rootAliases') {
+            if (-not $text.Contains($needle, [System.StringComparison]::Ordinal)) {
+                $problems.Add("$doc is missing workspace manifest/migration contract text '$needle'")
+            }
+        }
+    }
+    $abiDoc = Read-RequiredText $Root 'Docs/Abi-Contract.zh-CN.md'
+    foreach ($needle in 'RurealBindings.json', 'bindings/src/abi.rs', 'rootAliases',
+        'snapshotHash', 'abiFingerprint', 'ue = { package = "rureal-bindings"',
+        '#[entry(bindings = ue)]', 'ue::fastpath') {
+        if (-not $abiDoc.Contains($needle, [System.StringComparison]::Ordinal)) {
+            $problems.Add("Docs/Abi-Contract.zh-CN.md is missing workspace manifest/migration contract text '$needle'")
+        }
+    }
+    foreach ($doc in 'Templates/Blank/README.md', 'Templates/RustOnly/README.md') {
+        $text = Read-RequiredText $Root $doc
+        if (-not $text.Contains('ue = { package = "rureal-bindings"', [System.StringComparison]::Ordinal)) {
+            $problems.Add("$doc is missing the workspace dependency path note")
         }
     }
     if ($problems.Count -gt 0) {
@@ -1067,6 +1217,8 @@ function Assert-MarkdownLinks {
 
 try {
     $pluginRoot = Resolve-PluginRoot
+    $projectRoot = [System.IO.Path]::GetFullPath(
+        [System.IO.Path]::Combine($pluginRoot, '..', '..'))
 
     # 1) Declared exporter constants and the Rust single source.
     $specsText = Read-RequiredText $pluginRoot 'Source/RurealGlue/Exporter/ReflectionSpecs.cs'
@@ -1213,6 +1365,7 @@ try {
 
     $forbiddenPrefixes = @(
         'Intermediate/Rureal/',
+        'Intermediate/Rureal/Bindings/',
         'Rust/target/',
         'Build/Scripts/bin/',
         'Build/Scripts/obj/',
@@ -1252,6 +1405,8 @@ try {
     Assert-GitIgnore $pluginRoot @(
         'Intermediate/Rureal/Reflection/RurealSchema.json',
         'Intermediate/Rureal/Generated/Target/Module/RurealGeneratedGlue.inl',
+        'Intermediate/Rureal/Bindings/RurealBindings.json',
+        'Intermediate/Rureal/Bindings/bindings/src/abi.rs',
         'Build/Scripts/bin/check.dll',
         'Build/Scripts/obj/check.json',
         'Build/Scripts/Intermediate/check',
@@ -1259,12 +1414,14 @@ try {
     )
 
     # 6) Optional local generated artifacts must agree with declarations.
+    # Generated reflection and bindings live under the project root, not the plugin root.
     $reflectionDirectory = [System.IO.Path]::Combine(
-        $pluginRoot, 'Intermediate', 'Rureal', 'Reflection')
+        $projectRoot, 'Intermediate', 'Rureal', 'Reflection')
     if (Test-Path -LiteralPath $reflectionDirectory) {
         Assert-ReflectionIdentity $reflectionDirectory $schemaIdentityFile `
             $declaredSchema $declaredIr $exporterVersion
     }
+    Assert-BindingsWorkspaceManifest $projectRoot
     Assert-GeneratedArtifacts $pluginRoot $trackedSet
 
     # 7) Documentation contracts, local links and generated-glue/fingerprint wiring.

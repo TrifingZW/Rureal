@@ -8,4 +8,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 rureal = { path = "../../../Rureal/Rust/crates/rureal" }
-rureal-engine = { path = "../../../Rureal/Rust/crates/rureal-engine" }
+ue = { package = "rureal-bindings", path = "../../../../Intermediate/Rureal/Bindings/bindings" }

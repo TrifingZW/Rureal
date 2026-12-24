@@ -10,6 +10,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 rureal = { path = "../../../../Rust/crates/rureal" }
-rureal-engine = { path = "../../../../Rust/crates/rureal-engine" }
+ue = { package = "rureal-bindings", path = "../../../../../../Intermediate/Rureal/Bindings/bindings" }
 
 [workspace]

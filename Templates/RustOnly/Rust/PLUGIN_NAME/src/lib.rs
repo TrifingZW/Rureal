@@ -2,7 +2,7 @@
 
 use rureal::prelude::*;
 
-#[entry]
+#[entry(bindings = ue)]
 fn on_load(context: &mut InitContext) {
     context.log_info("PLUGIN_NAME online");
 }
