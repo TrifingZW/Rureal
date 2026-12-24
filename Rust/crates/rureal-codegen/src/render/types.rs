@@ -1793,7 +1793,7 @@ pub(crate) fn render_typed_call_plans(
         }
     }
     if !body.is_empty() {
-        output.push_str("/// 生成函数的静态类型调用计划。\npub mod __rureal_typed_call_plans {\n    use super::*;\n");
+        output.push_str("/// 生成函数的静态类型调用计划。\npub mod __rureal_typed_call_plans {\n");
         output.push_str(&body);
         output.push_str("}\n\n");
         output.push_str("/// 校验所有生成的静态类型调用计划；错误显式返回 `ScriptResult`。\npub fn validate_call_plans() -> rureal_core::ScriptResult<()> {\n");
