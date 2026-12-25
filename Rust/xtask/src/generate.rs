@@ -37,13 +37,10 @@ pub fn generate(arguments: Vec<String>) -> Result<(), String> {
             | "--architecture" | "--arch" | "--target-triple" | "--schema-hash"
             | "--ubt-metadata" | "--ue-build-id") => {
                 selection_arguments.push(flag.to_string());
-                if let Some(value) = arguments.get(index + 1) {
-                    selection_arguments.push(value.clone());
-                    index += 1;
-                }
+                selection_arguments.push(take_value(&arguments, &mut index, flag)?.to_string());
             }
             flag @ ("--editor" | "--release") => selection_arguments.push(flag.to_string()),
-            other => eprintln!("warning: ignoring unknown argument '{other}'"),
+            other => return Err(format!("unknown argument '{other}'")),
         }
         index += 1;
     }

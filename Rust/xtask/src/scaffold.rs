@@ -59,6 +59,15 @@ struct ScaffoldType {
     kind: ScriptKind,
 }
 
+fn take_value(arguments: &[String], index: &mut usize, flag: &str) -> Result<String, String> {
+    let value = arguments
+        .get(*index + 1)
+        .filter(|value| !value.trim().is_empty() && !value.starts_with("--"))
+        .ok_or_else(|| format!("{flag} requires a value"))?;
+    *index += 1;
+    Ok(value.clone())
+}
+
 pub fn new_module(arguments: Vec<String>) -> Result<(), String> {
     let mut module: Option<String> = None;
     let mut plugin: Option<String> = None;
@@ -70,37 +79,23 @@ pub fn new_module(arguments: Vec<String>) -> Result<(), String> {
     while index < arguments.len() {
         match arguments[index].as_str() {
             "--module" => {
-                if let Some(value) = arguments.get(index + 1) {
-                    module = Some(value.clone());
-                    index += 1;
-                }
+                module = Some(take_value(&arguments, &mut index, "--module")?);
             }
             "--plugin" => {
-                if let Some(value) = arguments.get(index + 1) {
-                    plugin = Some(value.clone());
-                    index += 1;
-                }
+                plugin = Some(take_value(&arguments, &mut index, "--plugin")?);
             }
             "--class" => {
-                if let Some(value) = arguments.get(index + 1) {
-                    class = Some(value.clone());
-                    index += 1;
-                }
+                class = Some(take_value(&arguments, &mut index, "--class")?);
             }
             "--kind" => {
-                if let Some(value) = arguments.get(index + 1) {
-                    kind = ScriptKind::parse(value)?;
-                    index += 1;
-                }
+                kind = ScriptKind::parse(&take_value(&arguments, &mut index, "--kind")?)?;
             }
             "--project" => {
-                if let Some(value) = arguments.get(index + 1) {
-                    project_root = Some(PathBuf::from(value));
-                    index += 1;
-                }
+                project_root =
+                    Some(PathBuf::from(take_value(&arguments, &mut index, "--project")?));
             }
             "--list-kinds" => list_kinds = true,
-            other => eprintln!("warning: ignoring unknown argument '{other}'"),
+            other => return Err(format!("unknown argument '{other}'")),
         }
         index += 1;
     }
@@ -211,7 +206,8 @@ fn new_project_module(
 
 fn add_script_type(module_dir: &Path, script: &ScaffoldType) -> Result<(), String> {
     let name = to_pascal(&script.name)?;
-    let file_stem = snake_case(&name);
+    let module_ident = rureal_codegen::rust_identifier(&snake_case(&name));
+    let file_stem = module_ident.strip_prefix("r#").unwrap_or(&module_ident);
     let source = script_source(script.kind, &name);
     let source_path = module_dir.join("src").join(format!("{file_stem}.rs"));
     if source_path.exists() {
@@ -227,7 +223,7 @@ fn add_script_type(module_dir: &Path, script: &ScaffoldType) -> Result<(), Strin
     let lib_path = module_dir.join("src/lib.rs");
     let mut lib = fs::read_to_string(&lib_path)
         .map_err(|error| format!("failed to read {}: {error}", lib_path.display()))?;
-    let declaration = format!("mod {file_stem};");
+    let declaration = format!("mod {module_ident};");
     if !lib.lines().any(|line| line.trim() == declaration) {
         lib.push_str(&format!("\n{declaration}\n"));
         fs::write(&lib_path, lib)

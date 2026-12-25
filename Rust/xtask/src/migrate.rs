@@ -502,24 +502,75 @@ fn migrate_manifest(
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let mut has_ue = false;
     let mut old_indices = Vec::new();
+    let manifest_path = crate_dir.join("Cargo.toml");
     for (index, raw) in lines.iter().enumerate() {
         let trimmed = raw.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             section = trimmed.trim_matches(['[', ']']).trim().to_string();
+            let lowered = section.to_ascii_lowercase();
+            if lowered == "dependencies.rureal-engine"
+                || lowered == "dependencies.rureal_engine"
+                || lowered == "workspace.dependencies.rureal-engine"
+                || lowered == "workspace.dependencies.rureal_engine"
+            {
+                report.issues.push(MigrationIssue {
+                    path: manifest_path.clone(),
+                    line: Some(index + 1),
+                    message: format!(
+                        "legacy rureal-engine dependency table [{section}] requires manual \
+                         migration to the bindings workspace package rureal-bindings"
+                    ),
+                    manual: true,
+                });
+            }
             continue;
         }
-        if section != "dependencies" {
+        let dependency_section = section.eq_ignore_ascii_case("dependencies")
+            || section.eq_ignore_ascii_case("workspace.dependencies")
+            || (section.starts_with("target.") && section.ends_with(".dependencies"));
+        if !dependency_section {
             continue;
         }
-        let Some((lhs, _)) = trimmed.split_once('=') else {
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
             continue;
         };
-        let key = lhs.trim();
-        if key == "ue" {
-            has_ue = true;
+        let key = lhs.trim().trim_matches(['"', '\'']);
+        if section.eq_ignore_ascii_case("dependencies") {
+            if key == "ue" {
+                has_ue = true;
+            }
+            if key == "rureal-engine" || key == "rureal_engine" {
+                old_indices.push(index);
+                continue;
+            }
         }
-        if key == "rureal-engine" || key == "rureal_engine" {
-            old_indices.push(index);
+        if key.eq_ignore_ascii_case("rureal-engine") || key.eq_ignore_ascii_case("rureal_engine") {
+            report.issues.push(MigrationIssue {
+                path: manifest_path.clone(),
+                line: Some(index + 1),
+                message: format!(
+                    "legacy rureal-engine dependency in [{section}] requires manual migration \
+                     to the bindings workspace package rureal-bindings"
+                ),
+                manual: true,
+            });
+            continue;
+        }
+        let compact: String = rhs.chars().filter(|character| !character.is_whitespace()).collect();
+        if compact.contains("package=\"rureal-engine\"")
+            || compact.contains("package='rureal-engine'")
+            || compact.contains("package=\"rureal_engine\"")
+            || compact.contains("package='rureal_engine'")
+        {
+            report.issues.push(MigrationIssue {
+                path: manifest_path.clone(),
+                line: Some(index + 1),
+                message: format!(
+                    "aliased rureal-engine dependency '{key}' requires manual migration to the \
+                     bindings workspace package rureal-bindings"
+                ),
+                manual: true,
+            });
         }
     }
     if old_indices.is_empty() {
@@ -648,6 +699,14 @@ fn migrate_source(
                 rewrite_grouped_import(&line_out, type_info, line_number, issues)
             {
                 line_out = rewritten;
+            } else if !line_out.contains("};") {
+                issues.push((
+                    line_number,
+                    "multi-line `use rureal_engine::{ ... }` import requires manual migration \
+                     to explicit `use ue::<module>::<Type>` imports"
+                        .to_string(),
+                    true,
+                ));
             } else {
                 line_out = rewrite_rureal_engine_paths(&line_out, type_info, line_number, issues);
             }

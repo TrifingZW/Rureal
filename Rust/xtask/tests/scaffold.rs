@@ -99,6 +99,11 @@ fn script_type_can_be_added_to_existing_independent_or_legacy_module() {
     let lib_rs = fs::read_to_string(project.join("Rust/my-module/src/lib.rs")).unwrap();
     assert!(lib_rs.contains("mod pause_menu;"));
 
+    create_module(&project, "my-module", &["--class", "Type", "--kind", "actor"]).unwrap();
+    assert!(project.join("Rust/my-module/src/type.rs").is_file());
+    let lib_rs = fs::read_to_string(project.join("Rust/my-module/src/lib.rs")).unwrap();
+    assert!(lib_rs.contains("mod r#type;"));
+
     let rust_root = project.join("Rust");
     fs::create_dir_all(rust_root.join("crates/legacy_script/src")).unwrap();
     fs::write(
@@ -111,6 +116,19 @@ fn script_type_can_be_added_to_existing_independent_or_legacy_module() {
         .unwrap();
     assert!(rust_root.join("crates/legacy_script/src/legacy_thing.rs").is_file());
     assert!(!rust_root.join("legacy_script").exists());
+}
+
+#[test]
+fn scaffold_rejects_unknown_and_missing_options() {
+    let dir = TempDir::new("options");
+    let project = dir.path().join("Game");
+    fs::create_dir_all(&project).unwrap();
+
+    let error = create_module(&project, "my-module", &["--unknown"]).unwrap_err();
+    assert!(error.contains("unknown argument"), "{error}");
+    let error = create_module(&project, "my-module", &["--kind"]).unwrap_err();
+    assert!(error.contains("--kind requires a value"), "{error}");
+    assert!(!project.join("Rust/my-module").exists());
 }
 
 #[test]
