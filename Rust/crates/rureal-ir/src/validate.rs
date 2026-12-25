@@ -35,7 +35,7 @@ pub struct IrDiagnostic {
     pub code: String,
     pub message: String,
     pub source: Option<String>,
-    pub type_key: Option<TypeKey>,
+    pub type_key: Option<Box<TypeKey>>,
     pub member: Option<String>,
 }
 
@@ -62,7 +62,7 @@ impl IrDiagnostic {
             code: code.into(),
             message: message.into(),
             source: Some(source.to_string()),
-            type_key: Some(key.clone()),
+            type_key: Some(Box::new(key.clone())),
             member: member.map(str::to_string),
         }
     }
@@ -242,6 +242,7 @@ pub fn validate_snapshot(snapshot: &RurealSnapshot, source: &str) -> Result<(), 
                 max_container_depth = depth as usize;
             }
         }
+        let mut capability_paths = std::collections::HashSet::new();
         for (path, capabilities) in &manifest.types {
             if let Some(reason) = invalid_type_path(path) {
                 diagnostics.push(IrDiagnostic::error(
@@ -251,6 +252,16 @@ pub fn validate_snapshot(snapshot: &RurealSnapshot, source: &str) -> Result<(), 
                 continue;
             }
             let canonical = canonical_path(path);
+            if !capability_paths.insert(canonical.clone()) {
+                diagnostics.push(IrDiagnostic::error(
+                    "duplicate_capability_target",
+                    format!(
+                        "{source}: capability override '{}' duplicates another spelling of the same type path",
+                        path
+                    ),
+                ));
+                continue;
+            }
             match known.get_mut(&canonical) {
                 Some(entry) => entry.capabilities = *capabilities,
                 None => diagnostics.push(IrDiagnostic::error(
@@ -441,6 +452,27 @@ fn validate_declaration_header(def: &TypeDef, source: &str, diagnostics: &mut Ve
             format!("declaration '{}' must record its UHT source name", key.path),
         ));
     }
+    if let Some(name) = source_name
+        && !name.trim().is_empty()
+        && let Some(reason) = invalid_identifier(name)
+    {
+        diagnostics.push(IrDiagnostic::at_type(
+            "invalid_declaration_identity",
+            source,
+            key,
+            None,
+            format!("declaration '{}' source name {name:?} {reason}", key.path),
+        ));
+    }
+    if let Some(reason) = invalid_identifier(&key.short_name) {
+        diagnostics.push(IrDiagnostic::at_type(
+            "invalid_declaration_identity",
+            source,
+            key,
+            None,
+            format!("declaration '{}' short name {:?} {reason}", key.path, key.short_name),
+        ));
+    }
 }
 
 fn validate_engine(engine: &EngineIdentity, source: &str, diagnostics: &mut Vec<IrDiagnostic>) {
@@ -537,6 +569,7 @@ fn validate_property(
     ctx: &ValidationContext<'_>,
     diagnostics: &mut Vec<IrDiagnostic>,
 ) {
+    check_member_name(&property.name, owner, &property.name, ctx.source, diagnostics, false);
     if property.read_only && property.capabilities.writable {
         diagnostics.push(IrDiagnostic::at_type(
             "property_capability_conflict",
@@ -628,6 +661,7 @@ fn validate_delegate_signature(
 ) {
     let mut names = HashSet::new();
     for param in &signature.params {
+        check_member_name(&param.name, owner, member, ctx.source, diagnostics, false);
         if !names.insert(param.name.to_ascii_lowercase()) {
             diagnostics.push(IrDiagnostic::at_type(
                 "duplicate_member",
@@ -720,20 +754,21 @@ fn validate_struct(
             }
         }
     }
-    if let Some(alignment) = structure.alignment {
-        if alignment == 0 || !alignment.is_power_of_two() {
-            diagnostics.push(IrDiagnostic::at_type(
-                "invalid_layout",
-                ctx.source,
-                &structure.key,
-                None,
-                format!("struct alignment {alignment} must be a positive power of two"),
-            ));
-        }
+    if let Some(alignment) = structure.alignment
+        && (alignment == 0 || !alignment.is_power_of_two())
+    {
+        diagnostics.push(IrDiagnostic::at_type(
+            "invalid_layout",
+            ctx.source,
+            &structure.key,
+            None,
+            format!("struct alignment {alignment} must be a positive power of two"),
+        ));
     }
 
     let mut names = HashSet::new();
     for field in &structure.fields {
+        check_member_name(&field.name, &structure.key, &field.name, ctx.source, diagnostics, false);
         if !names.insert(field.name.to_ascii_lowercase()) {
             diagnostics.push(IrDiagnostic::at_type(
                 "duplicate_member",
@@ -947,6 +982,7 @@ fn validate_enum(definition: &EnumDef, source: &str, diagnostics: &mut Vec<IrDia
     let mut names = HashSet::new();
     let range = integer_range(definition.underlying);
     for variant in &definition.variants {
+        check_member_name(&variant.name, &definition.key, &variant.name, source, diagnostics, true);
         if !names.insert(variant.name.to_ascii_lowercase()) {
             diagnostics.push(IrDiagnostic::at_type(
                 "duplicate_member",
@@ -998,6 +1034,7 @@ fn validate_delegate(
 ) {
     let mut names = HashSet::new();
     for param in &delegate.params {
+        check_member_name(&param.name, &delegate.key, &param.name, ctx.source, diagnostics, false);
         if !names.insert(param.name.to_ascii_lowercase()) {
             diagnostics.push(IrDiagnostic::at_type(
                 "duplicate_member",
@@ -1035,6 +1072,7 @@ fn validate_function(
     ctx: &ValidationContext<'_>,
     diagnostics: &mut Vec<IrDiagnostic>,
 ) {
+    check_member_name(&function.name, owner, &function.name, ctx.source, diagnostics, false);
     let is_rpc = function.capabilities.rpc || (function.flags & FUNC_NETWORK_MASK) != 0;
     let is_event = function.capabilities.event || (function.flags & FUNC_EVENT) != 0;
     let enforce_signature = function.capabilities.callable
@@ -1045,6 +1083,7 @@ fn validate_function(
 
     let mut names = HashSet::new();
     for param in &function.params {
+        check_member_name(&param.name, owner, &function.name, ctx.source, diagnostics, false);
         if !names.insert(param.name.to_ascii_lowercase()) {
             diagnostics.push(IrDiagnostic::at_type(
                 "duplicate_member",
@@ -1826,6 +1865,64 @@ fn invalid_type_path(path: &str) -> Option<&'static str> {
     None
 }
 
+fn invalid_identifier(name: &str) -> Option<&'static str> {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return Some("must not be empty");
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return Some("must start with an ASCII letter or '_'");
+    }
+    if !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
+        return Some("may contain only ASCII letters, digits or '_'");
+    }
+    None
+}
+
+fn invalid_enum_variant_name(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("must not be empty");
+    }
+    let mut segments = name.split("::");
+    let first = segments.next().unwrap_or_default();
+    if let Some(reason) = invalid_identifier(first) {
+        return Some(reason);
+    }
+    if let Some(second) = segments.next() {
+        if let Some(reason) = invalid_identifier(second) {
+            return Some(reason);
+        }
+        if segments.next().is_some() {
+            return Some("may contain at most one '::' scope separator");
+        }
+    }
+    None
+}
+
+fn check_member_name(
+    name: &str,
+    owner: &TypeKey,
+    member: &str,
+    source: &str,
+    diagnostics: &mut Vec<IrDiagnostic>,
+    allow_scope: bool,
+) {
+    let invalid = if allow_scope {
+        invalid_enum_variant_name(name)
+    } else {
+        invalid_identifier(name)
+    };
+    if let Some(reason) = invalid {
+        diagnostics.push(IrDiagnostic::at_type(
+            "invalid_member_name",
+            source,
+            owner,
+            Some(member),
+            format!("member name {name:?} {reason}"),
+        ));
+    }
+}
+
 fn canonical_path(path: &str) -> String {
     path.to_ascii_lowercase()
 }
@@ -1861,7 +1958,6 @@ pub fn canonicalize(snapshot: &mut RurealSnapshot) {
                 }
             }
             TypeDef::Struct(structure) => {
-                structure.fields.sort_by(|a, b| a.name.cmp(&b.name));
                 if let Some(layout) = &mut structure.layout {
                     layout
                         .field_offsets
@@ -1880,7 +1976,6 @@ pub fn canonicalize(snapshot: &mut RurealSnapshot) {
                 }
             }
             TypeDef::Delegate(delegate) => {
-                delegate.params.sort_by(|a, b| a.name.cmp(&b.name));
                 for param in &mut delegate.params {
                     canonicalize_param(param);
                 }
@@ -1908,7 +2003,6 @@ pub fn canonicalize(snapshot: &mut RurealSnapshot) {
 fn canonicalize_property(property: &mut PropertyDef) {
     canonicalize_type_ref(&mut property.ty);
     if let Some(signature) = &mut property.delegate_signature {
-        signature.params.sort_by(|a, b| a.name.cmp(&b.name));
         for param in &mut signature.params {
             canonicalize_param(param);
         }
@@ -1919,7 +2013,6 @@ fn canonicalize_property(property: &mut PropertyDef) {
 }
 
 fn canonicalize_function(function: &mut FunctionDef) {
-    function.params.sort_by(|a, b| a.name.cmp(&b.name));
     for param in &mut function.params {
         canonicalize_param(param);
     }

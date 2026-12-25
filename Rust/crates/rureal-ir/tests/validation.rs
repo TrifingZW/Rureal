@@ -239,6 +239,40 @@ fn canonical_output_is_order_independent_and_fingerprint_tracks_content() {
 }
 
 #[test]
+fn positional_member_order_changes_canonical_output() {
+    let fields = |first: &str, second: &str| {
+        json!([{
+            "kind": "Struct",
+            "key": scalar_path("/Script/Fixture.Point", "Point"),
+            "fields": [
+                { "name": first, "type": { "shape": scalar_shapes() } },
+                { "name": second, "type": { "shape": scalar_shapes() } }
+            ]
+        }])
+    };
+    let first = parse_types(fields("X", "Y")).expect("first struct");
+    let second = parse_types(fields("Y", "X")).expect("second struct");
+    assert_ne!(canonical_json(&first).unwrap(), canonical_json(&second).unwrap());
+
+    let params = |first: &str, second: &str| {
+        json!([{
+            "kind": "Class",
+            "key": scalar_path("/Script/Fixture.Actor", "Actor"),
+            "functions": [{
+                "name": "Call",
+                "params": [
+                    { "name": first, "direction": "in", "type": { "shape": scalar_shapes() } },
+                    { "name": second, "direction": "in", "type": { "shape": scalar_shapes() } }
+                ]
+            }]
+        }])
+    };
+    let first = parse_types(params("Left", "Right")).expect("first function");
+    let second = parse_types(params("Right", "Left")).expect("second function");
+    assert_ne!(canonical_json(&first).unwrap(), canonical_json(&second).unwrap());
+}
+
+#[test]
 fn rejects_invalid_type_paths_and_enum_ranges() {
     let types = json!([
         {

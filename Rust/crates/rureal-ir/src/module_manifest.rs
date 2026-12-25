@@ -112,7 +112,7 @@ fn validate_module_declaration(
             format!("{source}: module name '{}' must be non-empty without padding", module.name),
         ));
     }
-    if !names.insert(module.name.clone()) {
+    if !names.insert(module.name.to_ascii_lowercase()) {
         diagnostics.push(IrDiagnostic::error(
             "duplicate_module_declaration",
             format!("{source}: duplicate UHT module '{}'", module.name),
@@ -131,9 +131,11 @@ fn validate_module_declaration(
     }
     if !module.shard.ends_with(".rureal.json")
         || module.shard == ".rureal.json"
-        || module.shard.contains('/')
-        || module.shard.contains('\\')
         || module.shard.contains("..")
+        || module.shard.chars().any(|character| {
+            character.is_control()
+                || matches!(character, '/' | '\\' | ':' | '"' | '<' | '>' | '|' | '?' | '*')
+        })
     {
         diagnostics.push(IrDiagnostic::error(
             "invalid_module_declaration",
@@ -143,7 +145,7 @@ fn validate_module_declaration(
             ),
         ));
     }
-    if !shards.insert(module.shard.clone()) {
+    if !shards.insert(module.shard.to_ascii_lowercase()) {
         diagnostics.push(IrDiagnostic::error(
             "duplicate_module_declaration",
             format!("{source}: shard '{}' is claimed by more than one module", module.shard),
@@ -169,13 +171,15 @@ fn validate_module_declaration(
             ));
             continue;
         }
-        if !packages.insert(package.clone()) {
+        if !packages.insert(package.to_ascii_lowercase()) {
             diagnostics.push(IrDiagnostic::error(
                 "invalid_module_declaration",
                 format!("{source}: module '{}' repeats package '{}'", module.name, package),
             ));
         }
-        if let Some(owner) = package_owners.insert(package.clone(), module.name.clone()) {
+        if let Some(owner) =
+            package_owners.insert(package.to_ascii_lowercase(), module.name.clone())
+        {
             diagnostics.push(IrDiagnostic::error(
                 "duplicate_package_owner",
                 format!(
