@@ -52,6 +52,10 @@ namespace RurealExtensions
 	/** 将对象 id 解析为存活对象。 */
 	UObject* ResolveObject(uint64 ObjectId)
 	{
+		if (!IsInGameThread())
+		{
+			return nullptr;
+		}
 		FRurealRuntimeHost* Host = RsGetRuntimeHost();
 		return Host != nullptr ? Host->ResolveObjectId(ObjectId) : nullptr;
 	}
@@ -173,11 +177,15 @@ DECLARE_RUREAL_BINDER(Bind_URurealAssetManager)
 {
 	UObject* GetAssetManager()
 	{
-		return UAssetManager::GetIfInitialized();
+		return IsInGameThread() ? UAssetManager::GetIfInitialized() : nullptr;
 	}
 
 	int32 GetPrimaryAssetIdList(const ANSICHAR* TypeName, ANSICHAR* Out, int32 Capacity)
 	{
+		if (!IsInGameThread())
+		{
+			return -1;
+		}
 		UAssetManager* Manager = UAssetManager::GetIfInitialized();
 		if (Manager == nullptr || TypeName == nullptr)
 		{
@@ -204,6 +212,10 @@ DECLARE_RUREAL_BINDER(Bind_URurealAssetManager)
 
 	int32 GetPrimaryAssetPath(const ANSICHAR* TypeName, const ANSICHAR* AssetName, ANSICHAR* Out, int32 Capacity)
 	{
+		if (!IsInGameThread())
+		{
+			return -1;
+		}
 		UAssetManager* Manager = UAssetManager::GetIfInitialized();
 		if (Manager == nullptr || TypeName == nullptr || AssetName == nullptr)
 		{
@@ -217,6 +229,10 @@ DECLARE_RUREAL_BINDER(Bind_URurealAssetManager)
 
 	bool DoesPrimaryAssetExist(const ANSICHAR* TypeName, const ANSICHAR* AssetName)
 	{
+		if (!IsInGameThread())
+		{
+			return false;
+		}
 		UAssetManager* Manager = UAssetManager::GetIfInitialized();
 		if (Manager == nullptr || TypeName == nullptr || AssetName == nullptr)
 		{
@@ -305,11 +321,19 @@ DECLARE_RUREAL_BINDER(Bind_URurealSubsystem)
 {
 	UObject* GetEngineSubsystem(const ANSICHAR* ClassPath)
 	{
+		if (!IsInGameThread())
+		{
+			return nullptr;
+		}
 		return USubsystemBlueprintLibrary::GetEngineSubsystem(RurealExtensions::FindClass(ClassPath));
 	}
 
 	UObject* GetGameInstanceSubsystem(uint64 ContextObjectId, const ANSICHAR* ClassPath)
 	{
+		if (!IsInGameThread())
+		{
+			return nullptr;
+		}
 		return USubsystemBlueprintLibrary::GetGameInstanceSubsystem(
 			RurealExtensions::ResolveObject(ContextObjectId),
 			RurealExtensions::FindClass(ClassPath));
@@ -317,6 +341,10 @@ DECLARE_RUREAL_BINDER(Bind_URurealSubsystem)
 
 	UObject* GetLocalPlayerSubsystem(uint64 ContextObjectId, const ANSICHAR* ClassPath)
 	{
+		if (!IsInGameThread())
+		{
+			return nullptr;
+		}
 		return USubsystemBlueprintLibrary::GetLocalPlayerSubsystem(
 			RurealExtensions::ResolveObject(ContextObjectId),
 			RurealExtensions::FindClass(ClassPath));
@@ -324,6 +352,10 @@ DECLARE_RUREAL_BINDER(Bind_URurealSubsystem)
 
 	UObject* GetWorldSubsystem(uint64 ContextObjectId, const ANSICHAR* ClassPath)
 	{
+		if (!IsInGameThread())
+		{
+			return nullptr;
+		}
 		return USubsystemBlueprintLibrary::GetWorldSubsystem(
 			RurealExtensions::ResolveObject(ContextObjectId),
 			RurealExtensions::FindClass(ClassPath));
@@ -425,6 +457,10 @@ DECLARE_RUREAL_BINDER(Bind_URurealInput)
 	bool BindEnhancedAction(uint64 ComponentId, const ANSICHAR* ActionPath, int32 TriggerEvent,
 		uint64 TargetId, const ANSICHAR* FunctionName, uint32* OutHandle)
 	{
+		if (!IsInGameThread())
+		{
+			return false;
+		}
 		UEnhancedInputComponent* Component = Cast<UEnhancedInputComponent>(RurealExtensions::ResolveObject(ComponentId));
 		UObject* Target = RurealExtensions::ResolveObject(TargetId);
 		UInputAction* Action = ActionPath != nullptr
@@ -495,7 +531,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealGameplayTags)
 
 	int32 AddTag(const ANSICHAR* TagName, const ANSICHAR* Comment, ANSICHAR* Out, int32 Capacity)
 	{
-		if (TagName == nullptr)
+		if (!IsInGameThread() || TagName == nullptr)
 		{
 			return -1;
 		}
@@ -520,7 +556,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealGameplayTags)
 
 	bool IsTagValid(const ANSICHAR* TagName)
 	{
-		return TagName != nullptr
+		return IsInGameThread() && TagName != nullptr
 			&& UGameplayTagsManager::Get().RequestGameplayTag(FName(UTF8_TO_TCHAR(TagName)), false).IsValid();
 	}
 
@@ -536,6 +572,10 @@ DECLARE_RUREAL_BINDER(Bind_URurealStringTable)
 
 	int32 GetRegisteredTables(ANSICHAR* Out, int32 Capacity)
 	{
+		if (!IsInGameThread())
+		{
+			return -1;
+		}
 		FString Text;
 		FStringTableRegistry::Get().EnumerateStringTables(
 			[&Text](const FName& TableId, const FStringTableConstRef&)
@@ -552,6 +592,10 @@ DECLARE_RUREAL_BINDER(Bind_URurealStringTable)
 
 	int32 GetKeys(const ANSICHAR* TableId, ANSICHAR* Out, int32 Capacity)
 	{
+		if (!IsInGameThread())
+		{
+			return -1;
+		}
 		FStringTableConstPtr Table = FindTable(TableId);
 		if (!Table.IsValid())
 		{
@@ -574,6 +618,10 @@ DECLARE_RUREAL_BINDER(Bind_URurealStringTable)
 
 	int32 GetNamespace(const ANSICHAR* TableId, ANSICHAR* Out, int32 Capacity)
 	{
+		if (!IsInGameThread())
+		{
+			return -1;
+		}
 		FStringTableConstPtr Table = FindTable(TableId);
 		return Table.IsValid()
 			? RurealExtensions::CopyUtf8(Table->GetNamespace(), Out, Capacity)
@@ -582,6 +630,10 @@ DECLARE_RUREAL_BINDER(Bind_URurealStringTable)
 
 	int32 GetEntry(const ANSICHAR* TableId, const ANSICHAR* Key, ANSICHAR* Out, int32 Capacity)
 	{
+		if (!IsInGameThread())
+		{
+			return -1;
+		}
 		FStringTableConstPtr Table = FindTable(TableId);
 		if (!Table.IsValid() || Key == nullptr)
 		{
@@ -598,11 +650,15 @@ DECLARE_RUREAL_BINDER(Bind_URurealStringTable)
 
 	bool IsRegisteredTable(const ANSICHAR* TableId)
 	{
-		return TableId != nullptr && FindTable(TableId).IsValid();
+		return IsInGameThread() && TableId != nullptr && FindTable(TableId).IsValid();
 	}
 
 	bool IsRegisteredEntry(const ANSICHAR* TableId, const ANSICHAR* Key)
 	{
+		if (!IsInGameThread())
+		{
+			return false;
+		}
 		FStringTableConstPtr Table = FindTable(TableId);
 		if (!Table.IsValid() || Key == nullptr)
 		{
@@ -625,7 +681,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealWorldLifecycle)
 
 	void RegisterWorldCleanup(FWorldCleanupFn Callback)
 	{
-		if (Callback == nullptr)
+		if (!IsInGameThread() || Callback == nullptr)
 		{
 			return;
 		}
@@ -664,7 +720,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealWorldLifecycle)
 
 	UObject* GetCurrentWorld()
 	{
-		if (GEngine == nullptr)
+		if (!IsInGameThread() || GEngine == nullptr)
 		{
 			return nullptr;
 		}
@@ -696,6 +752,10 @@ DECLARE_RUREAL_BINDER(Bind_URurealWorldLifecycle)
 
 	void UnregisterWorldCleanup(FWorldCleanupFn Callback)
 	{
+		if (!IsInGameThread())
+		{
+			return;
+		}
 		WorldCleanupCallbacks.Remove(Callback);
 		if (!WorldCleanupCallbacks.IsEmpty() || !WorldCleanupHandle.IsValid())
 		{
@@ -724,7 +784,7 @@ DECLARE_RUREAL_BINDER(Bind_URurealCoreUObject)
 
 	bool ResolveSoftObjectPath(const ANSICHAR* Path, uint64* OutObjectId)
 	{
-		if (Path == nullptr || OutObjectId == nullptr)
+		if (!IsInGameThread() || Path == nullptr || OutObjectId == nullptr)
 		{
 			return false;
 		}

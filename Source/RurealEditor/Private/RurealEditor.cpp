@@ -22,13 +22,6 @@
 #include "Types/RsEnum.h"
 #include "Types/RsScriptStruct.h"
 #include "Engine/Blueprint.h"
-#include "Engine/BlueprintGeneratedClass.h"
-#include "Engine/InheritableComponentHandler.h"
-#include "Engine/SCS_Node.h"
-#include "Engine/SimpleConstructionScript.h"
-#include "FileHelpers.h"
-#include "Misc/PackageName.h"
-#include "UObject/SavePackage.h"
 #include "Templates/RsPluginTemplateDescription.h"
 #include "Wizard/RsModuleWizard.h"
 #include "Wizard/RsTypeWizard.h"
@@ -103,74 +96,8 @@ namespace
 	}
 }
 
-static void RurealMigrateScsOverride()
-{
-	UBlueprint* Blueprint = LoadObject<UBlueprint>(nullptr, TEXT("/Game/BP_Test.BP_Test"));
-	UBlueprintGeneratedClass* Child = Blueprint != nullptr
-		? Cast<UBlueprintGeneratedClass>(Blueprint->GeneratedClass) : nullptr;
-	UBlueprintGeneratedClass* Parent = Child != nullptr
-		? Cast<UBlueprintGeneratedClass>(Child->GetSuperClass()) : nullptr;
-	USimpleConstructionScript* ParentScs = Parent != nullptr ? Parent->SimpleConstructionScript : nullptr;
-	if (Blueprint == nullptr || Child == nullptr || ParentScs == nullptr)
-	{
-		UE_LOG(LogRurealEditor, Error, TEXT("rureal.MigrateScsOverride: missing BP_Test, generated class, or parent SCS."));
-		return;
-	}
-
-	USCS_Node* MeshNode = nullptr;
-	for (USCS_Node* Node : ParentScs->GetAllNodes())
-	{
-		if (Node != nullptr && Node->GetVariableName() == TEXT("mesh"))
-		{
-			MeshNode = Node;
-			break;
-		}
-	}
-	UInheritableComponentHandler* Handler = Child->GetInheritableComponentHandler(false);
-	if (MeshNode == nullptr || Handler == nullptr)
-	{
-		UE_LOG(LogRurealEditor, Error, TEXT("rureal.MigrateScsOverride: mesh SCS node or child override handler not found."));
-		return;
-	}
-
-	int32 Rewritten = 0;
-	for (auto It = Handler->CreateRecordIterator(); It; ++It)
-	{
-		if (It->ComponentKey.GetComponentOwner() == Parent)
-		{
-			It->ComponentKey = FComponentKey(MeshNode);
-			++Rewritten;
-		}
-	}
-	if (Rewritten == 0)
-	{
-		UActorComponent* Template = Handler->CreateOverridenComponentTemplate(FComponentKey(MeshNode));
-		if (Template != nullptr)
-		{
-			++Rewritten;
-		}
-	}
-	Handler->Modify();
-	Blueprint->Modify();
-	UPackage* Package = Blueprint->GetOutermost();
-	Package->MarkPackageDirty();
-	const FString Filename = FPackageName::LongPackageNameToFilename(
-		Package->GetName(), FPackageName::GetAssetPackageExtension());
-	FSavePackageArgs SaveArgs;
-	SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
-	const bool bSaved = UPackage::SavePackage(Package, Blueprint, *Filename, SaveArgs);
-	UE_LOG(LogRurealEditor, Display, TEXT("rureal.MigrateScsOverride: rewritten=%d saved=%d stable=%s"),
-		Rewritten, bSaved ? 1 : 0, *MeshNode->VariableGuid.ToString(EGuidFormats::DigitsLower));
-}
-
 void FRurealEditorModule::StartupModule()
 {
-	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
-		TEXT("rureal.MigrateScsOverride"),
-		TEXT("Rewrites /Game/BP_Test inherited SCS component keys to the current parent node identity and saves the asset."),
-		FConsoleCommandDelegate::CreateStatic(&RurealMigrateScsOverride)));
-
-
 	ConsoleCommands.Emplace(MakeUnique<FAutoConsoleCommand>(
 		TEXT("rureal.HotReload"),
 		TEXT("Unloads, re-stages and reloads Rust modules, then recompiles Blueprint subclasses. PIE or live script instances refuse the request."),

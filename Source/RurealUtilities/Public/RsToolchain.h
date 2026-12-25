@@ -14,6 +14,6 @@ struct FRsToolchainStatus
 /** 用于诊断与编辑器提示的 Rust 工具链探测。 */
 namespace RsToolchain
 {
-	/** 本地 Rust 工具链探测结果的缓存。 */
-	RUREALUTILITIES_API const FRsToolchainStatus& Detect();
+	/** 按当前环境探测 Rust 工具链（`CARGO_HOME`、默认 cargo 目录与 `PATH`）。 */
+	RUREALUTILITIES_API FRsToolchainStatus Detect();
 }

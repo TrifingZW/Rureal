@@ -79,11 +79,14 @@ public:
 	int32 GetRunningBackgroundCount() const;
 
 	/**
-	 * 停止接收新任务，取消未开始任务并等待已开始的后台任务。
+	 * 停止接收新任务并等待已开始的后台任务；不取消排队任务，以便卸载中止时保留其它模块工作。
 	 *
 	 * 必须在游戏线程调用。返回 false 表示仍有后台任务未结束，调用方不得卸载脚本库。
 	 */
 	bool PrepareForModuleUnload(double TimeoutSeconds);
+
+	/** 取消并销毁所有尚未开始的任务载荷；仅在模块卸载已经决定提交后调用。 */
+	void CommitModuleUnload();
 
 	/** 在成功卸载或模块重新初始化后恢复接收任务；保留其它模块已排队的任务。 */
 	void Reset();

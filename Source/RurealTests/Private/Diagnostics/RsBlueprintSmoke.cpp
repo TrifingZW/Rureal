@@ -40,7 +40,7 @@ namespace
 			UE_LOG(LogRurealTests, Error, TEXT("BP smoke: FAILED (%s)."), Reason);
 		}
 
-		FPlatformMisc::RequestExit(true);
+		FPlatformMisc::RequestExitWithStatus(false, bSuccess ? 0 : 1);
 	}
 
 	/**
@@ -293,7 +293,7 @@ void RurealCreatePersistentBlueprint()
 	if (ParentClass == nullptr)
 	{
 		UE_LOG(LogRurealTests, Error, TEXT("Persistence: script class not registered."));
-		FPlatformMisc::RequestExit(true);
+		FPlatformMisc::RequestExitWithStatus(false, 1);
 		return;
 	}
 
@@ -308,7 +308,7 @@ void RurealCreatePersistentBlueprint()
 	if (Blueprint == nullptr)
 	{
 		UE_LOG(LogRurealTests, Error, TEXT("Persistence: failed to create Blueprint."));
-		FPlatformMisc::RequestExit(true);
+		FPlatformMisc::RequestExitWithStatus(false, 1);
 		return;
 	}
 
@@ -335,7 +335,7 @@ void RurealCreatePersistentBlueprint()
 		UE_LOG(LogRurealTests, Error, TEXT("Persistence: failed to save %s."), *Filename);
 	}
 
-	FPlatformMisc::RequestExit(true);
+	FPlatformMisc::RequestExitWithStatus(false, bSaved ? 0 : 1);
 }
 
 void RurealVerifyPersistentBlueprint()
@@ -375,5 +375,5 @@ void RurealVerifyPersistentBlueprint()
 		UE_LOG(LogRurealTests, Error, TEXT("Persistence: FAILED."));
 	}
 
-	FPlatformMisc::RequestExit(true);
+	FPlatformMisc::RequestExitWithStatus(false, bPassed ? 0 : 1);
 }

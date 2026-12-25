@@ -79,7 +79,7 @@ bool FRurealRuntimeHost::Initialize()
 	EngineInitHandle = FCoreDelegates::GetOnPostEngineInit().AddRaw(this, &FRurealRuntimeHost::HandlePostEngineInit);
 	EngineLoopInitCompleteHandle = FCoreDelegates::OnFEngineLoopInitComplete.AddRaw(this, &FRurealRuntimeHost::HandleEngineLoopInitComplete);
 
-	const FRsToolchainStatus& Toolchain = RsToolchain::Detect();
+	const FRsToolchainStatus Toolchain = RsToolchain::Detect();
 	if (!Toolchain.bCargoFound)
 	{
 		UE_LOG(LogRureal, Warning,
@@ -334,7 +334,7 @@ int32 FRurealRuntimeHost::RunPanicSelfTest()
 
 void FRurealRuntimeHost::LogStatus() const
 {
-	const FRsToolchainStatus& Toolchain = RsToolchain::Detect();
+	const FRsToolchainStatus Toolchain = RsToolchain::Detect();
 
 	UE_LOG(LogRureal, Log, TEXT("Rureal status: ABI %d, runtime dir %s"), Rureal::Interop::AbiVersion, *RuntimeRootDir);
 	UE_LOG(LogRureal, Log, TEXT("Rureal status: cargo %s, rustc %s"), Toolchain.bCargoFound ? *Toolchain.CargoPath : TEXT("<not found>"), Toolchain.bRustcFound ? *Toolchain.RustcPath : TEXT("<not found>"));
@@ -1454,14 +1454,22 @@ TArray<FString> FRurealRuntimeHost::GetNonUnloadableModules() const
 	}
 
 	UObject* FRurealRuntimeHost::FindScriptObject(uint64 ObjectId) const
-{
-	const TWeakObjectPtr<UObject>* Found = ScriptObjects.Find(ObjectId);
-	return Found != nullptr ? Found->Get() : nullptr;
-}
+	{
+		if (!IsInGameThread())
+		{
+			return nullptr;
+		}
+		const TWeakObjectPtr<UObject>* Found = ScriptObjects.Find(ObjectId);
+		return Found != nullptr ? Found->Get() : nullptr;
+	}
 
-UObject* FRurealRuntimeHost::ResolveObjectId(uint64 ObjectId) const
-{
-	const auto IsLive = [](UObject* Object)
+	UObject* FRurealRuntimeHost::ResolveObjectId(uint64 ObjectId) const
+	{
+		if (!IsInGameThread())
+		{
+			return nullptr;
+		}
+		const auto IsLive = [](UObject* Object)
 	{
 		return Object != nullptr && IsValid(Object) && !Object->IsUnreachable()
 			&& !Object->HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed)

@@ -466,7 +466,8 @@ bool FRsScriptMetadataAutomationTest::RunTest(const FString& Parameters)
 		ScriptClass->ClassConfigName.ToString(),
 		FString(TEXT("RurealTest")));
 
-	if (UFunction* AddToCounter = ScriptClass->FindFunctionByName(TestFixtureFunctionName(ERsTestProbe::AddToCounter)))
+	UFunction* AddToCounter = ScriptClass->FindFunctionByName(TestFixtureFunctionName(ERsTestProbe::AddToCounter));
+	if (TestNotNull(TEXT("AddToCounter is generated"), AddToCounter))
 	{
 		TestEqual(
 			TEXT("Function parameter default metadata is applied"),
@@ -499,7 +500,8 @@ bool FRsScriptMetadataAutomationTest::RunTest(const FString& Parameters)
 
 		FIntProperty* ValueParam = FindFProperty<FIntProperty>(StaticProbe, TEXT("Value"));
 		FIntProperty* ReturnProperty = FindFProperty<FIntProperty>(StaticProbe, TEXT("ReturnValue"));
-		if (ValueParam != nullptr && ReturnProperty != nullptr)
+		if (TestNotNull(TEXT("Static value parameter is reflected"), ValueParam)
+			&& TestNotNull(TEXT("Static return parameter is reflected"), ReturnProperty))
 		{
 			ValueParam->SetPropertyValue_InContainer(Params, 35);
 			ScriptClass->GetDefaultObject()->ProcessEvent(StaticProbe, Params);

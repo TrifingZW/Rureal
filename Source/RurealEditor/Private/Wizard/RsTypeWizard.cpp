@@ -276,11 +276,11 @@ void FRsTypeWizard::Open(const TFunction<void(const FString&)>& OnCreated)
 					SNew(SComboBox<TSharedPtr<FString>>)
 					.OptionsSource(Kinds.Get())
 					.InitiallySelectedItem((*Kinds)[0])
-					.OnGenerateWidget_Lambda([](TSharedPtr<FString> Item)
+					.OnGenerateWidget_Lambda([Kinds](TSharedPtr<FString> Item)
 					{
 						return SNew(STextBlock).Text(FText::FromString(Item.IsValid() ? *Item : FString()));
 					})
-					.OnSelectionChanged_Lambda([SelectedKind](TSharedPtr<FString> Item, ESelectInfo::Type)
+					.OnSelectionChanged_Lambda([Kinds, SelectedKind](TSharedPtr<FString> Item, ESelectInfo::Type)
 					{
 						if (Item.IsValid())
 						{
@@ -313,13 +313,14 @@ void FRsTypeWizard::Open(const TFunction<void(const FString&)>& OnCreated)
 								return FReply::Handled();
 							}
 
+							const FString ModuleDir = FPaths::Combine(FPaths::ProjectDir(), TEXT("Rust"), Module);
 							const FString CratesModuleDir = FPaths::Combine(
 								FPaths::ProjectDir(), TEXT("Rust"), TEXT("crates"), Module);
-							const FString ModuleDir = FPaths::DirectoryExists(CratesModuleDir)
-								? CratesModuleDir
-								: FPaths::Combine(FPaths::ProjectDir(), TEXT("Rust"), Module);
+							const FString ResolvedModuleDir = FPaths::DirectoryExists(ModuleDir)
+								? ModuleDir
+								: (FPaths::DirectoryExists(CratesModuleDir) ? CratesModuleDir : ModuleDir);
 							const FString SourcePath = FPaths::Combine(
-								ModuleDir,
+								ResolvedModuleDir,
 								TEXT("src"),
 								FString::Printf(TEXT("%s.rs"), *ToSnake(ToPascal(Name))));
 							if (FPaths::FileExists(SourcePath))

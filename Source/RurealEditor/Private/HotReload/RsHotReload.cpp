@@ -50,7 +50,7 @@ namespace
 
 	bool RunCargoCommand(const FString& XTaskArguments, FString& OutMessage)
 	{
-		const FRsToolchainStatus& Toolchain = RsToolchain::Detect();
+		const FRsToolchainStatus Toolchain = RsToolchain::Detect();
 		if (!Toolchain.bCargoFound)
 		{
 			OutMessage = TEXT("cargo was not found; install the Rust toolchain or set it on PATH");

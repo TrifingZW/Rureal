@@ -2800,6 +2800,34 @@ void FRurealRuntimeHost::RollbackModuleScriptClasses(const TSet<FRsCompiledScrip
 					}
 				}
 			}
+			for (const TPair<FName, UEnum*>& Pair : ScriptEnums)
+			{
+				if (IsValid(Pair.Value))
+				{
+					Pair.Value->RemoveFromRoot();
+				}
+			}
+			for (const TPair<FName, UScriptStruct*>& Pair : ScriptStructs)
+			{
+				if (IsValid(Pair.Value))
+				{
+					Pair.Value->RemoveFromRoot();
+				}
+			}
+			for (const TPair<FName, UClass*>& Pair : ScriptInterfaces)
+			{
+				if (IsValid(Pair.Value))
+				{
+					Pair.Value->RemoveFromRoot();
+				}
+			}
+			for (const TPair<FName, UFunction*>& Pair : ScriptDelegates)
+			{
+				if (IsValid(Pair.Value))
+				{
+					Pair.Value->RemoveFromRoot();
+				}
+			}
 		}
 		TSet<FRsCompiledScriptClass*> ReleasedRegistrations;
 		for (TPair<UClass*, FRsCompiledScriptClass*>& Pair : CompiledClasses)

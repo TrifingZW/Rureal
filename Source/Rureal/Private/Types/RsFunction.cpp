@@ -405,13 +405,15 @@ bool URsFunction::DispatchRust(UObject* ObjectToInvokeOn, FFrame& Stack, uint8* 
 		}
 		if (Validated != 0)
 		{
-			// UE stores the pointer, not a copy. Keep the diagnostic buffer alive after
-			// the thunk returns; a later validation replaces it on the same game thread.
-			static FString LastRpcFailureReason;
-			LastRpcFailureReason = FString::Printf(
+			// UE stores the pointer, not a copy. Use process-lifetime storage so
+			// the published diagnostic never points at a reallocated FString buffer.
+			static TCHAR LastRpcFailureReason[512] = {};
+			const FString Message = FString::Printf(
 				TEXT("Rureal RPC '%s' failed validation."),
 				*Function->GetName());
-			RPC_ValidateFailed(*LastRpcFailureReason);
+			FCString::Strncpy(LastRpcFailureReason, *Message, UE_ARRAY_COUNT(LastRpcFailureReason));
+			LastRpcFailureReason[UE_ARRAY_COUNT(LastRpcFailureReason) - 1] = TEXT('\0');
+			RPC_ValidateFailed(LastRpcFailureReason);
 			return false;
 		}
 	}

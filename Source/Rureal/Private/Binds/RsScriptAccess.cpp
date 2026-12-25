@@ -13,6 +13,7 @@
 #include "UObject/GarbageCollection.h"
 #include "UObject/Object.h"
 #include "UObject/ObjectMacros.h"
+#include "UObject/Package.h"
 #include "UObject/FieldPathProperty.h"
 #include "UObject/PropertyOptional.h"
 #include "UObject/ScriptInterface.h"
@@ -22,6 +23,7 @@
 #include "UObject/UObjectGlobals.h"
 
 #include "Engine/EngineTypes.h"
+#include "Engine/HitResult.h"
 
 #include <cstring>
 #include <limits>
@@ -362,17 +364,30 @@ namespace Rureal::Script
 		return Length;
 	}
 
-	static FStructProperty* ResolveStructForField(FProperty* Property, uint8*& Data, bool bForWrite)
+	static const FStructProperty* ResolveStructForField(FProperty* Property, uint8*& Data, bool bForWrite)
 	{
-		// A checked read of Some(Struct) visits its fields using the same path as the Optional.
-		if (const auto* Optional = !bForWrite ? CastField<FOptionalProperty>(Property) : nullptr)
+		// A checked read or write of Some(Struct) visits its fields using the same path as the Optional.
+		if (const auto* Optional = CastField<FOptionalProperty>(Property))
 		{
-			Property = Optional->GetValueProperty();
-			if (!CanAccessPropertyStorage(Property, false) || !Optional->IsSet(Data))
+			const FProperty* Inner = Optional->GetValueProperty();
+			if (!CanAccessPropertyStorage(Inner, bForWrite) || !Optional->IsSet(Data))
 			{
 				return nullptr;
 			}
-			Data = const_cast<uint8*>(static_cast<const uint8*>(Optional->GetValuePointerForRead(Data)));
+			if (bForWrite)
+			{
+				// Only an existing payload is addressable; field writes do not create Some.
+				Data = static_cast<uint8*>(Optional->GetValuePointerForReplaceIfSet(Data));
+				if (Data == nullptr)
+				{
+					return nullptr;
+				}
+			}
+			else
+			{
+				Data = const_cast<uint8*>(static_cast<const uint8*>(Optional->GetValuePointerForRead(Data)));
+			}
+			return CastField<FStructProperty>(Inner);
 		}
 		return CastField<FStructProperty>(Property);
 	}
@@ -400,7 +415,7 @@ namespace Rureal::Script
 		uint8* Data = Property->ContainerPtrToValuePtr<uint8>(Object);
 		for (int32 Index = 1; Index < Segments.Num(); ++Index)
 		{
-			FStructProperty* StructProperty = ResolveStructForField(Property, Data, bForWrite);
+			const FStructProperty* StructProperty = ResolveStructForField(Property, Data, bForWrite);
 			if (StructProperty == nullptr || StructProperty->Struct == nullptr)
 			{
 				return false;
@@ -540,7 +555,7 @@ namespace Rureal::Script
 			FString(UTF8_TO_TCHAR(Path->Field)).ParseIntoArray(Fields, TEXT("."), true);
 			for (const FString& FieldName : Fields)
 			{
-				FStructProperty* StructProperty = ResolveStructForField(Property, Data, bForWrite);
+				const FStructProperty* StructProperty = ResolveStructForField(Property, Data, bForWrite);
 				if (StructProperty == nullptr || StructProperty->Struct == nullptr)
 				{
 					return false;

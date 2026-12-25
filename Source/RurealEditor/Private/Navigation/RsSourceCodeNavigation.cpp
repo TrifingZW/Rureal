@@ -79,6 +79,12 @@ namespace
 		return false;
 	}
 
+	bool IsIdentifierBoundary(const FString& Contents, int32 Index)
+	{
+		return Index >= Contents.Len()
+			|| (!FChar::IsAlnum(Contents[Index]) && Contents[Index] != TEXT('_'));
+	}
+
 	int32 FindDeclarationLine(const FString& Contents, const FString& ClassName)
 	{
 		TArray<FString> Needles;
@@ -89,24 +95,32 @@ namespace
 
 		for (const FString& Needle : Needles)
 		{
-			const int32 Index = Contents.Find(Needle, ESearchCase::CaseSensitive);
-			if (Index == INDEX_NONE)
+			int32 SearchFrom = 0;
+			while (SearchFrom < Contents.Len())
 			{
-				continue;
-			}
-
-			int32 Line = 1;
-			for (int32 Character = 0; Character < Index; ++Character)
-			{
-				if (Contents[Character] == TEXT('\n'))
+				const int32 Index = Contents.Find(*Needle, ESearchCase::CaseSensitive, ESearchDir::FromStart, SearchFrom);
+				if (Index == INDEX_NONE)
 				{
-					++Line;
+					break;
 				}
+				const int32 End = Index + Needle.Len();
+				if (IsIdentifierBoundary(Contents, End))
+				{
+					int32 Line = 1;
+					for (int32 Character = 0; Character < Index; ++Character)
+					{
+						if (Contents[Character] == TEXT('\n'))
+						{
+							++Line;
+						}
+					}
+					return Line;
+				}
+				SearchFrom = End;
 			}
-			return Line;
 		}
 
-		return 1;
+		return INDEX_NONE;
 	}
 
 	bool LocateFile(const FString& ClassName, FSourceLocation& OutLocation)
@@ -141,8 +155,14 @@ namespace
 					continue;
 				}
 
+				const int32 Line = FindDeclarationLine(Contents, ClassName);
+				if (Line == INDEX_NONE)
+				{
+					continue;
+				}
+
 				OutLocation.File = File;
-				OutLocation.Line = FindDeclarationLine(Contents, ClassName);
+				OutLocation.Line = Line;
 				return true;
 			}
 		}
@@ -253,8 +273,7 @@ bool FRsSourceCodeNavigation::NavigateToClass(const UClass* Class)
 		return false;
 	}
 
-	OpenClass(Class);
-	return true;
+	return OpenClass(Class);
 }
 
 #undef LOCTEXT_NAMESPACE

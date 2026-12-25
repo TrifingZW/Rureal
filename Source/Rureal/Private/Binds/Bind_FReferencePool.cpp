@@ -8,6 +8,10 @@ DECLARE_RUREAL_BINDER(Bind_FReferencePool)
 {
 	bool AddStrong(uint64 ObjectId)
 	{
+		if (!IsInGameThread())
+		{
+			return false;
+		}
 		FRurealRuntimeHost* Host = RsGetRuntimeHost();
 		if (Host == nullptr)
 		{
@@ -26,18 +30,30 @@ DECLARE_RUREAL_BINDER(Bind_FReferencePool)
 
 	bool ReleaseStrong(uint64 ObjectId)
 	{
+		if (!IsInGameThread())
+		{
+			return false;
+		}
 		FRurealRuntimeHost* Host = RsGetRuntimeHost();
 		return Host != nullptr && Host->GetReferencePool().ReleaseStrong(ObjectId);
 	}
 
 	bool IsObjectValid(uint64 ObjectId)
 	{
+		if (!IsInGameThread())
+		{
+			return false;
+		}
 		FRurealRuntimeHost* Host = RsGetRuntimeHost();
 		return Host != nullptr && Host->GetReferencePool().IsObjectValid(ObjectId);
 	}
 
 	bool IsObjectAlive(uint64 ObjectId)
 	{
+		if (!IsInGameThread())
+		{
+			return false;
+		}
 		FRurealRuntimeHost* Host = RsGetRuntimeHost();
 		return Host != nullptr && ::IsValid(Host->ResolveObjectId(ObjectId));
 	}

@@ -24,6 +24,10 @@ namespace RurealGameplay
 {
 	UObject* ResolveObject(uint64 ObjectId)
 	{
+		if (!IsInGameThread())
+		{
+			return nullptr;
+		}
 		FRurealRuntimeHost* Host = RsGetRuntimeHost();
 		return Host != nullptr ? Host->ResolveObjectId(ObjectId) : nullptr;
 	}
@@ -435,23 +439,26 @@ DECLARE_RUREAL_BINDER(Bind_URurealGameplay)
 
 	void RegisterMountPoint(const ANSICHAR* RootPath, const ANSICHAR* ContentPath)
 	{
-		if (RootPath != nullptr && ContentPath != nullptr)
+		if (!IsInGameThread() || RootPath == nullptr || ContentPath == nullptr)
 		{
-			FPackageName::RegisterMountPoint(RurealGameplay::Utf8(RootPath), RurealGameplay::Utf8(ContentPath));
+			return;
 		}
+		FPackageName::RegisterMountPoint(RurealGameplay::Utf8(RootPath), RurealGameplay::Utf8(ContentPath));
 	}
 
 	void UnRegisterMountPoint(const ANSICHAR* RootPath, const ANSICHAR* ContentPath)
 	{
-		if (RootPath != nullptr && ContentPath != nullptr)
+		if (!IsInGameThread() || RootPath == nullptr || ContentPath == nullptr)
 		{
-			FPackageName::UnRegisterMountPoint(RurealGameplay::Utf8(RootPath), RurealGameplay::Utf8(ContentPath));
+			return;
 		}
+		FPackageName::UnRegisterMountPoint(RurealGameplay::Utf8(RootPath), RurealGameplay::Utf8(ContentPath));
 	}
 
 	bool MountPointExists(const ANSICHAR* RootPath)
 	{
-		return RootPath != nullptr && FPackageName::MountPointExists(RurealGameplay::Utf8(RootPath));
+		return IsInGameThread() && RootPath != nullptr
+			&& FPackageName::MountPointExists(RurealGameplay::Utf8(RootPath));
 	}
 
 	void PrintString(
@@ -491,16 +498,19 @@ DECLARE_RUREAL_BINDER(Bind_URurealGameplay)
 	int32 GetMapName(uint64 WorldContextId, ANSICHAR* Out, int32 Capacity)
 	{
 		const UWorld* World = RurealGameplay::ResolveWorld(RurealGameplay::ResolveObject(WorldContextId));
-		if (World == nullptr || Out == nullptr || Capacity <= 0)
+		if (World == nullptr)
 		{
 			return 0;
 		}
 
 		const FTCHARToUTF8 Converted(*World->GetMapName());
 		const int32 Length = Converted.Length();
-		const int32 ToCopy = FMath::Min(Length, Capacity - 1);
-		FMemory::Memcpy(Out, Converted.Get(), ToCopy);
-		Out[ToCopy] = '\0';
+		if (Out != nullptr && Capacity > 0)
+		{
+			const int32 ToCopy = FMath::Min(Length, Capacity - 1);
+			FMemory::Memcpy(Out, Converted.Get(), ToCopy);
+			Out[ToCopy] = '\0';
+		}
 		return Length;
 	}
 

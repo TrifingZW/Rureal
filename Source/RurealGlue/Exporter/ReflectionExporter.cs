@@ -2910,6 +2910,5 @@ internal static class ReflectionExporter
                 File.Delete(TempPath);
             }
         }
-        Console.WriteLine($"[RurealGlue] wrote {FilePath}");
     }
 }

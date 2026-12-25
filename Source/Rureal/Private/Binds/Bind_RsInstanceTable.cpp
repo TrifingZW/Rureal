@@ -8,6 +8,10 @@ DECLARE_RUREAL_BINDER(Bind_RsInstanceTable)
 {
 	void RegisterDeletionCallback(void* Callback)
 	{
+		if (!IsInGameThread())
+		{
+			return;
+		}
 		FRurealRuntimeHost* Host = RsGetRuntimeHost();
 		if (Host == nullptr)
 		{
@@ -19,6 +23,10 @@ DECLARE_RUREAL_BINDER(Bind_RsInstanceTable)
 
 	void UnregisterDeletionCallback(void* Callback)
 	{
+		if (!IsInGameThread())
+		{
+			return;
+		}
 		FRurealRuntimeHost* Host = RsGetRuntimeHost();
 		if (Host == nullptr)
 		{
@@ -30,18 +38,30 @@ DECLARE_RUREAL_BINDER(Bind_RsInstanceTable)
 
 	bool Attach(uint64 ObjectId, void* Storage)
 	{
+		if (!IsInGameThread())
+		{
+			return false;
+		}
 		FRurealRuntimeHost* Host = RsGetRuntimeHost();
 		return Host != nullptr && Host->GetInstanceTable().Attach(ObjectId, Storage);
 	}
 
 	void* Detach(uint64 ObjectId)
 	{
+		if (!IsInGameThread())
+		{
+			return nullptr;
+		}
 		FRurealRuntimeHost* Host = RsGetRuntimeHost();
 		return Host != nullptr ? Host->GetInstanceTable().Detach(ObjectId) : nullptr;
 	}
 
 	void* Find(uint64 ObjectId)
 	{
+		if (!IsInGameThread())
+		{
+			return nullptr;
+		}
 		FRurealRuntimeHost* Host = RsGetRuntimeHost();
 		return Host != nullptr ? Host->GetInstanceTable().Find(ObjectId) : nullptr;
 	}

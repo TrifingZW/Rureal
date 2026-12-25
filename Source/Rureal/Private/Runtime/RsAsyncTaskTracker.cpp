@@ -405,7 +405,6 @@ bool FRsAsyncTaskTracker::PrepareForModuleUnload(double TimeoutSeconds)
 		return false;
 	}
 
-	TArray<FCanceledPayload> PayloadsToDestroy;
 	{
 		FScopeLock Lock(&Mutex);
 		if (ActiveGameThreadTasks != 0)
@@ -415,27 +414,7 @@ bool FRsAsyncTaskTracker::PrepareForModuleUnload(double TimeoutSeconds)
 		}
 
 		bAccepting = false;
-
-		TArray<uint64> ToRemove;
-		for (const TPair<uint64, TSharedPtr<FTask, ESPMode::ThreadSafe>>& Pair : Tasks)
-		{
-			const TSharedPtr<FTask, ESPMode::ThreadSafe>& Task = Pair.Value;
-			if (!Task.IsValid() || Task->bStarted)
-			{
-				continue;
-			}
-
-			CancelTaskLocked(*Task, PayloadsToDestroy);
-			ToRemove.Add(Pair.Key);
-		}
-		for (uint64 Id : ToRemove)
-		{
-			Tasks.Remove(Id);
-		}
-		SignalNoBackgroundWorkLocked();
 	}
-
-	DestroyCanceledPayloads(PayloadsToDestroy);
 
 	const double Deadline = FPlatformTime::Seconds() + FMath::Max(0.0, TimeoutSeconds);
 	for (;;)
@@ -460,6 +439,36 @@ bool FRsAsyncTaskTracker::PrepareForModuleUnload(double TimeoutSeconds)
 			WakeEvent->Wait(FMath::Max(1, static_cast<int32>(Remaining * 1000.0)));
 		}
 	}
+}
+
+void FRsAsyncTaskTracker::CommitModuleUnload()
+{
+	TArray<FCanceledPayload> PayloadsToDestroy;
+	{
+		FScopeLock Lock(&Mutex);
+		TArray<uint64> ToRemove;
+		for (const TPair<uint64, TSharedPtr<FTask, ESPMode::ThreadSafe>>& Pair : Tasks)
+		{
+			const TSharedPtr<FTask, ESPMode::ThreadSafe>& Task = Pair.Value;
+			if (!Task.IsValid() || Task->bStarted)
+			{
+				continue;
+			}
+
+			CancelTaskLocked(*Task, PayloadsToDestroy);
+			ToRemove.Add(Pair.Key);
+		}
+		for (uint64 Id : ToRemove)
+		{
+			Tasks.Remove(Id);
+		}
+		if (!ToRemove.IsEmpty())
+		{
+			SignalNoBackgroundWorkLocked();
+		}
+	}
+
+	DestroyCanceledPayloads(PayloadsToDestroy);
 }
 
 void FRsAsyncTaskTracker::Reset()

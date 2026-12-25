@@ -6,6 +6,7 @@
 #include "UObject/GCObject.h"
 #include "UObject/ObjectPtr.h"
 #include "UObject/UObjectArray.h"
+#include "UObject/WeakObjectPtr.h"
 #include "UObject/WeakObjectPtrTemplates.h"
 
 class UObject;

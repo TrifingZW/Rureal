@@ -354,7 +354,7 @@ namespace Rureal::ReplicationFixture
 			Class.Reset();
 			if (bAutomated)
 			{
-				FPlatformMisc::RequestExit(false);
+				FPlatformMisc::RequestExitWithStatus(false, Failure == nullptr ? 0 : 1);
 			}
 		}
 
@@ -1323,6 +1323,10 @@ namespace Rureal::ReplicationFixture
 		{
 			UE_LOG(LogRureal, Error, TEXT("RsReplicationFixture FAIL scenario=%s reason=need connected game world and staged replication_network.rs"),
 				ScenarioName(Scenario));
+			if (bAutomated)
+			{
+				FPlatformMisc::RequestExitWithStatus(false, 1);
+			}
 			return;
 		}
 		if (!MatchesRpc(*Class, TEXT("ReceiveOwner"), FUNC_NetClient)
@@ -1331,6 +1335,10 @@ namespace Rureal::ReplicationFixture
 		{
 			UE_LOG(LogRureal, Error, TEXT("RsReplicationFixture FAIL scenario=%s reason=unexpected RPC direction, reliability, validation or outputs"),
 				ScenarioName(Scenario));
+			if (bAutomated)
+			{
+				FPlatformMisc::RequestExitWithStatus(false, 1);
+			}
 			return;
 		}
 		if (Scenario == EScenario::ComponentSubobjects)
@@ -1339,6 +1347,10 @@ namespace Rureal::ReplicationFixture
 			if (SubobjectClass == nullptr || SubobjectClass->HasAnyClassFlags(CLASS_Abstract))
 			{
 				UE_LOG(LogRureal, Error, TEXT("RsReplicationFixture FAIL scenario=ComponentSubobjects reason=missing concrete replicated subobject class"));
+				if (bAutomated)
+				{
+					FPlatformMisc::RequestExitWithStatus(false, 1);
+				}
 				return;
 			}
 		}
@@ -1438,12 +1450,20 @@ namespace Rureal::ReplicationFixture
 			|| !FGuid::ParseExact(RunId, EGuidFormats::Digits, Parsed) || !Parsed.IsValid())
 		{
 			UE_LOG(LogRureal, Error, TEXT("RsReplicationFixture FAIL reason=expected -RurealNetworkFixture=<32 hex digits>"));
+			if (FParse::Param(Args, TEXT("RurealReplicationAuto")))
+			{
+				FPlatformMisc::RequestExitWithStatus(false, 1);
+			}
 			return;
 		}
 		if (!FParse::Value(Args, TEXT("RurealNetworkScenario="), ScenarioText)
 			|| !ParseScenario(ScenarioText, Scenario))
 		{
 			UE_LOG(LogRureal, Error, TEXT("RsReplicationFixture FAIL reason=unknown network scenario '%s'"), *ScenarioText);
+			if (FParse::Param(Args, TEXT("RurealReplicationAuto")))
+			{
+				FPlatformMisc::RequestExitWithStatus(false, 1);
+			}
 			return;
 		}
 		if (!FParse::Param(Args, TEXT("RurealReplicationAuto")))
@@ -1455,6 +1475,7 @@ namespace Rureal::ReplicationFixture
 			|| FCString::Strcmp(FApp::GetProjectName(), TEXT("RurealReplicationFixture")) != 0)
 		{
 			UE_LOG(LogRureal, Error, TEXT("RsReplicationFixture FAIL reason=automated mode requires an isolated game or server"));
+			FPlatformMisc::RequestExitWithStatus(false, 1);
 			return;
 		}
 		static bool bStarted = false;
@@ -1470,7 +1491,7 @@ namespace Rureal::ReplicationFixture
 			{
 				UE_LOG(LogRureal, Error, TEXT("RsReplicationFixture FAIL run=%s scenario=%s reason=network world timeout"),
 					*RunId, ScenarioName(Scenario));
-				FPlatformMisc::RequestExit(false);
+				FPlatformMisc::RequestExitWithStatus(false, 1);
 				return false;
 			}
 			if (GEngine != nullptr)

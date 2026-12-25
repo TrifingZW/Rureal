@@ -1126,7 +1126,9 @@ bool FRurealRuntimeHost::RegisterScriptInterface(const Rureal::Interop::FRsScrip
 		const FString FunctionName = FunctionDescriptor.Name != nullptr ? FString(UTF8_TO_TCHAR(FunctionDescriptor.Name)) : FString();
 		if (FunctionName.IsEmpty())
 		{
-			continue;
+			NewInterface->PurgeClass(true);
+			QuarantineFailedType(NewInterface);
+			return false;
 		}
 
 		UFunction* NewFunction = NewObject<UFunction>(NewInterface, UFunction::StaticClass(), FName(*FunctionName), RF_Public | RF_Transient);
@@ -1148,7 +1150,9 @@ bool FRurealRuntimeHost::RegisterScriptInterface(const Rureal::Interop::FRsScrip
 			const FString ParamName = ParamDescriptor.Name != nullptr ? FString(UTF8_TO_TCHAR(ParamDescriptor.Name)) : FString();
 			if (ParamName.IsEmpty())
 			{
-				continue;
+				NewInterface->PurgeClass(true);
+				QuarantineFailedType(NewInterface);
+				return false;
 			}
 
 			FProperty* ParamProperty = ParamDescriptor.TypeTree != nullptr
@@ -1156,7 +1160,12 @@ bool FRurealRuntimeHost::RegisterScriptInterface(const Rureal::Interop::FRsScrip
 				: CreateScriptProperty(NewFunction, FName(*ParamName), ParamDescriptor.Kind, ParamDescriptor.TypePath);
 			if (ParamProperty == nullptr)
 			{
-				continue;
+				UE_LOG(LogRureal, Error,
+					TEXT("Script interface '%s' function '%s': failed to create parameter '%s' property."),
+					*InterfaceName, *FunctionName, *ParamName);
+				NewInterface->PurgeClass(true);
+				QuarantineFailedType(NewInterface);
+				return false;
 			}
 
 			ParamProperty->PropertyFlags |= CPF_Parm;

@@ -206,11 +206,23 @@ namespace ValueCodecNs = Rureal::Interop::ValueCodec;
 				if (Expected->TypePath != nullptr)
 				{
 					// Rust script enum identity is the registered UE name, not the descriptor's package alias.
-					const auto* Enum = CastField<FEnumProperty>(Property);
 					const FRurealRuntimeHost* Host = RsGetRuntimeHost();
-					const FNumericProperty* Underlying = Enum != nullptr ? Enum->GetUnderlyingProperty() : nullptr;
-					return Underlying != nullptr && Underlying->IsInteger()
-						&& Host != nullptr && Enum->GetEnum() == Host->FindScriptEnum(FName(UTF8_TO_TCHAR(Expected->TypePath)));
+					if (Host == nullptr)
+					{
+						return false;
+					}
+					const UEnum* ExpectedEnum = Host->FindScriptEnum(FName(UTF8_TO_TCHAR(Expected->TypePath)));
+					if (ExpectedEnum == nullptr)
+					{
+						return false;
+					}
+					if (const auto* Enum = CastField<FEnumProperty>(Property))
+					{
+						const FNumericProperty* Underlying = Enum->GetUnderlyingProperty();
+						return Underlying != nullptr && Underlying->IsInteger() && Enum->GetEnum() == ExpectedEnum;
+					}
+					const auto* Byte = CastField<FByteProperty>(Property);
+					return Byte != nullptr && Byte->Enum != nullptr && Byte->Enum == ExpectedEnum;
 				}
 				return true;
 			case EScriptTypeKind::Struct:

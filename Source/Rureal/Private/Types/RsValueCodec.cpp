@@ -1929,6 +1929,18 @@ namespace Rureal::Interop::ValueCodec
 			for (int32 Index = 0; Index < FieldCount; ++Index)
 			{
 				new (&FieldCopy[Index]) FRsValueStructField(Fields[Index]);
+				if (Fields[Index].Name != nullptr)
+				{
+					// Caller-owned field name strings are only guaranteed for the compose call;
+					// keep an arena-owned copy because validation reads names on later operations.
+					const size_t NameBytes = std::strlen(Fields[Index].Name) + 1;
+					ANSICHAR* NameCopy = static_cast<ANSICHAR*>(
+						::operator new(NameBytes, std::align_val_t(1)));
+					std::memcpy(NameCopy, Fields[Index].Name, NameBytes);
+					FieldCopy[Index].Name = NameCopy;
+					Impl->Allocations.push_back({ NameCopy, NameBytes, 1 });
+					Impl->ByteCount += static_cast<int32>(NameBytes);
+				}
 			}
 		}
 		new (LayoutMemory) FRsValueStructLayout();

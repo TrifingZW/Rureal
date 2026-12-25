@@ -3579,6 +3579,7 @@ namespace Rureal::Interop
 		TGuardValue<bool> Drain(bCallbackDrainInProgress, true);
 		bCallbacksDraining = true;
 		ClearAllTimersAndDefers();
+		FRsAsyncTaskTracker::Get().CommitModuleUnload();
 		bCallbackDrainPrepared = false;
 		return true;
 	}

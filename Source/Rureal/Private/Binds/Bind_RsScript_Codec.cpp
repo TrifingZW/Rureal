@@ -50,6 +50,10 @@ namespace
 	bool ComposeContainerImpl(uint32 Kind, const FRsValueCodec* Element, const FRsValueCodec* Key,
 		uint64 OwnerToken, const FRsValueCodec** OutCodec, FRsValueError* Error)
 	{
+		if (!IsInGameThread())
+		{
+			return FailValueCodec(Error, EResult::InvalidArgument, "value codec operations require the game thread.");
+		}
 		if (Error == nullptr)
 		{
 			return false;
@@ -132,6 +136,10 @@ namespace
 	bool ComposeStructImpl(const FRsValueStructField* Fields, int32 Count, uint64 OwnerToken,
 		const FRsValueCodec** OutCodec, FRsValueError* Error)
 	{
+		if (!IsInGameThread())
+		{
+			return FailValueCodec(Error, EResult::InvalidArgument, "value codec operations require the game thread.");
+		}
 		if (Error == nullptr)
 		{
 			return false;
@@ -170,6 +178,10 @@ namespace
 
 bool ValueCodecGetBuiltin(uint32 Kind, const FRsValueCodec** OutCodec, FRsValueError* Error)
 {
+	if (!IsInGameThread())
+	{
+		return FailValueCodec(Error, EResult::InvalidArgument, "value codec operations require the game thread.");
+	}
 	if (Error == nullptr)
 	{
 		return false;
@@ -221,6 +233,10 @@ bool ValueCodecComposeStructOwned(const FRsValueStructField* Fields, int32 Count
 bool ValueCodecDescribe(const FRsValueCodec* Codec, uint32* OutKind, int32* OutSize, int32* OutAlignment,
 	uint32* OutFlags, FRsValueError* Error)
 {
+	if (!IsInGameThread())
+	{
+		return FailValueCodec(Error, EResult::InvalidArgument, "value codec operations require the game thread.");
+	}
 	if (Error == nullptr)
 	{
 		return false;
@@ -248,6 +264,10 @@ bool ValueCodecDescribe(const FRsValueCodec* Codec, uint32* OutKind, int32* OutS
 bool ValueCodecReadValue(const FRsValueContext* Context, const FRsValueSlot* Slot, FRsValuePayload* Out,
 	FRsValueError* Error)
 {
+	if (!IsInGameThread())
+	{
+		return FailValueCodec(Error, EResult::InvalidArgument, "value codec operations require the game thread.");
+	}
 	if (Error == nullptr)
 	{
 		return false;
@@ -267,6 +287,10 @@ bool ValueCodecReadValue(const FRsValueContext* Context, const FRsValueSlot* Slo
 bool ValueCodecWriteValue(const FRsValueContext* Context, FRsValueSlot* Slot, const FRsValuePayload* Value,
 	FRsValueError* Error)
 {
+	if (!IsInGameThread())
+	{
+		return FailValueCodec(Error, EResult::InvalidArgument, "value codec operations require the game thread.");
+	}
 	if (Error == nullptr)
 	{
 		return false;
@@ -286,6 +310,10 @@ bool ValueCodecWriteValue(const FRsValueContext* Context, FRsValueSlot* Slot, co
 bool ValueCodecCloneValue(const FRsValueContext* Context, const FRsValueSlot* Source, FRsValueSlot* Destination,
 	FRsValueError* Error)
 {
+	if (!IsInGameThread())
+	{
+		return FailValueCodec(Error, EResult::InvalidArgument, "value codec operations require the game thread.");
+	}
 	if (Error == nullptr)
 	{
 		return false;
@@ -307,6 +335,10 @@ bool ValueCodecCloneValue(const FRsValueContext* Context, const FRsValueSlot* So
 bool ValueCodecGetValueSize(const FRsValueContext* Context, const FRsValueSlot* Slot, int32* OutSize,
 	FRsValueError* Error)
 {
+	if (!IsInGameThread())
+	{
+		return FailValueCodec(Error, EResult::InvalidArgument, "value codec operations require the game thread.");
+	}
 	if (OutSize != nullptr)
 	{
 		*OutSize = -1;
@@ -340,6 +372,10 @@ bool ValueCodecGetValueSize(const FRsValueContext* Context, const FRsValueSlot* 
 bool ValueCodecContainerOp(const FRsValueContext* Context, const FRsValueSlot* Slot,
 	FRsValueContainerRequest* Request, FRsValueError* Error)
 {
+	if (!IsInGameThread())
+	{
+		return FailValueCodec(Error, EResult::InvalidArgument, "value codec operations require the game thread.");
+	}
 	if (Error == nullptr)
 	{
 		return false;
@@ -360,6 +396,10 @@ bool ValueCodecContainerOp(const FRsValueContext* Context, const FRsValueSlot* S
 
 bool ValueCodecValidate(const FRsValueCodec* Codec, FRsValueError* Error)
 {
+	if (!IsInGameThread())
+	{
+		return FailValueCodec(Error, EResult::InvalidArgument, "value codec operations require the game thread.");
+	}
 	if (Error == nullptr)
 	{
 		return false;
@@ -378,6 +418,10 @@ bool ValueCodecValidate(const FRsValueCodec* Codec, FRsValueError* Error)
 
 bool ValueCodecResetRegistry()
 {
+	if (!IsInGameThread())
+	{
+		return false;
+	}
 	ValueCodecNs::RustBridge::ResetRegistry(RsGetRuntimeHost());
 	return true;
 }
@@ -494,6 +538,10 @@ bool ValueCodecReflectionPropertyRead(
 	FRsValuePayload* Out,
 	FRsValueError* Error)
 {
+	if (!IsInGameThread())
+	{
+		return FailValueCodec(Error, EResult::InvalidArgument, "value codec operations require the game thread.");
+	}
 	if (Error == nullptr || Out == nullptr)
 	{
 		return false;
@@ -571,6 +619,10 @@ bool ValueCodecReflectionPropertyWrite(
 	const FRsValuePayload* Value,
 	FRsValueError* Error)
 {
+	if (!IsInGameThread())
+	{
+		return FailValueCodec(Error, EResult::InvalidArgument, "value codec operations require the game thread.");
+	}
 	if (Error == nullptr || Value == nullptr)
 	{
 		return false;
@@ -609,6 +661,10 @@ bool ValueCodecReflectionStructRead(
 	FRsValuePayload* Out,
 	FRsValueError* Error)
 {
+	if (!IsInGameThread())
+	{
+		return FailValueCodec(Error, EResult::InvalidArgument, "value codec operations require the game thread.");
+	}
 	if (Error == nullptr || Out == nullptr)
 	{
 		return false;
@@ -677,6 +733,10 @@ bool ValueCodecReflectionStructWrite(
 	const FRsValuePayload* Value,
 	FRsValueError* Error)
 {
+	if (!IsInGameThread())
+	{
+		return FailValueCodec(Error, EResult::InvalidArgument, "value codec operations require the game thread.");
+	}
 	if (Error == nullptr || Value == nullptr)
 	{
 		return false;
