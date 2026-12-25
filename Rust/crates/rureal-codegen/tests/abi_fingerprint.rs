@@ -151,7 +151,7 @@ fn matching_snapshot_fingerprint_succeeds_and_is_embedded() {
     assert!(report.shard_fingerprints[0].source.ends_with("Fixture.rureal.json"));
 
     let source = &generated.source;
-    assert_eq!(extract_fingerprint(&source), computed);
+    assert_eq!(extract_fingerprint(source), computed);
     for expected in [
         format!("pub const RUREAL_CODEGEN_VERSION: &str = {CODEGEN_VERSION:?};"),
         format!("pub const RUREAL_SCHEMA_VERSION: u64 = {SCHEMA_VERSION};"),
@@ -179,7 +179,7 @@ fn missing_snapshot_fingerprint_is_computed_and_embedded() {
     assert_eq!(report.abi_fingerprint, computed);
     assert!(computed.starts_with("sha256:"));
     let source = &generated.source;
-    assert_eq!(extract_fingerprint(&source), computed);
+    assert_eq!(extract_fingerprint(source), computed);
 }
 
 #[test]

@@ -67,10 +67,8 @@ pub(crate) fn generated_root(reflection_dir: &Path) -> PathBuf {
             .and_then(Path::file_name)
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.eq_ignore_ascii_case("Intermediate"));
-    if standard_layout {
-        if let Some(parent) = reflection_dir.parent() {
-            return parent.join("Generated");
-        }
+    if standard_layout && let Some(parent) = reflection_dir.parent() {
+        return parent.join("Generated");
     }
     reflection_dir.join("Generated")
 }
@@ -85,12 +83,49 @@ pub(crate) fn write_outputs(
     let generated_root = generated_root(reflection_dir);
     let mut changed = false;
     let mut generated_cpp_glue = Vec::with_capacity(glue_outputs.len());
+    let mut expected: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut target_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for glue in &glue_outputs {
         let path = generated_root.join(&glue.relative_path);
         changed |= write_if_changed(&path, &glue.content)?;
-        generated_cpp_glue.push(path.display().to_string());
+        expected.insert(path);
+        if let Some(target) = glue.relative_path.components().next() {
+            target_dirs.insert(generated_root.join(target));
+        }
+        generated_cpp_glue.push(generated_root.join(&glue.relative_path).display().to_string());
+    }
+    for target_dir in target_dirs {
+        if target_dir.is_dir() {
+            changed |= cleanup_stale_glue(&target_dir, &expected)?;
+        }
     }
     Ok((changed, generated_cpp_glue))
+}
+
+fn cleanup_stale_glue(directory: &Path, expected: &BTreeSet<PathBuf>) -> Result<bool, String> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(false),
+    };
+    let mut changed = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            changed |= cleanup_stale_glue(&path, expected)?;
+            if std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_none())
+                && std::fs::remove_dir(&path).is_ok()
+            {
+                changed = true;
+            }
+        } else if path.file_name().and_then(|name| name.to_str()) == Some(GENERATED_GLUE_FILE)
+            && !expected.contains(&path)
+        {
+            std::fs::remove_file(&path)
+                .map_err(|error| format!("cannot remove stale glue {}: {error}", path.display()))?;
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 /// 从已验证快照提取 C++ 胶水数据；空引擎身份字段返回带来源的错误。
@@ -629,6 +664,26 @@ fn encode_preprocessor_hex(component: &str) -> String {
     encoded
 }
 
+fn cpp_string_literal(value: &str) -> String {
+    let mut literal = String::with_capacity(value.len() + 2);
+    literal.push('"');
+    for &byte in value.as_bytes() {
+        match byte {
+            b'\\' => literal.push_str("\\\\"),
+            b'"' => literal.push_str("\\\""),
+            b'\n' => literal.push_str("\\n"),
+            b'\r' => literal.push_str("\\r"),
+            b'\t' => literal.push_str("\\t"),
+            0x20..=0x7e => literal.push(char::from(byte)),
+            _ => {
+                let _ = write!(literal, "\\{byte:03o}");
+            }
+        }
+    }
+    literal.push('"');
+    literal
+}
+
 /// 生成双引号包裹的 C++ 字符串字面量，非可打印 ASCII 使用三位八进制转义。
 #[cfg(test)]
 mod tests {
@@ -649,24 +704,4 @@ mod tests {
             assert_eq!(encode_path_component(input), expected, "{input:?}");
         }
     }
-}
-
-fn cpp_string_literal(value: &str) -> String {
-    let mut literal = String::with_capacity(value.len() + 2);
-    literal.push('"');
-    for &byte in value.as_bytes() {
-        match byte {
-            b'\\' => literal.push_str("\\\\"),
-            b'"' => literal.push_str("\\\""),
-            b'\n' => literal.push_str("\\n"),
-            b'\r' => literal.push_str("\\r"),
-            b'\t' => literal.push_str("\\t"),
-            0x20..=0x7e => literal.push(char::from(byte)),
-            _ => {
-                let _ = write!(literal, "\\{byte:03o}");
-            }
-        }
-    }
-    literal.push('"');
-    literal
 }

@@ -603,6 +603,28 @@ fn error(
 }
 
 #[cfg(test)]
+pub(crate) fn test_property(value: serde_json::Value) -> PropertyDef {
+    let owner = TypeKey {
+        path: "/Script/Test.Owner".to_string(),
+        short_name: "Owner".to_string(),
+    };
+    let property: IrPropertyDef = serde_json::from_value(value).expect("v3 property fixture");
+    let delegates = DelegateIndex::new();
+    adapt_property("Test.rureal.json", &owner, &property, &delegates).expect("property adapts")
+}
+
+#[cfg(test)]
+pub(crate) fn test_function(value: serde_json::Value) -> FunctionDef {
+    let owner = TypeKey {
+        path: "/Script/Test.Owner".to_string(),
+        short_name: "Owner".to_string(),
+    };
+    let function: IrFunctionDef = serde_json::from_value(value).expect("v3 function fixture");
+    let delegates = DelegateIndex::new();
+    adapt_function("Test.rureal.json", &owner, &function, &delegates).expect("function adapts")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -966,26 +988,4 @@ mod tests {
         assert!(error.contains("/Script/Test.Test"), "{error}");
         assert!(error.contains("Broken"), "{error}");
     }
-}
-
-#[cfg(test)]
-pub(crate) fn test_property(value: serde_json::Value) -> PropertyDef {
-    let owner = TypeKey {
-        path: "/Script/Test.Owner".to_string(),
-        short_name: "Owner".to_string(),
-    };
-    let property: IrPropertyDef = serde_json::from_value(value).expect("v3 property fixture");
-    let delegates = DelegateIndex::new();
-    adapt_property("Test.rureal.json", &owner, &property, &delegates).expect("property adapts")
-}
-
-#[cfg(test)]
-pub(crate) fn test_function(value: serde_json::Value) -> FunctionDef {
-    let owner = TypeKey {
-        path: "/Script/Test.Owner".to_string(),
-        short_name: "Owner".to_string(),
-    };
-    let function: IrFunctionDef = serde_json::from_value(value).expect("v3 function fixture");
-    let delegates = DelegateIndex::new();
-    adapt_function("Test.rureal.json", &owner, &function, &delegates).expect("function adapts")
 }

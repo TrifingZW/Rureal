@@ -73,7 +73,7 @@ pub(crate) fn format_diagnostics(source: &str, diagnostics: &[IrDiagnostic]) -> 
 
 pub(crate) fn log_snapshot_diagnostics(source: &str, snapshot: &RurealSnapshot) {
     for diagnostic in &snapshot.diagnostics {
-        let mut context = format!("{source}");
+        let mut context = source.to_string();
         if let Some(key) = &diagnostic.type_key {
             context.push(' ');
             context.push_str(&key.path);

@@ -246,14 +246,14 @@ fn concrete_thunk_and_wildcard_signatures_stay_out_of_generated_frames() {
     ];
     for (method, invoke) in ordinary {
         let try_method = format!("try_{method}");
-        let body = method_body(&source, &try_method);
+        let body = method_body(source, &try_method);
         assert!(
             body.contains("TypedCallFrame::begin(&layout, plan)?;"),
             "missing typed frame for {method}: {body}"
         );
         assert!(body.contains(invoke), "wrong dispatch for {method}: {body}");
         assert_eq!(body.matches(invoke).count(), 1, "multiple dispatches for {method}");
-        let wrapper = method_body(&source, method);
+        let wrapper = method_body(source, method);
         assert!(
             wrapper.contains(&format!("{try_method}(")),
             "missing compat wrapper for {method}: {wrapper}"
@@ -261,12 +261,12 @@ fn concrete_thunk_and_wildcard_signatures_stay_out_of_generated_frames() {
     }
 
     // The ordinary default wrapper survives next to the rejected members.
-    let defaults = method_body(&source, "try_echo_with_defaults");
+    let defaults = method_body(source, "try_echo_with_defaults");
     assert!(
         defaults.contains("self.try_echo(7_i32)"),
         "missing ordinary default wrapper: {defaults}"
     );
-    let default_wrapper = method_body(&source, "echo_with_defaults");
+    let default_wrapper = method_body(source, "echo_with_defaults");
     assert!(default_wrapper.contains("self.try_echo_with_defaults()"));
 
     // Rejected members leave no wrapper, default wrapper, layout lookup or

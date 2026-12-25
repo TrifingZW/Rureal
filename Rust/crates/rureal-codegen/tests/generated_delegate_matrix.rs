@@ -439,7 +439,7 @@ fn delegate_binding_operations_follow_host_contract() {
         Vec::new(),
     )]);
 
-    for (property, base) in
+    for (_property, base) in
         [("OnSingle", "on_single"), ("OnMulti", "on_multi"), ("OnSparse", "on_sparse")]
     {
         let bind = generated_body(&source, &format!("pub fn try_bind_{base}("));
@@ -465,7 +465,7 @@ fn delegate_binding_operations_follow_host_contract() {
     let single_try_unbind = generated_body(&source, "pub fn try_unbind_on_single(");
     assert!(single_try_unbind.contains("handle.try_clear(self.raw().id())"));
 
-    for (property, base) in [("OnMulti", "on_multi"), ("OnSparse", "on_sparse")] {
+    for (_property, base) in [("OnMulti", "on_multi"), ("OnSparse", "on_sparse")] {
         let unbind = generated_body(&source, &format!("pub fn unbind_{base}("));
         assert!(
             unbind.contains("target: ObjectPtr, function: &str) -> bool"),

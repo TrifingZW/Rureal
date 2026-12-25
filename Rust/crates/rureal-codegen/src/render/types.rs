@@ -975,6 +975,14 @@ pub(crate) fn render_enum(
     let _ = writeln!(output, "pub struct {name}(pub {repr});\n");
 
     let mut constants = BTreeSet::new();
+    for reserved in ["from_raw", "raw", "is_known"] {
+        constants.insert(reserved.to_string());
+    }
+    if def.is_flags {
+        for reserved in ["contains", "is_empty"] {
+            constants.insert(reserved.to_string());
+        }
+    }
     // UE enum value names keep their original spelling in generated constants.
     let _ = writeln!(output, "#[allow(non_upper_case_globals)]\nimpl {name} {{");
     output.push_str("    /// 从底层整数构造；未知值保持不变。\n");
@@ -1474,6 +1482,9 @@ pub(crate) fn struct_field_type(ty: &TypeRef, ctx: &TypeContext<'_>) -> Result<S
     })
 }
 
+// Renders one complete class from independent output/context slices; bundling them
+// into a wrapper struct would only move the argument list.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_class(
     output: &mut String,
     def: &ClassDef,
@@ -1794,6 +1805,11 @@ pub(crate) fn render_typed_call_plans(
     }
     if !body.is_empty() {
         output.push_str("/// 生成函数的静态类型调用计划。\npub mod __rureal_typed_call_plans {\n");
+        if ctx.scope.is_none() {
+            // Isolated split layout keeps short type names in parent scope; child modules need
+            // the parent's imports to resolve the static plan shapes.
+            output.push_str("    #[allow(unused_imports)]\n    use super::*;\n");
+        }
         output.push_str(&body);
         output.push_str("}\n\n");
         output.push_str("/// 校验所有生成的静态类型调用计划；错误显式返回 `ScriptResult`。\npub fn validate_call_plans() -> rureal_core::ScriptResult<()> {\n");
@@ -3330,6 +3346,9 @@ pub(crate) fn render_struct_call_safety(
     Ok("unsafe ")
 }
 
+// Renders one function and its checked companion; method names and context are
+// independent inputs.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_function(
     output: &mut String,
     class: &ClassDef,
@@ -3511,6 +3530,8 @@ pub(crate) fn render_function(
     Ok(())
 }
 
+// Emits the generated default-argument wrapper beside the primary function.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_default_wrapper(
     output: &mut String,
     class: &ClassDef,

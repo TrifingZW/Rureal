@@ -201,7 +201,16 @@ pub fn read_corpus_manifest(directory: &Path) -> Result<CorpusManifest, String> 
             .filter(|value| !value.is_empty())
             .ok_or_else(|| format!("{source}: shard entry missing 'name'"))?
             .to_string();
-        if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        if name == "."
+            || name == ".."
+            || name == ".rureal.json"
+            || !name.ends_with(".rureal.json")
+            || name.contains("..")
+            || name.chars().any(|character| {
+                character.is_control()
+                    || matches!(character, '/' | '\\' | ':' | '"' | '<' | '>' | '|' | '?' | '*')
+            })
+        {
             return Err(format!("{source}: invalid shard name '{name}'"));
         }
         if !names.insert(name.clone()) {

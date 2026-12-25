@@ -721,10 +721,8 @@ fn render_module_entry(module_types: &[&WorkspaceType], extensions: &[&Extension
         output.push_str(&export);
         output.push('\n');
     }
-    if !children.is_empty() || !extensions.is_empty() {
-        if !output.ends_with("\n\n") {
-            output.push('\n');
-        }
+    if (!children.is_empty() || !extensions.is_empty()) && !output.ends_with("\n\n") {
+        output.push('\n');
     }
 
     if any_plans {

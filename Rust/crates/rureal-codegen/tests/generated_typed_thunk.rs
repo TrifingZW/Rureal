@@ -38,8 +38,7 @@ impl Scratch {
     }
 
     fn render(&self, classes: Value) -> (SplitGenerateReport, common::GeneratedTree) {
-        let types: Vec<Value> =
-            classes.as_array().expect("class fixture array").iter().cloned().collect();
+        let types: Vec<Value> = classes.as_array().expect("class fixture array").to_vec();
         let shard = snapshot(types);
         fs::write(self.0.join("Typed.rureal.json"), shard.to_string()).unwrap();
         common::write_manifest(&self.0);

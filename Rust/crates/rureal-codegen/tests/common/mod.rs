@@ -46,7 +46,7 @@ fn align_up(value: u32, alignment: u32) -> u32 {
     if alignment <= 1 {
         value
     } else {
-        (value + alignment - 1) / alignment * alignment
+        value.div_ceil(alignment) * alignment
     }
 }
 
@@ -665,8 +665,8 @@ pub fn write_manifest(directory: &std::path::Path) {
                     is_part_of_engine =
                         matches!(module_name.as_str(), "CoreUObject" | "Engine" | "EnhancedInput");
                 }
-                if !identity_found {
-                    if let (
+                if !identity_found
+                    && let (
                         Some(version),
                         Some(target),
                         Some(target_type),
@@ -680,27 +680,27 @@ pub fn write_manifest(directory: &std::path::Path) {
                         field("configuration"),
                         field("platform"),
                         field("architecture"),
-                    ) {
-                        identity = json!({
-                            "version": version,
-                            "target": target,
-                            "targetType": target_type,
-                            "configuration": configuration,
-                            "platform": platform,
-                            "architecture": architecture
-                        });
-                        identity_found = true;
-                    }
+                    )
+                {
+                    identity = json!({
+                        "version": version,
+                        "target": target,
+                        "targetType": target_type,
+                        "configuration": configuration,
+                        "platform": platform,
+                        "architecture": architecture
+                    });
+                    identity_found = true;
                 }
             }
             if let Some(types) = value.get("types").and_then(Value::as_array) {
                 empty = types.is_empty();
                 let mut seen = std::collections::BTreeSet::new();
                 for declaration in types {
-                    if let Some(package) = declaration.get("package").and_then(Value::as_str) {
-                        if seen.insert(package.to_string()) {
-                            packages.push(package.to_string());
-                        }
+                    if let Some(package) = declaration.get("package").and_then(Value::as_str)
+                        && seen.insert(package.to_string())
+                    {
+                        packages.push(package.to_string());
                     }
                 }
                 packages.sort();

@@ -43,3 +43,8 @@ pub fn corpus_abi_fingerprint(reflection_dir: &std::path::Path) -> Result<String
     let analysis = crate::analysis::analyze_corpus(&corpus)?;
     Ok(analysis.abi_fingerprint)
 }
+
+/// 将任意名称转为合法的 Rust 标识符（必要时加 `r#` 原始标识符前缀）。
+pub fn rust_identifier(name: &str) -> String {
+    names::rust_ident(name)
+}

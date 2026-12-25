@@ -321,7 +321,7 @@ fn plan_modules(paths: &[(&str, String)]) -> Result<Vec<ModulePlan>, String> {
             (module.clone(), base, module)
         })
         .collect();
-    entries.sort_by(|left, right| left.0.to_ascii_lowercase().cmp(&right.0.to_ascii_lowercase()));
+    entries.sort_by_key(|left| left.0.to_ascii_lowercase());
     let stems = assign_stems(entries);
     let mut plans = Vec::new();
     for (stem, module) in stems {

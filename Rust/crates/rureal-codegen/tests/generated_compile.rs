@@ -1221,9 +1221,9 @@ fn extended_schema_generated_module_compiles() {
         assert!(docs.contains("`FPoint` ↔ `/Script/RurealFixture.Point`"));
     }
     let compact: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
-    assert!(compact.contains(concat!(
+    assert!(compact.contains(
         "unsafe{rureal_core::script::types::write_struct_host_slot(call,offset,shape,&ffi)}"
-    )));
+    ));
     assert!(
         compact.contains(
             "rureal_core::script::types::read_struct_host_slot::<Self>(call,offset,shape)"

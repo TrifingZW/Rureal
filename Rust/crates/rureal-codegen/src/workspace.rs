@@ -377,10 +377,8 @@ pub fn generate_workspace(
     let mut changed = false;
     let old_managed = read_old_managed_files(output_dir)?;
     let new_managed: BTreeSet<String> = files.keys().cloned().collect();
-    for (relative, content) in &files {
-        let path = output_dir.join(relative);
-        changed |= write_if_changed(&path, content)?;
-    }
+    // Remove stale managed files before writing so a case-only rename cannot
+    // make the stale path alias the newly written file on case-insensitive filesystems.
     let mut stale_paths = Vec::new();
     for old in old_managed {
         if !new_managed.contains(&old) {
@@ -397,6 +395,10 @@ pub fn generate_workspace(
         }
     }
     cleanup_empty_parents(output_dir, &stale_paths);
+    for (relative, content) in &files {
+        let path = output_dir.join(relative);
+        changed |= write_if_changed(&path, content)?;
+    }
     let index_path = output_dir.join(BINDINGS_INDEX_FILE);
     changed |= write_if_changed(&index_path, &index_content)?;
     let (glue_changed, generated_cpp_glue) = crate::render_cpp::write_outputs(
@@ -566,10 +568,10 @@ fn validate_extension(
     extension: &WorkspaceExtension,
     modules: &BTreeSet<String>,
 ) -> Result<(), String> {
-    if extension.module.trim().is_empty() {
-        return Err("[invalid_handwritten_extension] module must not be empty".to_string());
+    if extension.module.trim().is_empty() || extension.module.trim() != extension.module {
+        return Err("[invalid_handwritten_extension] module must be non-empty without surrounding whitespace".to_string());
     }
-    if !modules.contains(&extension.module) {
+    if !modules.iter().any(|module| module.eq_ignore_ascii_case(&extension.module)) {
         return Err(format!(
             "[unknown_uht_module] handwritten extension '{}' targets module '{}', which is not in \
              the UHT module manifest",
@@ -577,6 +579,12 @@ fn validate_extension(
         ));
     }
     let name = extension.name.trim();
+    if extension.name != name {
+        return Err(format!(
+            "handwritten extension name must not have surrounding whitespace: '{}'",
+            extension.name
+        ));
+    }
     if name.is_empty()
         || name.starts_with(|character: char| character.is_ascii_digit())
         || !name.chars().all(|character| character.is_ascii_alphanumeric() || character == '_')
@@ -585,14 +593,28 @@ fn validate_extension(
         return Err(format!("invalid handwritten extension module name '{}'", extension.name));
     }
     let path = extension.path.trim();
-    if path.is_empty()
-        || path.contains('\0')
-        || path.contains(':')
-        || path.starts_with('/')
-        || path.starts_with('\\')
-        || Path::new(path).is_absolute()
-    {
-        return Err(format!("handwritten extension path must be relative: '{}'", extension.path));
+    if extension.path != path {
+        return Err(format!(
+            "handwritten extension path must not have surrounding whitespace: '{}'",
+            extension.path
+        ));
+    }
+    let relative = Path::new(path);
+    let safe_components = !path.is_empty()
+        && !path.contains('\0')
+        && !path.contains('\\')
+        && !path.contains(':')
+        && !path.chars().any(char::is_control)
+        && !path.starts_with('/')
+        && !relative.is_absolute()
+        && relative.components().all(|component| {
+            matches!(component, Component::Normal(_) | Component::CurDir | Component::ParentDir)
+        });
+    if !safe_components {
+        return Err(format!(
+            "handwritten extension path must be relative with forward slashes and no drive prefix: '{}'",
+            extension.path
+        ));
     }
     Ok(())
 }
@@ -758,6 +780,8 @@ fn package_uses_rureal_sys(
     false
 }
 
+// The index document combines independent identity, analysis and plan summaries.
+#[allow(clippy::too_many_arguments)]
 fn render_bindings_index(
     identity: &crate::corpus::CorpusIdentity,
     snapshot_hash: &str,

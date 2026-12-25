@@ -405,7 +405,7 @@ pub(crate) fn rust_ident(name: &str) -> String {
             output.push('_');
         }
     }
-    if output.is_empty() {
+    if output.is_empty() || output == "_" {
         "field".to_string()
     } else {
         output
@@ -563,5 +563,14 @@ mod tests {
         assert_eq!(name_a, "UThing");
         assert_ne!(first.class_by_path("/Script/First.B"), Some(name_a));
         assert_eq!(first.class_by_path("/Script/First.B"), second.class_by_path("/Script/First.B"));
+    }
+
+    #[test]
+    fn identifiers_are_never_bare_placeholders() {
+        assert_eq!(rust_ident("é"), "field");
+        assert_eq!(rust_ident("---"), "___");
+        assert_eq!(rust_ident("type"), "r#type");
+        assert_eq!(rust_ident("_type"), "_type");
+        assert_eq!(rust_ident("1st"), "_1st");
     }
 }
