@@ -187,7 +187,7 @@ impl GameplayTagContainer {
             return Vec::new();
         }
 
-        let mut tags = Vec::with_capacity(length as usize);
+        let mut tags = Vec::new();
         for index in 0..length as usize {
             let path = Self::element_path(root, index);
             let Some(name) = access::try_get_element_string(
@@ -208,7 +208,10 @@ impl GameplayTagContainer {
     }
 
     fn write_names(object_id: u64, root: &Path, tags: &[GameplayTag]) {
-        if !access::try_resize_array(object_id, root, tags.len() as i32) {
+        let Ok(length) = i32::try_from(tags.len()) else {
+            return;
+        };
+        if !access::try_resize_array(object_id, root, length) {
             return;
         }
 
@@ -234,7 +237,7 @@ impl GameplayTagContainer {
             return Some(Vec::new());
         }
 
-        let mut tags = Vec::with_capacity(length as usize);
+        let mut tags = Vec::new();
         for index in 0..length as usize {
             let path = Self::element_path(root, index);
             let name = access::try_get_element_string(

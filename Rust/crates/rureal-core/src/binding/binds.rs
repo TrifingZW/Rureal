@@ -249,7 +249,7 @@ pub(crate) mod reference_pool_test_support {
     pub(super) fn release_strong(id: u64) -> bool {
         OVERRIDE.with(|cell| {
             let callbacks = *cell.borrow();
-            callbacks.map_or(false, |callbacks| {
+            callbacks.is_some_and(|callbacks| {
                 (callbacks.release_strong)(id);
                 true
             })

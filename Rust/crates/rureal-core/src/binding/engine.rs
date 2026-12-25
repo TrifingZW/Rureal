@@ -1791,6 +1791,8 @@ impl CallBuffer {
         Some((reflection, self.base_const() as *mut u8, self.function))
     }
 
+    // Mirrors the host frame-cell callback parameter order.
+    #[allow(clippy::too_many_arguments)]
     fn param_read_cell_checked(
         &self,
         index: usize,
@@ -2028,6 +2030,8 @@ impl CallBuffer {
         (ok, count)
     }
 
+    // Mirrors the host return-frame-cell callback parameter order.
+    #[allow(clippy::too_many_arguments)]
     fn return_read_cell_checked(
         &self,
         layout: &FunctionLayout,
@@ -4140,7 +4144,7 @@ mod tests {
             _: *const sys::RsValuePayload,
             _: *mut sys::RsValueError,
         ) -> bool {
-            unsafe { false }
+            false
         }
 
         unsafe extern "C" fn frame_container_op(

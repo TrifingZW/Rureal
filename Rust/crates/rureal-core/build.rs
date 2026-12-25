@@ -407,15 +407,9 @@ fn write_binding_policy(
                 .unwrap();
             writeln!(group.values, "        {field},").unwrap();
         } else {
-            // These bindings gate host capability at preflight time but have no
-            // Rust call site yet; keep them required and silence only the field.
-            let unused = false;
-            let attribute = if unused {
-                "#[allow(dead_code)] "
-            } else {
-                ""
-            };
-            writeln!(group.fields, "    {attribute}pub {field}: {ty},").unwrap();
+            // These bindings gate host capability at preflight time but may have no
+            // Rust call site yet; keep them required on the host table.
+            writeln!(group.fields, "    pub {field}: {ty},").unwrap();
             writeln!(
                 group.probes,
                 "    let {field} = probe_required({binding}, host, {name:?}, &mut missing);"

@@ -87,7 +87,12 @@ impl FName {
     /// 按引擎 `FName` 语义比较两个名称；返回小于、等于或大于零。
     pub fn compare_ignore_case(&self, other: &str) -> i32 {
         let Some(reflection) = crate::binds::reflection() else {
-            return match self.0.cmp(&other.to_string()) {
+            return match self
+                .0
+                .bytes()
+                .map(|byte| byte.to_ascii_lowercase())
+                .cmp(other.bytes().map(|byte| byte.to_ascii_lowercase()))
+            {
                 core::cmp::Ordering::Less => -1,
                 core::cmp::Ordering::Equal => 0,
                 core::cmp::Ordering::Greater => 1,
@@ -115,16 +120,19 @@ impl FName {
         if needed < 0 {
             return self.clone();
         }
+        let Some(capacity) = needed.checked_add(1) else {
+            return self.clone();
+        };
 
-        let mut buffer = vec![0u8; needed as usize + 1];
+        let mut buffer = vec![0u8; capacity as usize];
         let written = unsafe {
             (reflection.sanitize_name)(
                 value.as_ptr(),
                 buffer.as_mut_ptr() as *mut std::ffi::c_char,
-                buffer.len() as i32,
+                capacity,
             )
         };
-        if written < 0 {
+        if written < 0 || written > needed {
             return self.clone();
         }
 

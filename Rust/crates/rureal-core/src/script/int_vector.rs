@@ -36,12 +36,12 @@ impl FIntPoint {
 
     /// 逐分量乘积。
     pub const fn component_mul(self, other: Self) -> Self {
-        Self::new(self.x * other.x, self.y * other.y)
+        Self::new(self.x.wrapping_mul(other.x), self.y.wrapping_mul(other.y))
     }
 
     /// 点积。
     pub const fn dot(self, other: Self) -> i32 {
-        self.x * other.x + self.y * other.y
+        self.x.wrapping_mul(other.x).wrapping_add(self.y.wrapping_mul(other.y))
     }
 
     /// 长度平方。
@@ -59,7 +59,7 @@ impl Add for FIntPoint {
     type Output = Self;
 
     fn add(self, other: Self) -> Self {
-        Self::new(self.x + other.x, self.y + other.y)
+        Self::new(self.x.wrapping_add(other.x), self.y.wrapping_add(other.y))
     }
 }
 
@@ -67,7 +67,7 @@ impl Sub for FIntPoint {
     type Output = Self;
 
     fn sub(self, other: Self) -> Self {
-        Self::new(self.x - other.x, self.y - other.y)
+        Self::new(self.x.wrapping_sub(other.x), self.y.wrapping_sub(other.y))
     }
 }
 
@@ -75,7 +75,7 @@ impl Mul<i32> for FIntPoint {
     type Output = Self;
 
     fn mul(self, scale: i32) -> Self {
-        Self::new(self.x * scale, self.y * scale)
+        Self::new(self.x.wrapping_mul(scale), self.y.wrapping_mul(scale))
     }
 }
 
@@ -83,7 +83,7 @@ impl Neg for FIntPoint {
     type Output = Self;
 
     fn neg(self) -> Self {
-        Self::new(-self.x, -self.y)
+        Self::new(self.x.wrapping_neg(), self.y.wrapping_neg())
     }
 }
 
@@ -192,12 +192,19 @@ impl FIntVector {
 
     /// 逐分量乘积。
     pub const fn component_mul(self, other: Self) -> Self {
-        Self::new(self.x * other.x, self.y * other.y, self.z * other.z)
+        Self::new(
+            self.x.wrapping_mul(other.x),
+            self.y.wrapping_mul(other.y),
+            self.z.wrapping_mul(other.z),
+        )
     }
 
     /// 点积。
     pub const fn dot(self, other: Self) -> i32 {
-        self.x * other.x + self.y * other.y + self.z * other.z
+        self.x
+            .wrapping_mul(other.x)
+            .wrapping_add(self.y.wrapping_mul(other.y))
+            .wrapping_add(self.z.wrapping_mul(other.z))
     }
 
     /// 长度平方。
@@ -215,7 +222,11 @@ impl Add for FIntVector {
     type Output = Self;
 
     fn add(self, other: Self) -> Self {
-        Self::new(self.x + other.x, self.y + other.y, self.z + other.z)
+        Self::new(
+            self.x.wrapping_add(other.x),
+            self.y.wrapping_add(other.y),
+            self.z.wrapping_add(other.z),
+        )
     }
 }
 
@@ -223,7 +234,11 @@ impl Sub for FIntVector {
     type Output = Self;
 
     fn sub(self, other: Self) -> Self {
-        Self::new(self.x - other.x, self.y - other.y, self.z - other.z)
+        Self::new(
+            self.x.wrapping_sub(other.x),
+            self.y.wrapping_sub(other.y),
+            self.z.wrapping_sub(other.z),
+        )
     }
 }
 
@@ -231,7 +246,11 @@ impl Mul<i32> for FIntVector {
     type Output = Self;
 
     fn mul(self, scale: i32) -> Self {
-        Self::new(self.x * scale, self.y * scale, self.z * scale)
+        Self::new(
+            self.x.wrapping_mul(scale),
+            self.y.wrapping_mul(scale),
+            self.z.wrapping_mul(scale),
+        )
     }
 }
 
@@ -239,7 +258,7 @@ impl Neg for FIntVector {
     type Output = Self;
 
     fn neg(self) -> Self {
-        Self::new(-self.x, -self.y, -self.z)
+        Self::new(self.x.wrapping_neg(), self.y.wrapping_neg(), self.z.wrapping_neg())
     }
 }
 

@@ -309,16 +309,15 @@ pub unsafe fn read_string(context: *const sys::RsScriptCallContext, index: usize
     if needed < 0 {
         return String::new();
     }
-
-    let mut buffer = vec![0u8; needed as usize + 1];
-    let written = unsafe {
-        (reflection.copy_string_param)(
-            slot,
-            buffer.as_mut_ptr() as *mut c_char,
-            buffer.len() as i32,
-        )
+    let Some(capacity) = needed.checked_add(1) else {
+        return String::new();
     };
-    if written < 0 {
+
+    let mut buffer = vec![0u8; capacity as usize];
+    let written = unsafe {
+        (reflection.copy_string_param)(slot, buffer.as_mut_ptr() as *mut c_char, capacity)
+    };
+    if written < 0 || written > needed {
         return String::new();
     }
 
@@ -413,12 +412,14 @@ pub unsafe fn read_name(context: *const sys::RsScriptCallContext, index: usize) 
     if needed < 0 {
         return String::new();
     }
-
-    let mut buffer = vec![0u8; needed as usize + 1];
-    let written = unsafe {
-        (reflection.copy_name_param)(slot, buffer.as_mut_ptr() as *mut c_char, buffer.len() as i32)
+    let Some(capacity) = needed.checked_add(1) else {
+        return String::new();
     };
-    if written < 0 {
+
+    let mut buffer = vec![0u8; capacity as usize];
+    let written =
+        unsafe { (reflection.copy_name_param)(slot, buffer.as_mut_ptr() as *mut c_char, capacity) };
+    if written < 0 || written > needed {
         return String::new();
     }
 
@@ -448,11 +449,13 @@ pub unsafe fn read_text(context: *const sys::RsScriptCallContext, index: usize) 
     if needed < 0 {
         return crate::FText::new("");
     }
-
-    let mut buffer = vec![0u8; needed as usize + 1];
-    let written = unsafe {
-        (reflection.copy_text_param)(slot, buffer.as_mut_ptr() as *mut c_char, buffer.len() as i32)
+    let Some(capacity) = needed.checked_add(1) else {
+        return crate::FText::new("");
     };
+
+    let mut buffer = vec![0u8; capacity as usize];
+    let written =
+        unsafe { (reflection.copy_text_param)(slot, buffer.as_mut_ptr() as *mut c_char, capacity) };
     if written < 0 || written > needed {
         return crate::FText::new("");
     }
@@ -483,16 +486,15 @@ pub unsafe fn read_utf8_string(context: *const sys::RsScriptCallContext, index: 
     if needed < 0 {
         return String::new();
     }
-
-    let mut buffer = vec![0u8; needed as usize + 1];
-    let written = unsafe {
-        (reflection.copy_utf8_string_param)(
-            slot,
-            buffer.as_mut_ptr() as *mut c_char,
-            buffer.len() as i32,
-        )
+    let Some(capacity) = needed.checked_add(1) else {
+        return String::new();
     };
-    if written < 0 {
+
+    let mut buffer = vec![0u8; capacity as usize];
+    let written = unsafe {
+        (reflection.copy_utf8_string_param)(slot, buffer.as_mut_ptr() as *mut c_char, capacity)
+    };
+    if written < 0 || written > needed {
         return String::new();
     }
 
@@ -559,16 +561,15 @@ pub unsafe fn read_soft_path(context: *const sys::RsScriptCallContext, index: us
     if needed < 0 {
         return String::new();
     }
-
-    let mut buffer = vec![0u8; needed as usize + 1];
-    let written = unsafe {
-        (reflection.copy_soft_path_param)(
-            slot,
-            buffer.as_mut_ptr() as *mut c_char,
-            buffer.len() as i32,
-        )
+    let Some(capacity) = needed.checked_add(1) else {
+        return String::new();
     };
-    if written < 0 {
+
+    let mut buffer = vec![0u8; capacity as usize];
+    let written = unsafe {
+        (reflection.copy_soft_path_param)(slot, buffer.as_mut_ptr() as *mut c_char, capacity)
+    };
+    if written < 0 || written > needed {
         return String::new();
     }
 
@@ -786,26 +787,26 @@ pub unsafe fn write_param_object(
         return false;
     };
 
-    if let (Some(reflection), Some(function)) = (binds::reflection(), function(context)) {
-        if reflection.value_codec_frame_cell_write.is_some() {
-            let payload = sys::RsValuePayload {
-                object_id: value,
-                ..sys::RsValuePayload::default()
-            };
-            return cell::frame_write(
-                reflection,
-                params,
-                function,
-                ptr::null_mut(),
-                cell::FRAME_TARGET_PARAM_BY_OFFSET,
-                offset,
-                -1,
-                cell::FRAME_ACCESS_TOP,
-                kind,
-                cell::MODE_OBJECT,
-                &payload,
-            );
-        }
+    if let (Some(reflection), Some(function)) = (binds::reflection(), function(context))
+        && reflection.value_codec_frame_cell_write.is_some()
+    {
+        let payload = sys::RsValuePayload {
+            object_id: value,
+            ..sys::RsValuePayload::default()
+        };
+        return cell::frame_write(
+            reflection,
+            params,
+            function,
+            ptr::null_mut(),
+            cell::FRAME_TARGET_PARAM_BY_OFFSET,
+            offset,
+            -1,
+            cell::FRAME_ACCESS_TOP,
+            kind,
+            cell::MODE_OBJECT,
+            &payload,
+        );
     }
 
     let Some(pointer) = legacy_object_pointer(kind, value) else {
@@ -829,26 +830,26 @@ pub unsafe fn write_return_object(
         return false;
     };
 
-    if let (Some(reflection), Some(function)) = (binds::reflection(), function(context)) {
-        if reflection.value_codec_frame_cell_write.is_some() {
-            let payload = sys::RsValuePayload {
-                object_id: value,
-                ..sys::RsValuePayload::default()
-            };
-            return cell::frame_write(
-                reflection,
-                ptr::null_mut(),
-                function,
-                address,
-                cell::FRAME_TARGET_RETURN,
-                0,
-                -1,
-                cell::FRAME_ACCESS_TOP,
-                kind,
-                cell::MODE_OBJECT,
-                &payload,
-            );
-        }
+    if let (Some(reflection), Some(function)) = (binds::reflection(), function(context))
+        && reflection.value_codec_frame_cell_write.is_some()
+    {
+        let payload = sys::RsValuePayload {
+            object_id: value,
+            ..sys::RsValuePayload::default()
+        };
+        return cell::frame_write(
+            reflection,
+            ptr::null_mut(),
+            function,
+            address,
+            cell::FRAME_TARGET_RETURN,
+            0,
+            -1,
+            cell::FRAME_ACCESS_TOP,
+            kind,
+            cell::MODE_OBJECT,
+            &payload,
+        );
     }
 
     let Some(pointer) = legacy_object_pointer(kind, value) else {
@@ -1551,8 +1552,11 @@ fn param_optional_string(context: *const sys::RsScriptCallContext, index: usize)
     if needed < 0 {
         return String::new();
     }
+    let Some(capacity) = needed.checked_add(1) else {
+        return String::new();
+    };
 
-    let mut buffer = vec![0u8; needed as usize + 1];
+    let mut buffer = vec![0u8; capacity as usize];
     let (_, written) = cell::frame_read(
         reflection,
         params,
@@ -1565,9 +1569,9 @@ fn param_optional_string(context: *const sys::RsScriptCallContext, index: usize)
         0,
         cell::MODE_TEXT,
         buffer.as_mut_ptr() as *mut c_char,
-        buffer.len() as i32,
+        capacity,
     );
-    if written.text_length < 0 {
+    if written.text_length < 0 || written.text_length > needed {
         return String::new();
     }
 
@@ -4536,7 +4540,7 @@ mod tests {
                 return false;
             }
             // SAFETY: The caller supplies a readable payload for the synchronous call.
-            let value = unsafe { (*payload).text };
+            let value = (*payload).text;
             set_text_array_element(params, function, param_index, entry, value)
         }
     }
@@ -4857,7 +4861,7 @@ mod tests {
                 return false;
             }
             // SAFETY: The caller supplies a readable payload for the synchronous call.
-            let value = unsafe { (*payload).text };
+            let value = (*payload).text;
             set_return_array_string_frame(ptr::null_mut(), function, entry, value)
         }
     }

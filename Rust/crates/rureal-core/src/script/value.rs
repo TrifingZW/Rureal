@@ -1226,7 +1226,7 @@ mod tests {
         ) -> bool {
             unsafe {
                 if !error.is_null() {
-                    unsafe { (*error).clear() };
+                    (*error).clear();
                 }
                 let count = match op {
                     crate::script::cell::PATH_CONTAINER_OP_LENGTH => length(id, path),
@@ -1236,7 +1236,7 @@ mod tests {
                     _ => -1,
                 };
                 if !out.is_null() {
-                    unsafe { (*out).count = count };
+                    (*out).count = count;
                 }
                 count >= 0
             }

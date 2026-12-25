@@ -211,9 +211,8 @@ fn scalar_slot_layout_is_little_endian() {
     unsafe { ().into_ptr(slot.as_mut_ptr(), &context) }.expect("unit into_ptr");
     assert!(slot.bytes.iter().all(|&byte| byte == TAIL_SENTINEL));
     // SAFETY: slot is aligned; Unit requires zero bytes.
-    let unit =
-        unsafe { <() as ScriptFfi>::from_ptr(slot.as_ptr(), &context) }.expect("unit from_ptr");
-    assert_eq!(unit, ());
+    unsafe { <() as ScriptFfi>::from_ptr(slot.as_ptr(), &context) }.expect("unit from_ptr");
+    assert_eq!((), ());
 }
 
 #[test]

@@ -506,11 +506,7 @@ impl Frame {
         &mut self,
         kinds: (u32, u32, u32),
     ) -> ScriptResult<ReturnContainer<'_>> {
-        let stale = if !self.call.is_current() || !self.call.container_matches(-1, kinds) {
-            true
-        } else {
-            false
-        };
+        let stale = !self.call.is_current() || !self.call.container_matches(-1, kinds);
         if stale {
             return Err(self.stale_error("return_container"));
         }
@@ -720,7 +716,7 @@ impl ReturnContainer<'_> {
         mode: u32,
     ) -> Option<crate::rureal_sys::RsValuePayload> {
         let reflection = binds::reflection().filter(|_| self.is_current())?;
-        let (_ok, payload) = cell::frame_read(
+        let (ok, payload) = cell::frame_read(
             reflection,
             core::ptr::null_mut(),
             self.function,
@@ -734,7 +730,7 @@ impl ReturnContainer<'_> {
             core::ptr::null_mut(),
             0,
         );
-        Some(payload)
+        (ok && self.is_current()).then_some(payload)
     }
 
     pub fn return_array_length(&self) -> i32 {
@@ -1657,7 +1653,7 @@ mod tests {
             let offset = indexed_offset(function, param_index);
             if !out.is_null() {
                 // SAFETY: The caller supplies a writable payload for this read.
-                unsafe { (*out).count = offset };
+                (*out).count = offset;
             }
             offset >= 0
         }
@@ -1679,7 +1675,7 @@ mod tests {
                     let found = find_delegate(owner, name);
                     if !out.is_null() {
                         // SAFETY: The caller supplies a writable signature output pointer.
-                        unsafe { *out = found };
+                        *out = found;
                     }
                     !found.is_null()
                 }
@@ -2012,8 +2008,7 @@ mod tests {
             );
 
             let missing_broadcast = try_broadcast(OBJECT_ID, "MissingDelegate", &[Value::I32(1)])
-                .err()
-                .expect("missing broadcast delegate");
+                .expect_err("missing broadcast delegate");
             assert_eq!(missing_broadcast.code(), ScriptErrorCode::MissingMember);
 
             let signature =

@@ -66,7 +66,13 @@ impl FRandomStream {
             return min;
         }
 
-        min + self.rand_helper(max - min)
+        if let Some(span) = max.checked_sub(min) {
+            return min.wrapping_add(self.rand_helper(span));
+        }
+
+        let span = i64::from(max) - i64::from(min);
+        let offset = ((f64::from(self.fr_and()) * span as f64) as i64).clamp(0, span - 1);
+        (i64::from(min) + offset) as i32
     }
 }
 

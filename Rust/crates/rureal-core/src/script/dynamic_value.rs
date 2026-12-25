@@ -2242,7 +2242,7 @@ impl<'a> TryFrom<ScriptValueRef<'a>> for FName {
     type Error = ScriptError;
 
     fn try_from(value: ScriptValueRef<'a>) -> ScriptResult<Self> {
-        value.as_name().map(Clone::clone)
+        value.as_name().cloned()
     }
 }
 
@@ -2258,7 +2258,7 @@ impl<'a> TryFrom<ScriptValueRef<'a>> for FText {
     type Error = ScriptError;
 
     fn try_from(value: ScriptValueRef<'a>) -> ScriptResult<Self> {
-        value.as_text().map(Clone::clone)
+        value.as_text().cloned()
     }
 }
 
@@ -2516,24 +2516,13 @@ mod tests {
         };
         use std::cell::RefCell;
 
+        #[derive(Default)]
         struct PoolState {
             id: u64,
             alive: bool,
             strong: u32,
             add_calls: usize,
             release_calls: usize,
-        }
-
-        impl Default for PoolState {
-            fn default() -> Self {
-                Self {
-                    id: 0,
-                    alive: false,
-                    strong: 0,
-                    add_calls: 0,
-                    release_calls: 0,
-                }
-            }
         }
 
         thread_local! {
@@ -2816,7 +2805,7 @@ mod tests {
             ScriptValueRef::Double(1.1).as_f32().unwrap_err().code(),
             ScriptErrorCode::ConversionFailed
         );
-        assert_eq!(ScriptValueRef::Bool(true).as_bool().unwrap(), true);
+        assert!(ScriptValueRef::Bool(true).as_bool().unwrap());
     }
 
     #[test]
@@ -2960,7 +2949,7 @@ mod tests {
         );
         assert!(array.get(2).unwrap().as_optional().unwrap().is_none());
         assert_eq!(
-            ScriptValue::try_from(array.to_owned()).unwrap(),
+            array.to_owned(),
             ScriptValue::Array(vec![
                 ScriptValue::Int32(1),
                 ScriptValue::Optional(Some(Box::new(ScriptValue::Double(2.5)))),
@@ -3148,7 +3137,7 @@ mod tests {
         assert_eq!(error.code(), ScriptErrorCode::ConversionFailed);
         assert!(error.context().is_some());
 
-        let mut misaligned_source = vec![0u8; 5];
+        let mut misaligned_source = [0u8; 5];
         misaligned_source[1..5].copy_from_slice(&7_i32.to_le_bytes());
         let misaligned_view = ScriptStructRef::new(TypeId::new(1), &misaligned_source[1..5]);
         assert_ne!(misaligned_view.bytes().as_ptr() as usize % 4, 0);

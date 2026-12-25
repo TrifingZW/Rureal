@@ -340,6 +340,21 @@ impl FMatrix44f {
         [self.x_plane, self.y_plane, self.z_plane, self.w_plane]
     }
 
+    /// 设置 `row` 行、`column` 列的元素；下标越界时返回 `false`。
+    pub fn set(&mut self, row: usize, column: usize, value: f32) -> bool {
+        if row >= 4 || column >= 4 {
+            return false;
+        }
+
+        match row {
+            0 => self.x_plane[column] = value,
+            1 => self.y_plane[column] = value,
+            2 => self.z_plane[column] = value,
+            _ => self.w_plane[column] = value,
+        }
+        true
+    }
+
     /// 矩阵转置。
     pub fn transposed(self) -> Self {
         let rows = self.to_rows();
@@ -381,12 +396,7 @@ impl Mul for FMatrix44f {
         for row in 0..4 {
             for column in 0..4 {
                 let value = (0..4).map(|index| left[row][index] * right[index][column]).sum();
-                match column {
-                    0 => result.x_plane[row] = value,
-                    1 => result.y_plane[row] = value,
-                    2 => result.z_plane[row] = value,
-                    _ => result.w_plane[row] = value,
-                }
+                let _ = result.set(row, column, value);
             }
         }
         result
@@ -874,6 +884,24 @@ mod tests {
         let product = translation * FMatrix::IDENTITY;
         assert_eq!(product, translation);
         assert_eq!(product.transposed().transposed(), product);
+
+        let left = FMatrix44f::from_rows([
+            [1.0, 2.0, 3.0, 4.0],
+            [5.0, 6.0, 7.0, 8.0],
+            [9.0, 10.0, 11.0, 12.0],
+            [13.0, 14.0, 15.0, 16.0],
+        ]);
+        let right = FMatrix44f::from_rows([
+            [2.0, 0.0, 1.0, 0.0],
+            [0.0, 3.0, 0.0, 1.0],
+            [1.0, 0.0, 4.0, 0.0],
+            [0.0, 1.0, 5.0, 1.0],
+        ]);
+        let single = left * right;
+        assert_eq!(single.x_plane, [5.0, 10.0, 33.0, 6.0]);
+        assert_eq!(single * FMatrix44f::IDENTITY, single);
+        assert_eq!(single.transposed(), right.transposed() * left.transposed());
+        assert_eq!(single.transposed().transposed(), single);
     }
 
     #[test]

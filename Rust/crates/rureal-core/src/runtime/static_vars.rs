@@ -7,6 +7,7 @@
 use core::any::Any;
 use core::marker::PhantomData;
 use std::collections::HashMap;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Mutex, MutexGuard, Once, OnceLock};
 
 use crate::ObjectPtr;
@@ -26,7 +27,12 @@ lazy_bind!(register_world_cleanup, Bind_URurealWorldLifecycle, RegisterWorldClea
 lazy_bind!(unregister_world_cleanup, Bind_URurealWorldLifecycle, UnregisterWorldCleanup => UnregisterWorldCleanupFn);
 
 unsafe extern "C" fn on_world_cleanup(world_id: u64) {
-    clear_world_id(world_id);
+    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| clear_world_id(world_id))) {
+        crate::log_error(&format!(
+            "world cleanup panicked for world {world_id}: {}",
+            crate::panic_payload_message(payload.as_ref())
+        ));
+    }
 }
 
 /// 安装世界清理回调；由模块入口调用一次。
@@ -103,12 +109,17 @@ impl<T: Clone + Send + Sync + 'static> GameStaticVar<T> {
 
     /// 读取变量；不存在时以 `default` 初始化并返回。
     pub fn get_or_init(&self, default: impl FnOnce() -> T) -> T {
-        let mut storage = lock(game_storage());
-        if let Some(value) = storage.get(self.name).and_then(|value| value.downcast_ref::<T>()) {
-            return value.clone();
+        if let Some(value) = self.get() {
+            return value;
         }
 
         let value = default();
+        let mut storage = lock(game_storage());
+        if let Some(existing) =
+            storage.get(self.name).and_then(|existing| existing.downcast_ref::<T>())
+        {
+            return existing.clone();
+        }
         storage.insert(self.name, Box::new(value.clone()));
         value
     }
@@ -191,20 +202,23 @@ impl<T: Clone + Send + Sync + 'static> WorldStaticVar<T> {
         self.get_or_init_by_id(world.id(), default)
     }
 
-    /// 按世界对象 id 读取变量；不存在时以 `default` 初始化并返回。
+    /// 按世界对象 id 读取世界变量；不存在时以 `default` 初始化并返回。
     pub fn get_or_init_by_id(&self, world_id: u64, default: impl FnOnce() -> T) -> Option<T> {
         if world_id == 0 {
             return None;
         }
 
-        let mut storage = lock(world_storage());
-        if let Some(value) =
-            storage.get(&(world_id, self.name)).and_then(|value| value.downcast_ref::<T>())
-        {
-            return Some(value.clone());
+        if let Some(value) = self.get_by_id(world_id) {
+            return Some(value);
         }
 
         let value = default();
+        let mut storage = lock(world_storage());
+        if let Some(existing) =
+            storage.get(&(world_id, self.name)).and_then(|existing| existing.downcast_ref::<T>())
+        {
+            return Some(existing.clone());
+        }
         storage.insert((world_id, self.name), Box::new(value.clone()));
         Some(value)
     }
@@ -284,6 +298,21 @@ mod tests {
         assert!(!counter.is_set());
         assert_eq!(counter.get_or_init(|| 9), 9);
         counter.clear();
+    }
+
+    #[test]
+    fn get_or_init_calls_default_without_holding_storage_lock() {
+        let value = GameStaticVar::<u32>::new("tests.game.reentrant_default");
+        value.clear();
+        let initialized = value.get_or_init(|| {
+            GameStaticVar::<u32>::new("tests.game.reentrant_inner").set(7);
+            3
+        });
+        assert_eq!(initialized, 3);
+        assert_eq!(value.get(), Some(3));
+        assert_eq!(GameStaticVar::<u32>::new("tests.game.reentrant_inner").get(), Some(7));
+        GameStaticVar::<u32>::new("tests.game.reentrant_inner").clear();
+        value.clear();
     }
 
     #[test]

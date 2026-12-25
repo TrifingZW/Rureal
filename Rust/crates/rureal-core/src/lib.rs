@@ -357,6 +357,23 @@ pub fn module_token() -> u64 {
 /// resolved function address must remain callable for as long as the module can
 /// use it, and its implementation must follow the host ABI.
 pub unsafe fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i32 {
+    match panic::catch_unwind(AssertUnwindSafe(|| unsafe { entry_impl_inner(host, metadata) })) {
+        Ok(code) => code,
+        Err(payload) => {
+            let message = panic_payload_message(payload.as_ref());
+            log_error(&format!("module entry panicked: {message}"));
+            report_error_structured(
+                sys::RESULT_PANIC,
+                sys::ERROR_CATEGORY_PANIC,
+                &format!("module entry panic contained: {message}"),
+                "entry",
+            );
+            sys::RESULT_PANIC
+        }
+    }
+}
+
+unsafe fn entry_impl_inner(host: *const sys::RsHostTable, metadata: ModuleMetadata) -> i32 {
     // SAFETY: The caller supplies the prefix and, if compatible, the complete table.
     let table = match unsafe { sys::RsHostTable::read_for_entry(host) } {
         Ok(table) => table,
@@ -589,6 +606,14 @@ pub unsafe fn entry_impl(host: *const sys::RsHostTable, metadata: ModuleMetadata
 /// 可重复调用。调用前提：宿主在游戏线程执行关闭导出；实例、生命周期与自检
 /// 状态是线程局部量，本地清理路径只覆盖该游戏线程。
 pub fn shutdown_impl() {
+    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(shutdown_impl_inner)) {
+        let message = panic_payload_message(payload.as_ref());
+        log_error(&format!("module shutdown panicked: {message}"));
+    }
+    SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+fn shutdown_impl_inner() {
     // 先注销宿主持有的本模块回调，再运行用户 shutdown；否则卸载后宿主仍会
     // 跳入已释放代码。
     static_vars::uninstall_world_cleanup();
@@ -614,7 +639,6 @@ pub fn shutdown_impl() {
     cleanup_local_state();
 
     with_host(|host| host.log(sys::LOG_INFO, "runtime offline"));
-    SHUTDOWN.store(true, Ordering::SeqCst);
 }
 
 /// 清理本模块保留在 Rust 侧的全部本地状态。
@@ -623,10 +647,19 @@ pub fn shutdown_impl() {
 /// 最后仅清空本模块的 codec 元数据缓存。共享 codec arena 由宿主生命周期管理，
 /// 此处不调用 `reset_registry`。
 fn cleanup_local_state() {
-    executor::cleanup();
-    instance::cleanup();
-    selftest::cleanup();
-    codec::cleanup();
+    contained_cleanup("executor", executor::cleanup);
+    contained_cleanup("instance", instance::cleanup);
+    contained_cleanup("selftest", selftest::cleanup);
+    contained_cleanup("codec", codec::cleanup);
+}
+
+fn contained_cleanup(step: &str, cleanup: impl FnOnce()) {
+    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(cleanup)) {
+        log_error(&format!(
+            "module shutdown cleanup '{step}' panicked: {}",
+            panic_payload_message(payload.as_ref())
+        ));
+    }
 }
 
 /// 是否观测到关闭导出被调用。

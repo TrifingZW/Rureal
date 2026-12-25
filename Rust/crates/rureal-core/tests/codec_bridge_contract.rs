@@ -237,7 +237,7 @@ fn script_type_and_capability_manifests_match_rust_and_cpp_sources() {
                 "diagnostic kind name for {kind}"
             );
         }
-        if let Some((product_constant, product_tag)) =
+        if let Some((product_constant, _product_tag)) =
             KNOWN_SCRIPT_TYPES.iter().find(|(_, tag_value)| *tag_value == tag)
         {
             assert_eq!(*product_constant, constant, "constant name for tag {tag}");

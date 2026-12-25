@@ -6,7 +6,9 @@
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
+use std::any::Any;
 use std::collections::{HashMap, VecDeque};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Wake;
@@ -140,24 +142,35 @@ fn drain(queue: Arc<Queue>) -> usize {
         }));
         let mut context = Context::from_waker(&waker);
 
-        if future.as_mut().poll(&mut context).is_pending() {
-            *lock(&task.future) = Some(future);
+        let poll_result =
+            panic::catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(&mut context)));
+        match poll_result {
+            Ok(Poll::Pending) => {
+                *lock(&task.future) = Some(future);
 
-            let mut state = lock(&queue.state);
-            if state.closed {
-                let discarded: Vec<_> = state.tasks.drain(..).collect();
-                let discarded_pending: Vec<_> =
-                    state.pending.drain().map(|(_, task)| task).collect();
-                drop(state);
-                drop(lock(&task.future).take());
-                drop(discarded);
-                drop(discarded_pending);
-                return polled;
+                let mut state = lock(&queue.state);
+                if state.closed {
+                    let discarded: Vec<_> = state.tasks.drain(..).collect();
+                    let discarded_pending: Vec<_> =
+                        state.pending.drain().map(|(_, task)| task).collect();
+                    drop(state);
+                    drop(lock(&task.future).take());
+                    drop(discarded);
+                    drop(discarded_pending);
+                    return polled;
+                }
+                // 自唤醒已在 poll 期间重新入队时由队列持有；否则由 pending 表持有，
+                // 直到下一次唤醒或关闭清理释放 Future。
+                if !task.queued.load(Ordering::Acquire) {
+                    state.pending.insert(task_key(&task), Arc::clone(&task));
+                }
             }
-            // 自唤醒已在 poll 期间重新入队时由队列持有；否则由 pending 表持有，
-            // 直到下一次唤醒或关闭清理释放 Future。
-            if !task.queued.load(Ordering::Acquire) {
-                state.pending.insert(task_key(&task), Arc::clone(&task));
+            Ok(Poll::Ready(())) => {}
+            Err(payload) => {
+                crate::log_error(&format!(
+                    "script async task panicked: {}",
+                    crate::panic_payload_message(payload.as_ref())
+                ));
             }
         }
     }
@@ -210,6 +223,7 @@ impl Wake for TaskWaker {
 
 struct Outcome<T> {
     value: Option<T>,
+    panicked: Option<Box<dyn Any + Send + 'static>>,
     waker: Option<Waker>,
 }
 
@@ -223,6 +237,10 @@ impl<T> Future for JoinHandle<T> {
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let mut outcome = lock(&self.outcome);
+        if let Some(payload) = outcome.panicked.take() {
+            drop(outcome);
+            panic::resume_unwind(payload);
+        }
         if let Some(value) = outcome.value.take() {
             return Poll::Ready(value);
         }
@@ -236,16 +254,28 @@ impl<T> Future for JoinHandle<T> {
 pub fn spawn<T: Send + 'static>(future: impl Future<Output = T> + Send + 'static) -> JoinHandle<T> {
     let outcome = Arc::new(Mutex::new(Outcome {
         value: None,
+        panicked: None,
         waker: None,
     }));
     let result = outcome.clone();
 
+    let mut future = Box::pin(future);
     let task = Arc::new(QueuedTask {
         future: Mutex::new(Some(Box::pin(async move {
-            let value = future.await;
+            let value = std::future::poll_fn(move |context| {
+                match panic::catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(context))) {
+                    Ok(Poll::Pending) => Poll::Pending,
+                    Ok(Poll::Ready(value)) => Poll::Ready(Ok(value)),
+                    Err(payload) => Poll::Ready(Err(payload)),
+                }
+            })
+            .await;
             let waker = {
                 let mut outcome = lock(&result);
-                outcome.value = Some(value);
+                match value {
+                    Ok(value) => outcome.value = Some(value),
+                    Err(payload) => outcome.panicked = Some(payload),
+                }
                 outcome.waker.take()
             };
             if let Some(waker) = waker {

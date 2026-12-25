@@ -141,8 +141,11 @@ fn get_string(object_id: u64, name: &str, index: i32, key: bool) -> String {
     if needed < 0 {
         return String::new();
     }
+    let Some(capacity) = needed.checked_add(1) else {
+        return String::new();
+    };
 
-    let mut buffer = vec![0u8; needed as usize + 1];
+    let mut buffer = vec![0u8; capacity as usize];
     let (ok, payload) = cell::container_element_read(
         reflection,
         object_id,
@@ -152,10 +155,10 @@ fn get_string(object_id: u64, name: &str, index: i32, key: bool) -> String {
         0,
         cell::MODE_TEXT,
         buffer.as_mut_ptr() as *mut c_char,
-        buffer.len() as i32,
+        capacity,
     );
     let written = payload.text_length;
-    if !ok || written < 0 {
+    if !ok || written < 0 || written > needed {
         return String::new();
     }
 

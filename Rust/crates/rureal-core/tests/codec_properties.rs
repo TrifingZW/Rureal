@@ -110,12 +110,12 @@ fn eq_opt_f64_bits(left: &Option<f64>, right: &Option<f64>) -> bool {
     }
 }
 
-fn eq_vec_f32_bits(left: &Vec<f32>, right: &Vec<f32>) -> bool {
+fn eq_vec_f32_bits(left: &[f32], right: &[f32]) -> bool {
     left.len() == right.len()
         && left.iter().zip(right.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
 }
 
-fn eq_vec_f64_bits(left: &Vec<f64>, right: &Vec<f64>) -> bool {
+fn eq_vec_f64_bits(left: &[f64], right: &[f64]) -> bool {
     left.len() == right.len()
         && left.iter().zip(right.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
 }
@@ -203,7 +203,7 @@ fn assert_error_contracts<T>(
 
     // Misaligned pointers must be rejected for types requiring alignment > 1.
     if actual.align() > 1 {
-        assert!(size + 1 <= SLOT_SIZE);
+        assert!(size < SLOT_SIZE);
         let misaligned = slot.bytes.as_mut_ptr().wrapping_add(1).cast::<c_void>();
         let err = unsafe { <T::Ffi as ScriptFfi>::from_ptr(misaligned.cast_const(), &ctx) }
             .expect_err("misaligned from_ptr must fail");
@@ -638,7 +638,7 @@ fn vec_round_trip_properties() {
     assert_round_trip(&Vec::<i32>::new(), eq_default::<Vec<i32>>);
     assert_round_trip(&vec![1_i32], eq_default::<Vec<i32>>);
     assert_round_trip(
-        &(0..32).map(|index| (index as i32) * -17).collect::<Vec<i32>>(),
+        &(0..32).map(|index| index * -17).collect::<Vec<i32>>(),
         eq_default::<Vec<i32>>,
     );
     for _ in 0..CONTAINER_CASES {
@@ -670,21 +670,21 @@ fn vec_round_trip_properties() {
     }
 
     for value in [Vec::<f32>::new(), vec![0.0, -0.0, f32::NAN, f32::INFINITY]] {
-        assert_round_trip(&value, eq_vec_f32_bits);
+        assert_round_trip(&value, |left, right| eq_vec_f32_bits(left, right));
     }
     for _ in 0..CONTAINER_CASES {
         let len = random_len(&mut rng);
         let values: Vec<f32> = (0..len).map(|_| f32::from_bits(rng.next_u32())).collect();
-        assert_round_trip(&values, eq_vec_f32_bits);
+        assert_round_trip(&values, |left, right| eq_vec_f32_bits(left, right));
     }
 
     for value in [Vec::<f64>::new(), vec![0.0, -0.0, f64::NAN, f64::INFINITY]] {
-        assert_round_trip(&value, eq_vec_f64_bits);
+        assert_round_trip(&value, |left, right| eq_vec_f64_bits(left, right));
     }
     for _ in 0..CONTAINER_CASES {
         let len = random_len(&mut rng);
         let values: Vec<f64> = (0..len).map(|_| f64::from_bits(rng.next_u64())).collect();
-        assert_round_trip(&values, eq_vec_f64_bits);
+        assert_round_trip(&values, |left, right| eq_vec_f64_bits(left, right));
     }
 
     for value in [Vec::<Option<i32>>::new(), vec![None, Some(1), None, Some(-5)]] {

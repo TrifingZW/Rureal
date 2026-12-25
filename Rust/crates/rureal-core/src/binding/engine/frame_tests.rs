@@ -331,19 +331,19 @@ unsafe extern "C" fn frame_cell_read(
             cell::MODE_NUMBER => {
                 let value = get_number(params, function, param_index, entry, kind);
                 // SAFETY: The caller supplies a writable payload.
-                unsafe { (*out).number = value };
+                (*out).number = value;
                 true
             }
             cell::MODE_BITS => {
                 let value = get_bits(params, function, param_index, entry, kind);
                 // SAFETY: The caller supplies a writable payload.
-                unsafe { (*out).bits = value };
+                (*out).bits = value;
                 true
             }
             cell::MODE_OBJECT => {
                 let value = get_object(params, function, param_index, entry);
                 // SAFETY: The caller supplies a writable payload.
-                unsafe { (*out).object_id = value };
+                (*out).object_id = value;
                 true
             }
             cell::MODE_TEXT => {
@@ -356,16 +356,14 @@ unsafe extern "C" fn frame_cell_read(
                 });
                 // SAFETY: The caller supplies a writable payload and its output buffer is
                 // written only when the host-declared capacity exceeds the byte length.
-                unsafe {
-                    (*out).text_length = text.len() as i32;
-                    if !(*out).out_text.is_null() && (*out).capacity > text.len() as i32 {
-                        ptr::copy_nonoverlapping(
-                            text.as_ptr(),
-                            (*out).out_text.cast::<u8>(),
-                            text.len(),
-                        );
-                        *(*out).out_text.cast::<u8>().add(text.len()) = 0;
-                    }
+                (*out).text_length = text.len() as i32;
+                if !(*out).out_text.is_null() && (*out).capacity > text.len() as i32 {
+                    ptr::copy_nonoverlapping(
+                        text.as_ptr(),
+                        (*out).out_text.cast::<u8>(),
+                        text.len(),
+                    );
+                    *(*out).out_text.cast::<u8>().add(text.len()) = 0;
                 }
                 true
             }
@@ -395,7 +393,7 @@ unsafe extern "C" fn frame_cell_write(
             return false;
         }
         // SAFETY: The caller supplies a readable payload for the synchronous call.
-        let payload = unsafe { &*payload };
+        let payload = &*payload;
         match mode {
             cell::MODE_NUMBER => {
                 set_number(params, function, param_index, entry, kind, payload.number)
@@ -445,7 +443,7 @@ unsafe extern "C" fn frame_container_op(
                 let count = array_length(params, function, param_index);
                 if !out_count.is_null() {
                     // SAFETY: The caller supplies a writable count output.
-                    unsafe { *out_count = count };
+                    *out_count = count;
                 }
                 true
             }

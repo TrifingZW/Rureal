@@ -342,7 +342,7 @@ fn precheck_slot(
             "codec alignment is malformed",
         ));
     }
-    if (slot.data as usize) % (metadata.alignment as usize) != 0 {
+    if !(slot.data as usize).is_multiple_of(metadata.alignment as usize) {
         return Err(local_slot_error(
             operation,
             context,
@@ -986,7 +986,7 @@ mod tests {
                 set_error(error, sys::RESULT_INVALID_ARGUMENT, b"codec node is null.\0", -1)
             };
         }
-        if codec != &BUILTIN_CODEC.0 as *const sys::RsValueCodec {
+        if !std::ptr::eq(codec, &BUILTIN_CODEC.0) {
             // SAFETY: error is writable or null.
             return unsafe {
                 set_error(
@@ -1068,6 +1068,7 @@ mod tests {
     struct LifecycleState {
         nodes: HashMap<usize, Box<sys::RsValueCodec>>,
         owners: HashMap<usize, MockOwner>,
+        #[allow(clippy::vec_box)] // Retains heap addresses observed through stale pointers.
         retired: Vec<Box<sys::RsValueCodec>>,
         scopes: Vec<(u64, u64)>,
     }
@@ -1077,7 +1078,7 @@ mod tests {
             if ptr.is_null() {
                 return false;
             }
-            if ptr == &BUILTIN_CODEC.0 as *const sys::RsValueCodec {
+            if std::ptr::eq(ptr, &BUILTIN_CODEC.0) {
                 return true;
             }
             self.nodes.contains_key(&(ptr as usize))
@@ -1107,7 +1108,7 @@ mod tests {
             if ptr.is_null() || depth > 64 {
                 return true;
             }
-            if ptr == &BUILTIN_CODEC.0 as *const sys::RsValueCodec {
+            if std::ptr::eq(ptr, &BUILTIN_CODEC.0) {
                 return true;
             }
             let Some(node) = self.nodes.get(&(ptr as usize)) else {
@@ -1132,6 +1133,8 @@ mod tests {
             ptr.is_null() || (self.is_live(ptr) && self.validate_tree(ptr, 0))
         }
 
+        // Test-only constructor mirroring the codec node fields.
+        #[allow(clippy::too_many_arguments)]
         fn insert_node(
             &mut self,
             kind: u32,
@@ -1348,7 +1351,7 @@ mod tests {
         }
         LIFECYCLE.with(|cell| {
             let state = cell.borrow();
-            let metadata = if codec == &BUILTIN_CODEC.0 as *const sys::RsValueCodec {
+            let metadata = if std::ptr::eq(codec, &BUILTIN_CODEC.0) {
                 Some((
                     BUILTIN_CODEC.0.kind,
                     BUILTIN_CODEC.0.size,
@@ -1713,9 +1716,11 @@ mod tests {
             let error = unsafe { read_value(&context, &null_slot, &mut payload) }.unwrap_err();
             assert_eq!(error.code(), ScriptErrorCode::InvalidArgument);
 
-            let mut negative_capacity = sys::RsValuePayload::default();
-            negative_capacity.out_text = bytes.as_mut_ptr().cast();
-            negative_capacity.capacity = -1;
+            let mut negative_capacity = sys::RsValuePayload {
+                out_text: bytes.as_mut_ptr().cast(),
+                capacity: -1,
+                ..sys::RsValuePayload::default()
+            };
             let aligned_slot = sys::RsValueSlot {
                 data: bytes.as_mut_ptr().cast(),
                 size: 4,
@@ -1821,7 +1826,7 @@ mod tests {
             unsafe { container_op(&context, &slot, &mut request) }.expect("container op");
             assert_eq!(request.out_count, 5);
             let field = sys::RsValueStructField {
-                name: b"X\0".as_ptr().cast(),
+                name: c"X".as_ptr(),
                 offset: 0,
                 codec: codec.as_ptr(),
             };
@@ -1941,7 +1946,7 @@ mod tests {
 
             assert_stale(&compose_container(sys::SCRIPT_TYPE_ARRAY, array, None).unwrap_err());
             let field = sys::RsValueStructField {
-                name: b"X\0".as_ptr().cast(),
+                name: c"X".as_ptr(),
                 offset: 0,
                 codec: array.as_ptr(),
             };

@@ -790,14 +790,14 @@ pub const fn shape_is_supported(shape: &ScriptShape) -> bool {
             path,
             mirrorable,
             ..
-        } => *mirrorable && path.len() != 0,
+        } => *mirrorable && !path.is_empty(),
         ScriptShape::Enum {
             path,
             ..
-        } => path.len() != 0,
+        } => !path.is_empty(),
         ScriptShape::Interface {
             path,
-        } => path.len() != 0,
+        } => !path.is_empty(),
         ScriptShape::Array(inner) | ScriptShape::Set(inner) | ScriptShape::Optional(inner) => {
             shape_is_supported(inner)
         }
@@ -972,7 +972,7 @@ impl ScriptShape {
 
     /// 形状是否受支持。
     pub const fn is_supported(&self) -> bool {
-        !matches!(self, Self::Unsupported { .. })
+        shape_is_supported(self)
     }
 }
 
@@ -1422,13 +1422,13 @@ fn validate_slot(
         return Err(invalid_argument("slot pointer is null"));
     }
     let align = align.max(1);
-    if align > 1 && (ptr as usize) % align != 0 {
+    if align > 1 && !(ptr as usize).is_multiple_of(align) {
         return Err(invalid_argument("slot pointer is misaligned"));
     }
-    if let Some(size) = ctx.slot_size() {
-        if size < required {
-            return Err(invalid_argument("slot size is smaller than the required layout"));
-        }
+    if let Some(size) = ctx.slot_size()
+        && size < required
+    {
+        return Err(invalid_argument("slot size is smaller than the required layout"));
     }
     Ok(())
 }
@@ -1769,7 +1769,7 @@ macro_rules! impl_scalar {
             impl ScriptArg for $ty {
                 type Repr<'a> = Self;
 
-                fn as_arg<'a>(&'a self) -> ScriptResult<Self> {
+                fn as_arg(&self) -> ScriptResult<Self> {
                     Ok(*self)
                 }
             }
@@ -1857,7 +1857,7 @@ impl FromScript for bool {
 impl ScriptArg for bool {
     type Repr<'a> = bool;
 
-    fn as_arg<'a>(&'a self) -> ScriptResult<bool> {
+    fn as_arg(&self) -> ScriptResult<bool> {
         Ok(*self)
     }
 }
@@ -1924,7 +1924,7 @@ impl FromScript for () {
 impl ScriptArg for () {
     type Repr<'a> = ();
 
-    fn as_arg<'a>(&'a self) -> ScriptResult<()> {
+    fn as_arg(&self) -> ScriptResult<()> {
         Ok(())
     }
 }
@@ -2287,14 +2287,14 @@ fn shape_name(shape: &ScriptShape) -> &'static str {
         ScriptShape::Struct {
             path,
             ..
-        } => *path,
+        } => path,
         ScriptShape::Enum {
             path,
             ..
-        } => *path,
+        } => path,
         ScriptShape::Interface {
             path,
-        } => *path,
+        } => path,
         ScriptShape::Delegate(_) => "Delegate",
         ScriptShape::Array(_) => "Array",
         ScriptShape::Set(_) => "Set",
@@ -2306,7 +2306,7 @@ fn shape_name(shape: &ScriptShape) -> &'static str {
         ScriptShape::Unsupported {
             code,
             ..
-        } => *code,
+        } => code,
     }
 }
 
@@ -2507,10 +2507,7 @@ pub fn validate_ffi_shape<F: ScriptFfi>(_value: &F, shape: &ScriptShape) -> Scri
 ///
 /// 该函数使用核心槽位编码，仅用于类型契约测试与构建期校验；宿主调用帧仍通过
 /// [`ScriptFrameValue`] 的显式宿主布局辅助函数读写。
-pub fn encode_script_arg<T: ScriptArg + ?Sized>(
-    value: &T,
-    shape: &ScriptShape,
-) -> ScriptResult<Vec<u8>> {
+pub fn encode_script_arg<T: ScriptArg>(value: &T, shape: &ScriptShape) -> ScriptResult<Vec<u8>> {
     let repr = value.as_arg()?;
     validate_ffi_shape(&repr, shape)?;
     encode_value(&repr)
@@ -3309,10 +3306,7 @@ macro_rules! impl_scalar_frame_bits {
                         stringify!($kind),
                     ));
                 }
-                let raw = {
-                    let bits = bits;
-                    $from_bits(bits)
-                };
+                let raw = $from_bits(bits);
                 <Self as FromScript>::from_script(raw)
             }
 
@@ -3331,10 +3325,7 @@ macro_rules! impl_scalar_frame_bits {
                         stringify!($kind),
                     ));
                 }
-                let raw = {
-                    let bits = bits;
-                    $from_bits(bits)
-                };
+                let raw = $from_bits(bits);
                 <Self as FromScript>::from_script(raw)
             }
 
@@ -3353,10 +3344,7 @@ macro_rules! impl_scalar_frame_bits {
                         stringify!($kind),
                     ));
                 }
-                let raw = {
-                    let bits = bits;
-                    $from_bits(bits)
-                };
+                let raw = $from_bits(bits);
                 <Self as FromScript>::from_script(raw)
             }
 
@@ -3375,10 +3363,7 @@ macro_rules! impl_scalar_frame_bits {
                         stringify!($kind),
                     ));
                 }
-                let raw = {
-                    let bits = bits;
-                    $from_bits(bits)
-                };
+                let raw = $from_bits(bits);
                 <Self as FromScript>::from_script(raw)
             }
 
@@ -3397,10 +3382,7 @@ macro_rules! impl_scalar_frame_bits {
                         stringify!($kind),
                     ));
                 }
-                let raw = {
-                    let bits = bits;
-                    $from_bits(bits)
-                };
+                let raw = $from_bits(bits);
                 <Self as FromScript>::from_script(raw)
             }
 
@@ -3419,10 +3401,7 @@ macro_rules! impl_scalar_frame_bits {
                         stringify!($kind),
                     ));
                 }
-                let raw = {
-                    let bits = bits;
-                    $from_bits(bits)
-                };
+                let raw = $from_bits(bits);
                 <Self as FromScript>::from_script(raw)
             }
 
@@ -3441,10 +3420,7 @@ macro_rules! impl_scalar_frame_bits {
                         stringify!($kind),
                     ));
                 }
-                let raw = {
-                    let bits = bits;
-                    $from_bits(bits)
-                };
+                let raw = $from_bits(bits);
                 <Self as FromScript>::from_script(raw)
             }
 
@@ -3463,10 +3439,7 @@ macro_rules! impl_scalar_frame_bits {
                         stringify!($kind),
                     ));
                 }
-                let raw = {
-                    let bits = bits;
-                    $from_bits(bits)
-                };
+                let raw = $from_bits(bits);
                 <Self as FromScript>::from_script(raw)
             }
         }
@@ -3641,10 +3614,7 @@ macro_rules! impl_scalar_frame_float {
                         stringify!($kind),
                     ));
                 }
-                let raw = {
-                    let number = number;
-                    $from_number(number)
-                };
+                let raw = $from_number(number);
                 <Self as FromScript>::from_script(raw)
             }
 
@@ -3663,10 +3633,7 @@ macro_rules! impl_scalar_frame_float {
                         stringify!($kind),
                     ));
                 }
-                let raw = {
-                    let number = number;
-                    $from_number(number)
-                };
+                let raw = $from_number(number);
                 <Self as FromScript>::from_script(raw)
             }
 
@@ -3685,10 +3652,7 @@ macro_rules! impl_scalar_frame_float {
                         stringify!($kind),
                     ));
                 }
-                let raw = {
-                    let number = number;
-                    $from_number(number)
-                };
+                let raw = $from_number(number);
                 <Self as FromScript>::from_script(raw)
             }
 
@@ -3707,10 +3671,7 @@ macro_rules! impl_scalar_frame_float {
                         stringify!($kind),
                     ));
                 }
-                let raw = {
-                    let number = number;
-                    $from_number(number)
-                };
+                let raw = $from_number(number);
                 <Self as FromScript>::from_script(raw)
             }
 
@@ -3729,10 +3690,7 @@ macro_rules! impl_scalar_frame_float {
                         stringify!($kind),
                     ));
                 }
-                let raw = {
-                    let number = number;
-                    $from_number(number)
-                };
+                let raw = $from_number(number);
                 <Self as FromScript>::from_script(raw)
             }
 
@@ -3751,10 +3709,7 @@ macro_rules! impl_scalar_frame_float {
                         stringify!($kind),
                     ));
                 }
-                let raw = {
-                    let number = number;
-                    $from_number(number)
-                };
+                let raw = $from_number(number);
                 <Self as FromScript>::from_script(raw)
             }
 
@@ -3773,10 +3728,7 @@ macro_rules! impl_scalar_frame_float {
                         stringify!($kind),
                     ));
                 }
-                let raw = {
-                    let number = number;
-                    $from_number(number)
-                };
+                let raw = $from_number(number);
                 <Self as FromScript>::from_script(raw)
             }
 
@@ -3795,10 +3747,7 @@ macro_rules! impl_scalar_frame_float {
                         stringify!($kind),
                     ));
                 }
-                let raw = {
-                    let number = number;
-                    $from_number(number)
-                };
+                let raw = $from_number(number);
                 <Self as FromScript>::from_script(raw)
             }
         }
@@ -3874,7 +3823,6 @@ impl ScriptFrameValue for crate::engine::ObjectPtr {
     ) -> ScriptResult<()> {
         Self::check_frame_shape(shape)?;
         let repr = <Self as ScriptArg>::as_arg(self)?;
-        validate_ffi_shape(&repr, shape)?;
         write_object_host_slot(call, offset, repr.raw(), shape)
     }
 
@@ -4570,11 +4518,7 @@ impl TypedCallFrame {
     }
 
     /// 按计划形状写入一个输入/引用参数。
-    pub fn write_arg<T: ScriptFrameValue + ?Sized>(
-        &mut self,
-        index: usize,
-        value: &T,
-    ) -> ScriptResult<()> {
+    pub fn write_arg<T: ScriptFrameValue>(&mut self, index: usize, value: &T) -> ScriptResult<()> {
         let plan = self.plan;
         let param = self.param(index)?;
         if param.direction == sys::PARAM_DIRECTION_OUT {
@@ -5056,7 +5000,7 @@ mod tests {
     impl ScriptArg for Health {
         type Repr<'a> = i32;
 
-        fn as_arg<'a>(&'a self) -> ScriptResult<i32> {
+        fn as_arg(&self) -> ScriptResult<i32> {
             Ok(self.0)
         }
     }
@@ -5358,7 +5302,7 @@ mod tests {
     impl ScriptArg for TestEnum {
         type Repr<'a> = Self;
 
-        fn as_arg<'a>(&'a self) -> ScriptResult<Self> {
+        fn as_arg(&self) -> ScriptResult<Self> {
             Ok(*self)
         }
     }
@@ -5464,7 +5408,7 @@ mod tests {
     impl ScriptArg for TestStruct {
         type Repr<'a> = Self;
 
-        fn as_arg<'a>(&'a self) -> ScriptResult<Self> {
+        fn as_arg(&self) -> ScriptResult<Self> {
             Ok(*self)
         }
     }
@@ -5538,7 +5482,7 @@ mod tests {
 
         assert_eq!(round_trip_arg!(42_i32, i32, &INT), 42);
         assert_eq!(round_trip_arg!(-7_i16, i16, &ScriptShape::scalar(ScalarKind::Int16)), -7);
-        assert_eq!(round_trip_arg!(true, bool, &ScriptShape::scalar(ScalarKind::Bool)), true);
+        assert!(round_trip_arg!(true, bool, &ScriptShape::scalar(ScalarKind::Bool)));
         assert_eq!(round_trip_arg!(3.5_f64, f64, &ScriptShape::scalar(ScalarKind::Double)), 3.5);
         assert_eq!(round_trip_arg!(String::from("hello"), String, &FSTRING), "hello");
         assert_eq!(round_trip_arg!(TestEnum(200), TestEnum, &ENUM), TestEnum(200));

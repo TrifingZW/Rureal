@@ -149,6 +149,12 @@ impl ClassHandle {
             };
             let resolved =
                 resolve_host_type(&bindings, target, HOST_TYPE_KIND_CLASS, target, "<class>")?;
+            if resolved.kind != HOST_TYPE_KIND_CLASS {
+                return Err(ScriptError::new(ScriptErrorCode::TypeMismatch)
+                    .with_context("class handle requires a class type")
+                    .with_target(target, "<class>")
+                    .with_types("class", host_type_kind_name(resolved.kind)));
+            }
             return Ok(Self {
                 path,
                 class,
@@ -2304,17 +2310,17 @@ fn validate_object(
             .with_target(target, member)
             .with_types("live object", format!("object {object_id}")));
     }
-    if let Some(expected_class) = expected_class {
-        if !object.is_a(expected_class) {
-            let actual = object
-                .class()
-                .and_then(|class| class.path_name())
-                .unwrap_or_else(|| format!("object {object_id}"));
-            return Err(ScriptError::new(ScriptErrorCode::TypeMismatch)
-                .with_context("object class does not match handle class")
-                .with_target(target, member)
-                .with_types(expected_class.to_owned(), actual));
-        }
+    if let Some(expected_class) = expected_class
+        && !object.is_a(expected_class)
+    {
+        let actual = object
+            .class()
+            .and_then(|class| class.path_name())
+            .unwrap_or_else(|| format!("object {object_id}"));
+        return Err(ScriptError::new(ScriptErrorCode::TypeMismatch)
+            .with_context("object class does not match handle class")
+            .with_target(target, member)
+            .with_types(expected_class.to_owned(), actual));
     }
     Ok(())
 }
@@ -2764,7 +2770,7 @@ mod tests {
     ) -> bool {
         unsafe {
             if !error.is_null() {
-                unsafe { (*error).clear() };
+                (*error).clear();
             }
             let count = if op == crate::script::cell::PATH_CONTAINER_OP_LENGTH {
                 mock_path_container_length(id, path)
@@ -2772,7 +2778,7 @@ mod tests {
                 -1
             };
             if !out.is_null() {
-                unsafe { (*out).count = count };
+                (*out).count = count;
             }
             count >= 0
         }
@@ -2904,16 +2910,20 @@ mod tests {
             ScriptErrorCode::InvalidUtf8
         );
 
-        let mut state = MockState::default();
-        state.class_found = false;
+        let state = MockState {
+            class_found: false,
+            ..MockState::default()
+        };
         let error = with_mock(state, || ClassHandle::resolve("/Script/Example.Actor").unwrap_err());
         assert_eq!(error.code(), ScriptErrorCode::NotFound);
         let context = error.context().expect("context");
         assert_eq!(context.target.as_deref(), Some("/Script/Example.Actor"));
         assert_eq!(context.member.as_deref(), Some("<class>"));
 
-        let mut off_thread = MockState::default();
-        off_thread.game_thread = false;
+        let off_thread = MockState {
+            game_thread: false,
+            ..MockState::default()
+        };
         let error =
             with_mock(off_thread, || ClassHandle::resolve("/Script/Example.Actor").unwrap_err());
         assert_eq!(error.code(), ScriptErrorCode::NotGameThread);
@@ -3044,8 +3054,10 @@ mod tests {
 
     #[test]
     fn property_handle_string_text_and_rejections() {
-        let mut state = MockState::default();
-        state.property_name = "Label".to_owned();
+        let state = MockState {
+            property_name: "Label".to_owned(),
+            ..MockState::default()
+        };
         with_mock(state.clone(), || {
             let string_handle = PropertyHandle::<String>::resolve("/Script/Example.Actor", "Label")
                 .expect("property");
@@ -3081,9 +3093,11 @@ mod tests {
 
     #[test]
     fn property_handle_object_id_round_trip() {
-        let mut state = MockState::default();
-        state.property_name = "Target".to_owned();
-        state.property_object = 55;
+        let state = MockState {
+            property_name: "Target".to_owned(),
+            property_object: 55,
+            ..MockState::default()
+        };
         with_mock(state.clone(), || {
             let handle = PropertyHandle::<ObjectId>::resolve("/Script/Example.Actor", "Target")
                 .expect("property");
@@ -3278,10 +3292,12 @@ mod tests {
 
     #[test]
     fn extended_handle_values_cover_remaining_reference_and_string_forms() {
-        let mut state = MockState::default();
-        state.property_name = "Asset".to_owned();
-        state.property_string = Some("hello".to_owned());
-        state.property_object = 55;
+        let state = MockState {
+            property_name: "Asset".to_owned(),
+            property_string: Some("hello".to_owned()),
+            property_object: 55,
+            ..MockState::default()
+        };
         with_mock(state.clone(), || {
             let utf8 = PropertyHandle::<FUtf8String>::resolve("/Script/Example.Actor", "Asset")
                 .expect("utf8 handle");
@@ -3376,9 +3392,11 @@ mod tests {
             }
         }
 
-        let mut state = MockState::default();
-        state.property_name = "Array".to_owned();
-        state.property_bits = 99;
+        let state = MockState {
+            property_name: "Array".to_owned(),
+            property_bits: 99,
+            ..MockState::default()
+        };
         with_mock(state.clone(), || {
             let array = PropertyPathHandle::<crate::RsArray<i32>>::resolve(
                 "/Script/Example.Actor",
@@ -3743,7 +3761,7 @@ mod tests {
 
     #[test]
     fn host_epoch_binding_is_preferred_over_legacy_generation() {
-        let legacy = with_mock(MockState::default(), || ReflectionEpoch::current());
+        let legacy = with_mock(MockState::default(), ReflectionEpoch::current);
         assert_eq!(legacy, Some(ReflectionEpoch::new(7)));
 
         with_host_mock(HostMockState::default(), || {

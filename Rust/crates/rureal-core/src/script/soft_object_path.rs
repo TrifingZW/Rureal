@@ -71,7 +71,7 @@ impl FSoftObjectPath {
 
     /// 是否指向顶层资产（无子对象）。
     pub fn is_asset(&self) -> bool {
-        !self.asset_path.is_valid() || self.sub_path.is_empty()
+        self.asset_path.is_valid() && self.sub_path.is_empty()
     }
 
     /// 是否指向子对象。
@@ -493,6 +493,8 @@ mod tests {
     fn empty_path_behavior() {
         assert!(FSoftObjectPath::new().is_null());
         assert!(!FSoftObjectPath::new().is_valid());
+        assert!(!FSoftObjectPath::new().is_asset());
+        assert!(!FSoftObjectPath::new().is_subobject());
         assert_eq!(FSoftObjectPath::new().to_string(), "");
         assert_eq!(FSoftObjectPath::parse("").unwrap(), FSoftObjectPath::new());
         assert!(FSoftObjectPath::parse("NoSeparator").is_none());
@@ -504,5 +506,11 @@ mod tests {
         assert_eq!(path.asset_path().package_name().as_str(), "/Game/Hero");
         assert_eq!(path.asset_path().asset_name().as_str(), "Hero");
         assert_eq!(path.sub_path(), "Sub");
+        assert!(!path.is_asset());
+        assert!(path.is_subobject());
+
+        let asset = FSoftObjectPath::parse("/Game/Hero.Hero").unwrap();
+        assert!(asset.is_asset());
+        assert!(!asset.is_subobject());
     }
 }

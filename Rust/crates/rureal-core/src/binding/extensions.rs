@@ -63,9 +63,10 @@ fn read_text(mut read: impl FnMut(*mut c_char, i32) -> i32) -> Option<String> {
         return None;
     }
 
-    let mut buffer = vec![0u8; needed as usize + 1];
-    let written = read(buffer.as_mut_ptr().cast::<c_char>(), buffer.len() as i32);
-    if written < 0 {
+    let capacity = needed.checked_add(1)?;
+    let mut buffer = vec![0u8; capacity as usize];
+    let written = read(buffer.as_mut_ptr().cast::<c_char>(), capacity);
+    if written < 0 || written > needed {
         return None;
     }
 
@@ -922,8 +923,7 @@ pub fn set_component_replicated(component: ObjectPtr, replicated: bool) -> bool 
     };
 
     // SAFETY: 句柄在调用期间保持存活。
-    unsafe { set_replicated(component.id(), replicated) };
-    true
+    unsafe { set_replicated(component.id(), replicated) }
 }
 
 /// 组件是否参与复制。
@@ -943,8 +943,7 @@ pub fn set_actor_replicates(actor: ObjectPtr, replicates: bool) -> bool {
     };
 
     // SAFETY: 句柄在调用期间保持存活。
-    unsafe { set_replicates(actor.id(), replicates) };
-    true
+    unsafe { set_replicates(actor.id(), replicates) }
 }
 
 /// Actor 是否参与复制。
@@ -964,8 +963,7 @@ pub fn mark_actor_network_addressable(actor: ObjectPtr) -> bool {
     };
 
     // SAFETY: 句柄在调用期间保持存活。
-    unsafe { mark(actor.id()) };
-    true
+    unsafe { mark(actor.id()) }
 }
 
 /// 返回 Actor 的世界包围盒。
