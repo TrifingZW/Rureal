@@ -234,7 +234,12 @@ function Remove-StagedFixture {
         try {
             $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
             if ($manifest.library) {
-                $libraryPath = [System.IO.Path]::Combine($Binaries, [string]$manifest.library)
+                $library = [string]$manifest.library
+                if ([System.IO.Path]::GetFileName($library) -ne $library -or
+                    $library.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+                    throw "Unexpected library field '$library'."
+                }
+                $libraryPath = [System.IO.Path]::Combine($Binaries, $library)
                 if (Test-Path -LiteralPath $libraryPath -PathType Leaf) {
                     Remove-Item -LiteralPath $libraryPath -Force
                 }
@@ -265,7 +270,7 @@ try {
     $Success = ([regex]::Matches($Text, 'Test Completed\. Result=\{Success\}')).Count
     $Fail = ([regex]::Matches($Text, 'Test Completed\. Result=\{Fail\}')).Count
     Write-Output ("{0} | success={1} fail={2} exit={3} log={4}" -f $Filter, $Success, $Fail, $ExitCode, $LogPath)
-    if ($Fail -gt 0 -or $ExitCode -ne 0) {
+    if ($Success -le 0 -or $Fail -gt 0 -or $ExitCode -ne 0) {
         exit 1
     }
 }

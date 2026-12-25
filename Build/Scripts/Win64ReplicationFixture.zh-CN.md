@@ -12,8 +12,8 @@
 
 - Rust 回调测试：`Rust/crates/rureal/tests/replication.rs`，直接驱动生成的 `RsScriptClassDescriptor.get_custom_replication_state` 与 `custom_replication_mask`，覆盖逐实例、`SkipOwner`/`COND_Custom` 过滤、失败关闭与重复清理。
 - Rust 网络场景声明：`Rust/crates/rureal/tests/replication_network.rs`，定义 `ARsReplicationFixture`（`NetworkProbe`）供集成测试与可选 replication-fixture cdylib 共用，包含 RPC、通知与逐轮次验证方法。
-- 宿主自动化测试：`Source/Rureal/Private/Extensions/Replication/RsReplicationConditionsTest.cpp`、`RsReplicationLifetimeTest.cpp`、`RsReplicationRpcTest.cpp`、`RsReplicationSubobjectTest.cpp`；覆盖配置拒绝/幂等、生命周期清理、RPC 分派与子对象远端销毁/剥离。
-- 可选网络夹具源码：`Source/Rureal/Private/Extensions/Replication/RsReplicationNetworkFixture.cpp`，在 `WITH_DEV_AUTOMATION_TESTS` 下提供 `rureal.ReplicationFixture` 控制台入口，由外部网络夹具按 GUID 与场景名驱动；它不是默认自动化门禁的一部分。
+- 宿主自动化测试：`Source/Rureal/Private/Extensions/Replication/RsReplicationConditionsTest.cpp`、`RsReplicationLifetimeTest.cpp`、`RsReplicationRpcTest.cpp`，以及 `Source/RurealTests/Private/Extensions/Replication/RsReplicationSubobjectTest.cpp`；覆盖配置拒绝/幂等、生命周期清理、RPC 分派与子对象远端销毁/剥离。
+- 可选网络夹具源码：`Source/RurealTests/Private/Extensions/Replication/RsReplicationNetworkFixture.cpp`，在 `WITH_DEV_AUTOMATION_TESTS` 下提供 `rureal.ReplicationFixture` 控制台入口，由外部网络夹具按 GUID 与场景名驱动；它不是默认自动化门禁的一部分。
 
 ## 边界
 

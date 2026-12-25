@@ -428,31 +428,35 @@ function Assert-ReflectionIdentity {
 
 function Assert-GeneratedArtifacts {
     param(
-        [Parameter(Mandatory)][string]$PluginRoot,
+        [Parameter(Mandatory)][string[]]$Roots,
+        [Parameter(Mandatory)][string]$TrackedRoot,
         [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.HashSet[string]]$TrackedPaths
     )
-    $generatedDirectory = [System.IO.Path]::Combine($PluginRoot, 'Intermediate', 'Rureal', 'Generated')
-    if (-not (Test-Path -LiteralPath $generatedDirectory)) {
-        return
-    }
-    if (-not (Test-Path -LiteralPath $generatedDirectory -PathType Container)) {
-        Fail "Generated output path is not a directory: $generatedDirectory"
-    }
-
     $markerPattern = '(?i)\babi[_-]?fingerprint\b'
     $declarationPattern = '(?im)^\s*(?://|/\*|\*|#).*\b(generated|auto-generated|do not edit)\b'
     $codeExtensions = @('.inl', '.cpp', '.h', '.hpp', '.rs', '.c')
-    foreach ($file in @(Get-ChildItem -LiteralPath $generatedDirectory -Recurse -File)) {
-        $relative = [System.IO.Path]::GetRelativePath($PluginRoot, $file.FullName) -replace '\\', '/'
-        if ($TrackedPaths.Contains($relative)) {
-            Fail "Generated artifact is tracked in the Git index: $relative"
+    foreach ($root in $Roots) {
+        $generatedDirectory = [System.IO.Path]::Combine($root, 'Intermediate', 'Rureal', 'Generated')
+        if (-not (Test-Path -LiteralPath $generatedDirectory)) {
+            continue
         }
-        if ($file.Extension -notin $codeExtensions) { continue }
+        if (-not (Test-Path -LiteralPath $generatedDirectory -PathType Container)) {
+            Fail "Generated output path is not a directory: $generatedDirectory"
+        }
 
-        $content = [System.IO.File]::ReadAllText($file.FullName)
-        if ($content -notmatch $markerPattern) { continue }
-        if ($content -notmatch $declarationPattern) {
-            Fail "Generated artifact '$relative' has a fingerprint marker but no generated-source declaration."
+        foreach ($file in @(Get-ChildItem -LiteralPath $generatedDirectory -Recurse -File)) {
+            $trackedRelative = [System.IO.Path]::GetRelativePath($TrackedRoot, $file.FullName) -replace '\\', '/'
+            if (-not $trackedRelative.StartsWith('..') -and $TrackedPaths.Contains($trackedRelative)) {
+                Fail "Generated artifact is tracked in the Git index: $trackedRelative"
+            }
+            if ($file.Extension -notin $codeExtensions) { continue }
+
+            $content = [System.IO.File]::ReadAllText($file.FullName)
+            if ($content -notmatch $markerPattern) { continue }
+            if ($content -notmatch $declarationPattern) {
+                $display = [System.IO.Path]::GetRelativePath($root, $file.FullName) -replace '\\', '/'
+                Fail "Generated artifact '$display' has a fingerprint marker but no generated-source declaration."
+            }
         }
     }
 }
@@ -1422,7 +1426,7 @@ try {
             $declaredSchema $declaredIr $exporterVersion
     }
     Assert-BindingsWorkspaceManifest $projectRoot
-    Assert-GeneratedArtifacts $pluginRoot $trackedSet
+    Assert-GeneratedArtifacts @($pluginRoot, $projectRoot) $pluginRoot $trackedSet
 
     # 7) Documentation contracts, local links and generated-glue/fingerprint wiring.
     $contracts = [ordered]@{
