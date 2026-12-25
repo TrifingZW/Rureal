@@ -243,7 +243,7 @@ fn emit_class(mut input: ItemStruct, args: UClassArgs) -> syn::Result<TokenStrea
         let Some(class_path) = &property.type_path else {
             continue;
         };
-        if !component_specs.iter().any(|entry| entry.name == property.ue_name) {
+        if !component_specs.iter().any(|entry| entry.name.eq_ignore_ascii_case(&property.ue_name)) {
             component_specs.push(ComponentEntry {
                 name: property.ue_name.clone(),
                 class_path: class_path.ptr_tokens(),

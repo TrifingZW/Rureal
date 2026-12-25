@@ -76,9 +76,14 @@ pub(crate) fn apply_enum_path(info: &mut TypeInfo, enum_path: &str) -> bool {
             info.type_path = Some(PathSource::Literal(enum_path.to_string()));
             true
         }
-        TypeRef::Known(
-            ValueKind::Array | ValueKind::Set | ValueKind::Map | ValueKind::Optional,
-        ) => info.inner.as_mut().is_some_and(|inner| apply_enum_path(inner, enum_path)),
+        TypeRef::Known(ValueKind::Array | ValueKind::Set | ValueKind::Optional) => {
+            info.inner.as_mut().is_some_and(|inner| apply_enum_path(inner, enum_path))
+        }
+        TypeRef::Known(ValueKind::Map) => {
+            let key = info.key.as_mut().is_some_and(|key| apply_enum_path(key, enum_path));
+            let value = info.inner.as_mut().is_some_and(|value| apply_enum_path(value, enum_path));
+            key || value
+        }
         _ => false,
     }
 }

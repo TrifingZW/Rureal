@@ -31,6 +31,14 @@ pub(crate) fn expand_ufunction(attributes: TokenStream, item: TokenStream) -> To
             continue;
         };
         let attribute = method.attrs.remove(index);
+        if method.attrs.iter().any(|attr| attr.path().is_ident("ufunction")) {
+            return syn::Error::new(
+                method.sig.ident.span(),
+                "duplicate method-level #[ufunction] attribute",
+            )
+            .to_compile_error()
+            .into();
+        }
         let parsed = match attribute.meta {
             syn::Meta::List(list) => match syn::parse2::<FunctionArgs>(list.tokens) {
                 Ok(parsed) => parsed,
@@ -174,7 +182,7 @@ pub(crate) fn expand_ufunction(attributes: TokenStream, item: TokenStream) -> To
 }
 
 pub(crate) fn expand_uapi(attributes: TokenStream, item: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(item as ItemImpl);
+    let mut input = parse_macro_input!(item as ItemImpl);
     let args = parse_macro_input!(attributes as FunctionArgs);
     let _enum_overrides = crate::types::enum_overrides(&args.enums);
 
@@ -272,6 +280,17 @@ pub(crate) fn expand_uapi(attributes: TokenStream, item: TokenStream) -> TokenSt
     } else {
         quote! {}
     };
+
+    for item in &mut input.items {
+        let ImplItem::Fn(method) = item else {
+            continue;
+        };
+        for argument in &mut method.sig.inputs {
+            if let FnArg::Typed(pat_type) = argument {
+                pat_type.attrs.retain(|attr| !attr.path().is_ident("out"));
+            }
+        }
+    }
 
     quote! {
         #input

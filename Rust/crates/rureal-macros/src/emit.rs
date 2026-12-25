@@ -473,7 +473,7 @@ pub(crate) fn build_function(
         });
     }
 
-    let upper_name = method_name.to_string().to_uppercase();
+    let upper_name = method_name.to_string().trim_start_matches("r#").to_uppercase();
     let descriptor_params = format_ident!("__RUREAL_PARAMS_{}", upper_name);
     let descriptor_function = format_ident!("__RUREAL_FUNCTION_{}", upper_name);
     let invoke_function = format_ident!("__rureal_invoke_{}", method_name);
@@ -1368,7 +1368,12 @@ pub(crate) fn write_return_value(info: &TypeInfo) -> TokenStream2 {
             quote! { ::rureal::core::script::param::write_return_soft_path(context, result.as_str()) }
         }
         ValueKind::Enum => {
-            quote! { ::rureal::core::script::param::write_return_enum(context, result.as_i64()) }
+            quote! {
+                ::rureal::core::script::param::write_return_enum(
+                    context,
+                    <_ as ::rureal::core::value::ScriptEnum>::as_i64(&result),
+                )
+            }
         }
         ValueKind::Struct => {
             let rust_type = info

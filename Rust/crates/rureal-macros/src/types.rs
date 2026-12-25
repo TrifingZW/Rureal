@@ -48,7 +48,7 @@ pub(crate) use rureal_sys::type_rules::TypeKind as ValueKind;
 pub(crate) enum TypeRef {
     Known(ValueKind),
     /// 命名脚本类型；种类与路径来自 `<T as ScriptTypeMeta>`。
-    Meta(Type),
+    Meta(Box<Type>),
 }
 
 impl TypeRef {
@@ -105,7 +105,7 @@ impl TypeRef {
 pub(crate) enum PathSource {
     Literal(String),
     /// `<T as ScriptTypeMeta>` 提供的路径。
-    Meta(Type),
+    Meta(Box<Type>),
     /// 未指定具体类型的默认对象引用路径。
     UntypedObject,
 }
@@ -226,7 +226,7 @@ pub(crate) fn type_info(ty: &Type, explicit_path: Option<&str>) -> syn::Result<T
     } else if explicit_path.is_some() {
         TypeRef::Known(ValueKind::Struct)
     } else {
-        TypeRef::Meta(inner.clone())
+        TypeRef::Meta(Box::new(inner.clone()))
     };
     let known = kind.known();
 
@@ -316,7 +316,7 @@ pub(crate) fn type_info(ty: &Type, explicit_path: Option<&str>) -> syn::Result<T
 
 fn object_path_source(inner: Option<&Type>) -> PathSource {
     match inner {
-        Some(inner) if !is_unit_type(inner) => PathSource::Meta(inner.clone()),
+        Some(inner) if !is_unit_type(inner) => PathSource::Meta(Box::new(inner.clone())),
         _ => PathSource::UntypedObject,
     }
 }
@@ -405,7 +405,7 @@ mod tests {
         let object = type_info(&parse_quote!(UObj<AActor>), None).expect("object");
         assert!(object.kind.is_known(ValueKind::Object));
         assert!(
-            matches!(object.type_path, Some(PathSource::Meta(ref ty)) if matches!(ty, Type::Path(p) if p.path.is_ident("AActor")))
+            matches!(object.type_path, Some(PathSource::Meta(ref ty)) if matches!(ty.as_ref(), Type::Path(p) if p.path.is_ident("AActor")))
         );
 
         let array = type_info(&parse_quote!(RsArray<EMode>), None).expect("array");
